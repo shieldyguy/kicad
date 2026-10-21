@@ -202,6 +202,9 @@ private:
     HANDLER_RESULT<kiapi::common::commands::PlaceFromLibraryResponse> handlePlaceSymbolFromLibrary(
             const HANDLER_CONTEXT<kiapi::schematic::commands::PlaceSymbolFromLibrary>& aCtx );
 
+    HANDLER_RESULT<commands::GetBoundingBoxResponse>
+    handleGetBoundingBox( const HANDLER_CONTEXT<commands::GetBoundingBox>& aCtx );
+
     SCHEMATIC* schematic() const;
 
     SCH_EDIT_FRAME* frame() const;

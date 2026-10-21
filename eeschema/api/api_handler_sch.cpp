@@ -197,6 +197,7 @@ API_HANDLER_SCH::API_HANDLER_SCH( std::shared_ptr<SCH_CONTEXT> aContext,
             &API_HANDLER_SCH::handleExpandTextVariables );
     registerHandler<PlaceSymbolFromLibrary, PlaceFromLibraryResponse>(
             &API_HANDLER_SCH::handlePlaceSymbolFromLibrary );
+    registerHandler<GetBoundingBox, GetBoundingBoxResponse>( &API_HANDLER_SCH::handleGetBoundingBox );
 }
 
 
@@ -3188,6 +3189,12 @@ HANDLER_RESULT<PlaceFromLibraryResponse> API_HANDLER_SCH::handlePlaceSymbolFromL
     }
 
     SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( &project() );
+
+    // The editor loads every library asynchronously at startup; the headless server
+    // (kicad-cli api-server) never does, and LoadSymbol only serves a loaded library.
+    if( !adapter->IsLibraryLoaded( libId.GetLibNickname() ) )
+        adapter->LoadLibraryEntry( libId.GetLibNickname() );
+
     LIB_SYMBOL* libSymbol = adapter->LoadSymbol( libId );
 
     if( !libSymbol )
@@ -3289,6 +3296,50 @@ HANDLER_RESULT<PlaceFromLibraryResponse> API_HANDLER_SCH::handlePlaceSymbolFromL
 
     if( PackSymbol( &packed, placed, targetPath ) )
         response.mutable_item()->PackFrom( packed );
+
+    return response;
+}
+
+
+HANDLER_RESULT<GetBoundingBoxResponse> API_HANDLER_SCH::handleGetBoundingBox(
+        const HANDLER_CONTEXT<GetBoundingBox>& aCtx )
+{
+    if( !validateItemHeaderDocument( aCtx.Request.header() ) )
+    {
+        ApiResponseStatus e;
+        // No message needed for AS_UNHANDLED; this is an internal flag for the API server
+        e.set_status( ApiStatusCode::AS_UNHANDLED );
+        return tl::unexpected( e );
+    }
+
+    if( std::optional<ApiResponseStatus> busy = checkForBusy() )
+        return tl::unexpected( *busy );
+
+    GetBoundingBoxResponse response;
+    bool includeText = aCtx.Request.mode() == BoundingBoxMode::BBM_ITEM_AND_CHILD_TEXT;
+
+    for( const types::KIID& idMsg : aCtx.Request.items() )
+    {
+        KIID id( idMsg.value() );
+        std::optional<SCH_ITEM*> optItem = getItemById( id );
+
+        if( !optItem )
+            continue;
+
+        SCH_ITEM* item = *optItem;
+        BOX2I     bbox;
+
+        // Symbols and sheets carry movable fields; the body box leaves them out.
+        if( !includeText && item->Type() == SCH_SYMBOL_T )
+            bbox = static_cast<SCH_SYMBOL*>( item )->GetBodyBoundingBox();
+        else if( !includeText && item->Type() == SCH_SHEET_T )
+            bbox = static_cast<SCH_SHEET*>( item )->GetBodyBoundingBox();
+        else
+            bbox = item->GetBoundingBox();
+
+        response.add_items()->set_value( idMsg.value() );
+        PackBox2( *response.add_boxes(), bbox, schIUScale );
+    }
 
     return response;
 }
