@@ -22,6 +22,8 @@
 #ifndef __PNS_COMPONENT_DRAGGER_H
 #define __PNS_COMPONENT_DRAGGER_H
 
+#include <vector>
+#include <wx/string.h>
 #include <math/vector2d.h>
 
 #include "pns_drag_algo.h"
@@ -116,7 +118,33 @@ public:
         return false;
     }
 
+    /**
+     * Clear the way for the dragged footprint: another net's line that a moved pad lands on
+     * is walked around the pads, and the lines that follow the pads, with the walked ones,
+     * shove what they hit.  Off by default (the interactive drag only marks a collision);
+     * the API's DragFootprint turns it on.
+     */
+    void SetShoveObstacles( bool aEnable ) { m_shoveObstacles = aEnable; }
+
+    /// Why the last Drag() could not clear the way, empty when it did
+    const wxString& ShoveFailure() const { return m_shoveFailure; }
+
+    /// The part's own lines the last Drag() walked around its other pads
+    int WalkedCount() const { return m_walked; }
+
+    /**
+     * Allow a last try that takes up the part's own lines (the followed lines, and the lines
+     * into a junction one of its pads lands on) and lets only the pads shove; the caller lays
+     * those nets again.  Off by default.
+     */
+    void SetCutAllowed( bool aAllow ) { m_cutAllowed = aAllow; }
+
+    /// Lines the last Drag() took up, 0 unless it came to that
+    int CutCount() const { return m_cut; }
+
 private:
+    bool shoveAside( std::vector<LINE>& aHeads, const std::vector<ITEM*>& aMoved );
+
     struct DRAGGED_CONNECTION
     {
         LINE     origLine;
@@ -134,6 +162,13 @@ private:
     ITEM_SET m_initialDraggedItems;
     NODE*    m_currentNode;
     VECTOR2I m_p0;
+
+    bool     m_shoveObstacles = false;
+    wxString m_shoveFailure;
+    int      m_walked = 0;
+    bool     m_cutAllowed = false;
+    int      m_cut = 0;
+    VECTOR2I m_offset;      // the anchor's travel in the last Drag()
 };
 
 }; // namespace PNS

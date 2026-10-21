@@ -688,3 +688,65 @@ message InteractiveMoveItems
 
   repeated kiapi.common.types.KIID items = 2;
 }
+
+// Drags one footprint to a position with the router, as the router's drag (D) does under
+// the mouse: its tracks follow it, and with shove another net's track that the pads or the
+// followed tracks land on is walked around the pads and shoved aside.  Runs to the end in
+// one call and pushes one undo step.  Not available in headless mode: the router commits
+// through its tool.  Returns DragFootprintResponse.
+message DragFootprint
+{
+  kiapi.common.types.DocumentSpecifier board = 1;
+
+  kiapi.common.types.KIID footprint = 2;
+
+  // Where the footprint's anchor goes
+  kiapi.common.types.Vector2 position = 3;
+
+  // The router turns nothing: when given and different from the footprint's own, the drag
+  // is refused with DFS_ROTATION
+  kiapi.common.types.Angle orientation = 4;
+
+  // false: the footprint's tracks follow and nothing else moves; true: other nets' tracks
+  // are shoved aside, by the pads and by the tracks that follow them
+  bool shove = 5;
+
+  // With shove, when nothing else clears the way: take up the footprint's own tracks (those
+  // that would follow it, and the tracks into a junction one of its pads lands on) and let
+  // only the pads shove.  The nets left open are the caller's to lay again (response: cut)
+  bool allow_cut = 6;
+}
+
+enum DragFootprintStatus
+{
+  DFS_UNKNOWN = 0;
+  DFS_OK = 1;            // dragged and committed
+  DFS_COLLISION = 2;     // the router could not clear the way; nothing changed
+  DFS_NOT_DRAGGABLE = 3; // no copper the router sees, a locked footprint, or the router busy
+  DFS_ROTATION = 4;      // an orientation change was asked for; nothing changed
+}
+
+message DragFootprintResponse
+{
+  DragFootprintStatus status = 1;
+
+  // Why, when status is not DFS_OK
+  string message = 2;
+
+  // The footprint's anchor after the call
+  kiapi.common.types.Vector2 position = 3;
+
+  // Tracks, arcs and vias the drag took off the board, laid new, or changed in place
+  repeated kiapi.common.types.KIID removed = 4;
+  repeated kiapi.common.types.KIID added = 5;
+  repeated kiapi.common.types.KIID changed = 6;
+
+  // The footprint's own lines walked around its other pads before the shove
+  int32 walked = 7;
+
+  // The nets whose copper changed
+  repeated string nets = 8;
+
+  // Lines taken up under allow_cut; their nets are open until laid again
+  int32 cut = 9;
+}

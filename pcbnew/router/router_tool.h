@@ -26,6 +26,7 @@
 #include "pns_tool_base.h"
 #include <board_design_settings.h>
 
+class FOOTPRINT;
 class PCB_SELECTION_TOOL;
 class PCB_VIA;
 
@@ -74,6 +75,23 @@ public:
     int InlineBreakTrack( const TOOL_EVENT& aEvent );
     bool CanInlineDrag( int aDragMode );
     int InlineDrag( const TOOL_EVENT& aEvent );
+
+    /**
+     * Drag a footprint so its anchor lands on \a aAnchor with the router, as InlineDrag does
+     * under the mouse, in one call: start, one move, fix, stop.  Its tracks follow; with
+     * \a aShove another net's line under a moved pad is walked around the pads and what the
+     * lines hit is shoved aside.  Commits one undo step on success, nothing otherwise.
+     *
+     * @param aAllowCut when nothing else clears the way, take up the footprint's own tracks
+     *                  (those that would follow it) and let only its pads shove; the caller
+     *                  lays those nets again.
+     * @param aWhy why not, when it returns false.
+     * @param aWalked the footprint's own lines walked around its other pads.
+     * @param aCut lines taken up.
+     * @return true when the drag was committed.
+     */
+    bool DragFootprintTo( FOOTPRINT* aFootprint, const VECTOR2I& aAnchor, bool aShove, bool aAllowCut,
+                          wxString& aWhy, int& aWalked, int& aCut );
 
     int SelectCopperLayerPair( const TOOL_EVENT& aEvent );
     int DpDimensionsDialog( const TOOL_EVENT& aEvent );

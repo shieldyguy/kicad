@@ -87,6 +87,7 @@ using namespace std::placeholders;
 #include "router_tool.h"
 #include "router_status_view_item.h"
 #include "pns_block_dragger.h"
+#include "pns_component_dragger.h"
 #include "pns_router.h"
 #include "pns_itemset.h"
 #include "pns_line.h"
@@ -3441,6 +3442,124 @@ int ROUTER_TOOL::InlineDrag( const TOOL_EVENT& aEvent )
     view()->ShowPreview( false );
 
     return 0;
+}
+
+
+bool ROUTER_TOOL::DragFootprintTo( FOOTPRINT* aFootprint, const VECTOR2I& aAnchor, bool aShove,
+                                   bool aAllowCut, wxString& aWhy, int& aWalked, int& aCut )
+{
+    aWhy.clear();
+    aWalked = 0;
+    aCut = 0;
+
+    if( !aFootprint )
+    {
+        aWhy = _( "No footprint." );
+        return false;
+    }
+
+    if( aFootprint->IsLocked() )
+    {
+        aWhy = wxString::Format( _( "%s is locked." ), aFootprint->GetReference() );
+        return false;
+    }
+
+    if( m_router && m_router->RoutingInProgress() )
+    {
+        aWhy = _( "The router is busy." );
+        return false;
+    }
+
+    // What the tool manager does when the tool is invoked: a router on the board as it is now.
+    // The tool resets only on RUN, so without it the interface may still hold the board the
+    // frame started with, and the world may be stale after edits made outside the router.
+    Reset( RUN );
+
+    PNS::ITEM_SET itemsToDrag;
+
+    for( PAD* pad : aFootprint->Pads() )
+    {
+        for( PNS::ITEM* solid : m_router->GetWorld()->FindItemsByParent( pad ) )
+            itemsToDrag.Add( solid );
+    }
+
+    for( ZONE* zone : aFootprint->Zones() )
+    {
+        for( PNS::ITEM* solid : m_router->GetWorld()->FindItemsByParent( zone ) )
+            itemsToDrag.Add( solid );
+    }
+
+    for( BOARD_ITEM* shape : aFootprint->GraphicalItems() )
+    {
+        if( shape->GetLayer() == Edge_Cuts || shape->GetLayer() == Margin
+            || IsCopperLayer( shape->GetLayer() ) )
+        {
+            for( PNS::ITEM* solid : m_router->GetWorld()->FindItemsByParent( shape ) )
+                itemsToDrag.Add( solid );
+        }
+    }
+
+    if( itemsToDrag.Count( PNS::ITEM::SOLID_T ) == 0 )
+    {
+        aWhy = wxString::Format( _( "The router sees no copper on %s." ), aFootprint->GetReference() );
+        return false;
+    }
+
+    m_iface->SetIndependentPads( {} );
+
+    // The drag starts at the anchor, so the offset the router applies is the anchor's travel
+    if( !m_router->StartDragging( aFootprint->GetPosition(), itemsToDrag, PNS::DM_COMPONENT ) )
+    {
+        aWhy = m_router->FailureReason();
+
+        if( aWhy.IsEmpty() )
+            aWhy = _( "The router would not start the drag." );
+
+        return false;
+    }
+
+    PNS::COMPONENT_DRAGGER* dragger = dynamic_cast<PNS::COMPONENT_DRAGGER*>( m_router->GetDragger() );
+
+    if( !dragger )
+    {
+        m_router->StopRouting();
+        aWhy = _( "The router chose another dragger for this footprint." );
+        return false;
+    }
+
+    dragger->SetShoveObstacles( aShove );
+    dragger->SetCutAllowed( aShove && aAllowCut );
+
+    bool committed = false;
+
+    try
+    {
+        m_router->Move( aAnchor, nullptr );
+        committed = m_router->FixRoute( aAnchor, nullptr, false, false );
+
+        if( !committed )
+        {
+            aWhy = dragger->ShoveFailure();
+
+            if( aWhy.IsEmpty() )
+                aWhy = _( "The footprint or its tracks would violate clearance." );
+        }
+
+        aWalked = dragger->WalkedCount();
+        aCut = dragger->CutCount();
+    }
+    catch( const std::exception& e )
+    {
+        committed = false;
+        aWhy = wxString::Format( _( "The router threw: %s" ), e.what() );
+    }
+
+    m_router->StopRouting();
+    view()->ClearPreview();
+    view()->ShowPreview( false );
+    frame()->GetCanvas()->Refresh();
+
+    return committed;
 }
 
 

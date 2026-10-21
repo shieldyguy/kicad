@@ -90,6 +90,7 @@
 #include <tools/pcb_actions.h>
 #include <tools/pcb_selection_tool.h>
 #include <tools/zone_filler_tool.h>
+#include <router/router_tool.h>
 #include <tools/generator_tool.h>
 #include <zone.h>
 #include <zone_filler.h>
@@ -154,6 +155,7 @@ API_HANDLER_PCB::API_HANDLER_PCB( std::shared_ptr<PCB_CONTEXT> aContext, PCB_EDI
     registerHandler<GetNetClassForNets, NetClassForNetsResponse>(
             &API_HANDLER_PCB::handleGetNetClassForNets );
     registerHandler<RefillZones, Empty>( &API_HANDLER_PCB::handleRefillZones );
+    registerHandler<DragFootprint, DragFootprintResponse>( &API_HANDLER_PCB::handleDragFootprint );
     registerHandler<ImportNetlist, ImportNetlistResponse>( &API_HANDLER_PCB::handleImportNetlist );
     registerHandler<ImportSpecctraSession, ImportSpecctraSessionResponse>(
             &API_HANDLER_PCB::handleImportSpecctraSession );
@@ -1847,6 +1849,158 @@ HANDLER_RESULT<Empty> API_HANDLER_PCB::handleRefillZones( const HANDLER_CONTEXT<
 
     onModified();
     return Empty();
+}
+
+
+HANDLER_RESULT<DragFootprintResponse> API_HANDLER_PCB::handleDragFootprint(
+        const HANDLER_CONTEXT<DragFootprint>& aCtx )
+{
+    if( !frame() )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_UNIMPLEMENTED );
+        e.set_error_message( "DragFootprint is not available in headless mode" );
+        return tl::unexpected( e );
+    }
+
+    if( HANDLER_RESULT<bool> documentValidation = validateDocument( aCtx.Request.board() ); !documentValidation )
+        return tl::unexpected( documentValidation.error() );
+
+    if( std::optional<ApiResponseStatus> busy = checkForBusy() )
+        return tl::unexpected( *busy );
+
+    std::optional<BOARD_ITEM*> item = getItemById( KIID( aCtx.Request.footprint().value() ) );
+
+    if( !item || ( *item )->Type() != PCB_FOOTPRINT_T )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_BAD_REQUEST );
+        e.set_error_message( fmt::format( "footprint with ID {} not found on the board",
+                                          aCtx.Request.footprint().value() ) );
+        return tl::unexpected( e );
+    }
+
+    FOOTPRINT*            footprint = static_cast<FOOTPRINT*>( *item );
+    DragFootprintResponse response;
+
+    auto finish =
+            [&]( DragFootprintStatus aStatus, const wxString& aWhy ) -> DragFootprintResponse
+            {
+                response.set_status( aStatus );
+                response.set_message( aWhy.ToUTF8() );
+                PackVector2( *response.mutable_position(), footprint->GetPosition() );
+                return response;
+            };
+
+    if( aCtx.Request.has_orientation() )
+    {
+        EDA_ANGLE want( aCtx.Request.orientation().value_degrees(), DEGREES_T );
+        EDA_ANGLE delta = ( want - footprint->GetOrientation() ).Normalize180();
+
+        if( std::abs( delta.AsDegrees() ) > 0.001 )
+        {
+            return finish( DFS_ROTATION,
+                           wxString::Format( wxS( "the router turns nothing: %s is at %g degrees, %g asked" ),
+                                             footprint->GetReference(),
+                                             footprint->GetOrientation().AsDegrees(), want.AsDegrees() ) );
+        }
+    }
+
+    ROUTER_TOOL* router = toolManager()->GetTool<ROUTER_TOOL>();
+
+    if( !router )
+        return finish( DFS_NOT_DRAGGABLE, wxS( "the PCB editor has no router tool" ) );
+
+    // What each track, arc and via is before, to tell after the drag what went, what came
+    // and what changed in place
+    auto shapeOf =
+            []( const PCB_TRACK* aTrack ) -> std::string
+            {
+                std::string s = fmt::format( "{} {} {} {} {} {}", (int) aTrack->Type(), aTrack->GetStart().x,
+                                             aTrack->GetStart().y, aTrack->GetEnd().x, aTrack->GetEnd().y,
+                                             (int) aTrack->GetLayer() );
+
+                if( aTrack->Type() == PCB_ARC_T )
+                {
+                    const PCB_ARC* arc = static_cast<const PCB_ARC*>( aTrack );
+                    s += fmt::format( " {} {}", arc->GetMid().x, arc->GetMid().y );
+                }
+
+                if( aTrack->Type() != PCB_VIA_T )
+                    s += fmt::format( " {}", aTrack->GetWidth() );
+
+                return s;
+            };
+
+    std::map<KIID, std::pair<std::string, wxString>> before;
+
+    for( PCB_TRACK* track : board()->Tracks() )
+        before[track->m_Uuid] = { shapeOf( track ), track->GetNetname() };
+
+    wxString why;
+    int      walked = 0;
+    int      cut = 0;
+
+    bool dragged = false;
+
+    try
+    {
+        dragged = router->DragFootprintTo( footprint, UnpackVector2( aCtx.Request.position() ),
+                                           aCtx.Request.shove(), aCtx.Request.allow_cut(), why, walked,
+                                           cut );
+    }
+    catch( const std::exception& e )
+    {
+        // An exception out of an event handler ends the editor's main loop
+        ApiResponseStatus err;
+        err.set_status( ApiStatusCode::AS_UNKNOWN );
+        err.set_error_message( fmt::format( "the router threw: {}", e.what() ) );
+        return tl::unexpected( err );
+    }
+
+    if( !dragged )
+    {
+        response.set_walked( walked );
+        return finish( DFS_COLLISION, why );
+    }
+
+    std::set<wxString> nets;
+
+    for( PCB_TRACK* track : board()->Tracks() )
+    {
+        auto it = before.find( track->m_Uuid );
+
+        if( it == before.end() )
+        {
+            response.add_added()->set_value( track->m_Uuid.AsStdString() );
+            nets.insert( track->GetNetname() );
+        }
+        else
+        {
+            if( it->second.first != shapeOf( track ) )
+            {
+                response.add_changed()->set_value( track->m_Uuid.AsStdString() );
+                nets.insert( track->GetNetname() );
+            }
+
+            before.erase( it );
+        }
+    }
+
+    for( const auto& [id, gone] : before )
+    {
+        response.add_removed()->set_value( id.AsStdString() );
+        nets.insert( gone.second );
+    }
+
+    for( const wxString& net : nets )
+        response.add_nets( net.ToUTF8() );
+
+    response.set_walked( walked );
+    response.set_cut( cut );
+    onModified();
+
+    return finish( DFS_OK, wxEmptyString );
 }
 
 

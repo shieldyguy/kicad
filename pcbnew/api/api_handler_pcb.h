@@ -121,6 +121,8 @@ private:
 
     HANDLER_RESULT<Empty> handleRefillZones( const HANDLER_CONTEXT<RefillZones>& aCtx );
 
+    HANDLER_RESULT<DragFootprintResponse> handleDragFootprint( const HANDLER_CONTEXT<DragFootprint>& aCtx );
+
     HANDLER_RESULT<ImportNetlistResponse> handleImportNetlist(
             const HANDLER_CONTEXT<ImportNetlist>& aCtx );
 
