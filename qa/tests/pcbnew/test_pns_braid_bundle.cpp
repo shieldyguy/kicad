@@ -878,10 +878,38 @@ BOOST_AUTO_TEST_CASE( GroupStaysDownThroughUnderpass )
 }
 
 
-BOOST_AUTO_TEST_CASE( BothLayersBlockedIsReported )
+/// The user's vertices are all still on the deflected spine, in order.
+void checkUserVertices( const BUNDLE& aBundle, const std::vector<VECTOR2I>& aSpine )
 {
-    // A through-hole pad in the middle of the bundle: copper on both layers.  No detour, no
-    // underpass through it: a problem, with where.
+    const std::vector<VECTOR2I>& deflected = aBundle.DeflectedSpine();
+    size_t                       k = 0;
+
+    for( const VECTOR2I& p : deflected )
+    {
+        if( k < aSpine.size() && ( p - aSpine[k] ).EuclideanNorm() <= 1 )
+            k++;
+    }
+
+    BOOST_CHECK_MESSAGE( k == aSpine.size(), "only " << k << " of the user's " << aSpine.size()
+                                                     << " spine vertices kept" );
+}
+
+
+void reportDetours( const BUNDLE& aBundle )
+{
+    for( const BUNDLE::DEFLECTION& d : aBundle.Deflections() )
+    {
+        BOOST_TEST_MESSAGE( "detour " << d.m_from << " .. " << d.m_to << " shift "
+                                      << d.m_shift / 1e6 << " mm" );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( HoleOnCentrelineDeflects )
+{
+    // A through-hole pad in the middle of the bundle, a stage to do as well: copper on both
+    // layers, so no underpass.  The spine swings to one side, the smaller shift, and back;
+    // the stage and everything else work on the deflected spine.
     CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 2, 1, 3 } };
 
     std::vector<BUNDLE::PAD_END> starts, ends;
@@ -892,9 +920,108 @@ BOOST_AUTO_TEST_CASE( BothLayersBlockedIsReported )
 
     BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
     picture( bundle, &obstacles );
+    reportDetours( bundle );
+
+    checkBundle( bundle, starts, ends, params() );
+    checkObstacles( bundle, obstacles );
+    checkUserVertices( bundle, c.m_spine );
+
+    BOOST_CHECK_EQUAL( bundle.BlockedBothCount(), 0 );
+    BOOST_REQUIRE_EQUAL( bundle.Deflections().size(), 1 );
+
+    // The hole sits 0.3 mm left of the centreline: right (negative) is the shorter way past.
+    // Either way it is no more than the half width plus the hole's reach plus a step.
+    const BUNDLE::DEFLECTION& d = bundle.Deflections().front();
+    const double reach = bundle.HalfWidth() + mm( 0.75 ) + params().m_trackWidth / 2.0
+                         + params().m_clearance;
+
+    BOOST_CHECK_LT( d.m_shift, 0.0 );
+    BOOST_CHECK_GE( std::abs( d.m_shift ), reach - mm( 0.3 ) - 1.0 );
+    BOOST_CHECK_LE( std::abs( d.m_shift ), reach - mm( 0.3 ) + bundle.Pitch() / 2.0 + 1.0 );
+
+    // The detour is around the hole, the stage happens somewhere
+    BOOST_CHECK_LT( d.m_from.x, mm( 30 ) );
+    BOOST_CHECK_GT( d.m_to.x, mm( 30 ) );
+    BOOST_CHECK_EQUAL( bundle.Windows().size(), 1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( HoleNearEdgeDeflectsAway )
+{
+    // A hole biting into the left edge of the bundle: the bundle moves right, a little
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 1, 2, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    OBSTACLES obstacles;
+    obstacles.m_holes.push_back( { VECTOR2I( mm( 30 ), mm( 1.4 ) ), mm( 1.0 ) } );
+
+    BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
+    picture( bundle, &obstacles );
+    reportDetours( bundle );
+
+    checkBundle( bundle, starts, ends, params() );
+    checkObstacles( bundle, obstacles );
+    checkUserVertices( bundle, c.m_spine );
+
+    BOOST_CHECK_EQUAL( bundle.BlockedBothCount(), 0 );
+    BOOST_REQUIRE_EQUAL( bundle.Deflections().size(), 1 );
+    // The shift is found at the via pitch the hole forced (half width 1.2 mm, lane edge to
+    // reach 0.6 mm right, in half-pitch steps of 0.4 mm): 0.8 mm.  Once past the hole the bundle
+    // needs no vias and drops to the track pitch, so the detour is wider than it now needs.
+    BOOST_CHECK_LT( bundle.Deflections().front().m_shift, 0.0 );
+    BOOST_CHECK_LE( std::abs( bundle.Deflections().front().m_shift ), mm( 0.81 ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( TwoHolesCloseTogether )
+{
+    // Two holes 4 mm apart on either side of the centreline: too close for two detours of
+    // their own, so one detour passes both, or two do; either way nothing is blocked on both
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 3, 2, 1, 0 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    OBSTACLES obstacles;
+    obstacles.m_holes.push_back( { VECTOR2I( mm( 28 ), mm( 0.4 ) ), mm( 1.2 ) } );
+    obstacles.m_holes.push_back( { VECTOR2I( mm( 32 ), mm( -0.2 ) ), mm( 1.2 ) } );
+
+    BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
+    picture( bundle, &obstacles );
+    reportDetours( bundle );
+
+    checkBundle( bundle, starts, ends, params() );
+    checkObstacles( bundle, obstacles );
+    checkUserVertices( bundle, c.m_spine );
+
+    BOOST_CHECK_EQUAL( bundle.BlockedBothCount(), 0 );
+    BOOST_CHECK_GE( bundle.Deflections().size(), 1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( WallCannotBePassed )
+{
+    // A row of holes across the whole way, wider than any detour may swing: no detour, no
+    // underpass through it: a problem, with where, and the spine as the user drew it
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 2, 1, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    OBSTACLES obstacles;
+
+    for( double y = -20.0; y <= 20.0; y += 1.0 )
+        obstacles.m_holes.push_back( { VECTOR2I( mm( 30 ), mm( y ) ), mm( 0.8 ) } );
+
+    BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
+    picture( bundle, &obstacles );
 
     BOOST_REQUIRE( bundle.IsValid() );
     BOOST_CHECK( !bundle.Fits() );
+    BOOST_CHECK( bundle.Deflections().empty() );
+    BOOST_CHECK( bundle.DeflectedSpine() == c.m_spine );
 
     int both = 0;
 
@@ -909,6 +1036,7 @@ BOOST_AUTO_TEST_CASE( BothLayersBlockedIsReported )
     }
 
     BOOST_CHECK_EQUAL( both, 1 );
+    BOOST_CHECK_EQUAL( bundle.BlockedBothCount(), 1 );
 
     for( const BUNDLE::SPAN& under : bundle.Underpasses() )
         BOOST_CHECK( under.m_s1 < mm( 29 ) || under.m_s0 > mm( 31 ) );

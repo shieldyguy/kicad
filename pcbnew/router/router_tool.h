@@ -125,6 +125,9 @@ public:
 
     void UpdateMessagePanel();
 
+    /// In Route Braid, refresh the message panel when the bundle's status has changed.
+    void updateBraidStatus();
+
 private:
     void performRouting( VECTOR2D aStartPosition );
     void performDragging( int aMode = PNS::DM_ANY );
@@ -173,6 +176,8 @@ private:
     bool                         m_startWithVia;         // User pressed V before routing started
 
     std::vector<KIID>            m_braidPads;            // Pads selected when Route Braid began
+    wxString                     m_braidStatus;          // The braid status last shown
+    size_t                       m_braidVertices = 0;    // Spine vertices when last counted
 
     // A staggered via stack queued mid-route, committed after the PNS world is torn down.
     bool         m_pendingViaStack = false;

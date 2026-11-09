@@ -21,7 +21,10 @@
 #define __PNS_BRAID_PLACER_H
 
 #include <memory>
+#include <utility>
 #include <vector>
+
+#include <wx/string.h>
 
 #include <math/vector2d.h>
 
@@ -117,17 +120,26 @@ public:
     /**
      * Bundle pieces (track segments and vias, the straight pieces to and from the pads
      * included) that collide with the board or with another bundle net, after the last
-     * rebuild.
+     * rebuild.  Counted on first asking after a rebuild, not by the rebuild itself: on a busy
+     * board the count costs more than the bundle.
      */
-    int Collisions() const { return (int) m_collisions.size(); }
+    int Collisions() const { return (int) CollisionList().size(); }
 
     /// Body pieces that collide with the board or with another net's body piece.
     int BodyCollisions() const;
 
-    const std::vector<COLLISION>& CollisionList() const { return m_collisions; }
+    const std::vector<COLLISION>& CollisionList() const;
+
+    /**
+     * What the user is told while editing a bundle, as label and text pairs for the message
+     * panel: the bundle (nets, vias, stages, detours), its problems in words, and the
+     * collision count.  With aCountCollisions false the count is not made; the last one made
+     * is shown, marked as such, unless it is still current.  Empty without a bundle.
+     */
+    std::vector<std::pair<wxString, wxString>> Status( bool aCountCollisions = true ) const;
 
     /// Milliseconds the last rebuild took: the bundle with its obstacle probes, and the
-    /// collision count after it.
+    /// collision count after it (zero until counted).
     double LastBundleMs() const { return m_bundleMs; }
     double LastCollisionMs() const { return m_collisionMs; }
 
@@ -147,13 +159,13 @@ private:
 
     /// The pad of aNet, other than aExcept, nearest aNear; false if the net has none.
     bool findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear,
-                     VECTOR2I& aPos ) const;
+                     VECTOR2I& aPos, ITEM** aItem = nullptr ) const;
 
     /// Put the whole bundle into a fresh branch and commit it to the board.
     bool commitBundle( bool aWithHead );
 
     /// Fill m_collisions from the current bundle.
-    void countCollisions();
+    void countCollisions() const;
 
     /// The track as it would be committed now: the fixed spine plus the head.
     LINE buildLine( bool aWithHead ) const;
@@ -182,9 +194,11 @@ private:
     std::vector<NET_HANDLE>       m_bundleNets;    ///< Bundle net index -> net, this bundle.
     std::unique_ptr<BRAID_BUNDLE> m_bundle;
     std::vector<LINE>             m_bundleLines;   ///< Preview: one line per track piece.
-    std::vector<COLLISION>        m_collisions;
+    mutable std::vector<COLLISION> m_collisions;
+    mutable bool                  m_collisionsCounted;
+    mutable wxString              m_lastCollisions;   ///< The last count, in words.
     double                        m_bundleMs;
-    double                        m_collisionMs;
+    mutable double                m_collisionMs;
 };
 
 }

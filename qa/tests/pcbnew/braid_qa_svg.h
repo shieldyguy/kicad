@@ -359,6 +359,14 @@ inline void DrawBundle( SVG& aSvg, const PNS::BRAID_BUNDLE& aBundle, int aFrontL
                    "stroke-dasharray=\"" + std::to_string( aTrackWidth * 2 / 1e6 ) + " "
                            + std::to_string( aTrackWidth / 1e6 ) + "\"" );
 
+    // Where the user's spine ran before each detour: a thin grey dash
+    for( const PNS::BRAID_BUNDLE::DEFLECTION& d : aBundle.Deflections() )
+    {
+        aSvg.Polyline( { d.m_from, d.m_to }, std::max( 1, aTrackWidth / 6 ), "#7f7f7f", 0.9,
+                       "stroke-dasharray=\"" + std::to_string( aTrackWidth / 1e6 ) + " "
+                               + std::to_string( aTrackWidth / 1e6 ) + "\"" );
+    }
+
     if( aPadDiameter > 0 )
     {
         for( const PNS::BRAID_BUNDLE::RUN& run : aBundle.Runs() )
@@ -371,9 +379,20 @@ inline void DrawBundle( SVG& aSvg, const PNS::BRAID_BUNDLE& aBundle, int aFrontL
     std::ostringstream caption;
     caption << aBundle.Runs().size() << " nets, " << aBundle.ViaCount() << " vias, "
             << aBundle.Windows().size() << " stages, " << aBundle.Underpasses().size()
-            << " underpasses, pitch " << aBundle.Pitch() / 1e6 << " mm"
-            << ( aBundle.Fits() ? "" : ", DOES NOT FIT" );
+            << " underpasses, " << aBundle.Deflections().size() << " detours, pitch "
+            << aBundle.Pitch() / 1e6 << " mm" << ( aBundle.Fits() ? "" : ", DOES NOT FIT" );
     aSvg.Caption( caption.str() );
+
+    if( !aBundle.Deflections().empty() )
+    {
+        std::ostringstream line;
+        line << "detours (grey dash: the spine as drawn), shift";
+
+        for( const PNS::BRAID_BUNDLE::DEFLECTION& d : aBundle.Deflections() )
+            line << " " << d.m_shift / 1e6 << " mm";
+
+        aSvg.Caption( line.str() );
+    }
 
     for( const PNS::BRAID_BUNDLE::PROBLEM& problem : aBundle.Problems() )
     {
@@ -449,9 +468,14 @@ inline void DrawBoardCopper( SVG& aSvg, BOARD* aBoard, const BOX2I& aArea )
                 for( int i = 0; i < poly.OutlineCount(); i++ )
                     aSvg.Polygon( poly.COutline( i ), color, 1.0, false );
 
+                // A plain hole (NPTH) has no ring: outline it so it shows on white
                 if( pad->HasHole() && layer == F_Cu )
-                    aSvg.Circle( pad->GetPosition(), pad->GetDrillSize().x, "#ffffff", 1.0, "none",
-                                 0, false );
+                {
+                    bool npth = pad->GetAttribute() == PAD_ATTRIB::NPTH;
+                    aSvg.Circle( pad->GetPosition(), pad->GetDrillSize().x, "#ffffff", 1.0,
+                                 npth ? "#000000" : "none", npth ? pcbIUScale.mmToIU( 0.05 ) : 0,
+                                 false );
+                }
             }
         }
     }

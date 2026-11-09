@@ -361,6 +361,9 @@ BOOST_AUTO_TEST_CASE( BundleReadsLiveCopper )
     {
         BOOST_REQUIRE( m_router.Move( end + VECTOR2I( 0, pcbIUScale.mmToIU( 0.01 * k ) ), nullptr ) );
         BOOST_REQUIRE( placer->Bundle() );
+
+        // The count is made on asking; ask, as the status does after a click
+        placer->Collisions();
         bundleMs += placer->LastBundleMs();
         collisionMs += placer->LastCollisionMs();
         probes += placer->Bundle()->ProbeCount();
@@ -466,6 +469,308 @@ BOOST_AUTO_TEST_CASE( BundleReadsLiveCopper )
     BOOST_CHECK( m_router.FixRoute( end, nullptr, true, false ) );
     m_router.StopRouting();
     BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+}
+
+
+BOOST_AUTO_TEST_SUITE_END()
+
+
+/**
+ * Milestone 4 (second half), on braid-router's test board (qa/data/pcbnew/braid_test, made by
+ * braid-router's testboard/make_board.py): three bands of SMD connectors, each a straight spine
+ * from 3 mm right of the start column to 3 mm left of the end column, across what is in the
+ * way.  The body must not collide with anything; the straight pieces to and from the pads
+ * (fanout's business) are counted and reported.
+ */
+namespace
+{
+
+struct BRAID_TEST_BOARD_FIXTURE
+{
+    BRAID_TEST_BOARD_FIXTURE() : m_routingSettings( nullptr, "" ) {}
+
+    void setUp()
+    {
+        KI_TEST::LoadBoard( m_settingsManager, "braid_test/braid_test", m_board );
+        BOOST_REQUIRE( m_board );
+
+        m_iface.SetBoard( m_board.get() );
+        m_router.SetInterface( &m_iface );
+        m_router.ClearWorld();
+        m_router.SyncWorld();
+        m_router.LoadSettings( &m_routingSettings );
+        m_router.SetMode( PNS::PNS_MODE_ROUTE_BRAID );
+        m_router.Settings().SetAllowDRCViolations( true );
+        m_iface.SetStartLayerFromPCBNew( F_Cu );
+
+        m_front = m_iface.GetPNSLayerFromBoardLayer( F_Cu );
+        m_back = m_iface.GetPNSLayerFromBoardLayer( B_Cu );
+    }
+
+    /**
+     * Route a band: every pad of aFrom is a bundle pad, the spine runs straight from 3 mm past
+     * aFrom's column to 3 mm short of aTo's, through the middle of aFrom's pads.  Leaves the
+     * bundle previewed, not committed.
+     */
+    PNS::BRAID_PLACER* band( const wxString& aFrom, const wxString& aTo )
+    {
+        FOOTPRINT* from = m_board->FindFootprintByReference( aFrom );
+        FOOTPRINT* to = m_board->FindFootprintByReference( aTo );
+        BOOST_REQUIRE( from && to );
+
+        std::vector<PNS::ITEM*> items;
+        BOX2I                   column;
+
+        for( PAD* pad : from->Pads() )
+        {
+            PNS::ITEM* item = m_router.GetWorld()->FindItemByParent( pad );
+            BOOST_REQUIRE( item );
+            items.push_back( item );
+
+            if( items.size() == 1 )
+                column = BOX2I( pad->GetPosition() );
+            else
+                column.Merge( pad->GetPosition() );
+        }
+
+        PNS::SIZES_SETTINGS sizes( m_router.Sizes() );
+        BOOST_REQUIRE( m_iface.ImportSizes( sizes, items[0], nullptr, from->GetPosition() ) );
+        m_router.UpdateSizes( sizes );
+
+        const int y = column.Centre().y;
+
+        m_spineStart = VECTOR2I( from->GetPosition().x + pcbIUScale.mmToIU( 3 ), y );
+        m_spineEnd = VECTOR2I( to->GetPosition().x - pcbIUScale.mmToIU( 3 ), y );
+
+        BOOST_REQUIRE_MESSAGE( m_router.StartRouting( m_spineStart, nullptr, m_front ),
+                               m_router.FailureReason() );
+
+        PNS::BRAID_PLACER* placer = dynamic_cast<PNS::BRAID_PLACER*>( m_router.Placer() );
+        BOOST_REQUIRE( placer );
+
+        placer->SetBundlePads( items );
+        BOOST_REQUIRE( placer->IsBundle() );
+
+        BOOST_REQUIRE( m_router.Move( m_spineEnd, nullptr ) );
+        BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, false, false ) );
+
+        // Interactive cost: a few frames with the head wobbling at the end, as the mouse would
+        double bundleMs = 0.0;
+        double collisionMs = 0.0;
+        int    probes = 0;
+        int    frames = 0;
+
+        for( int k = 0; k < 10; k++ )
+        {
+            BOOST_REQUIRE( m_router.Move( m_spineEnd + VECTOR2I( pcbIUScale.mmToIU( 0.01 * k ), 0 ),
+                                          nullptr ) );
+            BOOST_REQUIRE( placer->Bundle() );
+
+            // The count is made on asking; ask, as the status does after a click
+            placer->Collisions();
+            bundleMs += placer->LastBundleMs();
+            collisionMs += placer->LastCollisionMs();
+            probes += placer->Bundle()->ProbeCount();
+            frames++;
+        }
+
+        m_frameMs = ( bundleMs + collisionMs ) / frames;
+
+        BOOST_TEST_MESSAGE( caseName() << ": rebuild per frame: bundle " << bundleMs / frames
+                            << " ms (" << probes / frames << " probes), collision count "
+                            << collisionMs / frames << " ms" );
+
+        // The head back on the last vertex: the bundle as it would be committed
+        BOOST_REQUIRE( m_router.Move( m_spineEnd, nullptr ) );
+        BOOST_REQUIRE( placer->Bundle() );
+
+        report( placer );
+        return placer;
+    }
+
+    void report( PNS::BRAID_PLACER* aPlacer )
+    {
+        const PNS::BRAID_BUNDLE* bundle = aPlacer->Bundle();
+
+        BOOST_TEST_MESSAGE( "bundle: " << bundle->Runs().size() << " nets, " << bundle->ViaCount()
+                            << " vias, " << bundle->Windows().size() << " stages, "
+                            << bundle->Underpasses().size() << " underpasses, "
+                            << bundle->Deflections().size() << " detours, "
+                            << bundle->Blocked( m_front ).size() << " F.Cu and "
+                            << bundle->Blocked( m_back ).size() << " B.Cu blocked spans, pitch "
+                            << bundle->Pitch() << ", fits " << bundle->Fits() );
+
+        for( const PNS::BRAID_BUNDLE::DEFLECTION& d : bundle->Deflections() )
+        {
+            BOOST_TEST_MESSAGE( "detour " << d.m_from << " .. " << d.m_to << " shift "
+                                          << d.m_shift / 1e6 << " mm" );
+        }
+
+        for( const PNS::BRAID_BUNDLE::PROBLEM& problem : bundle->Problems() )
+        {
+            BOOST_TEST_MESSAGE( "problem: " << PNS::BRAID_BUNDLE::ProblemName( problem.m_kind )
+                                << " at " << problem.m_s0 << " .. " << problem.m_s1 );
+        }
+
+        for( const PNS::BRAID_PLACER::COLLISION& c : aPlacer->CollisionList() )
+        {
+            BOOST_TEST_MESSAGE( ( c.m_body ? "body" : c.m_padPiece ? "pad piece" : "body (hit by a pad piece)" ) << " "
+                                << ( c.m_kind == PNS::ITEM::VIA_T ? "via" : "segment" ) << " "
+                                << c.m_seg << " layer " << c.m_layer << " net "
+                                << netName( c.m_net ) << " hits a "
+                                << kindName( c.m_obstacleKind ) << " of net "
+                                << netName( c.m_obstacleNet )
+                                << ( c.m_obstacleParent ? "" : " (bundle piece)" ) );
+        }
+
+        for( const auto& [label, text] : aPlacer->Status() )
+            BOOST_TEST_MESSAGE( "status " << label << ": " << text );
+
+        BOOST_TEST_MESSAGE( caseName() << ": collisions " << aPlacer->Collisions() << " in all, "
+                            << aPlacer->BodyCollisions() << " in the body" );
+    }
+
+    void picture( PNS::BRAID_PLACER* aPlacer )
+    {
+        if( !BRAID_QA::SVG::Enabled() )
+            return;
+
+        const PNS::BRAID_BUNDLE* bundle = aPlacer->Bundle();
+        BRAID_QA::SVG            svg( caseName() );
+        BOX2I                    area( bundle->RoundedSpine().front() );
+
+        for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+        {
+            area.Merge( run.m_startPad );
+            area.Merge( run.m_endPad );
+
+            for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+            {
+                if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA )
+                    area.Merge( piece.m_pos );
+                else
+                    area.Merge( piece.m_line.BBox() );
+            }
+        }
+
+        area.Inflate( pcbIUScale.mmToIU( 2 ) );
+        BRAID_QA::DrawBoardCopper( svg, m_board.get(), area );
+
+        // The spine as the user drew it
+        svg.Polyline( { m_spineStart, m_spineEnd }, pcbIUScale.mmToIU( 0.04 ), "#7f7f7f", 0.6 );
+
+        const PNS::SIZES_SETTINGS& sizes = m_router.Sizes();
+        BRAID_QA::DrawBundle( svg, *bundle, m_front, m_back, sizes.TrackWidth(),
+                              sizes.ViaDiameter(), sizes.ViaDrill(), 0 );
+
+        for( const PNS::BRAID_PLACER::COLLISION& c : aPlacer->CollisionList() )
+        {
+            svg.Circle( ( c.m_seg.A + c.m_seg.B ) / 2, pcbIUScale.mmToIU( 0.5 ), "none", 1.0,
+                        c.m_body ? "#ff00ff" : "#ff7f0e", pcbIUScale.mmToIU( 0.05 ) );
+        }
+
+        std::ostringstream caption;
+        caption << "collisions " << aPlacer->Collisions() << ", body " << aPlacer->BodyCollisions()
+                << "; circled: magenta body, orange pad pieces; rebuild " << m_frameMs
+                << " ms per frame";
+        svg.Caption( caption.str() );
+
+        for( const auto& [label, text] : aPlacer->Status() )
+            svg.Caption( "status " + label.ToStdString() + ": " + text.ToStdString() );
+
+        BOOST_CHECK( svg.Write() );
+    }
+
+    SETTINGS_MANAGER       m_settingsManager;
+    std::unique_ptr<BOARD> m_board;
+    PNS::ROUTER            m_router;
+    RECORDING_IFACE        m_iface;
+    PNS::ROUTING_SETTINGS  m_routingSettings;
+    int                    m_front = 0;
+    int                    m_back = 0;
+    VECTOR2I               m_spineStart;
+    VECTOR2I               m_spineEnd;
+    double                 m_frameMs = 0.0;
+};
+
+} // namespace
+
+
+BOOST_FIXTURE_TEST_SUITE( PnsBraidTestBoard, BRAID_TEST_BOARD_FIXTURE )
+
+
+/**
+ * Band C, J5 -> J6, four nets in the same order: an F.Cu track across (an underpass), a B.Cu
+ * track across (no stage, none is needed anyway; the underpass vias keep off it), and two
+ * vias of another net in the way (copper on both layers: a detour).
+ */
+BOOST_AUTO_TEST_CASE( BandCUnderTrackAroundVias )
+{
+    setUp();
+
+    PNS::BRAID_PLACER*       placer = band( wxT( "J5" ), wxT( "J6" ) );
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    picture( placer );
+
+    BOOST_CHECK_EQUAL( bundle->Plan()->StageCount(), 0 );
+    BOOST_CHECK( bundle->Windows().empty() );
+    BOOST_CHECK_GE( bundle->Underpasses().size(), 1 );
+    BOOST_CHECK_GE( bundle->Deflections().size(), 1 );
+    BOOST_CHECK_EQUAL( bundle->BlockedBothCount(), 0 );
+    BOOST_CHECK( bundle->Fits() );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    // The whole bundle is committed in one go
+    BOOST_CHECK( m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+}
+
+
+/**
+ * Band A, J1 -> J2, eight nets shuffled: the straight spine runs over the mounting holes H1
+ * and H2, so it swings around what it would hit.
+ */
+BOOST_AUTO_TEST_CASE( BandAAroundHoles )
+{
+    setUp();
+
+    PNS::BRAID_PLACER*       placer = band( wxT( "J1" ), wxT( "J2" ) );
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    picture( placer );
+
+    BOOST_CHECK_GT( bundle->Plan()->StageCount(), 0 );
+    BOOST_CHECK_GE( bundle->Deflections().size(), 1 );
+    BOOST_CHECK_EQUAL( bundle->BlockedBothCount(), 0 );
+    BOOST_CHECK( bundle->Fits() );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    m_router.StopRouting();
+}
+
+
+/**
+ * Band B, J3 -> J4, six nets reversed onto a through-hole header: the full reversal, and the
+ * hole H3 on the straight spine.
+ */
+BOOST_AUTO_TEST_CASE( BandBReversalAroundHole )
+{
+    setUp();
+
+    PNS::BRAID_PLACER*       placer = band( wxT( "J3" ), wxT( "J4" ) );
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    picture( placer );
+
+    BOOST_CHECK_GT( bundle->Plan()->StageCount(), 0 );
+    BOOST_CHECK_GE( bundle->Deflections().size(), 1 );
+    BOOST_CHECK_EQUAL( bundle->BlockedBothCount(), 0 );
+    BOOST_CHECK( bundle->Fits() );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    m_router.StopRouting();
 }
 
 

@@ -52,6 +52,21 @@ constexpr double PROBE_CELL_PITCHES = 2.0;
 /// A net's back-layer stretches closer than this many pitches merge into one.
 constexpr double MERGE_PITCHES = 4.0;
 
+/// A detour shifts the bundle sideways by at most this many bundle widths.
+constexpr double MAX_DEFLECT_WIDTHS = 3.0;
+
+/// Spans blocked on both layers closer than this many bundle widths may share one detour.
+constexpr double JOIN_DETOUR_WIDTHS = 3.0;
+
+/// Trial builds of a deflected spine, at most, per bundle: each one probes the whole spine.
+constexpr int MAX_DETOUR_TRIALS = 8;
+
+/// The steepest a detour leaves and rejoins its straight.
+constexpr double MAX_RAMP_ANGLE = M_PI / 6.0;
+
+/// Below this a detour's ramp is too shallow to be worth it.
+constexpr double MIN_RAMP_ANGLE = M_PI / 90.0;
+
 
 VECTOR2D unit( const VECTOR2D& aV )
 {
@@ -323,10 +338,10 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
     m_lead = m_params.m_viaDiameter / 2.0 + width / 2.0 + clearance + PITCH_HEADROOM;
     m_step = std::max( 1.0, width / 2.0 );
 
-    // The geometry that follows from a pitch: the rounded spine, its runways, and what the
-    // obstacles do along it
+    // The geometry that follows from a spine and a pitch: the rounded spine, its runways, and
+    // what the obstacles do along it
     auto geometry =
-            [&]( int aPitch )
+            [&]( const std::vector<VECTOR2D>& aSpine, int aPitch )
             {
                 m_pitch = aPitch;
                 m_problems.clear();
@@ -336,7 +351,7 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
                 double halfSpan = ( m_lanes - 1 ) / 2.0 * m_pitch;
                 m_radius = halfSpan + m_pitch;
 
-                roundSpine( spine );
+                roundSpine( aSpine );
 
                 m_length = m_cum.back();
                 m_runway = std::max( 2.0 * m_pitch, halfSpan );
@@ -351,14 +366,26 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
     // Every lane is wide enough for a via beside its neighbour's track or via whenever a via
     // may land in it: with any stage, or once the front layer is blocked somewhere (an
     // underpass puts a via in every lane).  Wasteful but safe; tightening the pitch and
-    // staggering vias belong to the second half of milestone 4.
+    // staggering vias is later work.
     const int viaPitch = m_params.m_viaDiameter + clearance + PITCH_HEADROOM;
     const int trackPitch = width + clearance + PITCH_HEADROOM;
 
-    geometry( m_plan->StageCount() > 0 ? viaPitch : trackPitch );
+    auto shape =
+            [&]( const std::vector<VECTOR2D>& aSpine )
+            {
+                geometry( aSpine, m_plan->StageCount() > 0 ? viaPitch : trackPitch );
 
-    if( m_pitch != viaPitch && !m_blockedFront.empty() )
-        geometry( viaPitch );
+                if( m_pitch != viaPitch && !m_blockedFront.empty() )
+                    geometry( aSpine, viaPitch );
+            };
+
+    shape( spine );
+    pushOff( spine, shape );
+
+    m_deflectedSpine.clear();
+
+    for( const VECTOR2D& p : spine )
+        m_deflectedSpine.push_back( toGrid( p ) );
 
     layoutWindows();
     buildRuns( aStart, aEnd );
@@ -451,6 +478,286 @@ void BRAID_BUNDLE::roundSpine( const std::vector<VECTOR2D>& aSpine )
 
     for( const VECTOR2D& p : m_path )
         m_roundedSpine.push_back( toGrid( p ) );
+}
+
+
+int BRAID_BUNDLE::countProblems( PROBLEM_KIND aKind ) const
+{
+    int count = 0;
+
+    for( const PROBLEM& problem : m_problems )
+    {
+        if( problem.m_kind == aKind )
+            count++;
+    }
+
+    return count;
+}
+
+
+void BRAID_BUNDLE::pushOff( std::vector<VECTOR2D>& aSpine,
+                            const std::function<void( const std::vector<VECTOR2D>& )>& aShape )
+{
+    m_deflections.clear();
+
+    if( !m_params.m_trackBlocked )
+        return;
+
+    // Middles of spans no detour gets past, so they are not tried again
+    std::vector<VECTOR2D> givenUp;
+    int                   trials = 0;
+
+    while( trials < MAX_DETOUR_TRIALS )
+    {
+        std::vector<SPAN> both;
+
+        for( const PROBLEM& problem : m_problems )
+        {
+            if( problem.m_kind == PROBLEM_KIND::BLOCKED_BOTH )
+                both.push_back( { problem.m_s0, problem.m_s1 } );
+        }
+
+        std::sort( both.begin(), both.end(),
+                   []( const SPAN& aA, const SPAN& aB )
+                   {
+                       return aA.m_s0 < aB.m_s0;
+                   } );
+
+        const double width = 2.0 * HalfWidth() + m_pitch;
+        size_t       first = both.size();
+        VECTOR2D     middle;
+
+        for( size_t i = 0; i < both.size() && first == both.size(); i++ )
+        {
+            middle = pointAt( ( both[i].m_s0 + both[i].m_s1 ) / 2.0, 0.0 );
+            first = i;
+
+            for( const VECTOR2D& spot : givenUp )
+            {
+                if( ( spot - middle ).EuclideanNorm() < width )
+                    first = both.size();
+            }
+        }
+
+        if( first == both.size() )
+            break;
+
+        // The span alone first; then with the spans close after it, in one detour
+        SPAN span = both[first];
+        int  spans = 1;
+
+        for( size_t i = first + 1; i < both.size(); i++ )
+        {
+            if( both[i].m_s0 - span.m_s1 >= JOIN_DETOUR_WIDTHS * width )
+                break;
+
+            span.m_s1 = std::max( span.m_s1, both[i].m_s1 );
+            spans++;
+        }
+
+        if( deflect( aSpine, both[first], 1, trials, aShape ) )
+            continue;
+
+        if( spans > 1 && trials < MAX_DETOUR_TRIALS
+            && deflect( aSpine, span, spans, trials, aShape ) )
+        {
+            continue;
+        }
+
+        givenUp.push_back( middle );
+    }
+}
+
+
+bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, int aSpans,
+                            int& aTrials,
+                            const std::function<void( const std::vector<VECTOR2D>& )>& aShape )
+{
+    // The straight of the spine the span lies on; a span on a rounded corner gets no detour
+    const double tolerance = 4.0;
+    const VECTOR2D pa = pointAt( aSpan.m_s0, 0.0 );
+    const VECTOR2D pb = pointAt( aSpan.m_s1, 0.0 );
+    int            seg = -1;
+    double         u0 = 0.0;
+    double         u1 = 0.0;
+    double         len = 0.0;
+    VECTOR2D       t;
+    VECTOR2D       n;
+
+    for( size_t i = 0; i + 1 < aSpine.size() && seg < 0; i++ )
+    {
+        len = ( aSpine[i + 1] - aSpine[i] ).EuclideanNorm();
+        t = unit( aSpine[i + 1] - aSpine[i] );
+        n = leftNormal( t );
+
+        if( std::abs( ( pa - aSpine[i] ).Dot( n ) ) > tolerance
+            || std::abs( ( pb - aSpine[i] ).Dot( n ) ) > tolerance )
+        {
+            continue;
+        }
+
+        u0 = ( pa - aSpine[i] ).Dot( t );
+        u1 = ( pb - aSpine[i] ).Dot( t );
+
+        if( u0 >= -tolerance && u1 <= len + tolerance )
+            seg = (int) i;
+    }
+
+    if( seg < 0 )
+        return false;
+
+    const VECTOR2D origin = aSpine[seg];
+    const double   width = 2.0 * HalfWidth() + m_pitch;
+    const double   limit = MAX_DEFLECT_WIDTHS * width;
+    const double   step = m_pitch / 2.0;
+    const double   reach = m_pitch;
+    const VECTOR2D a = origin + t * std::max( 0.0, u0 - reach );
+    const VECTOR2D b = origin + t * std::min( len, u1 + reach );
+
+    // The smallest shift on each side that leaves the stretch open on at least one layer
+    std::vector<double> shifts;
+    bool                found[2] = { false, false };
+
+    for( double d = step; d <= limit + S_EPSILON && !( found[0] && found[1] ); d += step )
+    {
+        for( int side = 0; side < 2; side++ )
+        {
+            double shift = side == 0 ? d : -d;
+
+            if( !found[side] && !shiftBlockedBoth( a, b, shift ) )
+            {
+                found[side] = true;
+                shifts.push_back( shift );
+            }
+        }
+    }
+
+    // What this geometry knows, before a trial replaces it
+    const double radius = m_radius;
+    const double runway = m_runway;
+    const int    both = countProblems( PROBLEM_KIND::BLOCKED_BOTH );
+    const int    corners = countProblems( PROBLEM_KIND::CORNER );
+    const bool   lastSeg = seg + 2 == (int) aSpine.size();
+    bool         tried = false;
+
+    // shifts is in order of size already, left first on a tie
+    for( double shift : shifts )
+    {
+        if( aTrials >= MAX_DETOUR_TRIALS )
+            break;
+
+        // The ramp as steep as allowed while its two rounded corners still fit on it
+        double angle = MAX_RAMP_ANGLE;
+
+        while( angle > MIN_RAMP_ANGLE
+               && std::abs( shift ) / std::sin( angle ) < 2.0 * radius * std::tan( angle / 2.0 ) )
+        {
+            angle *= 0.8;
+        }
+
+        if( angle <= MIN_RAMP_ANGLE )
+            continue;
+
+        // The rounded corner at each end of the run beside the obstacle takes this much of
+        // it, so the run starts that much early to be at full shift by the stretch probed
+        const double corner = radius * std::tan( angle / 2.0 );
+        const double ramp = std::abs( shift ) / std::tan( angle );
+        const double run0 = u0 - reach - corner;
+        const double run1 = u1 + reach + corner;
+        const double leave = run0 - ramp;
+        const double rejoin = run1 + ramp;
+
+        if( leave < ( seg == 0 ? runway : 0.0 ) || rejoin > len - ( lastSeg ? runway : 0.0 ) )
+            continue;
+
+        std::vector<VECTOR2D> trial( aSpine.begin(), aSpine.begin() + seg + 1 );
+
+        trial.push_back( origin + t * leave );
+        trial.push_back( origin + t * run0 + n * shift );
+        trial.push_back( origin + t * run1 + n * shift );
+        trial.push_back( origin + t * rejoin );
+        trial.insert( trial.end(), aSpine.begin() + seg + 1, aSpine.end() );
+
+        aTrials++;
+        tried = true;
+        aShape( trial );
+
+        // Kept when it passes what it was for, sharpens nothing, and nothing blocked on both
+        // layers is left anywhere along it (it would lie on the detour's own bends)
+        bool clean = countProblems( PROBLEM_KIND::BLOCKED_BOTH ) <= both - aSpans
+                     && countProblems( PROBLEM_KIND::CORNER ) <= corners;
+
+        for( const PROBLEM& problem : m_problems )
+        {
+            if( !clean || problem.m_kind != PROBLEM_KIND::BLOCKED_BOTH )
+                continue;
+
+            VECTOR2D p = pointAt( ( problem.m_s0 + problem.m_s1 ) / 2.0, 0.0 ) - origin;
+            double   along = p.Dot( t );
+
+            if( along > leave - corner && along < rejoin + corner
+                && std::abs( p.Dot( n ) ) < std::abs( shift ) + width )
+            {
+                clean = false;
+            }
+        }
+
+        if( clean )
+        {
+            aSpine = std::move( trial );
+            m_deflections.push_back( { toGrid( origin + t * leave ), toGrid( origin + t * rejoin ),
+                                       shift } );
+            return true;
+        }
+    }
+
+    // A failed trial left its geometry behind
+    if( tried )
+        aShape( aSpine );
+
+    return false;
+}
+
+
+bool BRAID_BUNDLE::shiftBlockedBoth( const VECTOR2D& aA, const VECTOR2D& aB, double aShift )
+{
+    const double   coarse = std::max( m_step, PROBE_CELL_PITCHES * m_pitch );
+    const VECTOR2D d = aB - aA;
+    const VECTOR2D n = leftNormal( unit( d ) );
+    const int      cells = std::max( 1, (int) std::ceil( d.EuclideanNorm() / coarse ) );
+
+    // Cell by cell, as probeObstacles does: blocked on both layers within one cell.  Every
+    // lane and half lane, every copper, as in the body.
+    for( int c = 0; c < cells; c++ )
+    {
+        const VECTOR2D c0 = aA + d * ( (double) c / cells );
+        const VECTOR2D c1 = aA + d * ( (double) ( c + 1 ) / cells );
+        bool           front = false;
+        bool           back = false;
+
+        for( int half = 0; half <= 2 * ( m_lanes - 1 ); half++ )
+        {
+            const VECTOR2D o = n * ( offsetOf( half / 2.0 ) + aShift );
+            const SEG      seg( toGrid( c0 + o ), toGrid( c1 + o ) );
+
+            if( !front )
+            {
+                m_probes++;
+                front = m_params.m_trackBlocked( seg, m_params.m_frontLayer, -1 );
+            }
+
+            if( !back )
+            {
+                m_probes++;
+                back = m_params.m_trackBlocked( seg, m_params.m_backLayer, -1 );
+            }
+
+            if( front && back )
+                return true;
+        }
+    }
+
+    return false;
 }
 
 

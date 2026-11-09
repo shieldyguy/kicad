@@ -2110,6 +2110,9 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
         {
             evt->SetPassEvent();
         }
+
+        if( m_router->Mode() == PNS::PNS_MODE_ROUTE_BRAID )
+            updateBraidStatus();
     }
 
     m_router->CommitRouting();
@@ -3709,11 +3712,65 @@ int ROUTER_TOOL::onTrackViaSizeChanged( const TOOL_EVENT& aEvent )
 }
 
 
+void ROUTER_TOOL::updateBraidStatus()
+{
+    PNS::BRAID_PLACER* placer = dynamic_cast<PNS::BRAID_PLACER*>( m_router->Placer() );
+    wxString           status;
+
+    if( placer && m_router->RoutingInProgress() )
+    {
+        // The collision count costs more than the bundle on a busy board: count when a click
+        // fixes or removes a spine vertex, not on every mouse move
+        bool count = placer->Spine().size() != m_braidVertices;
+
+        m_braidVertices = placer->Spine().size();
+
+        for( const auto& [label, text] : placer->Status( count ) )
+            status += label + wxT( ": " ) + text + wxT( "\n" );
+    }
+    else
+    {
+        m_braidVertices = 0;
+    }
+
+    // The panel redraws only when what it says changes, not on every mouse move
+    if( status != m_braidStatus )
+    {
+        m_braidStatus = status;
+        UpdateMessagePanel();
+    }
+}
+
+
 void ROUTER_TOOL::UpdateMessagePanel()
 {
     std::vector<MSG_PANEL_ITEM> items;
 
-    if( m_router->GetState() == PNS::ROUTER::ROUTE_TRACK )
+    PNS::BRAID_PLACER* braid = m_router->Mode() == PNS::PNS_MODE_ROUTE_BRAID
+                                       ? dynamic_cast<PNS::BRAID_PLACER*>( m_router->Placer() )
+                                       : nullptr;
+
+    if( m_router->GetState() == PNS::ROUTER::ROUTE_TRACK && braid && braid->IsBundle() )
+    {
+        // A bundle: what it is, what is wrong with it, and what it collides with
+        for( const auto& [label, text] : braid->Status( false ) )
+            items.emplace_back( label, text );
+
+        PNS::SIZES_SETTINGS sizes( m_router->Sizes() );
+
+        items.emplace_back( wxString::Format( _( "Track Width: %s" ),
+                                              frame()->MessageTextFromValue( sizes.TrackWidth() ) ),
+                            wxString::Format( _( "Via: %s / %s" ),
+                                              frame()->MessageTextFromValue( sizes.ViaDiameter() ),
+                                              frame()->MessageTextFromValue( sizes.ViaDrill() ) ) );
+
+        items.emplace_back( wxString::Format( _( "Min Clearance: %s" ),
+                                              frame()->MessageTextFromValue( sizes.Clearance() ) ),
+                            wxString::Format( _( "(from %s)" ), sizes.GetClearanceSource() ) );
+
+        frame()->SetMsgPanel( items );
+    }
+    else if( m_router->GetState() == PNS::ROUTER::ROUTE_TRACK )
     {
         PNS::SIZES_SETTINGS          sizes( m_router->Sizes() );
         PNS::RULE_RESOLVER*          resolver = m_iface->GetRuleResolver();

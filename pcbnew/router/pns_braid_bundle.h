@@ -59,10 +59,20 @@ namespace PNS {
  *           too); blocked cells are bisected down to half a track width and become blocked
  *           spans.  Probes in the runways know which net rides each lane and let that net's
  *           own copper through; in the body every copper counts.
+ *   Push-off  a span blocked on both layers (a hole, a via, a through-hole pad) is passed
+ *           sideways: the spine is deflected off the straight it lies on, to the side that
+ *           needs the smaller shift, far enough that the whole shifted bundle is no longer
+ *           blocked on both layers there.  The detour is four new spine vertices (leave, run
+ *           beside, return), so the corner rounding above makes its lead-in and lead-out and
+ *           every rule of a rounded spine holds.  A detour is kept only when the bundle built
+ *           on it has fewer spans blocked on both layers and no more sharpened corners; an
+ *           obstacle that needs more than MAX_DEFLECT_WIDTHS bundle widths, lies on a rounded
+ *           corner or in a runway, or whose detour is itself blocked, stays a problem.  The
+ *           user's vertices are kept; the deflected spine is what everything below follows.
  *   Underpasses  a span blocked on the front layer and open on the back one: every net dives
  *           before it and surfaces after it, at the nearest spots where every lane's via is
  *           clear, lane order unchanged.  Blocked on the back layer only: no stage there.
- *           Blocked on both: a problem, reported, never routed around.
+ *           Blocked on both, and no detour found: a problem, reported.
  *   Merging  a net's back-layer stretches (its stage, the underpasses) that nearly touch, with
  *           the back layer open between them, merge and save two vias; stages go right before
  *           an underpass when they can, so the diving group stays down through it.
@@ -150,6 +160,14 @@ public:
         std::vector<PIECE> m_pieces;
     };
 
+    /// A detour around something blocked on both layers.
+    struct DEFLECTION
+    {
+        VECTOR2I m_from;    ///< Where the detour leaves the spine it deflects.
+        VECTOR2I m_to;      ///< Where it rejoins it.
+        double   m_shift;   ///< Sideways, to the left of the spine's direction (IU).
+    };
+
     /// A stage window along the rounded spine, in arclength (IU).
     struct WINDOW
     {
@@ -205,6 +223,15 @@ public:
     /// The rounded spine, start first.
     const std::vector<VECTOR2I>& RoundedSpine() const { return m_roundedSpine; }
 
+    /// The spine the lanes follow before rounding: the user's vertices plus the detours'.
+    const std::vector<VECTOR2I>& DeflectedSpine() const { return m_deflectedSpine; }
+
+    /// The detours taken around what is blocked on both layers, in the order they were found.
+    const std::vector<DEFLECTION>& Deflections() const { return m_deflections; }
+
+    /// Spans still blocked on both layers (BLOCKED_BOTH problems).
+    int BlockedBothCount() const { return countProblems( PROBLEM_KIND::BLOCKED_BOTH ); }
+
     double Length() const { return m_length; }
 
     /// Straight stretch at each end of the spine where lanes hold still for the end pieces.
@@ -225,6 +252,12 @@ private:
     void   build( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                   const std::vector<VECTOR2I>& aSpine );
     void   roundSpine( const std::vector<VECTOR2D>& aSpine );
+    void   pushOff( std::vector<VECTOR2D>& aSpine,
+                    const std::function<void( const std::vector<VECTOR2D>& )>& aShape );
+    bool   deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, int aSpans, int& aTrials,
+                    const std::function<void( const std::vector<VECTOR2D>& )>& aShape );
+    bool   shiftBlockedBoth( const VECTOR2D& aA, const VECTOR2D& aB, double aShift );
+    int    countProblems( PROBLEM_KIND aKind ) const;
     void   probeObstacles();
     bool   cellBlocked( double aA, double aB, int aLayer );
     void   findUnderpasses();
@@ -263,6 +296,8 @@ private:
     std::vector<double>         m_cum;
     std::vector<bool>           m_onArc;
     std::vector<VECTOR2I>       m_roundedSpine;
+    std::vector<VECTOR2I>       m_deflectedSpine;
+    std::vector<DEFLECTION>     m_deflections;
 
     std::vector<std::pair<int, int>> m_corners;   ///< Path vertices of sharpened corners.
     std::vector<SPAN>           m_straights;      ///< Straight stretches of the rounded spine.

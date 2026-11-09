@@ -20,7 +20,10 @@
 #include "pns_braid_placer.h"
 
 #include <chrono>
+#include <map>
 #include <set>
+
+#include <wx/translation.h>
 
 #include <board_item.h>
 #include <geometry/shape_line_chain.h>
@@ -44,6 +47,7 @@ BRAID_PLACER::BRAID_PLACER( ROUTER* aRouter ) :
         m_viaDrill( 0 ),
         m_viaType( VIATYPE::THROUGH ),
         m_idle( true ),
+        m_collisionsCounted( false ),
         m_bundleMs( 0.0 ),
         m_collisionMs( 0.0 )
 {
@@ -269,7 +273,7 @@ std::vector<VECTOR2I> BRAID_PLACER::spinePoints( bool aWithHead ) const
 
 
 bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear,
-                               VECTOR2I& aPos ) const
+                               VECTOR2I& aPos, ITEM** aItem ) const
 {
     std::set<ITEM*> items;
     m_world->AllItemsInNet( aNet, items, ITEM::SOLID_T );
@@ -290,6 +294,9 @@ bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTO
             found = true;
             best = dist;
             aPos = pos;
+
+            if( aItem )
+                *aItem = item;
         }
     }
 
@@ -297,17 +304,116 @@ bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTO
 }
 
 
+const std::vector<BRAID_PLACER::COLLISION>& BRAID_PLACER::CollisionList() const
+{
+    if( !m_collisionsCounted )
+    {
+        using CLOCK = std::chrono::steady_clock;
+
+        CLOCK::time_point t0 = CLOCK::now();
+        countCollisions();
+        m_collisionMs = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+        m_collisionsCounted = true;
+    }
+
+    return m_collisions;
+}
+
+
 int BRAID_PLACER::BodyCollisions() const
 {
     int count = 0;
 
-    for( const COLLISION& collision : m_collisions )
+    for( const COLLISION& collision : CollisionList() )
     {
         if( collision.m_body )
             count++;
     }
 
     return count;
+}
+
+
+std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountCollisions ) const
+{
+    std::vector<std::pair<wxString, wxString>> lines;
+
+    if( !IsBundle() )
+        return lines;
+
+    if( !m_bundle )
+    {
+        lines.emplace_back( _( "Braid" ), _( "no bundle: no other pads to reach" ) );
+        return lines;
+    }
+
+    wxString bundle = wxString::Format( _( "%d nets, %d vias" ), (int) m_bundle->Runs().size(),
+                                        m_bundle->ViaCount() );
+
+    if( !m_bundle->Windows().empty() )
+        bundle += wxString::Format( _( ", %d stages" ), (int) m_bundle->Windows().size() );
+
+    if( !m_bundle->Underpasses().empty() )
+        bundle += wxString::Format( _( ", %d underpasses" ), (int) m_bundle->Underpasses().size() );
+
+    if( !m_bundle->Deflections().empty() )
+        bundle += wxString::Format( _( ", %d detours" ), (int) m_bundle->Deflections().size() );
+
+    lines.emplace_back( _( "Braid" ), bundle );
+
+    // Problems in words, one phrase per kind
+    std::map<BRAID_BUNDLE::PROBLEM_KIND, int> kinds;
+
+    for( const BRAID_BUNDLE::PROBLEM& problem : m_bundle->Problems() )
+        kinds[problem.m_kind]++;
+
+    wxString problems;
+
+    for( const auto& [kind, count] : kinds )
+    {
+        wxString phrase;
+
+        switch( kind )
+        {
+        case BRAID_BUNDLE::PROBLEM_KIND::BLOCKED_BOTH:
+            phrase = count == 1 ? _( "blocked on both layers at 1 place" )
+                                : wxString::Format( _( "blocked on both layers at %d places" ),
+                                                    count );
+            break;
+
+        case BRAID_BUNDLE::PROBLEM_KIND::SQUEEZED:
+            phrase = _( "stages squeezed" );
+            break;
+
+        case BRAID_BUNDLE::PROBLEM_KIND::CORNER:
+            phrase = count == 1 ? _( "a corner too tight" )
+                                : wxString::Format( _( "%d corners too tight" ), count );
+            break;
+
+        case BRAID_BUNDLE::PROBLEM_KIND::NO_VIA_SPOT:
+            phrase = count == 1 ? _( "no via spot for an underpass" )
+                                : wxString::Format( _( "no via spot for %d underpasses" ), count );
+            break;
+        }
+
+        problems += ( problems.IsEmpty() ? wxString() : wxString( wxT( ", " ) ) ) + phrase;
+    }
+
+    lines.emplace_back( _( "Problems" ), problems.IsEmpty() ? _( "none" ) : problems );
+
+    if( aCountCollisions || m_collisionsCounted )
+    {
+        m_lastCollisions = wxString::Format( _( "%d (%d in the bundle body)" ), Collisions(),
+                                             BodyCollisions() );
+        lines.emplace_back( _( "Collisions" ), m_lastCollisions );
+    }
+    else if( !m_lastCollisions.IsEmpty() )
+    {
+        lines.emplace_back( _( "Collisions" ),
+                            m_lastCollisions + wxT( " " ) + _( "at the last click" ) );
+    }
+
+    return lines;
 }
 
 
@@ -319,6 +425,7 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
     m_bundleLines.clear();
     m_bundleNets.clear();
     m_collisions.clear();
+    m_collisionsCounted = false;
     m_bundleMs = 0.0;
     m_collisionMs = 0.0;
 
@@ -330,18 +437,22 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
     // Each net's end is its other pad nearest the spine's end; a net with none drops out
     std::vector<BRAID_BUNDLE::PAD_END> starts;
     std::vector<BRAID_BUNDLE::PAD_END> ends;
+    std::set<const ITEM*>              ownPads;
 
     for( const BUNDLE_PAD& pad : m_bundlePads )
     {
         VECTOR2I endPos;
+        ITEM*    endItem = nullptr;
 
-        if( !findEndPad( pad.m_net, pad.m_item, spine.back(), endPos ) )
+        if( !findEndPad( pad.m_net, pad.m_item, spine.back(), endPos, &endItem ) )
             continue;
 
         int index = (int) m_bundleNets.size();
         m_bundleNets.push_back( pad.m_net );
         starts.push_back( { pad.m_pos, index } );
         ends.push_back( { endPos, index } );
+        ownPads.insert( pad.m_item );
+        ownPads.insert( endItem );
     }
 
     if( starts.empty() )
@@ -356,7 +467,19 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
     params.m_backLayer = Router()->GetInterface()->GetPNSLayerFromBoardLayer( B_Cu );
 
     // The probes ask the live world, with the rule resolver's clearances.  A probe carrying a
-    // bundle net lets that net's own copper through; without one (-1) every copper counts.
+    // bundle net lets that net's own copper through; without one (-1) every copper counts,
+    // except the bundle's own start and end pads (and their holes): the bundle leaves and
+    // reaches them, so they never block it or push it aside.
+    COLLISION_SEARCH_OPTIONS opts;
+    opts.m_limitCount = 1;
+    opts.m_filter =
+            [ownPads]( const ITEM* aCandidate, const ITEM* aProbe )
+            {
+                const ITEM* owner = aCandidate->OfKind( ITEM::HOLE_T ) ? aCandidate->ParentPadVia()
+                                                                         : aCandidate;
+                return !ownPads.count( owner );
+            };
+
     NODE*                   world = m_world;
     std::vector<NET_HANDLE> nets = m_bundleNets;
     const int               width = m_width;
@@ -366,20 +489,21 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
     const PNS_LAYER_RANGE   probeVia( params.m_frontLayer, params.m_backLayer );
 
     params.m_trackBlocked =
-            [world, nets, width]( const SEG& aSeg, int aLayer, int aNet )
+            [world, nets, width, opts]( const SEG& aSeg, int aLayer, int aNet )
             {
                 SEGMENT probe( aSeg, aNet >= 0 ? nets[aNet] : nullptr );
                 probe.SetWidth( width );
                 probe.SetLayer( aLayer );
-                return world->CheckColliding( &probe ).has_value();
+                return world->CheckColliding( &probe, opts ).has_value();
             };
 
     params.m_viaBlocked =
-            [world, nets, viaDiameter, viaDrill, viaType, probeVia]( const VECTOR2I& aPos, int aNet )
+            [world, nets, viaDiameter, viaDrill, viaType, probeVia, opts]( const VECTOR2I& aPos,
+                                                                          int aNet )
             {
                 VIA probe( aPos, probeVia, viaDiameter, viaDrill, aNet >= 0 ? nets[aNet] : nullptr,
                            viaType );
-                return world->CheckColliding( &probe ).has_value();
+                return world->CheckColliding( &probe, opts ).has_value();
             };
 
     // Every probe is a new temporary item to the resolver's cache; keep it to this rebuild
@@ -426,14 +550,10 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
             m_bundleLines.push_back( line );
         }
     }
-
-    t0 = CLOCK::now();
-    countCollisions();
-    m_collisionMs = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
 }
 
 
-void BRAID_PLACER::countCollisions()
+void BRAID_PLACER::countCollisions() const
 {
     m_collisions.clear();
 
