@@ -22,6 +22,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <geometry/seg.h>
@@ -127,6 +128,13 @@ public:
          * Windows()), and with no legal spot at all the nudges are dropped.
          */
         std::vector<double> m_stageNudges;
+
+        /**
+         * (milestone 5) Hand-made B.Cu groups, in bundle nets, for BRAID_PLAN.  Used when they
+         * are valid for the start and target orders this spine gives, else the plan's own
+         * automatic groups are (Plan()->UsesHandMadeGroups() says which).
+         */
+        std::optional<std::vector<std::vector<int>>> m_groups;
     };
 
     /// A stretch of the rounded spine, in arclength (IU).
@@ -285,6 +293,16 @@ public:
 
     /// The point at arclength aS, aOffset to the left of the rounded spine.
     VECTOR2I PointAt( double aS, double aOffset = 0.0 ) const;
+
+    /// Net aNet's lane point at arclength aS: on its lane, moving lanes included.
+    VECTOR2I LanePoint( int aNet, double aS ) const;
+
+    /**
+     * Where net aNet dives for its stage: the via at the start of its back-layer stretch that
+     * holds its stage window (which may begin earlier, merged with an underpass), and that
+     * stretch's start arclength.  False for a net that does not dive or an invalid bundle.
+     */
+    bool DiveAt( int aNet, VECTOR2I& aPos, double& aS ) const;
 
     /// Distance from the spine to the outermost lanes.
     double HalfWidth() const { return ( m_lanes - 1 ) / 2.0 * m_pitch; }

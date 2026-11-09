@@ -406,7 +406,8 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
                                                 unit( spine.back() - spine[spine.size() - 2] ) );
 
     // Due is uniform for now: stages go in group order
-    m_plan = std::make_unique<BRAID_PLAN>( startOrder, targetOrder, std::map<int, double>() );
+    m_plan = std::make_unique<BRAID_PLAN>( startOrder, targetOrder, std::map<int, double>(),
+                                           m_params.m_groups );
 
     if( !m_plan->IsValid() )
     {
@@ -1685,6 +1686,47 @@ std::vector<BRAID_BUNDLE::SPAN> BRAID_BUNDLE::backSpansOf( int aNet ) const
     }
 
     return merged;
+}
+
+
+VECTOR2I BRAID_BUNDLE::LanePoint( int aNet, double aS ) const
+{
+    if( !m_valid )
+        return VECTOR2I();
+
+    return toGrid( pointAt( aS, offsetOf( laneAt( aNet, aS ) ) ) );
+}
+
+
+bool BRAID_BUNDLE::DiveAt( int aNet, VECTOR2I& aPos, double& aS ) const
+{
+    if( !m_valid )
+        return false;
+
+    const RUN* run = RunOf( aNet );
+
+    if( !run )
+        return false;
+
+    for( const WINDOW& w : m_windows )
+    {
+        const std::vector<int>& divers = m_plan->StageNets( w.m_stage );
+
+        if( std::find( divers.begin(), divers.end(), aNet ) == divers.end() )
+            continue;
+
+        for( const SPAN& span : run->m_backSpans )
+        {
+            if( span.m_s0 <= w.m_s0 + S_EPSILON && w.m_s0 <= span.m_s1 + S_EPSILON )
+            {
+                aS = span.m_s0;
+                aPos = LanePoint( aNet, span.m_s0 );
+                return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 

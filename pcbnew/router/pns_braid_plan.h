@@ -127,6 +127,40 @@ public:
      */
     static std::vector<int> LisIndices( const std::vector<int>& aSeq );
 
+    /// How a regrouping moves its net (see Regroupings()).
+    enum class REGROUP_KIND
+    {
+        CURRENT,   ///< Nothing moves: the plan as it is.
+        SURFACE,   ///< A diving net stays on the front layer instead.
+        ALONE,     ///< The net dives in a new group of its own (the last stage, with equal dues).
+        JOIN       ///< The net dives with another existing group.
+    };
+
+    static const char* RegroupName( REGROUP_KIND aKind );
+
+    /// A partition next to this plan's, for one net: what dragging that net's via may snap to.
+    struct REGROUP
+    {
+        REGROUP_KIND                  m_kind = REGROUP_KIND::CURRENT;
+        int                           m_group = -1;    ///< JOIN: the joined group, an index into
+                                                       ///< this plan's Groups(); else -1.
+        std::vector<std::vector<int>> m_groups;        ///< The whole partition, each group in
+                                                       ///< start-lane order, none empty.
+        int                           m_viaCount = 0;  ///< ViaCount() of the plan it gives.
+        int                           m_stageCount = 0;
+    };
+
+    /**
+     * The legal partitions one move of aNet away from this plan, as hand-made groups: a diving
+     * net may surface (stay on the front layer), dive alone, or join another group; a front
+     * layer net may dive alone or join a group.  Every one passes ValidGroups(); the current
+     * partition comes first (kind CURRENT), then SURFACE, ALONE and JOIN by group index, a
+     * partition already listed not again.  Costs are the plan's, with aLandsOnEitherLayer as
+     * for ViaCount().  Empty for a net not in the plan or an invalid plan.
+     */
+    std::vector<REGROUP> Regroupings( int aNet,
+                                      const std::set<int>& aLandsOnEitherLayer = {} ) const;
+
 private:
     bool inOrder( const std::vector<int>& aNets ) const;
     std::vector<std::vector<int>> autoGroups() const;
@@ -136,6 +170,7 @@ private:
     bool                          m_handMade;
     std::vector<int>              m_start;
     std::vector<int>              m_target;
+    std::map<int, double>         m_due;
     std::map<int, int>            m_startLane;
     std::map<int, int>            m_rank;
     std::vector<int>              m_kept;

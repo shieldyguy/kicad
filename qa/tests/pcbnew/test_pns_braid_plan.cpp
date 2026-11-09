@@ -168,6 +168,153 @@ ROWS stagesOf( const PNS::BRAID_PLAN& aPlan )
     return out;
 }
 
+
+
+/// One spelling per partition: each group sorted by start lane, the groups by their first.
+ROWS canonicalGroups( ROWS aGroups, const NETS& aStart )
+{
+    auto lane =
+            [&]( int aNet )
+            {
+                return (int) ( std::find( aStart.begin(), aStart.end(), aNet ) - aStart.begin() );
+            };
+
+    ROWS out;
+
+    for( NETS& g : aGroups )
+    {
+        if( g.empty() )
+            continue;
+
+        std::sort( g.begin(), g.end(),
+                   [&]( int a, int b )
+                   {
+                       return lane( a ) < lane( b );
+                   } );
+
+        out.push_back( g );
+    }
+
+    std::sort( out.begin(), out.end(),
+               [&]( const NETS& a, const NETS& b )
+               {
+                   return lane( a.front() ) < lane( b.front() );
+               } );
+
+    return out;
+}
+
+
+/**
+ * Every regrouping of every net of aPlan: the current plan first, each one valid, costed as
+ * its own plan, none twice, the net moved and nothing else; and every legal one-net move
+ * (surface, alone, join), worked out here by brute force, is offered.
+ */
+void checkRegroupings( const PNS::BRAID_PLAN& aPlan )
+{
+    const NETS& start = aPlan.StartOrder();
+    const NETS& target = aPlan.TargetOrder();
+
+    for( int net : start )
+    {
+        BOOST_TEST_CONTEXT( "net " << net )
+        {
+            std::vector<PNS::BRAID_PLAN::REGROUP> options = aPlan.Regroupings( net );
+
+            BOOST_REQUIRE( !options.empty() );
+            BOOST_CHECK( options.front().m_kind == PNS::BRAID_PLAN::REGROUP_KIND::CURRENT );
+            checkRows( options.front().m_groups, aPlan.Groups() );
+            BOOST_CHECK_EQUAL( options.front().m_viaCount, aPlan.ViaCount() );
+            BOOST_CHECK_EQUAL( options.front().m_stageCount, aPlan.StageCount() );
+
+            std::set<ROWS> offered;
+
+            for( const PNS::BRAID_PLAN::REGROUP& option : options )
+            {
+                ROWS key = canonicalGroups( option.m_groups, start );
+
+                BOOST_CHECK_MESSAGE( offered.insert( key ).second, "offered twice" );
+                BOOST_CHECK( PNS::BRAID_PLAN::ValidGroups( option.m_groups, start, target ) );
+
+                PNS::BRAID_PLAN plan( start, target, {}, option.m_groups );
+                BOOST_CHECK( plan.UsesHandMadeGroups() );
+                BOOST_CHECK_EQUAL( option.m_viaCount, plan.ViaCount() );
+                BOOST_CHECK_EQUAL( option.m_stageCount, plan.StageCount() );
+
+                // Only the net moved: every other net keeps its group mates
+                for( const NETS& g : aPlan.Groups() )
+                {
+                    NETS rest;
+
+                    for( int n : g )
+                    {
+                        if( n != net )
+                            rest.push_back( n );
+                    }
+
+                    if( rest.empty() )
+                        continue;
+
+                    bool found = false;
+
+                    for( const NETS& h : option.m_groups )
+                    {
+                        NETS hRest;
+
+                        for( int n : h )
+                        {
+                            if( n != net )
+                                hRest.push_back( n );
+                        }
+
+                        found |= hRest == rest;
+                    }
+
+                    BOOST_CHECK_MESSAGE( found, "a group other than the net's changed" );
+                }
+
+                if( option.m_kind == PNS::BRAID_PLAN::REGROUP_KIND::SURFACE )
+                    BOOST_CHECK( !plan.Dives( net ) );
+                else
+                    BOOST_CHECK_EQUAL( plan.Dives( net ),
+                                       option.m_kind != PNS::BRAID_PLAN::REGROUP_KIND::CURRENT
+                                               || aPlan.Dives( net ) );
+            }
+
+            // Brute force: every one-move partition that is legal is offered, no other
+            ROWS without = aPlan.Groups();
+
+            for( NETS& g : without )
+                g.erase( std::remove( g.begin(), g.end(), net ), g.end() );
+
+            std::vector<ROWS> moves = { without };
+            ROWS              alone = without;
+
+            alone.push_back( { net } );
+            moves.push_back( alone );
+
+            for( size_t k = 0; k < without.size(); k++ )
+            {
+                ROWS joined = without;
+                joined[k].push_back( net );
+                moves.push_back( joined );
+            }
+
+            std::set<ROWS> legal = { canonicalGroups( aPlan.Groups(), start ) };
+
+            for( const ROWS& move : moves )
+            {
+                ROWS key = canonicalGroups( move, start );
+
+                if( PNS::BRAID_PLAN::ValidGroups( key, start, target ) )
+                    legal.insert( key );
+            }
+
+            BOOST_CHECK( legal == offered );
+        }
+    }
+}
+
 } // namespace
 
 
@@ -362,6 +509,120 @@ BOOST_AUTO_TEST_CASE( MismatchedOrdersAreInvalid )
     BOOST_CHECK( !PNS::BRAID_PLAN( { 0, 1, 2 }, { 0, 1, 3 }, {} ).IsValid() );
     BOOST_CHECK( !PNS::BRAID_PLAN( { 0, 1, 1 }, { 0, 1, 1 }, {} ).IsValid() );
     BOOST_CHECK( !PNS::BRAID_PLAN( { 0, 1 }, { 0, 1, 2 }, {} ).IsValid() );
+}
+
+
+/// Milestone 5: the regroupings of a swap.  The diving net has nowhere else to go; the kept
+/// one may dive alone, for two more vias, but never join the other (they would cross).
+BOOST_AUTO_TEST_CASE( RegroupSwap )
+{
+    PNS::BRAID_PLAN plan( { 0, 1 }, { 1, 0 }, {} );
+
+    BOOST_REQUIRE( plan.IsValid() );
+    checkRows( plan.Groups(), { { 1 } } );
+    checkRegroupings( plan );
+
+    BOOST_CHECK_EQUAL( plan.Regroupings( 1 ).size(), 1 );
+
+    std::vector<PNS::BRAID_PLAN::REGROUP> options = plan.Regroupings( 0 );
+    BOOST_REQUIRE_EQUAL( options.size(), 2 );
+    BOOST_CHECK( options[1].m_kind == PNS::BRAID_PLAN::REGROUP_KIND::ALONE );
+    checkRows( options[1].m_groups, { { 1 }, { 0 } } );
+    BOOST_CHECK_EQUAL( options[1].m_viaCount, 4 );
+    BOOST_CHECK_EQUAL( options[1].m_stageCount, 2 );
+
+    BOOST_CHECK( plan.Regroupings( 7 ).empty() );
+}
+
+
+/// Milestone 5: a full reversal leaves no net a partner: only the kept net may dive, alone.
+BOOST_AUTO_TEST_CASE( RegroupFullReversal )
+{
+    PNS::BRAID_PLAN plan( { 10, 11, 12, 13, 14 }, { 14, 13, 12, 11, 10 }, {} );
+
+    BOOST_REQUIRE( plan.IsValid() );
+    checkRegroupings( plan );
+
+    for( int net : { 11, 12, 13, 14 } )
+        BOOST_CHECK_EQUAL( plan.Regroupings( net ).size(), 1 );
+
+    std::vector<PNS::BRAID_PLAN::REGROUP> options = plan.Regroupings( 10 );
+    BOOST_REQUIRE_EQUAL( options.size(), 2 );
+    BOOST_CHECK( options[1].m_kind == PNS::BRAID_PLAN::REGROUP_KIND::ALONE );
+    BOOST_CHECK_EQUAL( options[1].m_viaCount, 10 );
+    BOOST_CHECK_EQUAL( options[1].m_stageCount, 5 );
+}
+
+
+/**
+ * Milestone 5: band A's permutation on the test board (J1 -> J2: lanes 0..7 leave as
+ * 2 0 1 5 7 3 6 4).  Automatic: 0 1 3 4 up, (2 5 6) and (7) down, 8 vias.  Net 5 may join 7
+ * (same cost, the stages stay two) or dive alone (a third stage); net 7 may go nowhere.  From
+ * a worse hand-made plan with 3 down alone, surfacing 3 is cheaper.
+ */
+BOOST_AUTO_TEST_CASE( RegroupBandA )
+{
+    const NETS start = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    const NETS target = { 2, 0, 1, 5, 7, 3, 6, 4 };
+
+    PNS::BRAID_PLAN plan( start, target, {} );
+
+    BOOST_REQUIRE( plan.IsValid() );
+    checkRows( plan.Groups(), { { 2, 5, 6 }, { 7 } } );
+    BOOST_CHECK_EQUAL( plan.ViaCount(), 8 );
+    checkRegroupings( plan );
+
+    BOOST_CHECK_EQUAL( plan.Regroupings( 7 ).size(), 1 );
+
+    std::vector<PNS::BRAID_PLAN::REGROUP> five = plan.Regroupings( 5 );
+    BOOST_REQUIRE_EQUAL( five.size(), 3 );
+    BOOST_CHECK( five[1].m_kind == PNS::BRAID_PLAN::REGROUP_KIND::ALONE );
+    checkRows( five[1].m_groups, { { 2, 6 }, { 7 }, { 5 } } );
+    BOOST_CHECK_EQUAL( five[1].m_viaCount, 8 );
+    BOOST_CHECK_EQUAL( five[1].m_stageCount, 3 );
+    BOOST_CHECK( five[2].m_kind == PNS::BRAID_PLAN::REGROUP_KIND::JOIN );
+    BOOST_CHECK_EQUAL( five[2].m_group, 1 );
+    checkRows( five[2].m_groups, { { 2, 6 }, { 5, 7 } } );
+    BOOST_CHECK_EQUAL( five[2].m_viaCount, 8 );
+    BOOST_CHECK_EQUAL( five[2].m_stageCount, 2 );
+
+    // A kept net diving alone costs two more vias and a stage
+    std::vector<PNS::BRAID_PLAN::REGROUP> zero = plan.Regroupings( 0 );
+    BOOST_REQUIRE_GE( zero.size(), 2 );
+    BOOST_CHECK( zero[1].m_kind == PNS::BRAID_PLAN::REGROUP_KIND::ALONE );
+    BOOST_CHECK_EQUAL( zero[1].m_viaCount, 10 );
+
+    // A worse plan by hand: surfacing its extra diver is offered, and cheaper
+    PNS::BRAID_PLAN worse( start, target, {}, ROWS{ { 2, 5, 6 }, { 7 }, { 3 } } );
+
+    BOOST_REQUIRE( worse.UsesHandMadeGroups() );
+    BOOST_CHECK_EQUAL( worse.ViaCount(), 10 );
+    checkRegroupings( worse );
+
+    std::vector<PNS::BRAID_PLAN::REGROUP> three = worse.Regroupings( 3 );
+    BOOST_REQUIRE_EQUAL( three.size(), 2 );
+    BOOST_CHECK( three[1].m_kind == PNS::BRAID_PLAN::REGROUP_KIND::SURFACE );
+    BOOST_CHECK_EQUAL( three[1].m_viaCount, 8 );
+    checkRows( three[1].m_groups, { { 2, 5, 6 }, { 7 } } );
+
+    // Illegal: 7 joining (2 5 6) would cross 6
+    BOOST_CHECK( !PNS::BRAID_PLAN::ValidGroups( { { 2, 5, 6, 7 } }, start, target ) );
+
+    for( const PNS::BRAID_PLAN::REGROUP& option : plan.Regroupings( 7 ) )
+        BOOST_CHECK( canonicalGroups( option.m_groups, start ) != ROWS( { { 2, 5, 6, 7 } } ) );
+}
+
+
+/// Milestone 5: every prototype board's every net, checked the same way.
+BOOST_AUTO_TEST_CASE( RegroupPrototypeBoards )
+{
+    for( const PROTOTYPE_BOARD& b : BOARDS )
+    {
+        BOOST_TEST_CONTEXT( b.name )
+        {
+            checkRegroupings( PNS::BRAID_PLAN( b.start, b.target, dueMap( b.due ) ) );
+        }
+    }
 }
 
 

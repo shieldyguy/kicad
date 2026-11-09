@@ -30,7 +30,8 @@ BRAID_PLAN::BRAID_PLAN( const std::vector<int>& aStartOrder,
         m_valid( false ),
         m_handMade( false ),
         m_start( aStartOrder ),
-        m_target( aTargetOrder )
+        m_target( aTargetOrder ),
+        m_due( aDue )
 {
     for( int i = 0; i < (int) m_start.size(); i++ )
         m_startLane[m_start[i]] = i;
@@ -331,6 +332,118 @@ bool BRAID_PLAN::ValidGroups( const std::vector<std::vector<int>>& aGroups,
     }
 
     return probe.inOrder( rest );
+}
+
+
+const char* BRAID_PLAN::RegroupName( REGROUP_KIND aKind )
+{
+    switch( aKind )
+    {
+    case REGROUP_KIND::CURRENT: return "current";
+    case REGROUP_KIND::SURFACE: return "surface";
+    case REGROUP_KIND::ALONE:   return "alone";
+    case REGROUP_KIND::JOIN:    return "join";
+    }
+
+    return "?";
+}
+
+
+std::vector<BRAID_PLAN::REGROUP> BRAID_PLAN::Regroupings( int aNet,
+                                                          const std::set<int>& aLands ) const
+{
+    std::vector<REGROUP> out;
+
+    if( !m_valid || startLane( aNet ) < 0 )
+        return out;
+
+    // Each group in start-lane order, the groups by their first lane: one spelling per partition
+    auto canonical =
+            [&]( std::vector<std::vector<int>> aGroups )
+            {
+                std::vector<std::vector<int>> keyed;
+
+                for( std::vector<int>& g : aGroups )
+                {
+                    if( g.empty() )
+                        continue;
+
+                    std::sort( g.begin(), g.end(),
+                               [&]( int a, int b )
+                               {
+                                   return startLane( a ) < startLane( b );
+                               } );
+
+                    keyed.push_back( std::move( g ) );
+                }
+
+                std::sort( keyed.begin(), keyed.end(),
+                           [&]( const std::vector<int>& a, const std::vector<int>& b )
+                           {
+                               return startLane( a.front() ) < startLane( b.front() );
+                           } );
+
+                return keyed;
+            };
+
+    std::set<std::vector<std::vector<int>>> seen;
+
+    auto consider =
+            [&]( REGROUP_KIND aKind, int aGroup, const std::vector<std::vector<int>>& aGroups )
+            {
+                // Group order is kept (it is the stage order with equal dues); only empty
+                // groups go
+                std::vector<std::vector<int>> groups;
+
+                for( const std::vector<int>& g : aGroups )
+                {
+                    if( !g.empty() )
+                        groups.push_back( g );
+                }
+
+                if( !seen.insert( canonical( groups ) ).second )
+                    return;
+
+                if( aKind != REGROUP_KIND::CURRENT && !ValidGroups( groups, m_start, m_target ) )
+                    return;
+
+                BRAID_PLAN plan( m_start, m_target, m_due, groups );
+
+                REGROUP r;
+                r.m_kind = aKind;
+                r.m_group = aGroup;
+                r.m_groups = plan.Groups();
+                r.m_viaCount = plan.ViaCount( aLands );
+                r.m_stageCount = plan.StageCount();
+                out.push_back( std::move( r ) );
+            };
+
+    consider( REGROUP_KIND::CURRENT, -1, m_groups );
+
+    std::vector<std::vector<int>> without = m_groups;
+
+    for( std::vector<int>& g : without )
+        g.erase( std::remove( g.begin(), g.end(), aNet ), g.end() );
+
+    if( Dives( aNet ) )
+        consider( REGROUP_KIND::SURFACE, -1, without );
+
+    std::vector<std::vector<int>> alone = without;
+    alone.push_back( { aNet } );
+    consider( REGROUP_KIND::ALONE, -1, alone );
+
+    for( int k = 0; k < (int) without.size(); k++ )
+    {
+        // Joining the group it is in already is the current plan
+        if( std::find( m_groups[k].begin(), m_groups[k].end(), aNet ) != m_groups[k].end() )
+            continue;
+
+        std::vector<std::vector<int>> joined = without;
+        joined[k].push_back( aNet );
+        consider( REGROUP_KIND::JOIN, k, joined );
+    }
+
+    return out;
 }
 
 

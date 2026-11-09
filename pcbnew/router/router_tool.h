@@ -26,6 +26,7 @@
 #include "pns_tool_base.h"
 #include <board_design_settings.h>
 
+class BRAID_OVERLAY;
 class EDIT_POINTS;
 class FOOTPRINT;
 class PCB_SELECTION_TOOL;
@@ -179,8 +180,14 @@ private:
     /// Show the editing handles for the bundle as it is now, or remove them when not editing.
     void updateBraidHandles();
 
-    /// The braid handle under aPos (spine vertices first, then stage pills), or -1.
+    /**
+     * The braid handle under aPos, or -1.  Indices: the spine vertices, then the stage pills,
+     * then the regroup handles (m_braidVias): the nearest handle the cursor is on wins.
+     */
     int braidHandleAt( const VECTOR2I& aPos ) const;
+
+    /// A regroup drag: snap to the regrouping nearest aPos and show it.
+    void braidRegroupTo( PNS::BRAID_PLACER* aPlacer, const VECTOR2I& aPos );
 
     bool prepareInteractive( VECTOR2D aStartPosition );
     bool finishInteractive();
@@ -213,6 +220,21 @@ private:
     int                          m_braidDrag = -1;       // Handle being dragged
     double                       m_braidDragS = 0.0;     // Pill drag: arclength at the start
     double                       m_braidDragNudge = 0.0; // Pill drag: the stage's nudge then
+
+    // Regroup handles, after the vertices and pills: every diving net's dive via, and while
+    // the cursor is on the bundle (m_braidShowFront) every front layer net's dive spot
+    struct BRAID_VIA_HANDLE
+    {
+        PNS::NET_HANDLE m_net;
+        VECTOR2I        m_pos;
+        bool            m_dives;
+    };
+
+    std::vector<BRAID_VIA_HANDLE>  m_braidVias;
+    bool                           m_braidShowFront = false;
+    PNS::NET_HANDLE                m_braidRegroupNet = nullptr; // Net whose handle is dragged
+    std::unique_ptr<BRAID_OVERLAY> m_braidOverlay;    // Regroup handles, ghosts, marks
+    int                            m_braidMarks = 0;  // Marks last drawn, for the trace
 
     // A staggered via stack queued mid-route, committed after the PNS world is torn down.
     bool         m_pendingViaStack = false;

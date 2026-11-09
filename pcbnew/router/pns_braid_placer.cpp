@@ -19,6 +19,7 @@
 
 #include "pns_braid_placer.h"
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <limits>
@@ -58,6 +59,9 @@ BRAID_PLACER::BRAID_PLACER( ROUTER* aRouter ) :
         m_bundleMs( 0.0 ),
         m_collisionMs( 0.0 ),
         m_editing( false ),
+        m_regroupNet( nullptr ),
+        m_regroupChosen( -1 ),
+        m_regroupMs( 0.0 ),
         m_cacheHits( 0 ),
         m_cacheMisses( 0 ),
         m_probeCaching( true )
@@ -101,6 +105,10 @@ bool BRAID_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
     m_idle = false;
     m_editing = false;
     m_stageNudges.clear();
+    m_groups.reset();
+    m_regroupOptions.clear();
+    m_regroupShown.clear();
+    m_regroupChosen = -1;
 
     // The world may have changed since the last placement
     m_probeCache.clear();
@@ -199,6 +207,9 @@ bool BRAID_PLACER::AbortPlacement()
     m_branch = nullptr;
     m_idle = true;
     m_editing = false;
+    m_regroupOptions.clear();
+    m_regroupShown.clear();
+    m_regroupChosen = -1;
     return true;
 }
 
@@ -387,8 +398,9 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
     {
         lines.emplace_back( _( "Editing" ),
                             _( "Enter or double-click on empty space accepts, Esc cancels; drag "
-                               "vertices and stage pills, click the bundle to add a vertex, "
-                               "Delete removes one" ) );
+                               "vertices, stage pills and dive vias (regroup; front layer nets "
+                               "show theirs with the cursor on the bundle), click the bundle to "
+                               "add a vertex, Delete removes one" ) );
     }
 
     wxString bundle = wxString::Format( _( "%d nets, %d vias" ), (int) m_bundle->Runs().size(),
@@ -404,6 +416,34 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         bundle += wxString::Format( _( ", %d detours" ), (int) m_bundle->Deflections().size() );
 
     lines.emplace_back( _( "Braid" ), bundle );
+
+    wxString plan = PlanText();
+
+    if( HandMadeGroupsDropped() )
+        plan += wxT( "; " ) + _( "automatic groups: the hand-made ones do not fit the net order "
+                                 "this spine gives (they come back when it does)" );
+    else if( UsesHandMadeGroups() )
+        plan += wxT( "; " ) + _( "hand-made groups" );
+
+    lines.emplace_back( _( "Plan" ), plan );
+
+    if( IsRegrouping() && m_regroupChosen >= 0 )
+    {
+        const REGROUP_OPTION& chosen = m_regroupOptions[m_regroupChosen];
+        const int             base = m_regroupOptions.front().m_vias;
+        int                   open = 0;
+
+        for( const REGROUP_OPTION& option : m_regroupOptions )
+            open += option.m_available ? 1 : 0;
+
+        lines.emplace_back( _( "Regroup" ),
+                            wxString::Format( _( "%s: %d vias (%+d), %d stages; %d of %d "
+                                                 "choices open" ),
+                                              BRAID_PLAN::RegroupName( chosen.m_regroup.m_kind ),
+                                              chosen.m_vias, chosen.m_vias - base,
+                                              chosen.m_stages, open,
+                                              (int) m_regroupOptions.size() ) );
+    }
 
     // Problems in words, one phrase per kind
     std::map<BRAID_BUNDLE::PROBLEM_KIND, int> kinds;
@@ -483,7 +523,7 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
 {
     // An edit never loses the bundle: when the spine as it is gives none, the last one stays
     // on show (and may not be committed) until an edit gives one again
-    std::unique_ptr<BRAID_BUNDLE> last = std::move( m_bundle );
+    std::shared_ptr<BRAID_BUNDLE> last = std::move( m_bundle );
     std::vector<LINE>             lastLines = std::move( m_bundleLines );
     std::vector<NET_HANDLE>       lastNets = std::move( m_bundleNets );
 
@@ -530,7 +570,10 @@ void BRAID_PLACER::markBlocked()
             LINE mark;
             mark.SetNet( m_bundleNets[run.m_net] );
             mark.SetLayer( down ? back : front );
-            mark.SetWidth( m_width );
+
+            // Wider than the lane: the preview draws the mark at the lane's own depth, under
+            // the lane drawn first, so only what sticks out of the lane shows
+            mark.SetWidth( std::max( m_width + 2 * m_clearance, m_bundle->Pitch() ) );
             mark.SetShape( m_bundle->LaneLine( run.m_net, problem.m_s0, problem.m_s1 ) );
             mark.Mark( MK_VIOLATION );
             m_marks.push_back( mark );
@@ -710,13 +753,40 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
 
     params.m_stageNudges = m_stageNudges;
 
+    // Hand-made groups in bundle nets; a net that dropped out (no end pad) drops from its group
+    if( m_groups )
+    {
+        std::map<NET_HANDLE, int> index;
+
+        for( int i = 0; i < (int) m_bundleNets.size(); i++ )
+            index[m_bundleNets[i]] = i;
+
+        std::vector<std::vector<int>> groups;
+
+        for( const std::vector<NET_HANDLE>& g : *m_groups )
+        {
+            std::vector<int> members;
+
+            for( NET_HANDLE net : g )
+            {
+                if( index.count( net ) )
+                    members.push_back( index[net] );
+            }
+
+            if( !members.empty() )
+                groups.push_back( std::move( members ) );
+        }
+
+        params.m_groups = std::move( groups );
+    }
+
     // Every probe is a new temporary item to the resolver's cache; keep it to this rebuild
     if( Router()->GetRuleResolver() )
         Router()->GetRuleResolver()->ClearTemporaryCaches();
 
     CLOCK::time_point t0 = CLOCK::now();
 
-    m_bundle = std::make_unique<BRAID_BUNDLE>( starts, ends, spine, params );
+    m_bundle = std::make_shared<BRAID_BUNDLE>( starts, ends, spine, params );
 
     m_bundleMs = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
 
@@ -868,7 +938,7 @@ void BRAID_PLACER::countCollisions() const
 
             mark.SetNet( item->Net() );
             mark.SetLayer( via ? front : item->Layer() );
-            mark.SetWidth( via ? m_viaDiameter : m_width );
+            mark.SetWidth( via ? m_viaDiameter + 2 * m_clearance : m_width + 2 * m_clearance );
             mark.SetShape( SHAPE_LINE_CHAIN( std::vector<VECTOR2I>{ collision.m_seg.A, collision.m_seg.B } ) );
             mark.Mark( MK_VIOLATION );
             m_marks.push_back( mark );
@@ -1050,6 +1120,418 @@ bool BRAID_PLACER::NudgeStage( int aStage, double aOffset )
     }
 
     return true;
+}
+
+
+BRAID_PLACER::SHOWN BRAID_PLACER::takeShown()
+{
+    SHOWN shown;
+    shown.m_bundle = std::move( m_bundle );
+    shown.m_nets = std::move( m_bundleNets );
+    shown.m_lines = std::move( m_bundleLines );
+    shown.m_marks = std::move( m_marks );
+    shown.m_collisions = std::move( m_collisions );
+    shown.m_counted = m_collisionsCounted;
+    shown.m_lastCollisions = m_lastCollisions;
+    shown.m_stale = m_bundleStale;
+    shown.m_bundleMs = m_bundleMs;
+    shown.m_collisionMs = m_collisionMs;
+
+    m_bundle.reset();
+    m_bundleNets.clear();
+    m_bundleLines.clear();
+    m_marks.clear();
+    m_collisions.clear();
+    m_collisionsCounted = false;
+    m_bundleStale = false;
+    return shown;
+}
+
+
+void BRAID_PLACER::putShown( SHOWN aShown )
+{
+    m_bundle = std::move( aShown.m_bundle );
+    m_bundleNets = std::move( aShown.m_nets );
+    m_bundleLines = std::move( aShown.m_lines );
+    m_marks = std::move( aShown.m_marks );
+    m_collisions = std::move( aShown.m_collisions );
+    m_collisionsCounted = aShown.m_counted;
+    m_lastCollisions = aShown.m_lastCollisions;
+    m_bundleStale = aShown.m_stale;
+    m_bundleMs = aShown.m_bundleMs;
+    m_collisionMs = aShown.m_collisionMs;
+}
+
+
+std::vector<BRAID_PLACER::REGROUP_HANDLE> BRAID_PLACER::RegroupHandles() const
+{
+    std::vector<REGROUP_HANDLE> handles;
+
+    if( !m_bundle )
+        return handles;
+
+    const BRAID_BUNDLE& bundle = *m_bundle;
+    const double        length = bundle.Length();
+    double              sFront = length / 2.0;
+
+    // Past the last stage, halfway to the end of the body, where diving alone would put it
+    if( !bundle.Windows().empty() )
+    {
+        double after = ( bundle.Windows().back().m_s1 + length - bundle.Runway() ) / 2.0;
+
+        if( after > bundle.Windows().back().m_s1 )
+            sFront = after;
+    }
+
+    for( const BRAID_BUNDLE::RUN& run : bundle.Runs() )
+    {
+        REGROUP_HANDLE handle;
+        double         s = 0.0;
+
+        handle.m_net = m_bundleNets[run.m_net];
+        handle.m_dives = bundle.Plan()->Dives( run.m_net )
+                         && bundle.DiveAt( run.m_net, handle.m_pos, s );
+
+        if( !handle.m_dives )
+            handle.m_pos = bundle.LanePoint( run.m_net, sFront );
+
+        handles.push_back( handle );
+    }
+
+    return handles;
+}
+
+
+std::vector<double> BRAID_PLACER::remapNudges( const std::vector<std::vector<int>>& aGroups,
+                                               int aNet ) const
+{
+    std::vector<double> nudges;
+
+    if( !m_bundle || !m_bundle->Plan() )
+        return nudges;
+
+    const BRAID_PLAN& before = *m_bundle->Plan();
+    BRAID_PLAN        after( before.StartOrder(), before.TargetOrder(), {}, aGroups );
+
+    auto others =
+            [aNet]( const std::vector<int>& aGroup )
+            {
+                std::set<int> nets( aGroup.begin(), aGroup.end() );
+                nets.erase( aNet );
+                return nets;
+            };
+
+    bool any = false;
+
+    for( int k = 0; k < after.StageCount(); k++ )
+    {
+        std::set<int> mine = others( after.StageNets( k ) );
+        double        nudge = 0.0;
+
+        for( int j = 0; j < before.StageCount() && !mine.empty(); j++ )
+        {
+            if( others( before.StageNets( j ) ) == mine )
+            {
+                nudge = j < (int) m_stageNudges.size() ? m_stageNudges[j] : 0.0;
+                break;
+            }
+        }
+
+        any |= nudge != 0.0;
+        nudges.push_back( nudge );
+    }
+
+    if( !any )
+        nudges.clear();
+
+    return nudges;
+}
+
+
+bool BRAID_PLACER::BeginRegroup( NET_HANDLE aNet )
+{
+    using CLOCK = std::chrono::steady_clock;
+
+    m_regroupOptions.clear();
+    m_regroupShown.clear();
+    m_regroupChosen = -1;
+
+    if( !IsEditing() || !m_bundle || m_bundleStale || !m_bundle->Plan() )
+        return false;
+
+    auto it = std::find( m_bundleNets.begin(), m_bundleNets.end(), aNet );
+
+    if( it == m_bundleNets.end() )
+        return false;
+
+    CLOCK::time_point t0 = CLOCK::now();
+
+    const int net = (int) ( it - m_bundleNets.begin() );
+
+    m_regroupNet = aNet;
+    m_regroupGroupsBefore = m_groups;
+    m_regroupNudgesBefore = m_stageNudges;
+
+    // Where the grabbed handle is: the option that keeps the net up shows its lane there
+    VECTOR2I grabPos;
+    double   grabS = 0.0;
+
+    if( !m_bundle->DiveAt( net, grabPos, grabS ) )
+    {
+        for( const REGROUP_HANDLE& handle : RegroupHandles() )
+        {
+            if( handle.m_net == aNet )
+                grabS = m_bundle->ArclengthAt( handle.m_pos );
+        }
+    }
+
+    // Problems the bundle has now: an option is not refused for what it cannot help
+    std::set<BRAID_BUNDLE::PROBLEM_KIND> problemsNow;
+
+    for( const BRAID_BUNDLE::PROBLEM& problem : m_bundle->Problems() )
+        problemsNow.insert( problem.m_kind );
+
+    auto handleOf =
+            [&]( const BRAID_BUNDLE& aBundle, bool& aDives )
+            {
+                VECTOR2I pos;
+                double   s = 0.0;
+
+                aDives = aBundle.Plan()->Dives( net ) && aBundle.DiveAt( net, pos, s );
+
+                return aDives ? pos : aBundle.LanePoint( net, grabS );
+            };
+
+    // The bundle nets, while what is on show is taken out to build the options
+    const std::vector<NET_HANDLE> bundleNets = m_bundleNets;
+
+    auto toHandles =
+            [&]( const std::vector<std::vector<int>>& aGroups )
+            {
+                std::vector<std::vector<NET_HANDLE>> groups;
+
+                for( const std::vector<int>& g : aGroups )
+                {
+                    std::vector<NET_HANDLE> nets;
+
+                    for( int n : g )
+                        nets.push_back( bundleNets[n] );
+
+                    groups.push_back( std::move( nets ) );
+                }
+
+                return groups;
+            };
+    SHOWN                         current = takeShown();
+    const BRAID_PLAN&             plan = *current.m_bundle->Plan();
+
+    for( const BRAID_PLAN::REGROUP& regroup : plan.Regroupings( net ) )
+    {
+        REGROUP_OPTION option;
+        option.m_regroup = regroup;
+
+        if( regroup.m_kind == BRAID_PLAN::REGROUP_KIND::CURRENT )
+        {
+            // The bundle on show, as it is
+            putShown( std::move( current ) );
+
+            option.m_nudges = m_stageNudges;
+            option.m_handle = handleOf( *m_bundle, option.m_dives );
+            option.m_vias = m_bundle->ViaCount();
+            option.m_stages = (int) m_bundle->Windows().size();
+            option.m_fits = m_bundle->Fits();
+            option.m_bodyCollisions = BodyCollisions();
+            option.m_available = true;
+
+            current = takeShown();
+            m_regroupShown.push_back( current );
+            m_regroupOptions.push_back( std::move( option ) );
+            continue;
+        }
+
+        CLOCK::time_point o0 = CLOCK::now();
+
+        m_bundle = current.m_bundle;    // what the nudges are remapped from
+        option.m_nudges = remapNudges( regroup.m_groups, net );
+        m_bundle.reset();
+
+        m_groups = toHandles( regroup.m_groups );
+        m_stageNudges = option.m_nudges;
+
+        buildBundle( false );
+
+        if( !m_bundle || m_bundleNets != bundleNets )
+        {
+            option.m_why = _( "gives no bundle" );
+        }
+        else
+        {
+            option.m_handle = handleOf( *m_bundle, option.m_dives );
+            option.m_vias = m_bundle->ViaCount();
+            option.m_stages = (int) m_bundle->Windows().size();
+            option.m_fits = m_bundle->Fits();
+            option.m_bodyCollisions = BodyCollisions();
+
+            bool worse = false;
+
+            for( const BRAID_BUNDLE::PROBLEM& problem : m_bundle->Problems() )
+                worse |= !problemsNow.count( problem.m_kind );
+
+            if( !m_bundle->Plan()->UsesHandMadeGroups() )
+                option.m_why = _( "not a valid plan" );
+            else if( option.m_bodyCollisions > 0 )
+                option.m_why = _( "collides" );
+            else if( worse )
+                option.m_why = _( "does not fit" );
+            else if( option.m_dives != ( regroup.m_kind != BRAID_PLAN::REGROUP_KIND::SURFACE ) )
+                option.m_why = _( "no via spot" );
+        }
+
+        option.m_available = option.m_why.IsEmpty();
+        option.m_ms = std::chrono::duration<double, std::milli>( CLOCK::now() - o0 ).count();
+
+        m_regroupShown.push_back( takeShown() );
+        m_regroupOptions.push_back( std::move( option ) );
+    }
+
+    // Back to the bundle on show, the current option chosen
+    putShown( std::move( current ) );
+    m_groups = m_regroupGroupsBefore;
+    m_stageNudges = m_regroupNudgesBefore;
+    m_regroupChosen = 0;
+
+    m_regroupMs = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+    return !m_regroupOptions.empty();
+}
+
+
+int BRAID_PLACER::RegroupNearest( const VECTOR2I& aP ) const
+{
+    int    best = -1;
+    double bestDist = 0.0;
+
+    for( int i = 0; i < (int) m_regroupOptions.size(); i++ )
+    {
+        const REGROUP_OPTION& option = m_regroupOptions[i];
+
+        if( !option.m_available )
+            continue;
+
+        double dist = ( option.m_handle - aP ).EuclideanNorm();
+
+        if( best < 0 || dist < bestDist )
+        {
+            best = i;
+            bestDist = dist;
+        }
+    }
+
+    return best;
+}
+
+
+bool BRAID_PLACER::ChooseRegroup( int aIndex )
+{
+    if( aIndex < 0 || aIndex >= (int) m_regroupOptions.size()
+        || !m_regroupOptions[aIndex].m_available )
+    {
+        return false;
+    }
+
+    if( aIndex == m_regroupChosen )
+        return true;
+
+    const REGROUP_OPTION& option = m_regroupOptions[aIndex];
+
+    putShown( m_regroupShown[aIndex] );
+    m_stageNudges = option.m_nudges;
+
+    if( option.m_regroup.m_kind == BRAID_PLAN::REGROUP_KIND::CURRENT )
+    {
+        m_groups = m_regroupGroupsBefore;
+    }
+    else
+    {
+        std::vector<std::vector<NET_HANDLE>> groups;
+
+        for( const std::vector<int>& g : option.m_regroup.m_groups )
+        {
+            std::vector<NET_HANDLE> nets;
+
+            for( int n : g )
+                nets.push_back( m_bundleNets[n] );
+
+            groups.push_back( std::move( nets ) );
+        }
+
+        m_groups = std::move( groups );
+    }
+
+    m_regroupChosen = aIndex;
+    return true;
+}
+
+
+void BRAID_PLACER::EndRegroup( bool aKeep )
+{
+    if( !IsRegrouping() )
+        return;
+
+    if( !aKeep )
+        ChooseRegroup( 0 );
+
+    m_regroupOptions.clear();
+    m_regroupShown.clear();
+    m_regroupChosen = -1;
+}
+
+
+bool BRAID_PLACER::UsesHandMadeGroups() const
+{
+    return m_groups && m_bundle && m_bundle->Plan() && m_bundle->Plan()->UsesHandMadeGroups();
+}
+
+
+bool BRAID_PLACER::HandMadeGroupsDropped() const
+{
+    return m_groups && m_bundle && m_bundle->Plan() && !m_bundle->Plan()->UsesHandMadeGroups();
+}
+
+
+wxString BRAID_PLACER::PlanText() const
+{
+    if( !m_bundle || !m_bundle->Plan() )
+        return wxEmptyString;
+
+    const BRAID_PLAN& plan = *m_bundle->Plan();
+
+    auto name =
+            [&]( int aNet )
+            {
+                wxString netName = Router()->GetInterface()->GetNetName( m_bundleNets[aNet] );
+
+                return netName.IsEmpty() ? wxString::Format( wxT( "#%d" ), aNet ) : netName;
+            };
+
+    wxString text = _( "F.Cu" );
+
+    for( int net : plan.Kept() )
+        text += wxT( " " ) + name( net );
+
+    if( plan.StageCount() > 0 )
+        text += wxT( "; " ) + _( "B.Cu" );
+
+    for( int k = 0; k < plan.StageCount(); k++ )
+    {
+        wxString group;
+
+        for( int net : plan.StageNets( k ) )
+            group += ( group.IsEmpty() ? wxString() : wxString( wxT( " " ) ) ) + name( net );
+
+        text += wxT( " (" ) + group + wxT( ")" );
+    }
+
+    return text;
 }
 
 

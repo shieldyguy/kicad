@@ -24,6 +24,7 @@ set( PCBNEW_PNS_SRCS
     pns_kicad_iface.cpp
     pns_algo_base.cpp
     pns_arc.cpp
+    braid_overlay.cpp
     pns_block_dragger.cpp
     pns_braid_bundle.cpp
     pns_braid_placer.cpp

@@ -87,6 +87,7 @@ using namespace std::placeholders;
 
 #include "router_tool.h"
 #include "router_status_view_item.h"
+#include "braid_overlay.h"
 #include "pns_block_dragger.h"
 #include "pns_braid_placer.h"
 
@@ -2171,6 +2172,8 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
     m_braidDrag = -1;
     m_braidHover = -1;
     m_braidTouched = -1;
+    m_braidRegroupNet = nullptr;
+    m_braidShowFront = false;
     updateBraidHandles();
 
     finishInteractive();
@@ -3839,6 +3842,25 @@ int ROUTER_TOOL::braidHandleAt( const VECTOR2I& aPos ) const
         }
     }
 
+    // The regroup handles, the same size as the others
+    const int first = (int) m_braidHandles->PointsSize();
+
+    for( int i = 0; i < (int) m_braidVias.size(); i++ )
+    {
+        const VECTOR2I d = m_braidVias[i].m_pos - aPos;
+
+        if( std::abs( d.x ) > (int) size / 2 || std::abs( d.y ) > (int) size / 2 )
+            continue;
+
+        double dist = d.EuclideanNorm();
+
+        if( best < 0 || dist < bestDist )
+        {
+            best = first + i;
+            bestDist = dist;
+        }
+    }
+
     return best;
 }
 
@@ -3856,6 +3878,14 @@ void ROUTER_TOOL::updateBraidHandles()
             m_braidHandles.reset();
         }
 
+        if( m_braidOverlay )
+        {
+            view->Remove( m_braidOverlay.get() );
+            m_braidOverlay.reset();
+        }
+
+        m_braidVias.clear();
+        m_braidMarks = 0;
         return;
     }
 
@@ -3892,6 +3922,109 @@ void ROUTER_TOOL::updateBraidHandles()
         view->Add( m_braidHandles.get() );
     else
         view->Update( m_braidHandles.get() );
+
+    // The regroup handles: dive vias always, front layer nets' only with the cursor on the
+    // bundle or while one of them is in hand.  A dragged handle sits on its chosen regrouping.
+    m_braidVias.clear();
+
+    for( const PNS::BRAID_PLACER::REGROUP_HANDLE& h : placer->RegroupHandles() )
+    {
+        bool grabbed = placer->IsRegrouping() && h.m_net == placer->RegroupNet();
+
+        if( !h.m_dives && !m_braidShowFront && !grabbed )
+            continue;
+
+        BRAID_VIA_HANDLE handle{ h.m_net, h.m_pos, h.m_dives };
+
+        if( grabbed && placer->ChosenRegroup() >= 0 )
+        {
+            const auto& chosen = placer->RegroupOptions()[placer->ChosenRegroup()];
+            handle.m_pos = chosen.m_handle;
+            handle.m_dives = chosen.m_dives;
+        }
+
+        m_braidVias.push_back( handle );
+    }
+
+    const bool freshOverlay = !m_braidOverlay;
+
+    if( freshOverlay )
+        m_braidOverlay = std::make_unique<BRAID_OVERLAY>();
+
+    BRAID_OVERLAY& overlay = *m_braidOverlay;
+    const int      first = index;
+
+    overlay.m_viaRadius = m_router->Sizes().ViaDiameter() / 2;
+    overlay.m_handles.clear();
+    overlay.m_ghosts.clear();
+
+    for( int i = 0; i < (int) m_braidVias.size(); i++ )
+    {
+        BRAID_OVERLAY::HANDLE handle;
+        handle.m_pos = m_braidVias[i].m_pos;
+        handle.m_dives = m_braidVias[i].m_dives;
+        handle.m_hover = first + i == m_braidHover;
+        handle.m_active = placer->IsRegrouping() && m_braidVias[i].m_net == m_braidRegroupNet;
+        overlay.m_handles.push_back( handle );
+    }
+
+    if( placer->IsRegrouping() )
+    {
+        const auto& options = placer->RegroupOptions();
+        const int   base = options.front().m_vias;
+
+        for( int i = 0; i < (int) options.size(); i++ )
+        {
+            BRAID_OVERLAY::GHOST ghost;
+            ghost.m_pos = options[i].m_handle;
+            ghost.m_available = options[i].m_available;
+            ghost.m_chosen = i == placer->ChosenRegroup();
+
+            if( i == 0 )
+                ghost.m_label = wxString::Format( _( "%d vias, now" ), options[i].m_vias );
+            else if( !options[i].m_available )
+                ghost.m_label = wxString::Format( _( "%d vias: %s" ), options[i].m_vias,
+                                                  options[i].m_why );
+            else
+                ghost.m_label = wxString::Format( _( "%d vias, %+d" ), options[i].m_vias,
+                                                  options[i].m_vias - base );
+
+            overlay.m_ghosts.push_back( ghost );
+        }
+    }
+
+    overlay.SetMarks( *placer );
+
+    if( overlay.MarkCount() != m_braidMarks )
+    {
+        wxLogTrace( traceBraid, wxT( "marks: %d overlay (%d blocked bands, %d rings), %d preview "
+                                     "lines marked" ),
+                    overlay.MarkCount(), (int) overlay.m_bands.size(),
+                    (int) overlay.m_rings.size(), (int) placer->Marks().size() );
+        m_braidMarks = overlay.MarkCount();
+    }
+
+    if( freshOverlay )
+        view->Add( m_braidOverlay.get() );
+    else
+        view->Update( m_braidOverlay.get() );
+}
+
+
+void ROUTER_TOOL::braidRegroupTo( PNS::BRAID_PLACER* aPlacer, const VECTOR2I& aPos )
+{
+    const int nearest = aPlacer->RegroupNearest( aPos );
+
+    if( nearest < 0 || nearest == aPlacer->ChosenRegroup() )
+        return;
+
+    aPlacer->ChooseRegroup( nearest );
+
+    const auto& option = aPlacer->RegroupOptions()[nearest];
+
+    wxLogTrace( traceBraid, wxT( "regroup snap: option %d (%s), %d vias, %d stages; plan %s" ),
+                nearest, PNS::BRAID_PLAN::RegroupName( option.m_regroup.m_kind ), option.m_vias,
+                option.m_stages, aPlacer->PlanText() );
 }
 
 
@@ -3944,7 +4077,12 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
             {
                 const int vertices = (int) placer->Spine().size();
 
-                if( m_braidDrag < vertices )
+                if( m_braidRegroupNet )
+                {
+                    // Not grid-snapped: the handle snaps to the regrouping nearest the cursor
+                    braidRegroupTo( placer, VECTOR2I( aDrag.Position() ) );
+                }
+                else if( m_braidDrag < vertices )
                 {
                     // The vertex follows the cursor, on the grid.  Not by updateEndItem(): while
                     // routing it takes a drag event's origin for its position (a fast click
@@ -3981,14 +4119,50 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
             {
                 const int vertices = (int) placer->Spine().size();
 
+                const int pills = (int) placer->Bundle()->Windows().size();
+
                 m_braidDrag = aHandle;
                 m_braidTouched = aHandle;
 
                 wxLogTrace( traceBraid, wxT( "drag start: handle %d (%s) at (%d, %d)" ), aHandle,
-                            aHandle < vertices ? wxT( "vertex" ) : wxT( "pill" ), aOrigin.x,
-                            aOrigin.y );
+                            aHandle < vertices           ? wxT( "vertex" )
+                            : aHandle < vertices + pills ? wxT( "pill" )
+                                                         : wxT( "regroup" ),
+                            aOrigin.x, aOrigin.y );
 
-                if( aHandle >= vertices )
+                if( aHandle >= vertices + pills )
+                {
+                    // A regroup: every regrouping of the net is built now, once, not per frame
+                    const BRAID_VIA_HANDLE& via = m_braidVias[aHandle - vertices - pills];
+
+                    m_braidTouched = -1;
+
+                    if( !placer->BeginRegroup( via.m_net ) )
+                    {
+                        wxLogTrace( traceBraid, wxT( "regroup: nothing to regroup" ) );
+                        m_braidDrag = -1;
+                        return;
+                    }
+
+                    m_braidRegroupNet = via.m_net;
+
+                    wxLogTrace( traceBraid, wxT( "regroup %s (%s): %d options built in %.1f ms" ),
+                                m_iface->GetNetName( via.m_net ),
+                                via.m_dives ? wxT( "diving" ) : wxT( "front layer" ),
+                                (int) placer->RegroupOptions().size(), placer->LastRegroupMs() );
+
+                    for( const auto& option : placer->RegroupOptions() )
+                    {
+                        wxLogTrace( traceBraid, wxT( "  %s: %d vias, %d stages, fits %d, body "
+                                                     "collisions %d, %s, %.1f ms" ),
+                                    PNS::BRAID_PLAN::RegroupName( option.m_regroup.m_kind ),
+                                    option.m_vias, option.m_stages, option.m_fits ? 1 : 0,
+                                    option.m_bodyCollisions,
+                                    option.m_available ? wxString( wxT( "open" ) ) : option.m_why,
+                                    option.m_ms );
+                    }
+                }
+                else if( aHandle >= vertices )
                 {
                     m_braidDragS = placer->Bundle()->ArclengthAt( aOrigin );
                     m_braidDragNudge = placer->Bundle()->StageNudge( aHandle - vertices );
@@ -4007,9 +4181,29 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         if( aEvent.IsMouseUp( BUT_LEFT ) )
         {
             wxLogTrace( traceBraid, wxT( "drag end: handle %d" ), m_braidDrag );
+
+            if( m_braidRegroupNet )
+            {
+                wxLogTrace( traceBraid, wxT( "regroup kept: option %d; plan %s" ),
+                            placer->ChosenRegroup(), placer->PlanText() );
+                placer->EndRegroup( true );
+                m_braidRegroupNet = nullptr;
+            }
+
             m_braidDrag = -1;
             m_braidCount = true;
-            updateBraidHandles();
+            edited();
+            return BRAID_EDIT::HANDLED;
+        }
+
+        // Esc in a regroup drag puts the plan back as it was, and editing goes on
+        if( m_braidRegroupNet && aEvent.IsCancelInteractive() )
+        {
+            wxLogTrace( traceBraid, wxT( "regroup cancelled" ) );
+            placer->EndRegroup( false );
+            m_braidRegroupNet = nullptr;
+            m_braidDrag = -1;
+            edited();
             return BRAID_EDIT::HANDLED;
         }
     }
@@ -4029,7 +4223,9 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         if( handle >= 0 )
         {
             startDrag( handle, origin );
-            dragTo( aEvent );
+
+            if( m_braidDrag >= 0 )
+                dragTo( aEvent );
         }
         else
         {
@@ -4042,6 +4238,17 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
 
     if( aEvent.IsMotion() )
     {
+        // The front layer nets' handles show only with the cursor on the bundle
+        const bool showFront = onBundle( pos );
+
+        if( showFront != m_braidShowFront )
+        {
+            wxLogTrace( traceBraid, wxT( "front layer regroup handles %s" ),
+                        showFront ? wxT( "shown" ) : wxT( "hidden" ) );
+            m_braidShowFront = showFront;
+            updateBraidHandles();
+        }
+
         int hover = braidHandleAt( pos );
 
         if( hover != m_braidHover )
@@ -4096,11 +4303,13 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
     {
         int handle = m_braidHover >= 0 ? m_braidHover : m_braidTouched;
         int vertices = (int) placer->Spine().size();
+        int pills = (int) placer->Bundle()->Windows().size();
         bool done = false;
 
+        // A regroup handle has nothing to delete
         if( handle >= 0 && handle < vertices )
             done = placer->RemoveSpineVertex( handle );
-        else if( handle >= vertices )
+        else if( handle >= vertices && handle < vertices + pills )
             done = placer->NudgeStage( handle - vertices, 0.0 );
 
         if( done )

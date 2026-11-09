@@ -37,6 +37,7 @@
 
 #include "braid_qa_svg.h"
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <vector>
@@ -831,6 +832,23 @@ struct BRAID_TEST_BOARD_FIXTURE
     double                 m_frameMs = 0.0;
 };
 
+
+/// The bundle's groups, in bundle nets, are aGroups (any group order, any order inside).
+void checkGroups( const PNS::BRAID_PLACER* aPlacer, const std::vector<std::vector<int>>& aGroups )
+{
+    auto key =
+            []( std::vector<std::vector<int>> aRows )
+            {
+                for( std::vector<int>& row : aRows )
+                    std::sort( row.begin(), row.end() );
+
+                std::sort( aRows.begin(), aRows.end() );
+                return aRows;
+            };
+
+    BOOST_CHECK( key( aPlacer->Bundle()->Plan()->Groups() ) == key( aGroups ) );
+}
+
 } // namespace
 
 
@@ -1132,6 +1150,381 @@ BOOST_AUTO_TEST_CASE( BandADragEveryVertex )
         m_router.StopRouting();
         BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
     }
+}
+
+
+/**
+ * Milestone 5, regrouping: grab a net, build its regroupings, report them.  Returns the index of
+ * the first available option other than the current one, or -1.
+ */
+static int listRegroups( PNS::BRAID_PLACER* aPlacer, PNS::NET_HANDLE aNet )
+{
+    BOOST_REQUIRE( aPlacer->BeginRegroup( aNet ) );
+    BOOST_REQUIRE( aPlacer->IsRegrouping() );
+    BOOST_CHECK_EQUAL( aPlacer->ChosenRegroup(), 0 );
+
+    const auto& options = aPlacer->RegroupOptions();
+    int         pick = -1;
+
+    BOOST_REQUIRE( !options.empty() );
+    BOOST_CHECK( options.front().m_regroup.m_kind == PNS::BRAID_PLAN::REGROUP_KIND::CURRENT );
+    BOOST_CHECK( options.front().m_available );
+    BOOST_CHECK_EQUAL( options.front().m_vias, aPlacer->Bundle()->ViaCount() );
+
+    BOOST_TEST_MESSAGE( "regroup: " << options.size() << " options built in "
+                        << aPlacer->LastRegroupMs() << " ms" );
+
+    for( int i = 0; i < (int) options.size(); i++ )
+    {
+        const auto& o = options[i];
+
+        BOOST_TEST_MESSAGE( "  " << i << " " << PNS::BRAID_PLAN::RegroupName( o.m_regroup.m_kind )
+                            << ": plan " << o.m_regroup.m_viaCount << " vias, bundle " << o.m_vias
+                            << " vias, " << o.m_stages << " stages, fits " << o.m_fits
+                            << ", body collisions " << o.m_bodyCollisions << ", "
+                            << ( o.m_available ? std::string( "open" ) : o.m_why.ToStdString() )
+                            << ", handle " << o.m_handle << ", " << o.m_ms << " ms" );
+
+        if( o.m_available )
+        {
+            BOOST_CHECK_EQUAL( o.m_bodyCollisions, 0 );
+            BOOST_CHECK_EQUAL( aPlacer->RegroupNearest( o.m_handle ), i );
+        }
+
+        if( pick < 0 && i > 0 && o.m_available )
+            pick = i;
+    }
+
+    return pick;
+}
+
+
+/**
+ * Milestone 5: band A, every diving net grabbed in turn and its regroupings listed; the first
+ * net with an open regrouping has it chosen: the bundle is the chosen one (its via count the
+ * plan's cost, its body clear), the groups are hand-made, and they stay so through a spine
+ * edit.  Accepting commits it once.
+ */
+BOOST_AUTO_TEST_CASE( BandARegroupThenCommit )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_CHECK( !placer->UsesHandMadeGroups() );
+
+    // The last stage nudged: a regroup of a net not in it keeps its nudge on it
+    const int                    lastStage = placer->Bundle()->Plan()->StageCount() - 1;
+    const std::vector<int>       lastGroup = placer->Bundle()->Plan()->StageNets( lastStage );
+    const double                 nudge = pcbIUScale.mmToIU( 1 );
+
+    BOOST_REQUIRE_GE( lastStage, 1 );
+    BOOST_REQUIRE( placer->NudgeStage( lastStage, nudge ) );
+
+    PNS::NET_HANDLE grabbed = nullptr;
+    int             pick = -1;
+    int             handles = 0;
+
+    for( const PNS::BRAID_PLACER::REGROUP_HANDLE& handle : placer->RegroupHandles() )
+    {
+        handles++;
+
+        if( !handle.m_dives || grabbed )
+            continue;
+
+        BOOST_TEST_MESSAGE( "grab " << netName( handle.m_net ) << " at " << handle.m_pos );
+
+        pick = listRegroups( placer, handle.m_net );
+
+        if( pick > 0 )
+            grabbed = handle.m_net;
+        else
+            placer->EndRegroup( false );
+    }
+
+    BOOST_CHECK_EQUAL( handles, 8 );
+    BOOST_REQUIRE_MESSAGE( grabbed, "no diving net of band A has an open regrouping" );
+
+    const int  before = placer->Bundle()->ViaCount();
+    const auto option = placer->RegroupOptions()[pick];
+
+    for( const auto& o : placer->RegroupOptions() )
+    {
+        PNS::BRAID_PLAN plan( placer->Bundle()->Plan()->StartOrder(),
+                              placer->Bundle()->Plan()->TargetOrder(), {}, o.m_regroup.m_groups );
+
+        for( int k = 0; k < plan.StageCount(); k++ )
+        {
+            // The nudged group, perhaps joined by the grabbed net (not one of its own)
+            const std::vector<int>& nets = plan.StageNets( k );
+            bool                    same = nets.size() <= lastGroup.size() + 1;
+
+            for( int net : lastGroup )
+                same &= std::find( nets.begin(), nets.end(), net ) != nets.end();
+
+            const double want = same ? nudge : 0.0;
+            const double got = k < (int) o.m_nudges.size() ? o.m_nudges[k] : 0.0;
+
+            BOOST_CHECK_EQUAL( got, want );
+        }
+    }
+
+    BOOST_REQUIRE( placer->ChooseRegroup( pick ) );
+    BOOST_CHECK_EQUAL( placer->ChosenRegroup(), pick );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), option.m_vias );
+
+    // No underpass on band A: the bundle's via count is the plan's
+    BOOST_CHECK( placer->Bundle()->Underpasses().empty() );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), option.m_regroup.m_viaCount );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+    BOOST_CHECK( placer->UsesHandMadeGroups() );
+    checkGroups( placer, option.m_regroup.m_groups );
+
+    BOOST_TEST_MESSAGE( "chosen: " << placer->PlanText() << ", vias " << before << " -> "
+                        << placer->Bundle()->ViaCount() );
+
+    for( const auto& [label, text] : placer->Status() )
+        BOOST_TEST_MESSAGE( "status " << label << ": " << text );
+
+    // Back to the current one and forth again: nothing is rebuilt, the same bundles return
+    BOOST_REQUIRE( placer->ChooseRegroup( 0 ) );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), before );
+    BOOST_CHECK( !placer->UsesHandMadeGroups() );
+    BOOST_REQUIRE( placer->ChooseRegroup( pick ) );
+
+    // An unavailable option cannot be chosen
+    for( int i = 0; i < (int) placer->RegroupOptions().size(); i++ )
+    {
+        if( !placer->RegroupOptions()[i].m_available )
+            BOOST_CHECK( !placer->ChooseRegroup( i ) );
+    }
+
+    BOOST_CHECK_EQUAL( placer->ChosenRegroup(), pick );
+    placer->EndRegroup( true );
+    BOOST_CHECK( !placer->IsRegrouping() );
+    BOOST_CHECK( placer->UsesHandMadeGroups() );
+    picture( placer );
+
+    // A spine edit keeps the hand-made groups
+    const VECTOR2I grab = m_spineStart + ( m_spineEnd - m_spineStart ) * 7 / 8;
+    const int      vertex = placer->InsertSpineVertex( grab, pcbIUScale.mmToIU( 1 ) );
+
+    BOOST_REQUIRE_EQUAL( vertex, 1 );
+    BOOST_CHECK( placer->MoveSpineVertex( 1, grab + VECTOR2I( 0, pcbIUScale.mmToIU( 0.5 ) ) ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK( placer->UsesHandMadeGroups() );
+    checkGroups( placer, option.m_regroup.m_groups );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    const int expectedVias = placer->Bundle()->ViaCount();
+
+    BOOST_CHECK( m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    m_router.StopRouting();
+
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+    BOOST_CHECK_EQUAL( m_iface.m_vias, expectedVias );
+}
+
+
+/**
+ * Milestone 5: band B (a full reversal) leaves its diving nets no partner, so a diving net's
+ * only option is the current plan; the kept net may dive alone, two vias more.  Chosen, then
+ * cancelled (Esc): the plan is back as it was.  Chosen again and kept: committed once.
+ */
+BOOST_AUTO_TEST_CASE( BandBRegroupKeptNet )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+
+    const int       before = placer->Bundle()->ViaCount();
+    PNS::NET_HANDLE kept = nullptr;
+
+    for( const PNS::BRAID_PLACER::REGROUP_HANDLE& handle : placer->RegroupHandles() )
+    {
+        if( handle.m_dives )
+        {
+            listRegroups( placer, handle.m_net );
+            BOOST_CHECK_EQUAL( placer->RegroupOptions().size(), 1 );
+            placer->EndRegroup( false );
+        }
+        else
+        {
+            BOOST_CHECK( !kept );
+            kept = handle.m_net;
+        }
+    }
+
+    BOOST_REQUIRE( kept );
+
+    int pick = listRegroups( placer, kept );
+
+    BOOST_REQUIRE_EQUAL( pick, 1 );
+    BOOST_CHECK( placer->RegroupOptions()[1].m_regroup.m_kind
+                 == PNS::BRAID_PLAN::REGROUP_KIND::ALONE );
+    BOOST_CHECK( placer->RegroupOptions()[1].m_dives );
+    BOOST_CHECK_EQUAL( placer->RegroupOptions()[1].m_vias, before + 2 );
+
+    // Chosen, then cancelled
+    BOOST_REQUIRE( placer->ChooseRegroup( 1 ) );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), before + 2 );
+    placer->EndRegroup( false );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), before );
+    BOOST_CHECK( !placer->UsesHandMadeGroups() );
+
+    // Chosen and kept
+    BOOST_REQUIRE_EQUAL( listRegroups( placer, kept ), 1 );
+    BOOST_REQUIRE( placer->ChooseRegroup( 1 ) );
+    placer->EndRegroup( true );
+    BOOST_CHECK( placer->UsesHandMadeGroups() );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+    picture( placer );
+
+    const int expectedVias = placer->Bundle()->ViaCount();
+
+    BOOST_CHECK( m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    m_router.StopRouting();
+
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+    BOOST_CHECK_EQUAL( m_iface.m_vias, expectedVias );
+}
+
+
+/**
+ * Milestone 5: hand-made groups made invalid by an edit.  Band A regrouped, then the spine's
+ * end turned back on itself (a vertex near the end, the last vertex pulled back behind it):
+ * the end pads are read across the reversed direction, the target order flips, the groups no
+ * longer fit and the plan falls back to automatic, saying so.  Put back, they return.
+ */
+BOOST_AUTO_TEST_CASE( BandARegroupInvalidatedByEdit )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+
+    bool chosen = false;
+
+    for( const PNS::BRAID_PLACER::REGROUP_HANDLE& handle : placer->RegroupHandles() )
+    {
+        if( chosen || !handle.m_dives )
+            continue;
+
+        int pick = listRegroups( placer, handle.m_net );
+
+        if( pick > 0 && placer->ChooseRegroup( pick ) )
+            chosen = true;
+
+        placer->EndRegroup( chosen );
+    }
+
+    BOOST_REQUIRE( chosen );
+    BOOST_REQUIRE( placer->UsesHandMadeGroups() );
+
+    const VECTOR2I grab = m_spineStart + ( m_spineEnd - m_spineStart ) * 7 / 8;
+
+    BOOST_REQUIRE_EQUAL( placer->InsertSpineVertex( grab, pcbIUScale.mmToIU( 1 ) ), 1 );
+
+    const VECTOR2I end = placer->Spine().back();
+    const VECTOR2I back = grab - VECTOR2I( pcbIUScale.mmToIU( 8 ), -pcbIUScale.mmToIU( 6 ) );
+
+    BOOST_CHECK( placer->MoveSpineVertex( 2, back ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK( !placer->IsBundleStale() );
+    BOOST_CHECK( placer->HandMadeGroupsDropped() );
+    BOOST_CHECK( !placer->UsesHandMadeGroups() );
+
+    bool said = false;
+
+    for( const auto& [label, text] : placer->Status( false ) )
+    {
+        BOOST_TEST_MESSAGE( "status " << label << ": " << text );
+        said |= label == wxT( "Plan" ) && text.Contains( wxT( "automatic groups" ) );
+    }
+
+    BOOST_CHECK( said );
+
+    BOOST_CHECK( placer->MoveSpineVertex( 2, end ) );
+    BOOST_CHECK( placer->UsesHandMadeGroups() );
+    BOOST_CHECK( !placer->HandMadeGroupsDropped() );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
+/**
+ * Milestone 5: what a regroup drag costs on band A.  At the drag start every option is built
+ * (bundle, obstacles and collision count); each frame after only picks one and redraws.
+ */
+BOOST_AUTO_TEST_CASE( BandARegroupTiming )
+{
+    using CLOCK = std::chrono::steady_clock;
+
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+
+    double worstStart = 0.0;
+    double worstFrame = 0.0;
+    double totalFrame = 0.0;
+    int    frames = 0;
+
+    for( const PNS::BRAID_PLACER::REGROUP_HANDLE& handle : placer->RegroupHandles() )
+    {
+        BOOST_REQUIRE( placer->BeginRegroup( handle.m_net ) );
+
+        const double start = placer->LastRegroupMs();
+        const auto   options = placer->RegroupOptions();
+
+        worstStart = std::max( worstStart, start );
+
+        BOOST_TEST_MESSAGE( "band A regroup " << netName( handle.m_net )
+                            << ( handle.m_dives ? " (diving)" : " (front)" ) << ": "
+                            << options.size() << " options, drag start " << start << " ms" );
+
+        // The cursor sweeps from each option's handle to the next and back, a frame a step
+        for( int k = 0; k < 20; k++ )
+        {
+            const VECTOR2I p = options[k % options.size()].m_handle
+                               + VECTOR2I( pcbIUScale.mmToIU( 0.01 * k ), 0 );
+
+            CLOCK::time_point t0 = CLOCK::now();
+
+            int nearest = placer->RegroupNearest( p );
+            BOOST_REQUIRE_GE( nearest, 0 );
+            placer->ChooseRegroup( nearest );
+            BOOST_REQUIRE( m_router.Move( p, nullptr ) );
+
+            double ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+
+            worstFrame = std::max( worstFrame, ms );
+            totalFrame += ms;
+            frames++;
+        }
+
+        placer->EndRegroup( false );
+    }
+
+    BOOST_TEST_MESSAGE( "band A regroup: drag start worst " << worstStart << " ms; frame mean "
+                        << totalFrame / frames << " ms, worst " << worstFrame << " ms over "
+                        << frames << " frames" );
+
+    BOOST_CHECK_LT( worstFrame, 16.0 );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
 }
 
 

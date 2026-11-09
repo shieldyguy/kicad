@@ -21,6 +21,7 @@
 #define __PNS_BRAID_PLACER_H
 
 #include <memory>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -64,6 +65,17 @@ class ROUTER;
  * removed, and each stage nudged along the spine; every edit rebuilds the bundle.
  * CommitPlacement() (or FixRoute with aForceFinish again) commits it all in one undo step;
  * AbortPlacement() commits nothing.  Move() changes nothing while editing.
+ *
+ * Milestone 5 (second part): regrouping by dragging, the declarative way.  A grabbed net
+ * (BeginRegroup()) has a few legal regroupings one move away (BRAID_PLAN::Regroupings()): its
+ * group's partner states.  Each is built once, as a whole bundle with obstacles, nudges and its
+ * collision count, when the drag starts; the drag then only picks among them
+ * (RegroupNearest(), ChooseRegroup()), so a frame costs no rebuild.  A chosen regrouping
+ * becomes hand-made groups, kept through later edits; when the spine as edited gives a net
+ * order they do not fit, the plan falls back to automatic groups (the status says so) and the
+ * hand-made ones come back once they fit again.  Stage nudges are remapped across a regroup: a
+ * stage keeps its nudge when its group, but for the grabbed net, is a group that was there
+ * before; a new group starts unnudged and a group that went takes its nudge with it.
  *
  * Every rebuild probes the world through a cache that lives as long as the placement: the
  * world does not change while a bundle is drawn or edited, so an answer once given holds.
@@ -156,6 +168,78 @@ public:
     int ProbeCacheHits() const { return m_cacheHits; }
     int ProbeCacheMisses() const { return m_cacheMisses; }
 
+    /// A net's regroup handle: its dive via, or for a net on the front layer the spot on its
+    /// lane where it may be grabbed to dive.
+    struct REGROUP_HANDLE
+    {
+        NET_HANDLE m_net = nullptr;
+        VECTOR2I   m_pos;
+        bool       m_dives = false;
+    };
+
+    /**
+     * Every bundle net's regroup handle, in start-lane order.  A front layer net's sits on its
+     * lane past the last stage (halfway to the body's end), or mid-bundle with no stages.
+     */
+    std::vector<REGROUP_HANDLE> RegroupHandles() const;
+
+    /// One regrouping of the grabbed net, built.
+    struct REGROUP_OPTION
+    {
+        BRAID_PLAN::REGROUP m_regroup;        ///< In bundle nets; the plan's costs.
+        bool                m_dives = false;  ///< Does the grabbed net dive in it?
+        VECTOR2I            m_handle;         ///< Its dive via, or its lane where it was grabbed.
+        int                 m_vias = 0;       ///< The built bundle's vias, underpasses included.
+        int                 m_stages = 0;
+        bool                m_fits = false;
+        int                 m_bodyCollisions = 0;
+        bool                m_available = false;   ///< May be chosen: the current one always;
+                                                   ///< another when its bundle was built, its
+                                                   ///< body is clear and it has no problem
+                                                   ///< the current bundle does not have.
+        wxString            m_why;            ///< Why not, in words; empty when available.
+        std::vector<double> m_nudges;         ///< The stage nudges it carries (remapped).
+        double              m_ms = 0.0;       ///< Building it, collision count included.
+    };
+
+    /**
+     * Start regrouping aNet (while editing): build every option (RegroupOptions()), the current
+     * one first and chosen.  False when not editing, no bundle, or aNet is not a bundle net.
+     */
+    bool BeginRegroup( NET_HANDLE aNet );
+
+    bool IsRegrouping() const { return !m_regroupOptions.empty(); }
+
+    NET_HANDLE RegroupNet() const { return m_regroupNet; }
+
+    const std::vector<REGROUP_OPTION>& RegroupOptions() const { return m_regroupOptions; }
+
+    /// The available option whose handle is nearest aP, or -1 when not regrouping.
+    int RegroupNearest( const VECTOR2I& aP ) const;
+
+    /**
+     * Show option aIndex and make it the plan (its groups hand-made, its nudges); no rebuild.
+     * False for an unavailable or unknown option.
+     */
+    bool ChooseRegroup( int aIndex );
+
+    int ChosenRegroup() const { return m_regroupChosen; }
+
+    /// End the drag: keep the chosen option, or with aKeep false go back to the current one.
+    void EndRegroup( bool aKeep );
+
+    /// Milliseconds BeginRegroup() took, every option built.
+    double LastRegroupMs() const { return m_regroupMs; }
+
+    /// True when hand-made groups are set (by a regroup) and the bundle uses them.
+    bool UsesHandMadeGroups() const;
+
+    /// True when hand-made groups are set but do not fit the spine's net order as it is.
+    bool HandMadeGroupsDropped() const;
+
+    /// The plan in words: the front layer nets, then each group in stage order.
+    wxString PlanText() const;
+
     /// A bundle piece that collides with something on the board or in the bundle.
     struct COLLISION
     {
@@ -185,6 +269,9 @@ public:
     int BodyCollisions() const;
 
     const std::vector<COLLISION>& CollisionList() const;
+
+    /// True when the collisions of the bundle on show have been counted (CollisionList()).
+    bool CollisionsCounted() const { return m_collisionsCounted; }
 
     /**
      * What the user is told while editing a bundle, as label and text pairs for the message
@@ -273,6 +360,28 @@ private:
         }
     };
 
+    /// What is on show: the bundle and everything made from it.
+    struct SHOWN
+    {
+        std::shared_ptr<BRAID_BUNDLE> m_bundle;
+        std::vector<NET_HANDLE>       m_nets;
+        std::vector<LINE>             m_lines;
+        std::vector<LINE>             m_marks;
+        std::vector<COLLISION>        m_collisions;
+        bool                          m_counted = false;
+        wxString                      m_lastCollisions;
+        bool                          m_stale = false;
+        double                        m_bundleMs = 0.0;
+        double                        m_collisionMs = 0.0;
+    };
+
+    SHOWN takeShown();
+    void  putShown( SHOWN aShown );
+
+    /// The stage nudges of aGroups (in bundle nets) carried over from the bundle on show.
+    std::vector<double> remapNudges( const std::vector<std::vector<int>>& aGroups,
+                                     int aNet ) const;
+
     /// The spine as it would be committed now.
     std::vector<VECTOR2I> spinePoints( bool aWithHead ) const;
 
@@ -323,7 +432,7 @@ private:
 
     std::vector<BUNDLE_PAD>       m_bundlePads;
     std::vector<NET_HANDLE>       m_bundleNets;    ///< Bundle net index -> net, this bundle.
-    std::unique_ptr<BRAID_BUNDLE> m_bundle;
+    std::shared_ptr<BRAID_BUNDLE> m_bundle;
     std::vector<LINE>             m_bundleLines;   ///< Preview: one line per track piece.
     mutable std::vector<COLLISION> m_collisions;
     mutable bool                  m_collisionsCounted;
@@ -335,6 +444,18 @@ private:
 
     bool                          m_editing;
     std::vector<double>           m_stageNudges;
+
+    /// Hand-made groups, set by a regroup; kept as a wish while the spine gives an order they
+    /// do not fit.
+    std::optional<std::vector<std::vector<NET_HANDLE>>> m_groups;
+
+    NET_HANDLE                    m_regroupNet;
+    std::vector<REGROUP_OPTION>   m_regroupOptions;
+    std::vector<SHOWN>            m_regroupShown;     ///< Per option, what it shows.
+    int                           m_regroupChosen;
+    std::optional<std::vector<std::vector<NET_HANDLE>>> m_regroupGroupsBefore;
+    std::vector<double>           m_regroupNudgesBefore;
+    double                        m_regroupMs;
 
     PROBE_CONTEXT                                       m_probeContext;
     std::unordered_map<PROBE_KEY, bool, PROBE_KEY_HASH> m_probeCache;
