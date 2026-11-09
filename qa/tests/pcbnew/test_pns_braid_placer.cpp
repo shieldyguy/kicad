@@ -62,6 +62,9 @@ struct RECORDING_IFACE : public PNS_KICAD_IFACE_BASE
         if( aItem->Kind() == PNS::ITEM::SEGMENT_T )
             m_segments.push_back( static_cast<PNS::SEGMENT*>( aItem )->Seg() );
 
+        if( aItem->Kind() == PNS::ITEM::VIA_T )
+            m_vias++;
+
         m_nets.push_back( aItem->Net() );
         m_added++;
     }
@@ -71,6 +74,7 @@ struct RECORDING_IFACE : public PNS_KICAD_IFACE_BASE
     std::vector<SEG>             m_segments;
     std::vector<PNS::NET_HANDLE> m_nets;
     int                          m_added = 0;
+    int                          m_vias = 0;
     int                          m_commits = 0;
 };
 
@@ -182,6 +186,77 @@ void segmentsPicture( BOARD* aBoard, const std::vector<SEG>& aSegs, int aWidth )
 
     svg.Caption( "committed spine track, F.Cu red; board copper grey" );
     BOOST_CHECK( svg.Write() );
+}
+
+/**
+ * Milestone 5: the cost of a frame while the user drags a spine vertex.  The placer must be
+ * editing a bundle whose spine runs aFrom -> aTo; a vertex goes in two thirds of the way along
+ * and is dragged sideways a millimetre in twenty frames, as the mouse would, once asking the
+ * world every probe and once through the probe cache.  A frame is what the tool does per drag
+ * event: the edit (the rebuild) and the router's redraw (which marks violations).  Prints the
+ * numbers; over 16 ms it warns, not fails, as a loaded machine may be slow.
+ */
+void dragTiming( PNS::ROUTER& aRouter, PNS::BRAID_PLACER* aPlacer, const VECTOR2I& aFrom,
+                 const VECTOR2I& aTo, const std::string& aName )
+{
+    using CLOCK = std::chrono::steady_clock;
+
+    BOOST_REQUIRE( aPlacer->IsEditing() );
+
+    const VECTOR2D along = VECTOR2D( aTo - aFrom ) / VECTOR2D( aTo - aFrom ).EuclideanNorm();
+    const VECTOR2D across( -along.y, along.x );
+    const VECTOR2I grab = aFrom + ( aTo - aFrom ) * 2 / 3;
+    const int      vertex = aPlacer->InsertSpineVertex( grab, pcbIUScale.mmToIU( 0.5 ) );
+
+    BOOST_REQUIRE_GE( vertex, 1 );
+
+    double meanMs[2] = { 0.0, 0.0 };
+
+    for( bool caching : { false, true } )
+    {
+        aPlacer->SetProbeCaching( caching );
+        aPlacer->MoveSpineVertex( vertex, grab );
+
+        const int hits0 = aPlacer->ProbeCacheHits();
+        const int misses0 = aPlacer->ProbeCacheMisses();
+        double    total = 0.0;
+        double    worst = 0.0;
+        double    bundle = 0.0;
+        const int frames = 20;
+
+        for( int k = 1; k <= frames; k++ )
+        {
+            const VECTOR2D offset = across * (double) pcbIUScale.mmToIU( 0.05 * k );
+            const VECTOR2I p = grab + VECTOR2I( KiROUND( offset.x ), KiROUND( offset.y ) );
+
+            CLOCK::time_point t0 = CLOCK::now();
+
+            BOOST_REQUIRE( aPlacer->MoveSpineVertex( vertex, p ) );
+            BOOST_REQUIRE( aRouter.Move( p, nullptr ) );
+
+            double ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+
+            BOOST_REQUIRE( aPlacer->Bundle() );
+            total += ms;
+            worst = std::max( worst, ms );
+            bundle += aPlacer->LastBundleMs();
+        }
+
+        meanMs[caching] = total / frames;
+
+        // The collision count is made once the drag is over, at the button's release
+        aPlacer->Collisions();
+
+        BOOST_TEST_MESSAGE( aName << ( caching ? ", probe cache on" : ", probe cache off" )
+                            << ": drag frame " << total / frames << " ms mean, " << worst
+                            << " ms worst (bundle rebuild " << bundle / frames << " ms); "
+                            << aPlacer->ProbeCacheHits() - hits0 << " probes from the cache, "
+                            << aPlacer->ProbeCacheMisses() - misses0 << " asked; collision "
+                            << "count at release " << aPlacer->LastCollisionMs() << " ms" );
+    }
+
+    BOOST_WARN_MESSAGE( meanMs[1] < 16.0, aName << ": a drag frame took " << meanMs[1]
+                                                << " ms, over the 16 ms target" );
 }
 
 } // namespace
@@ -465,10 +540,57 @@ BOOST_AUTO_TEST_CASE( BundleReadsLiveCopper )
         BOOST_CHECK( svg.Write() );
     }
 
-    // Finishing commits it all at once, as before
+    // Finishing the drawing starts editing and commits nothing; finishing again commits it all
+    // at once
+    BOOST_CHECK( !m_router.FixRoute( end, nullptr, true, false ) );
+    BOOST_CHECK( placer->IsEditing() );
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
     BOOST_CHECK( m_router.FixRoute( end, nullptr, true, false ) );
     m_router.StopRouting();
     BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+}
+
+
+/// Milestone 5: a frame of a dragged spine vertex on this dense board.
+BOOST_AUTO_TEST_CASE( DragTimingOnFw16 )
+{
+    setUp();
+
+    FOOTPRINT* mcio = m_board->FindFootprintByReference( wxT( "MCIO1" ) );
+    BOOST_REQUIRE( mcio );
+
+    std::vector<PNS::ITEM*> items;
+
+    for( const wxString& number : { wxT( "A3" ), wxT( "A6" ), wxT( "A15" ), wxT( "A18" ) } )
+    {
+        PAD* pad = mcio->FindPadByNumber( number );
+        BOOST_REQUIRE( pad );
+        items.push_back( m_router.GetWorld()->FindItemByParent( pad ) );
+        BOOST_REQUIRE( items.back() );
+    }
+
+    PNS::SIZES_SETTINGS sizes( m_router.Sizes() );
+    BOOST_REQUIRE( m_iface.ImportSizes( sizes, items[0], nullptr, mcio->GetPosition() ) );
+    m_router.UpdateSizes( sizes );
+
+    const VECTOR2I start( pcbIUScale.mmToIU( 47.5 ), pcbIUScale.mmToIU( 68.5 ) );
+    const VECTOR2I end( pcbIUScale.mmToIU( 47.5 ), pcbIUScale.mmToIU( 99 ) );
+
+    BOOST_REQUIRE( m_router.StartRouting( start, nullptr, m_front ) );
+
+    PNS::BRAID_PLACER* placer = dynamic_cast<PNS::BRAID_PLACER*>( m_router.Placer() );
+    BOOST_REQUIRE( placer );
+
+    placer->SetBundlePads( items );
+    BOOST_REQUIRE( m_router.Move( end, nullptr ) );
+    BOOST_CHECK( !m_router.FixRoute( end, nullptr, false, false ) );
+    BOOST_CHECK( !m_router.FixRoute( end, nullptr, true, false ) );
+
+    dragTiming( m_router, placer, start, end, "fw16" );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
 }
 
 
@@ -721,7 +843,9 @@ BOOST_AUTO_TEST_CASE( BandCUnderTrackAroundVias )
     BOOST_CHECK( bundle->Fits() );
     BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
 
-    // The whole bundle is committed in one go
+    // Finishing the drawing starts editing; accepting commits the whole bundle in one go
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_CHECK( placer->IsEditing() );
     BOOST_CHECK( m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
     m_router.StopRouting();
     BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
@@ -755,6 +879,129 @@ BOOST_AUTO_TEST_CASE( BandAAroundHoles )
  * Band B, J3 -> J4, six nets reversed onto a through-hole header: the full reversal, and the
  * hole H3 on the straight spine.
  */
+/**
+ * Milestone 5: band B drawn, then edited.  Finishing the drawing starts editing and commits
+ * nothing; a vertex is inserted, moved and removed, a stage nudged, the bundle rebuilt each
+ * time with nothing in its body colliding; accepting commits it all at once.
+ */
+BOOST_AUTO_TEST_CASE( BandBEditThenCommit )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    BOOST_CHECK( !placer->IsEditing() );
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_EQUAL( placer->Spine().size(), 2 );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    const std::vector<VECTOR2I> drawn = placer->Spine();
+    const std::vector<VECTOR2I> rounded = placer->Bundle()->RoundedSpine();
+    const int                   vias = placer->Bundle()->ViaCount();
+
+    // The status says it is being edited, first
+    BOOST_REQUIRE( !placer->Status( false ).empty() );
+    BOOST_CHECK( placer->Status( false ).front().first == wxT( "Editing" ) );
+
+    // The mouse moving changes nothing while editing; drawing's undo does nothing either
+    BOOST_CHECK( m_router.Move( m_spineEnd + VECTOR2I( 0, pcbIUScale.mmToIU( 3 ) ), nullptr ) );
+    BOOST_CHECK( placer->Spine() == drawn );
+    BOOST_CHECK( !m_router.UndoLastSegment() );
+    BOOST_CHECK_EQUAL( placer->Spine().size(), 2 );
+
+    // Insert: on the bundle, between the vertices; far off it, nothing.  Seven eighths of the
+    // way along, clear of the detour around H3 in the middle: a corner on the hole would be
+    // blocked on both layers, which the bundle reports rather than routes.
+    const VECTOR2I grab = m_spineStart + ( m_spineEnd - m_spineStart ) * 7 / 8;
+
+    BOOST_CHECK_EQUAL( placer->InsertSpineVertex( grab + VECTOR2I( 0, pcbIUScale.mmToIU( 20 ) ),
+                                                  pcbIUScale.mmToIU( 1 ) ), -1 );
+    BOOST_CHECK_EQUAL( placer->InsertSpineVertex( grab + VECTOR2I( 0, pcbIUScale.mmToIU( 0.3 ) ),
+                                                  pcbIUScale.mmToIU( 1 ) ), 1 );
+    BOOST_REQUIRE_EQUAL( placer->Spine().size(), 3 );
+    BOOST_CHECK_EQUAL( placer->Spine()[1], grab );
+
+    // Move it: the bundle follows, its body still clear of the board
+    BOOST_CHECK( placer->MoveSpineVertex( 1, grab + VECTOR2I( 0, pcbIUScale.mmToIU( 0.5 ) ) ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK( placer->Bundle()->RoundedSpine() != rounded );
+    report( placer );
+    picture( placer );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    // Remove it: the bundle is what it was; never below two vertices
+    BOOST_CHECK( placer->RemoveSpineVertex( 1 ) );
+    BOOST_CHECK( placer->Spine() == drawn );
+    BOOST_CHECK( placer->Bundle()->RoundedSpine() == rounded );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), vias );
+    BOOST_CHECK( !placer->RemoveSpineVertex( 1 ) );
+    BOOST_CHECK_EQUAL( placer->Spine().size(), 2 );
+
+    // Nudge the last stage a millimetre along: it moves, legally
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+    const int                stages = (int) bundle->Windows().size();
+
+    BOOST_REQUIRE_GT( stages, 0 );
+    BOOST_CHECK( !placer->NudgeStage( stages, pcbIUScale.mmToIU( 1 ) ) );
+    BOOST_CHECK( placer->NudgeStage( stages - 1, pcbIUScale.mmToIU( 1 ) ) );
+
+    bundle = placer->Bundle();
+    BOOST_REQUIRE( bundle );
+    BOOST_TEST_MESSAGE( "stage " << stages - 1 << " nudged by "
+                        << bundle->StageNudge( stages - 1 ) / 1e6 << " mm for 1 mm asked" );
+    BOOST_CHECK_NE( bundle->StageNudge( stages - 1 ), 0.0 );
+    BOOST_CHECK( bundle->Fits() );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    const int expectedVias = bundle->ViaCount();
+
+    // Accept: one commit, every via of the edited bundle
+    BOOST_CHECK( m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_CHECK( !placer->IsEditing() );
+    m_router.StopRouting();
+
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+    BOOST_CHECK_EQUAL( m_iface.m_vias, expectedVias );
+}
+
+
+/// Milestone 5: Esc while editing commits nothing.
+BOOST_AUTO_TEST_CASE( BandAEditCancel )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_CHECK( placer->MoveSpineVertex( 1, m_spineEnd + VECTOR2I( 0, pcbIUScale.mmToIU( 1 ) ) ) );
+
+    m_router.AbortPlacement();
+    m_router.CommitRouting();
+
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+    BOOST_CHECK_EQUAL( m_iface.m_added, 0 );
+}
+
+
+/// Milestone 5: a frame of a dragged spine vertex on band A.
+BOOST_AUTO_TEST_CASE( BandADragTiming )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    dragTiming( m_router, placer, m_spineStart, m_spineEnd, "band A" );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
 BOOST_AUTO_TEST_CASE( BandBReversalAroundHole )
 {
     setUp();

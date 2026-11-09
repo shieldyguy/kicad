@@ -812,7 +812,11 @@ void ROUTER::updateView( NODE* aNode, ITEM_SET& aCurrent, bool aDragging )
     // by design can never generate clearance violations. Since markViolations() calls multiple
     // collision/clearance queries, it can be extremely expensive with certain custom DRC rules
     // (rule area/courtyard-based, see issue #24052 for examples)
-    if( !areWeLengthTuning() )
+    //
+    // Nor for a braid: its long many-segment lines query the whole board under their bounding
+    // boxes, several times the cost of the bundle itself on a dense board, every frame.  The
+    // braid counts its own collisions (BRAID_PLACER::Collisions()) when an edit is done.
+    if( !areWeLengthTuning() && m_mode != PNS_MODE_ROUTE_BRAID )
     {
         markViolations( aNode, aCurrent, removed );
     }

@@ -51,13 +51,18 @@ namespace PNS {
  *           laneAt), and the group surfaces by a via at the window end.  The motion is held
  *           off the vias by a lead at both ends of the window, so every via sits where all
  *           lanes are still.
- *   Ends    a straight piece from each start pad to its lane at the bundle start, and from its
+ *   Nudges  (milestone 5) the user may slide a stage along the spine: PARAMS::m_stageNudges
+ *           asks for an offset from where the layout put the window by itself, and the window
+ *           takes the legal spot nearest that, never passing its neighbours.
+ *   Ends   a straight piece from each start pad to its lane at the bundle start, and from its
  *           lane at the bundle end to its end pad.  Real fanout is milestone 8.
  *
  *   Obstacles  the rounded spine is probed in cells along its arclength, on each layer, by
  *           lane-width segments along every lane and half lane (so a moving lane is covered
  *           too); blocked cells are bisected down to half a track width and become blocked
- *           spans.  Probes in the runways know which net rides each lane and let that net's
+ *           spans.  Cell bounds sit at fixed steps along each straight's own line, so a
+ *           stretch of spine that did not move probes exactly as before (the placer caches
+ *           probe answers across rebuilds; the probes themselves are unchanged).  Probes in the runways know which net rides each lane and let that net's
  *           own copper through; in the body every copper counts.
  *   Push-off  a span blocked on both layers (a hole, a via, a through-hole pad) is passed
  *           sideways: the spine is deflected off the straight it lies on, to the side that
@@ -108,6 +113,14 @@ public:
 
         /// Would a via of aNet (or -1, as above) at aPos collide with something?  Optional.
         std::function<bool( const VECTOR2I& aPos, int aNet )> m_viaBlocked;
+
+        /**
+         * Per stage, in stage order, how far along the spine (IU) the user asks its window to
+         * move from where the layout puts it on its own (BaseWindows()).  Missing entries are
+         * zero.  A request is a wish: the window lands on the legal spot nearest it (see
+         * Windows()), and with no legal spot at all the nudges are dropped.
+         */
+        std::vector<double> m_stageNudges;
     };
 
     /// A stretch of the rounded spine, in arclength (IU).
@@ -237,7 +250,26 @@ public:
     /// Straight stretch at each end of the spine where lanes hold still for the end pieces.
     double Runway() const { return m_runway; }
 
+    /**
+     * The stage windows, in stage order (Windows()[k].m_stage == k), after the nudges.  A
+     * nudged window keeps every rule an un-nudged one keeps: on one straight, clear of what is
+     * blocked on either layer, a gap clear of the underpasses and of its neighbours (it never
+     * passes one: windows keep their stage order), its vias on clear spots, inside the body.
+     * It lands on the legal spot nearest the one asked for, and stops at a neighbour's window.
+     */
     const std::vector<WINDOW>& Windows() const { return m_windows; }
+
+    /// The windows as laid out with no nudges: what PARAMS::m_stageNudges are counted from.
+    const std::vector<WINDOW>& BaseWindows() const { return m_baseWindows; }
+
+    /// How far stage aStage's window ended up from its base window (IU); 0 for no such stage.
+    double StageNudge( int aStage ) const;
+
+    /**
+     * The arclength of the rounded spine's point nearest aP, and with aDistance, how far aP
+     * is from it.  For handles: a cursor along the spine becomes a place on it.
+     */
+    double ArclengthAt( const VECTOR2I& aP, double* aDistance = nullptr ) const;
 
     /// Radius the spine's corners are rounded to.
     double CornerRadius() const { return m_radius; }
@@ -263,6 +295,9 @@ private:
     void   findUnderpasses();
     void   layoutWindows();
     bool   placeWindows( const std::vector<double>& aMotion, bool aBeforeUnderpasses );
+    bool   nudgeWindows();
+    void   lineBounds( const VECTOR2D& aA, const VECTOR2D& aT, double aLength, double aCoarse,
+                       std::vector<double>& aOut ) const;
     double windowFrom( int aStage, double aS0, double aLength ) const;
     bool   viaSpotOk( double aS, const std::vector<std::pair<double, int>>& aLanes ) const;
     void   buildRuns( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd );
@@ -308,6 +343,7 @@ private:
     std::vector<PROBLEM>        m_problems;
 
     std::vector<WINDOW>         m_windows;
+    std::vector<WINDOW>         m_baseWindows;
     std::vector<RUN>            m_runs;
 };
 

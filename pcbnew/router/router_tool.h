@@ -26,8 +26,14 @@
 #include "pns_tool_base.h"
 #include <board_design_settings.h>
 
+class EDIT_POINTS;
 class FOOTPRINT;
 class PCB_SELECTION_TOOL;
+
+namespace PNS
+{
+class BRAID_PLACER;
+}
 class PCB_VIA;
 
 
@@ -128,6 +134,14 @@ public:
     /// In Route Braid, refresh the message panel when the bundle's status has changed.
     void updateBraidStatus();
 
+    /// What an event did to a braid being edited.
+    enum class BRAID_EDIT
+    {
+        NOT_HANDLED,   ///< Not an editing event: the routing loop handles it as usual.
+        HANDLED,
+        ACCEPT         ///< Commit the bundle.
+    };
+
 private:
     void performRouting( VECTOR2D aStartPosition );
     void performDragging( int aMode = PNS::DM_ANY );
@@ -156,6 +170,18 @@ private:
 
     int onTrackViaSizeChanged( const TOOL_EVENT& aEvent );
 
+    /// The braid placer while it edits a bundle, else null.
+    PNS::BRAID_PLACER* braidEditing() const;
+
+    /// Handles, keys and clicks while a braid bundle is edited (Route Braid after drawing).
+    BRAID_EDIT handleBraidEdit( TOOL_EVENT& aEvent );
+
+    /// Show the editing handles for the bundle as it is now, or remove them when not editing.
+    void updateBraidHandles();
+
+    /// The braid handle under aPos (spine vertices first, then stage pills), or -1.
+    int braidHandleAt( const VECTOR2I& aPos ) const;
+
     bool prepareInteractive( VECTOR2D aStartPosition );
     bool finishInteractive();
     void saveRouterDebugLog();
@@ -178,6 +204,15 @@ private:
     std::vector<KIID>            m_braidPads;            // Pads selected when Route Braid began
     wxString                     m_braidStatus;          // The braid status last shown
     size_t                       m_braidVertices = 0;    // Spine vertices when last counted
+    bool                         m_braidCount = false;   // Count collisions at the next update
+
+    // Editing a braid bundle: handles on the spine's vertices, then one pill per stage
+    std::unique_ptr<EDIT_POINTS> m_braidHandles;
+    int                          m_braidHover = -1;      // Handle under the cursor
+    int                          m_braidTouched = -1;    // Handle last clicked or dragged
+    int                          m_braidDrag = -1;       // Handle being dragged
+    double                       m_braidDragS = 0.0;     // Pill drag: arclength at the start
+    double                       m_braidDragNudge = 0.0; // Pill drag: the stage's nudge then
 
     // A staggered via stack queued mid-route, committed after the PNS world is torn down.
     bool         m_pendingViaStack = false;

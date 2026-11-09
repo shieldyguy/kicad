@@ -20,6 +20,8 @@
 #include "pns_braid_placer.h"
 
 #include <chrono>
+#include <functional>
+#include <limits>
 #include <map>
 #include <set>
 
@@ -35,6 +37,10 @@
 
 namespace PNS {
 
+/// Past this many cached probe answers the cache starts over, to bound its memory.
+static constexpr size_t MAX_CACHED_PROBES = 200000;
+
+
 BRAID_PLACER::BRAID_PLACER( ROUTER* aRouter ) :
         PLACEMENT_ALGO( aRouter ),
         m_world( nullptr ),
@@ -49,7 +55,11 @@ BRAID_PLACER::BRAID_PLACER( ROUTER* aRouter ) :
         m_idle( true ),
         m_collisionsCounted( false ),
         m_bundleMs( 0.0 ),
-        m_collisionMs( 0.0 )
+        m_collisionMs( 0.0 ),
+        m_editing( false ),
+        m_cacheHits( 0 ),
+        m_cacheMisses( 0 ),
+        m_probeCaching( true )
 {
 }
 
@@ -88,6 +98,14 @@ bool BRAID_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
     m_spine = { aP };
     m_head = aP;
     m_idle = false;
+    m_editing = false;
+    m_stageNudges.clear();
+
+    // The world may have changed since the last placement
+    m_probeCache.clear();
+    m_probeContext = PROBE_CONTEXT();
+    m_cacheHits = 0;
+    m_cacheMisses = 0;
 
     rebuildBranch();
     return true;
@@ -99,6 +117,10 @@ bool BRAID_PLACER::Move( const VECTOR2I& aP, ITEM* aEndItem )
     if( m_idle )
         return false;
 
+    // While editing the spine is fixed and only the edits change the bundle
+    if( m_editing )
+        return true;
+
     m_head = aP;
     rebuildBranch();
     return true;
@@ -109,6 +131,10 @@ bool BRAID_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForceFini
 {
     if( m_idle )
         return false;
+
+    // While editing, only a finish does anything: it accepts the bundle
+    if( m_editing )
+        return aForceFinish && commitBundle( false );
 
     m_head = aP;
 
@@ -126,11 +152,19 @@ bool BRAID_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForceFini
         return false;
     }
 
-    // A double-click or End finishes on the last fixed vertex; a target takes the head too
+    // A double-click or End finishes on the last fixed vertex; a target takes the head too.
+    // A bundle is not committed yet: it is edited first, and accepted later.
     if( IsBundle() )
+    {
+        if( BeginEditing() )
+            return false;
+
         commitBundle( false );
+    }
     else
+    {
         commitSpine( onTarget );
+    }
 
     return true;
 }
@@ -138,7 +172,7 @@ bool BRAID_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForceFini
 
 std::optional<VECTOR2I> BRAID_PLACER::UnfixRoute()
 {
-    if( m_idle || m_spine.size() < 2 )
+    if( m_idle || m_editing || m_spine.size() < 2 )
         return std::nullopt;
 
     m_spine.pop_back();
@@ -163,6 +197,7 @@ bool BRAID_PLACER::AbortPlacement()
 
     m_branch = nullptr;
     m_idle = true;
+    m_editing = false;
     return true;
 }
 
@@ -265,7 +300,7 @@ std::vector<VECTOR2I> BRAID_PLACER::spinePoints( bool aWithHead ) const
 {
     std::vector<VECTOR2I> pts = m_spine;
 
-    if( aWithHead && m_head != m_spine.back() )
+    if( aWithHead && !m_editing && m_head != m_spine.back() )
         pts.push_back( m_head );
 
     return pts;
@@ -345,6 +380,14 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
     {
         lines.emplace_back( _( "Braid" ), _( "no bundle: no other pads to reach" ) );
         return lines;
+    }
+
+    if( IsEditing() )
+    {
+        lines.emplace_back( _( "Editing" ),
+                            _( "Enter or double-click on empty space accepts, Esc cancels; drag "
+                               "vertices and stage pills, click the bundle to add a vertex, "
+                               "Delete removes one" ) );
     }
 
     wxString bundle = wxString::Format( _( "%d nets, %d vias" ), (int) m_bundle->Runs().size(),
@@ -458,6 +501,22 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
     if( starts.empty() )
         return;
 
+    // Cached answers hold while nothing a probe depends on has changed
+    PROBE_CONTEXT context;
+    context.m_width = m_width;
+    context.m_clearance = m_clearance;
+    context.m_viaDiameter = m_viaDiameter;
+    context.m_viaDrill = m_viaDrill;
+    context.m_viaType = m_viaType;
+    context.m_nets = m_bundleNets;
+    context.m_ownPads = ownPads;
+
+    if( !( context == m_probeContext ) || m_probeCache.size() > MAX_CACHED_PROBES )
+    {
+        m_probeCache.clear();
+        m_probeContext = std::move( context );
+    }
+
     BRAID_BUNDLE::PARAMS params;
     params.m_trackWidth = m_width;
     params.m_clearance = m_clearance;
@@ -488,23 +547,59 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
     const VIATYPE           viaType = m_viaType;
     const PNS_LAYER_RANGE   probeVia( params.m_frontLayer, params.m_backLayer );
 
-    params.m_trackBlocked =
-            [world, nets, width, opts]( const SEG& aSeg, int aLayer, int aNet )
+    // The world does not change while a bundle is drawn or edited: an answer once given holds
+    auto cached =
+            [this]( const PROBE_KEY& aKey, const auto& aAsk )
             {
-                SEGMENT probe( aSeg, aNet >= 0 ? nets[aNet] : nullptr );
-                probe.SetWidth( width );
-                probe.SetLayer( aLayer );
-                return world->CheckColliding( &probe, opts ).has_value();
+                if( !m_probeCaching )
+                {
+                    m_cacheMisses++;
+                    return aAsk();
+                }
+
+                auto it = m_probeCache.find( aKey );
+
+                if( it != m_probeCache.end() )
+                {
+                    m_cacheHits++;
+                    return it->second;
+                }
+
+                m_cacheMisses++;
+
+                bool hit = aAsk();
+                m_probeCache.emplace( aKey, hit );
+                return hit;
             };
 
-    params.m_viaBlocked =
-            [world, nets, viaDiameter, viaDrill, viaType, probeVia, opts]( const VECTOR2I& aPos,
-                                                                          int aNet )
+    params.m_trackBlocked =
+            [cached, world, nets, width, opts]( const SEG& aSeg, int aLayer, int aNet )
             {
-                VIA probe( aPos, probeVia, viaDiameter, viaDrill, aNet >= 0 ? nets[aNet] : nullptr,
-                           viaType );
-                return world->CheckColliding( &probe, opts ).has_value();
+                return cached( { aSeg.A.x, aSeg.A.y, aSeg.B.x, aSeg.B.y, aLayer, aNet },
+                               [&]()
+                               {
+                                   SEGMENT probe( aSeg, aNet >= 0 ? nets[aNet] : nullptr );
+                                   probe.SetWidth( width );
+                                   probe.SetLayer( aLayer );
+                                   return world->CheckColliding( &probe, opts ).has_value();
+                               } );
             };
+
+    // A via's key has layer -1, which no track probe has
+    params.m_viaBlocked =
+            [cached, world, nets, viaDiameter, viaDrill, viaType, probeVia,
+             opts]( const VECTOR2I& aPos, int aNet )
+            {
+                return cached( { aPos.x, aPos.y, aPos.x, aPos.y, -1, aNet },
+                               [&]()
+                               {
+                                   VIA probe( aPos, probeVia, viaDiameter, viaDrill,
+                                              aNet >= 0 ? nets[aNet] : nullptr, viaType );
+                                   return world->CheckColliding( &probe, opts ).has_value();
+                               } );
+            };
+
+    params.m_stageNudges = m_stageNudges;
 
     // Every probe is a new temporary item to the resolver's cache; keep it to this rebuild
     if( Router()->GetRuleResolver() )
@@ -707,6 +802,127 @@ bool BRAID_PLACER::commitBundle( bool aWithHead )
 
     m_branch = nullptr;
     m_idle = true;
+    m_editing = false;
+    return true;
+}
+
+
+bool BRAID_PLACER::BeginEditing()
+{
+    if( m_idle || !IsBundle() || m_spine.size() < 2 )
+        return false;
+
+    m_editing = true;
+    m_head = m_spine.back();
+    rebuildBranch();
+
+    // Nothing to edit without a bundle (no net has another pad to reach)
+    if( !m_bundle )
+    {
+        EndEditing();
+        return false;
+    }
+
+    return true;
+}
+
+
+void BRAID_PLACER::EndEditing()
+{
+    if( !m_editing )
+        return;
+
+    m_editing = false;
+    m_head = m_spine.back();
+
+    if( !m_idle )
+        rebuildBranch();
+}
+
+
+bool BRAID_PLACER::MoveSpineVertex( int aIndex, const VECTOR2I& aPos )
+{
+    if( !IsEditing() || aIndex < 0 || aIndex >= (int) m_spine.size() )
+        return false;
+
+    if( m_spine[aIndex] != aPos )
+    {
+        m_spine[aIndex] = aPos;
+        rebuildBranch();
+    }
+
+    return true;
+}
+
+
+int BRAID_PLACER::InsertSpineVertex( const VECTOR2I& aP, int aReach )
+{
+    if( !IsEditing() || m_spine.size() < 2 )
+        return -1;
+
+    // On the bundle: near its rounded spine, or near the drawn one
+    double nearBundle = std::numeric_limits<double>::max();
+
+    if( m_bundle )
+        m_bundle->ArclengthAt( aP, &nearBundle );
+
+    int    segment = -1;
+    double nearSpine = std::numeric_limits<double>::max();
+
+    for( size_t i = 0; i + 1 < m_spine.size(); i++ )
+    {
+        double d = SEG( m_spine[i], m_spine[i + 1] ).Distance( aP );
+
+        if( d < nearSpine )
+        {
+            nearSpine = d;
+            segment = (int) i;
+        }
+    }
+
+    if( segment < 0 || std::min( nearBundle, nearSpine ) > aReach )
+        return -1;
+
+    const VECTOR2I foot = SEG( m_spine[segment], m_spine[segment + 1] ).NearestPoint( aP );
+
+    for( int end : { segment, segment + 1 } )
+    {
+        if( ( m_spine[end] - foot ).EuclideanNorm() <= 1 )
+            return end;
+    }
+
+    m_spine.insert( m_spine.begin() + segment + 1, foot );
+    rebuildBranch();
+    return segment + 1;
+}
+
+
+bool BRAID_PLACER::RemoveSpineVertex( int aIndex )
+{
+    if( !IsEditing() || m_spine.size() <= 2 || aIndex < 0 || aIndex >= (int) m_spine.size() )
+        return false;
+
+    m_spine.erase( m_spine.begin() + aIndex );
+    m_head = m_spine.back();
+    rebuildBranch();
+    return true;
+}
+
+
+bool BRAID_PLACER::NudgeStage( int aStage, double aOffset )
+{
+    if( !IsEditing() || !m_bundle || aStage < 0 || aStage >= m_bundle->Plan()->StageCount() )
+        return false;
+
+    if( (int) m_stageNudges.size() <= aStage )
+        m_stageNudges.resize( aStage + 1, 0.0 );
+
+    if( m_stageNudges[aStage] != aOffset )
+    {
+        m_stageNudges[aStage] = aOffset;
+        rebuildBranch();
+    }
+
     return true;
 }
 

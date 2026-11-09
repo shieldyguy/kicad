@@ -21,6 +21,8 @@
 #define __PNS_BRAID_PLACER_H
 
 #include <memory>
+#include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -55,6 +57,17 @@ class ROUTER;
  * clearances; a probe of a bundle net lets that net's own copper through.  After each rebuild
  * every bundle piece is put into a scratch branch and checked against everything else there
  * (Collisions()): the honest DRC readout until fanout exists.
+ *
+ * Milestone 5 (first part): editing.  With a bundle, finishing the drawing (FixRoute with
+ * aForceFinish: a double-click or End) does not commit; it drops the head and enters editing
+ * (BeginEditing()).  While editing, the spine's own vertices can be moved, inserted and
+ * removed, and each stage nudged along the spine; every edit rebuilds the bundle.
+ * CommitPlacement() (or FixRoute with aForceFinish again) commits it all in one undo step;
+ * AbortPlacement() commits nothing.  Move() changes nothing while editing.
+ *
+ * Every rebuild probes the world through a cache that lives as long as the placement: the
+ * world does not change while a bundle is drawn or edited, so an answer once given holds.
+ * The cache is dropped when anything a probe depends on changes (sizes, nets, own pads).
  *
  * Without bundle pads it is the milestone 1 spike: finishing commits the spine as one
  * straight-segment track on the start item's net.  No walkaround, no shove; DRC is the
@@ -100,6 +113,49 @@ public:
     /// The bundle as last previewed or committed; null without bundle pads or a spine.
     const BRAID_BUNDLE* Bundle() const { return m_bundle.get(); }
 
+    /**
+     * Stop drawing and edit the bundle: the head is dropped, the fixed spine stays.  Needs a
+     * bundle and at least two spine vertices.  Nothing is committed.
+     */
+    bool BeginEditing();
+
+    /// Back to drawing from the last spine vertex; stage nudges are kept.
+    void EndEditing();
+
+    bool IsEditing() const { return !m_idle && m_editing; }
+
+    /**
+     * Edits while editing; each rebuilds the bundle and returns false when it did nothing
+     * (not editing, no such vertex or stage, or the edit would leave fewer than two vertices).
+     */
+    bool MoveSpineVertex( int aIndex, const VECTOR2I& aPos );
+
+    /**
+     * Insert a spine vertex on the bundle near aP: on the drawn spine segment nearest aP, at
+     * aP's foot on it.  aP must be within aReach of the bundle's rounded spine or the drawn
+     * spine.  Returns the new vertex's index, the index of a vertex already there, or -1.
+     */
+    int InsertSpineVertex( const VECTOR2I& aP, int aReach );
+
+    bool RemoveSpineVertex( int aIndex );
+
+    /**
+     * Ask stage aStage's window to sit aOffset (IU) along the spine from where the layout puts
+     * it unnudged; it lands on the nearest legal spot (BRAID_BUNDLE::Windows()).  Zero takes
+     * the nudge back.
+     */
+    bool NudgeStage( int aStage, double aOffset );
+
+    /// The nudges asked for, per stage (may be shorter than the stage count).
+    const std::vector<double>& StageNudges() const { return m_stageNudges; }
+
+    /// Cache probe answers (the default).  Off, every probe asks the world: for timing.
+    void SetProbeCaching( bool aEnable ) { m_probeCaching = aEnable; m_probeCache.clear(); }
+
+    /// Probe answers given by the cache and asked of the world, since the placement began.
+    int ProbeCacheHits() const { return m_cacheHits; }
+    int ProbeCacheMisses() const { return m_cacheMisses; }
+
     /// A bundle piece that collides with something on the board or in the bundle.
     struct COLLISION
     {
@@ -134,7 +190,8 @@ public:
      * What the user is told while editing a bundle, as label and text pairs for the message
      * panel: the bundle (nets, vias, stages, detours), its problems in words, and the
      * collision count.  With aCountCollisions false the count is not made; the last one made
-     * is shown, marked as such, unless it is still current.  Empty without a bundle.
+     * is shown, marked as such, unless it is still current.  While editing, the first line
+     * says so and how to accept.  Empty without a bundle.
      */
     std::vector<std::pair<wxString, wxString>> Status( bool aCountCollisions = true ) const;
 
@@ -149,6 +206,51 @@ private:
         ITEM*      m_item;
         VECTOR2I   m_pos;
         NET_HANDLE m_net;
+    };
+
+    /// A probe of the world: a track (aSeg, layer) or a via (A == B, layer -1), for a net.
+    struct PROBE_KEY
+    {
+        int m_ax, m_ay, m_bx, m_by, m_layer, m_net;
+
+        bool operator==( const PROBE_KEY& aOther ) const
+        {
+            return m_ax == aOther.m_ax && m_ay == aOther.m_ay && m_bx == aOther.m_bx
+                   && m_by == aOther.m_by && m_layer == aOther.m_layer && m_net == aOther.m_net;
+        }
+    };
+
+    struct PROBE_KEY_HASH
+    {
+        size_t operator()( const PROBE_KEY& aKey ) const
+        {
+            size_t h = 1469598103934665603ULL;
+
+            for( int v : { aKey.m_ax, aKey.m_ay, aKey.m_bx, aKey.m_by, aKey.m_layer, aKey.m_net } )
+                h = ( h ^ (size_t) (unsigned) v ) * 1099511628211ULL;
+
+            return h;
+        }
+    };
+
+    /// What every cached probe answer depends on besides the world; a change drops the cache.
+    struct PROBE_CONTEXT
+    {
+        int                     m_width = 0;
+        int                     m_clearance = 0;
+        int                     m_viaDiameter = 0;
+        int                     m_viaDrill = 0;
+        VIATYPE                 m_viaType = VIATYPE::THROUGH;
+        std::vector<NET_HANDLE> m_nets;
+        std::set<const ITEM*>   m_ownPads;
+
+        bool operator==( const PROBE_CONTEXT& aOther ) const
+        {
+            return m_width == aOther.m_width && m_clearance == aOther.m_clearance
+                   && m_viaDiameter == aOther.m_viaDiameter && m_viaDrill == aOther.m_viaDrill
+                   && m_viaType == aOther.m_viaType && m_nets == aOther.m_nets
+                   && m_ownPads == aOther.m_ownPads;
+        }
     };
 
     /// The spine as it would be committed now.
@@ -199,6 +301,15 @@ private:
     mutable wxString              m_lastCollisions;   ///< The last count, in words.
     double                        m_bundleMs;
     mutable double                m_collisionMs;
+
+    bool                          m_editing;
+    std::vector<double>           m_stageNudges;
+
+    PROBE_CONTEXT                                       m_probeContext;
+    std::unordered_map<PROBE_KEY, bool, PROBE_KEY_HASH> m_probeCache;
+    int                                                 m_cacheHits;
+    int                                                 m_cacheMisses;
+    bool                                                m_probeCaching;
 };
 
 }

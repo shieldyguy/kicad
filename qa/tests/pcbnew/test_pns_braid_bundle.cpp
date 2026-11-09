@@ -878,6 +878,267 @@ BOOST_AUTO_TEST_CASE( GroupStaysDownThroughUnderpass )
 }
 
 
+/**
+ * The window rules a nudge must keep: stage order, each window its unnudged length, inside the
+ * body, a gap clear of its neighbours and of every underpass.
+ */
+void checkWindows( const BUNDLE& aBundle )
+{
+    const std::vector<BUNDLE::WINDOW>& windows = aBundle.Windows();
+    const std::vector<BUNDLE::WINDOW>& base = aBundle.BaseWindows();
+    const double                       gap = aBundle.Pitch();
+    const double                       eps = 1e-3;
+
+    BOOST_REQUIRE_EQUAL( windows.size(), base.size() );
+
+    for( size_t k = 0; k < windows.size(); k++ )
+    {
+        const BUNDLE::WINDOW& w = windows[k];
+
+        BOOST_TEST_CONTEXT( "stage " << k << " window " << w.m_s0 << " .. " << w.m_s1 )
+        {
+            BOOST_CHECK_EQUAL( w.m_stage, (int) k );
+            BOOST_CHECK_CLOSE_FRACTION( w.m_s1 - w.m_s0, base[k].m_s1 - base[k].m_s0, 1e-9 );
+            BOOST_CHECK_GE( w.m_s0, aBundle.Runway() + gap - eps );
+            BOOST_CHECK_LE( w.m_s1, aBundle.Length() - aBundle.Runway() - gap + eps );
+
+            if( k > 0 )
+                BOOST_CHECK_GE( w.m_s0, windows[k - 1].m_s1 + gap - eps );
+
+            for( const BUNDLE::SPAN& under : aBundle.Underpasses() )
+            {
+                BOOST_CHECK_MESSAGE( under.m_s0 - gap >= w.m_s1 - eps
+                                             || under.m_s1 + gap <= w.m_s0 + eps,
+                                     "within a gap of the underpass " << under.m_s0 << " .. "
+                                                                       << under.m_s1 );
+            }
+        }
+    }
+}
+
+
+/// The bundle of aCase with aNudges asked for, over aObstacles (none if null).
+std::unique_ptr<BUNDLE> nudged( const CASE& aCase, const std::vector<double>& aNudges,
+                                std::vector<BUNDLE::PAD_END>& aStarts,
+                                std::vector<BUNDLE::PAD_END>& aEnds,
+                                const OBSTACLES* aObstacles = nullptr )
+{
+    padsFor( aCase.m_spine, aCase.m_start, aCase.m_target, aStarts, aEnds );
+
+    BUNDLE::PARAMS p = aObstacles ? aObstacles->Params() : params();
+    p.m_stageNudges = aNudges;
+    return std::make_unique<BUNDLE>( aStarts, aEnds, aCase.m_spine, p );
+}
+
+
+BOOST_AUTO_TEST_CASE( StageNudgeMovesWindow )
+{
+    CASE c{ straightSpine(), { 0, 1, 2, 3, 4, 5 }, { 5, 4, 3, 2, 1, 0 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    std::unique_ptr<BUNDLE>      base = buildCase( c, starts, ends );
+
+    const std::vector<BUNDLE::WINDOW> windows = base->Windows();
+    const int                         last = (int) windows.size() - 1;
+
+    BOOST_REQUIRE_GE( windows.size(), 2 );
+    BOOST_REQUIRE_LT( windows[last].m_s1 + mm( 3 ),
+                      base->Length() - base->Runway() - base->Pitch() );
+
+    // Unnudged, the base windows are the windows
+    for( size_t k = 0; k < windows.size(); k++ )
+        BOOST_CHECK_EQUAL( base->BaseWindows()[k].m_s0, windows[k].m_s0 );
+
+    // Legal: the last stage moves exactly as asked, nobody else moves, every check holds
+    {
+        std::vector<double> nudges( last + 1, 0.0 );
+        nudges[last] = mm( 3 );
+
+        std::unique_ptr<BUNDLE> b = nudged( c, nudges, starts, ends );
+
+        checkBundle( *b, starts, ends, params() );
+        checkWindows( *b );
+        picture( *b );
+
+        BOOST_CHECK_CLOSE_FRACTION( b->Windows()[last].m_s0, windows[last].m_s0 + mm( 3 ), 1e-12 );
+        BOOST_CHECK_CLOSE_FRACTION( b->StageNudge( last ), mm( 3 ), 1e-9 );
+        BOOST_CHECK_EQUAL( b->BaseWindows()[last].m_s0, windows[last].m_s0 );
+
+        for( int k = 0; k < last; k++ )
+            BOOST_CHECK_EQUAL( b->Windows()[k].m_s0, windows[k].m_s0 );
+    }
+
+    // Onto the next window: it stops a gap short of it, and that one stays put.  The windows
+    // are packed back to back, so first the last one moves on to make room.
+    {
+        std::vector<double> nudges( last + 1, 0.0 );
+        nudges[last - 1] = mm( 20 );
+        nudges[last] = mm( 3 );
+
+        std::unique_ptr<BUNDLE> b = nudged( c, nudges, starts, ends );
+
+        checkBundle( *b, starts, ends, params() );
+        checkWindows( *b );
+
+        BOOST_CHECK_GT( b->StageNudge( last - 1 ), 0.0 );
+        BOOST_CHECK_LT( b->StageNudge( last - 1 ), mm( 20 ) );
+        BOOST_CHECK_CLOSE_FRACTION( b->Windows()[last].m_s0, windows[last].m_s0 + mm( 3 ), 1e-12 );
+        BOOST_CHECK_GE( b->Windows()[last - 1].m_s1 + b->Pitch(),
+                        b->Windows()[last].m_s0 - params().m_trackWidth / 2.0 - 1e-3 );
+    }
+
+    // Packed against its neighbour, a stage asked forward stays where it is
+    {
+        std::unique_ptr<BUNDLE> b = nudged( c, { (double) mm( 20 ) }, starts, ends );
+
+        checkBundle( *b, starts, ends, params() );
+        checkWindows( *b );
+
+        BOOST_CHECK_EQUAL( b->Windows()[0].m_s0, windows[0].m_s0 );
+        BOOST_CHECK_EQUAL( b->Windows()[1].m_s0, windows[1].m_s0 );
+    }
+
+    // Past either end of the body: it stops at the end, and the bundle is still a legal one
+    for( double far : { -mm( 100 ), mm( 100 ) } )
+    {
+        BOOST_TEST_CONTEXT( "nudge " << far )
+        {
+            std::vector<double> nudges( last + 1, far );
+            std::unique_ptr<BUNDLE> b = nudged( c, nudges, starts, ends );
+
+            checkBundle( *b, starts, ends, params() );
+            checkWindows( *b );
+
+            if( far < 0 )
+                BOOST_CHECK_EQUAL( b->Windows()[0].m_s0, windows[0].m_s0 );
+            else
+                BOOST_CHECK_GT( b->Windows()[last].m_s0, windows[last].m_s0 );
+        }
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( StageNudgeSnapsOffBlockedSpan )
+{
+    // The full reversal again, with B.Cu copper across the spine past the stages
+    CASE c{ straightSpine(), { 0, 1, 2, 3, 4, 5 }, { 5, 4, 3, 2, 1, 0 } };
+
+    OBSTACLES obstacles;
+    obstacles.m_tracks.push_back( across( 40, 6, 0.25, BACK ) );
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    std::unique_ptr<BUNDLE>      base = nudged( c, {}, starts, ends, &obstacles );
+
+    BOOST_REQUIRE_EQUAL( base->Blocked( BACK ).size(), 1 );
+
+    const BUNDLE::SPAN   blocked = base->Blocked( BACK ).front();
+    const int            last = (int) base->Windows().size() - 1;
+    const BUNDLE::WINDOW w = base->Windows()[last];
+    const double         length = w.m_s1 - w.m_s0;
+
+    BOOST_REQUIRE_MESSAGE( w.m_s1 < blocked.m_s0, "the copper must lie past the last stage" );
+
+    // Ask for the last window centred on the blocked span
+    const double target = ( blocked.m_s0 + blocked.m_s1 ) / 2.0 - length / 2.0;
+    std::vector<double> nudges( last + 1, 0.0 );
+    nudges[last] = target - w.m_s0;
+
+    std::unique_ptr<BUNDLE> b = nudged( c, nudges, starts, ends, &obstacles );
+
+    checkBundle( *b, starts, ends, params() );
+    checkObstacles( *b, obstacles );
+    checkWindows( *b );
+    picture( *b, &obstacles );
+
+    const BUNDLE::WINDOW& moved = b->Windows()[last];
+
+    BOOST_TEST_MESSAGE( "asked " << target << ", got " << moved.m_s0 << ", blocked "
+                                 << blocked.m_s0 << " .. " << blocked.m_s1 );
+
+    // Off the copper, on the nearest side: no further than half the window and half the span
+    BOOST_CHECK( moved.m_s1 <= blocked.m_s0 || moved.m_s0 >= blocked.m_s1 );
+    BOOST_CHECK_LE( std::abs( moved.m_s0 - target ),
+                    length / 2.0 + ( blocked.m_s1 - blocked.m_s0 ) / 2.0 + mm( 0.5 ) );
+    BOOST_CHECK_GT( moved.m_s0, w.m_s0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( StageNudgeKeepsUnderpassMerge )
+{
+    // GroupStaysDownThroughUnderpass, its one stage nudged
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 2, 1, 3 } };
+
+    OBSTACLES obstacles;
+    obstacles.m_tracks.push_back( across( 30, 5, 0.3, FRONT ) );
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    std::unique_ptr<BUNDLE>      base = nudged( c, {}, starts, ends, &obstacles );
+
+    const int separately = base->Plan()->ViaCount() + 2 * 4;
+    const int diver = base->Plan()->StageNets( 0 ).front();
+
+    BOOST_REQUIRE_EQUAL( base->Windows().size(), 1 );
+    BOOST_REQUIRE_EQUAL( base->Underpasses().size(), 1 );
+    BOOST_REQUIRE_EQUAL( base->ViaCount(), separately - 2 );
+
+    const BUNDLE::WINDOW w = base->Windows().front();
+    const BUNDLE::SPAN   under = base->Underpasses().front();
+
+    // A little back: still close enough that the diver stays down through the underpass
+    {
+        std::unique_ptr<BUNDLE> b = nudged( c, { -(double) mm( 1 ) }, starts, ends, &obstacles );
+
+        checkBundle( *b, starts, ends, params(), separately - 2 );
+        checkObstacles( *b, obstacles );
+        checkWindows( *b );
+
+        BOOST_CHECK_CLOSE_FRACTION( b->Windows()[0].m_s0, w.m_s0 - mm( 1 ), 1e-12 );
+
+        const BUNDLE::RUN* run = b->RunOf( diver );
+        BOOST_REQUIRE( run );
+        BOOST_REQUIRE_EQUAL( run->m_backSpans.size(), 1 );
+        BOOST_CHECK_EQUAL( run->m_backSpans[0].m_s0, b->Windows()[0].m_s0 );
+        BOOST_CHECK_EQUAL( run->m_backSpans[0].m_s1, under.m_s1 );
+    }
+
+    // Far back: the diver surfaces after its stage and dives again for the underpass
+    {
+        std::unique_ptr<BUNDLE> b = nudged( c, { -(double) mm( 10 ) }, starts, ends, &obstacles );
+
+        checkBundle( *b, starts, ends, params(), separately );
+        checkObstacles( *b, obstacles );
+        checkWindows( *b );
+        picture( *b, &obstacles );
+
+        const BUNDLE::RUN* run = b->RunOf( diver );
+        BOOST_REQUIRE( run );
+        BOOST_CHECK_EQUAL( run->m_backSpans.size(), 2 );
+    }
+
+    // Into the underpass: it may not stand within a gap of it, so it snaps clear, and the
+    // merge follows wherever it lands
+    for( double into : { mm( 3 ), mm( 5 ), mm( 8 ) } )
+    {
+        BOOST_TEST_CONTEXT( "nudge " << into )
+        {
+            std::unique_ptr<BUNDLE> b = nudged( c, std::vector<double>{ into }, starts, ends, &obstacles );
+            const BUNDLE::RUN*      run = b->RunOf( diver );
+
+            BOOST_REQUIRE( run );
+
+            const bool merged = run->m_backSpans.size() == 1;
+
+            checkBundle( *b, starts, ends, params(), separately - ( merged ? 2 : 0 ) );
+            checkObstacles( *b, obstacles );
+            checkWindows( *b );
+
+            BOOST_TEST_MESSAGE( "nudge " << into << ": window at " << b->Windows()[0].m_s0
+                                         << ", " << ( merged ? "merged" : "not merged" ) );
+        }
+    }
+}
+
+
 /// The user's vertices are all still on the deflected spine, in order.
 void checkUserVertices( const BUNDLE& aBundle, const std::vector<VECTOR2I>& aSpine )
 {
@@ -1238,7 +1499,11 @@ BOOST_FIXTURE_TEST_CASE( PlacerCommitsWholeBundleOnce, BRAID_BUNDLE_FIXTURE )
     BOOST_CHECK_GT( bundle->ViaCount(), 0 );
     BOOST_CHECK_GT( placer->Traces().Size(), 4 );
 
-    // A double-click finishes on the last fixed vertex and commits once
+    // A double-click finishes drawing on the last fixed vertex and starts editing, committing
+    // nothing; accepting (Enter) commits once
+    BOOST_CHECK( !m_router.FixRoute( spine.back(), nullptr, true, false ) );
+    BOOST_CHECK( placer->IsEditing() );
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
     BOOST_CHECK( m_router.FixRoute( spine.back(), nullptr, true, false ) );
 
     bundle = placer->Bundle();

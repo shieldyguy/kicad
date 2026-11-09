@@ -33,6 +33,7 @@
 
 using namespace std::placeholders;
 #include <tool/action_manager.h>
+#include <tool/edit_points.h>
 #include <board.h>
 #include <board_design_settings.h>
 #include <board_item.h>
@@ -1932,6 +1933,22 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
 
         handleCommonEvents( *evt );
 
+        // A braid bundle being edited takes its own clicks, drags and keys
+        if( braidEditing() )
+        {
+            BRAID_EDIT edit = handleBraidEdit( *evt );
+
+            // Accepted: the commit follows the loop, as one undo step
+            if( edit == BRAID_EDIT::ACCEPT )
+                break;
+
+            if( edit == BRAID_EDIT::HANDLED )
+            {
+                updateBraidStatus();
+                continue;
+            }
+        }
+
         if( evt->IsMotion() || evt->IsAction( &ACTIONS::refreshPreview ) )
         {
             updateEndItem( *evt );
@@ -2074,7 +2091,14 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
             bool forceCommit = false;
 
             m_router->FixRoute( m_endSnapPoint, m_endItem, forceFinish, forceCommit );
-            break;
+
+            // A braid bundle is not committed yet: it is edited first
+            if( !braidEditing() )
+                break;
+
+            m_router->Move( m_endSnapPoint, nullptr );
+            m_braidCount = true;
+            updateBraidHandles();
         }
         else if( evt->IsCancelInteractive() || evt->IsAction( &PCB_ACTIONS::cancelCurrentItem )
                  || evt->IsActivate()
@@ -2118,6 +2142,12 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
     m_router->CommitRouting();
     // Reset to normal for next route
     m_iface->SetCommitFlags( 0 );
+
+    // The routing is over: no braid handles any more
+    m_braidDrag = -1;
+    m_braidHover = -1;
+    m_braidTouched = -1;
+    updateBraidHandles();
 
     finishInteractive();
 
@@ -3720,10 +3750,11 @@ void ROUTER_TOOL::updateBraidStatus()
     if( placer && m_router->RoutingInProgress() )
     {
         // The collision count costs more than the bundle on a busy board: count when a click
-        // fixes or removes a spine vertex, not on every mouse move
-        bool count = placer->Spine().size() != m_braidVertices;
+        // fixes or removes a spine vertex, or an edit is done, not on every mouse move
+        bool count = placer->Spine().size() != m_braidVertices || m_braidCount;
 
         m_braidVertices = placer->Spine().size();
+        m_braidCount = false;
 
         for( const auto& [label, text] : placer->Status( count ) )
             status += label + wxT( ": " ) + text + wxT( "\n" );
@@ -3739,6 +3770,296 @@ void ROUTER_TOOL::updateBraidStatus()
         m_braidStatus = status;
         UpdateMessagePanel();
     }
+}
+
+
+PNS::BRAID_PLACER* ROUTER_TOOL::braidEditing() const
+{
+    if( m_router->Mode() != PNS::PNS_MODE_ROUTE_BRAID || !m_router->RoutingInProgress() )
+        return nullptr;
+
+    PNS::BRAID_PLACER* placer = dynamic_cast<PNS::BRAID_PLACER*>( m_router->Placer() );
+
+    return placer && placer->IsEditing() ? placer : nullptr;
+}
+
+
+int ROUTER_TOOL::braidHandleAt( const VECTOR2I& aPos ) const
+{
+    if( !m_braidHandles )
+        return -1;
+
+    // The nearest handle the cursor is on, as the point editor finds its points
+    const unsigned size = std::abs( KiROUND( getView()->ToWorld( EDIT_POINT::POINT_SIZE ) ) );
+    int            best = -1;
+    double         bestDist = 0.0;
+
+    for( unsigned i = 0; i < m_braidHandles->PointsSize(); i++ )
+    {
+        const EDIT_POINT& point = m_braidHandles->Point( i );
+
+        if( !point.WithinPoint( aPos, size ) )
+            continue;
+
+        double dist = ( point.GetPosition() - aPos ).EuclideanNorm();
+
+        if( best < 0 || dist < bestDist )
+        {
+            best = (int) i;
+            bestDist = dist;
+        }
+    }
+
+    return best;
+}
+
+
+void ROUTER_TOOL::updateBraidHandles()
+{
+    PNS::BRAID_PLACER* placer = braidEditing();
+    KIGFX::VIEW*       view = getView();
+
+    if( !placer || !placer->Bundle() )
+    {
+        if( m_braidHandles )
+        {
+            view->Remove( m_braidHandles.get() );
+            m_braidHandles.reset();
+        }
+
+        return;
+    }
+
+    const bool fresh = !m_braidHandles;
+
+    if( fresh )
+        m_braidHandles = std::make_unique<EDIT_POINTS>( nullptr );
+
+    m_braidHandles->Clear();
+
+    int index = 0;
+
+    auto add =
+            [&]( const VECTOR2I& aPos, bool aPill )
+            {
+                EDIT_POINT point( aPos );
+                point.SetDrawCircle( aPill );
+                point.SetHover( index == m_braidHover );
+                point.SetActive( index == m_braidDrag );
+                m_braidHandles->AddPoint( point );
+                index++;
+            };
+
+    // Squares on the spine's own vertices, then a round pill in the middle of each stage
+    for( const VECTOR2I& p : placer->Spine() )
+        add( p, false );
+
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    for( const PNS::BRAID_BUNDLE::WINDOW& w : bundle->Windows() )
+        add( bundle->PointAt( ( w.m_s0 + w.m_s1 ) / 2.0 ), true );
+
+    if( fresh )
+        view->Add( m_braidHandles.get() );
+    else
+        view->Update( m_braidHandles.get() );
+}
+
+
+ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
+{
+    PNS::BRAID_PLACER* placer = braidEditing();
+
+    if( !placer || !placer->Bundle() )
+        return BRAID_EDIT::NOT_HANDLED;
+
+    const VECTOR2I pos = aEvent.HasPosition() ? VECTOR2I( aEvent.Position() )
+                                               : VECTOR2I( controls()->GetCursorPosition( false ) );
+
+    // On the bundle: within its width of the spine, or a handle's size when that is more
+    auto reach =
+            [&]()
+            {
+                const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+                double width = bundle->HalfWidth() + bundle->Pitch() / 2.0;
+
+                return KiROUND( std::max( width, getView()->ToWorld( EDIT_POINT::POINT_SIZE ) ) );
+            };
+
+    auto onBundle =
+            [&]( const VECTOR2I& aPos )
+            {
+                double dist = 0.0;
+                placer->Bundle()->ArclengthAt( aPos, &dist );
+                return dist <= reach();
+            };
+
+    // Redraw the bundle after an edit: the placer ignores the position while editing
+    auto edited =
+            [&]()
+            {
+                m_router->Move( m_endSnapPoint, nullptr );
+                updateBraidHandles();
+            };
+
+    auto dragTo =
+            [&]( const TOOL_EVENT& aDrag )
+            {
+                const int vertices = (int) placer->Spine().size();
+
+                if( m_braidDrag < vertices )
+                {
+                    // The cursor snapped as when drawing the spine
+                    updateEndItem( aDrag );
+                    placer->MoveSpineVertex( m_braidDrag, m_endSnapPoint );
+                }
+                else
+                {
+                    double s = placer->Bundle()->ArclengthAt( aDrag.Position() );
+                    placer->NudgeStage( m_braidDrag - vertices, m_braidDragNudge + s - m_braidDragS );
+                }
+
+                edited();
+            };
+
+    auto startDrag =
+            [&]( int aHandle, const VECTOR2I& aOrigin )
+            {
+                const int vertices = (int) placer->Spine().size();
+
+                m_braidDrag = aHandle;
+                m_braidTouched = aHandle;
+
+                if( aHandle >= vertices )
+                {
+                    m_braidDragS = placer->Bundle()->ArclengthAt( aOrigin );
+                    m_braidDragNudge = placer->Bundle()->StageNudge( aHandle - vertices );
+                }
+            };
+
+    // A drag under way: follow it to the button's release
+    if( m_braidDrag >= 0 )
+    {
+        if( aEvent.IsDrag( BUT_LEFT ) || aEvent.IsMotion() )
+        {
+            dragTo( aEvent );
+            return BRAID_EDIT::HANDLED;
+        }
+
+        if( aEvent.IsMouseUp( BUT_LEFT ) )
+        {
+            m_braidDrag = -1;
+            m_braidCount = true;
+            updateBraidHandles();
+            return BRAID_EDIT::HANDLED;
+        }
+    }
+
+    if( aEvent.IsDrag( BUT_LEFT ) )
+    {
+        const VECTOR2I origin = aEvent.DragOrigin();
+        int            handle = braidHandleAt( origin );
+
+        // Pressed on the bundle away from any handle: a new vertex there, dragged at once
+        if( handle < 0 )
+        {
+            handle = placer->InsertSpineVertex( origin, reach() );
+            m_braidHover = -1;
+        }
+
+        if( handle >= 0 )
+        {
+            startDrag( handle, origin );
+            dragTo( aEvent );
+        }
+
+        return BRAID_EDIT::HANDLED;
+    }
+
+    if( aEvent.IsMotion() )
+    {
+        int hover = braidHandleAt( pos );
+
+        if( hover != m_braidHover )
+        {
+            m_braidHover = hover;
+            updateBraidHandles();
+        }
+
+        return BRAID_EDIT::HANDLED;
+    }
+
+    if( aEvent.IsClick( BUT_LEFT ) )
+    {
+        int handle = braidHandleAt( pos );
+
+        if( handle >= 0 )
+        {
+            m_braidTouched = handle;
+        }
+        else if( int vertex = placer->InsertSpineVertex( pos, reach() ); vertex >= 0 )
+        {
+            // A click on the bundle between vertices adds one there
+            m_braidTouched = vertex;
+            m_braidHover = -1;
+            m_braidCount = true;
+            edited();
+        }
+
+        return BRAID_EDIT::HANDLED;
+    }
+
+    // Double-click on empty space accepts; on a handle or the bundle it was two clicks
+    if( aEvent.IsDblClick( BUT_LEFT ) )
+    {
+        if( braidHandleAt( pos ) < 0 && !onBundle( pos ) )
+            return BRAID_EDIT::ACCEPT;
+
+        return BRAID_EDIT::HANDLED;
+    }
+
+    // Enter, End and the keyboard double-click accept
+    if( aEvent.IsAction( &ACTIONS::cursorClick ) || aEvent.IsAction( &ACTIONS::cursorDblClick )
+        || aEvent.IsAction( &ACTIONS::finishInteractive ) )
+    {
+        return BRAID_EDIT::ACCEPT;
+    }
+
+    // Delete or Backspace: the handle under the cursor, else the one last touched.  A vertex
+    // goes (never below two); a pill's stage goes back where the layout puts it.
+    if( aEvent.IsAction( &ACTIONS::doDelete )
+        || aEvent.IsAction( &PCB_ACTIONS::routerUndoLastSegment ) )
+    {
+        int handle = m_braidHover >= 0 ? m_braidHover : m_braidTouched;
+        int vertices = (int) placer->Spine().size();
+        bool done = false;
+
+        if( handle >= 0 && handle < vertices )
+            done = placer->RemoveSpineVertex( handle );
+        else if( handle >= vertices )
+            done = placer->NudgeStage( handle - vertices, 0.0 );
+
+        if( done )
+        {
+            m_braidHover = -1;
+            m_braidTouched = -1;
+            m_braidCount = true;
+            edited();
+        }
+
+        return BRAID_EDIT::HANDLED;
+    }
+
+    // Drawing's own commands mean nothing to a bundle being edited; undo is not edit undo yet
+    if( aEvent.IsAction( &ACTIONS::undo ) || aEvent.IsAction( &PCB_ACTIONS::routerContinueFromEnd )
+        || aEvent.IsAction( &PCB_ACTIONS::routerAttemptFinish )
+        || aEvent.IsAction( &PCB_ACTIONS::routeSingleTrack ) || aEvent.IsAction( &ACT_PlaceViaStack )
+        || aEvent.IsAction( &ACT_SwitchPosture ) || aEvent.IsMouseUp( BUT_LEFT ) )
+    {
+        return BRAID_EDIT::HANDLED;
+    }
+
+    return BRAID_EDIT::NOT_HANDLED;
 }
 
 

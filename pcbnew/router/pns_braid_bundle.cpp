@@ -228,6 +228,65 @@ VECTOR2I BRAID_BUNDLE::PointAt( double aS, double aOffset ) const
 }
 
 
+double BRAID_BUNDLE::StageNudge( int aStage ) const
+{
+    for( size_t k = 0; k < m_windows.size() && k < m_baseWindows.size(); k++ )
+    {
+        if( m_windows[k].m_stage == aStage )
+            return m_windows[k].m_s0 - m_baseWindows[k].m_s0;
+    }
+
+    return 0.0;
+}
+
+
+double BRAID_BUNDLE::ArclengthAt( const VECTOR2I& aP, double* aDistance ) const
+{
+    const VECTOR2D p( aP );
+    double         best = std::numeric_limits<double>::max();
+    double         at = 0.0;
+
+    for( size_t j = 0; j < m_tangent.size(); j++ )
+    {
+        const double len = m_cum[j + 1] - m_cum[j];
+        const double u = std::clamp( ( p - m_path[j] ).Dot( m_tangent[j] ), 0.0, len );
+        const double d = ( m_path[j] + m_tangent[j] * u - p ).EuclideanNorm();
+
+        if( d < best )
+        {
+            best = d;
+            at = m_cum[j] + u;
+        }
+    }
+
+    if( aDistance )
+        *aDistance = best;
+
+    return at;
+}
+
+
+void BRAID_BUNDLE::lineBounds( const VECTOR2D& aA, const VECTOR2D& aT, double aLength,
+                               double aCoarse, std::vector<double>& aOut ) const
+{
+    // Distances from aA where the line coordinate (from the foot of the origin on the line) is
+    // a whole number of coarse steps.  They depend on the line, not on where the stretch of it
+    // starts, so a stretch that only got longer or shorter cuts the same cells as before.  A
+    // cut within a step of either end is left out: no sliver cells.
+    const double u0 = aA.Dot( aT );
+
+    for( double k = std::ceil( ( u0 + m_step ) / aCoarse ); ; k++ )
+    {
+        const double d = k * aCoarse - u0;
+
+        if( d >= aLength - m_step )
+            break;
+
+        aOut.push_back( d );
+    }
+}
+
+
 void BRAID_BUNDLE::addProblem( PROBLEM_KIND aKind, double aS0, double aS1 )
 {
     m_problems.push_back( { aKind, aS0, aS1 } );
@@ -722,16 +781,22 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, in
 bool BRAID_BUNDLE::shiftBlockedBoth( const VECTOR2D& aA, const VECTOR2D& aB, double aShift )
 {
     const double   coarse = std::max( m_step, PROBE_CELL_PITCHES * m_pitch );
-    const VECTOR2D d = aB - aA;
-    const VECTOR2D n = leftNormal( unit( d ) );
-    const int      cells = std::max( 1, (int) std::ceil( d.EuclideanNorm() / coarse ) );
+    const VECTOR2D t = unit( aB - aA );
+    const VECTOR2D n = leftNormal( t );
+    const double   length = ( aB - aA ).EuclideanNorm();
+
+    // Cells cut at fixed steps along the line, as probeObstacles cuts them
+    std::vector<double> cuts = { 0.0 };
+
+    lineBounds( aA, t, length, coarse, cuts );
+    cuts.push_back( length );
 
     // Cell by cell, as probeObstacles does: blocked on both layers within one cell.  Every
     // lane and half lane, every copper, as in the body.
-    for( int c = 0; c < cells; c++ )
+    for( size_t c = 0; c + 1 < cuts.size(); c++ )
     {
-        const VECTOR2D c0 = aA + d * ( (double) c / cells );
-        const VECTOR2D c1 = aA + d * ( (double) ( c + 1 ) / cells );
+        const VECTOR2D c0 = aA + t * cuts[c];
+        const VECTOR2D c1 = aA + t * cuts[c + 1];
         bool           front = false;
         bool           back = false;
 
@@ -771,20 +836,24 @@ void BRAID_BUNDLE::probeObstacles()
 
     // Cell bounds: every vertex of the rounded spine, so each cell lies on one straight segment
     // and its probes are exact chords of the lanes; the runway ends, where the probes change
-    // from per-net to every-copper; and a coarse step in between.  The probes run along the
-    // lanes, so a coarse cell cannot miss anything; the bisection only sharpens the ends.
+    // from per-net to every-copper; and a coarse step in between, cut at fixed steps along
+    // each segment's line so an unmoved stretch probes the same cells as last time.  The
+    // probes run along the lanes, so a coarse cell cannot miss anything; the bisection only
+    // sharpens the ends.
     const double coarse = std::max( m_step, PROBE_CELL_PITCHES * m_pitch );
     std::vector<double> bounds = m_cum;
+    std::vector<double> cuts;
 
     bounds.push_back( std::clamp( m_runway, 0.0, m_length ) );
     bounds.push_back( std::clamp( m_length - m_runway, 0.0, m_length ) );
 
     for( size_t j = 0; j + 1 < m_cum.size(); j++ )
     {
-        int n = (int) std::ceil( ( m_cum[j + 1] - m_cum[j] ) / coarse );
+        cuts.clear();
+        lineBounds( m_path[j], m_tangent[j], m_cum[j + 1] - m_cum[j], coarse, cuts );
 
-        for( int k = 1; k < n; k++ )
-            bounds.push_back( m_cum[j] + ( m_cum[j + 1] - m_cum[j] ) * k / n );
+        for( double d : cuts )
+            bounds.push_back( m_cum[j] + d );
     }
 
     std::sort( bounds.begin(), bounds.end() );
@@ -983,6 +1052,7 @@ void BRAID_BUNDLE::findUnderpasses()
 void BRAID_BUNDLE::layoutWindows()
 {
     m_windows.clear();
+    m_baseWindows.clear();
     m_straights.clear();
 
     const int stages = m_plan->StageCount();
@@ -1029,12 +1099,23 @@ void BRAID_BUNDLE::layoutWindows()
     }
 
     // Right before an underpass first, so diving groups stay down through it; then plain
-    // first fit
-    if( placeWindows( motion, true ) )
-        return;
+    // first fit.  The user's nudges go from there; a request with no legal answer at all
+    // leaves the windows where the layout put them.
+    if( placeWindows( motion, true )
+        || ( !m_underpasses.empty() && placeWindows( motion, false ) ) )
+    {
+        m_baseWindows = m_windows;
 
-    if( !m_underpasses.empty() && placeWindows( motion, false ) )
+        bool nudged = false;
+
+        for( double nudge : m_params.m_stageNudges )
+            nudged |= nudge != 0.0;
+
+        if( nudged && !nudgeWindows() )
+            m_windows = m_baseWindows;
+
         return;
+    }
 
     // They do not fit: lay them out back to back over the whole body, squeezing the motion
     // evenly.  Spacing is no longer promised, nor are the obstacles kept clear.
@@ -1057,6 +1138,95 @@ void BRAID_BUNDLE::layoutWindows()
         m_windows.push_back( { k, cursor, cursor + length } );
         cursor += length + gap;
     }
+
+    // Squeezed windows promise nothing; they take no nudges
+    m_baseWindows = m_windows;
+}
+
+
+bool BRAID_BUNDLE::nudgeWindows()
+{
+    const std::vector<WINDOW>& base = m_baseWindows;
+    const int                  stages = (int) base.size();
+    const double               gap = m_pitch;
+    const double               end = m_length - m_runway - m_pitch;
+
+    auto nudgeOf =
+            [&]( int aStage )
+            {
+                return aStage < (int) m_params.m_stageNudges.size()
+                               ? m_params.m_stageNudges[aStage] : 0.0;
+            };
+
+    // The legal window start in [aLo, aHi] nearest aTarget: the asked-for spot itself when
+    // legal, else outward a step at a time, the asked-for direction first on a tie
+    auto nearest =
+            [&]( int aStage, double aTarget, double aLength, double aLo, double aHi )
+            {
+                const double from = std::clamp( aTarget, aLo, aHi );
+                const double dir = aTarget >= from ? 1.0 : -1.0;
+
+                if( windowFrom( aStage, from, aLength ) == from )
+                    return from;
+
+                for( double d = m_step; from - d >= aLo - S_EPSILON || from + d <= aHi + S_EPSILON;
+                     d += m_step )
+                {
+                    for( double s : { from + dir * d, from - dir * d } )
+                    {
+                        if( s < aLo - S_EPSILON || s > aHi + S_EPSILON )
+                            continue;
+
+                        s = std::clamp( s, aLo, aHi );
+
+                        if( windowFrom( aStage, s, aLength ) == s )
+                            return s;
+                    }
+                }
+
+                return -1.0;
+            };
+
+    // Room the stages after each one need at the least, packed back to back
+    std::vector<double> after( stages + 1, 0.0 );
+
+    for( int k = stages - 1; k >= 0; k-- )
+        after[k] = after[k + 1] + ( base[k].m_s1 - base[k].m_s0 ) + gap;
+
+    std::vector<WINDOW> placed;
+    double              cursor = m_runway + m_pitch;
+
+    for( int k = 0; k < stages; k++ )
+    {
+        const double length = base[k].m_s1 - base[k].m_s0;
+        const double target = base[k].m_s0 + nudgeOf( k );
+        const double lo = cursor;
+        const double hi = end - after[k + 1] - length;
+
+        // A window stops at the next one's spot rather than shove it along; only when there
+        // is no legal spot short of it does it go past and the next one give way
+        double stop = hi;
+
+        if( k + 1 < stages )
+            stop = std::min( hi, base[k + 1].m_s0 + nudgeOf( k + 1 ) - gap - length );
+
+        double at = -1.0;
+
+        if( stop >= lo )
+            at = nearest( k, target, length, lo, stop );
+
+        if( at < 0.0 && hi > stop && hi >= lo )
+            at = nearest( k, target, length, std::max( lo, stop ), hi );
+
+        if( at < 0.0 )
+            return false;
+
+        placed.push_back( { k, at, at + length } );
+        cursor = at + length + gap;
+    }
+
+    m_windows = std::move( placed );
+    return true;
 }
 
 
