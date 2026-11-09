@@ -19,10 +19,14 @@
 
 #include "pns_braid_placer.h"
 
+#include <set>
+
+#include <board_item.h>
 #include <geometry/shape_line_chain.h>
 
 #include "pns_router.h"
 #include "pns_sizes_settings.h"
+#include "pns_solid.h"
 
 namespace PNS {
 
@@ -33,6 +37,10 @@ BRAID_PLACER::BRAID_PLACER( ROUTER* aRouter ) :
         m_net( nullptr ),
         m_layer( 0 ),
         m_width( 0 ),
+        m_clearance( 0 ),
+        m_viaDiameter( 0 ),
+        m_viaDrill( 0 ),
+        m_viaType( VIATYPE::THROUGH ),
         m_idle( true )
 {
 }
@@ -44,6 +52,10 @@ BRAID_PLACER::~BRAID_PLACER() = default;
 void BRAID_PLACER::UpdateSizes( const SIZES_SETTINGS& aSizes )
 {
     m_width = aSizes.TrackWidth();
+    m_clearance = std::max( aSizes.Clearance(), aSizes.MinClearance() );
+    m_viaDiameter = aSizes.ViaDiameter();
+    m_viaDrill = aSizes.ViaDrill();
+    m_viaType = aSizes.ViaType();
 
     if( !m_idle )
         rebuildBranch();
@@ -92,8 +104,9 @@ bool BRAID_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForceFini
 
     m_head = aP;
 
-    // Snapping onto an item of our own net ends the spine there, like a single track does
-    const bool onTarget = aEndItem && m_net && aEndItem->Net() == m_net;
+    // Snapping onto an item of our own net ends a single track there.  A bundle has many nets
+    // and ends where the user says.
+    const bool onTarget = !IsBundle() && aEndItem && m_net && aEndItem->Net() == m_net;
 
     if( !aForceFinish && !onTarget )
     {
@@ -106,7 +119,11 @@ bool BRAID_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForceFini
     }
 
     // A double-click or End finishes on the last fixed vertex; a target takes the head too
-    commitSpine( onTarget );
+    if( IsBundle() )
+        commitBundle( false );
+    else
+        commitSpine( onTarget );
+
     return true;
 }
 
@@ -127,7 +144,7 @@ bool BRAID_PLACER::CommitPlacement()
     if( m_idle )
         return false;
 
-    return commitSpine( false );
+    return IsBundle() ? commitBundle( false ) : commitSpine( false );
 }
 
 
@@ -153,8 +170,34 @@ const ITEM_SET BRAID_PLACER::Traces()
     if( m_idle )
         return ITEM_SET();
 
+    if( IsBundle() )
+    {
+        ITEM_SET set;
+
+        for( LINE& line : m_bundleLines )
+            set.Add( &line );
+
+        return set;
+    }
+
     m_currentTrace = buildLine( true );
     return ITEM_SET( &m_currentTrace );
+}
+
+
+const std::vector<NET_HANDLE> BRAID_PLACER::CurrentNets() const
+{
+    if( IsBundle() )
+    {
+        std::vector<NET_HANDLE> nets;
+
+        for( const BUNDLE_PAD& pad : m_bundlePads )
+            nets.push_back( pad.m_net );
+
+        return nets;
+    }
+
+    return { m_net };
 }
 
 
@@ -166,8 +209,216 @@ NODE* BRAID_PLACER::CurrentNode( bool aLoopsRemoved ) const
 
 void BRAID_PLACER::GetModifiedNets( std::vector<NET_HANDLE>& aNets ) const
 {
-    if( m_net )
+    if( IsBundle() )
+    {
+        for( const BUNDLE_PAD& pad : m_bundlePads )
+            aNets.push_back( pad.m_net );
+    }
+    else if( m_net )
+    {
         aNets.push_back( m_net );
+    }
+}
+
+
+void BRAID_PLACER::SetBundlePads( const std::vector<ITEM*>& aPads )
+{
+    m_bundlePads.clear();
+
+    std::set<NET_HANDLE> seen;
+
+    for( ITEM* item : aPads )
+    {
+        if( !item || !item->OfKind( ITEM::SOLID_T ) || !item->Net() )
+            continue;
+
+        if( !item->Parent() || item->Parent()->Type() != PCB_PAD_T )
+            continue;
+
+        if( !seen.insert( item->Net() ).second )
+            continue;
+
+        m_bundlePads.push_back( { item, static_cast<SOLID*>( item )->Pos(), item->Net() } );
+    }
+
+    if( !IsBundle() )
+    {
+        m_bundlePads.clear();
+        m_bundle.reset();
+        m_bundleLines.clear();
+    }
+
+    if( !m_idle )
+        rebuildBranch();
+}
+
+
+std::vector<VECTOR2I> BRAID_PLACER::spinePoints( bool aWithHead ) const
+{
+    std::vector<VECTOR2I> pts = m_spine;
+
+    if( aWithHead && m_head != m_spine.back() )
+        pts.push_back( m_head );
+
+    return pts;
+}
+
+
+bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear,
+                               VECTOR2I& aPos ) const
+{
+    std::set<ITEM*> items;
+    m_world->AllItemsInNet( aNet, items, ITEM::SOLID_T );
+
+    bool   found = false;
+    double best = 0.0;
+
+    for( ITEM* item : items )
+    {
+        if( item == aExcept || !item->Parent() || item->Parent()->Type() != PCB_PAD_T )
+            continue;
+
+        VECTOR2I pos = static_cast<SOLID*>( item )->Pos();
+        double   dist = ( pos - aNear ).EuclideanNorm();
+
+        if( !found || dist < best )
+        {
+            found = true;
+            best = dist;
+            aPos = pos;
+        }
+    }
+
+    return found;
+}
+
+
+void BRAID_PLACER::buildBundle( bool aWithHead )
+{
+    m_bundle.reset();
+    m_bundleLines.clear();
+    m_bundleNets.clear();
+
+    std::vector<VECTOR2I> spine = spinePoints( aWithHead );
+
+    if( spine.size() < 2 )
+        return;
+
+    // Each net's end is its other pad nearest the spine's end; a net with none drops out
+    std::vector<BRAID_BUNDLE::PAD_END> starts;
+    std::vector<BRAID_BUNDLE::PAD_END> ends;
+
+    for( const BUNDLE_PAD& pad : m_bundlePads )
+    {
+        VECTOR2I endPos;
+
+        if( !findEndPad( pad.m_net, pad.m_item, spine.back(), endPos ) )
+            continue;
+
+        int index = (int) m_bundleNets.size();
+        m_bundleNets.push_back( pad.m_net );
+        starts.push_back( { pad.m_pos, index } );
+        ends.push_back( { endPos, index } );
+    }
+
+    if( starts.empty() )
+        return;
+
+    BRAID_BUNDLE::PARAMS params;
+    params.m_trackWidth = m_width;
+    params.m_clearance = m_clearance;
+    params.m_viaDiameter = m_viaDiameter;
+    params.m_viaDrill = m_viaDrill;
+    params.m_frontLayer = Router()->GetInterface()->GetPNSLayerFromBoardLayer( F_Cu );
+    params.m_backLayer = Router()->GetInterface()->GetPNSLayerFromBoardLayer( B_Cu );
+
+    m_bundle = std::make_unique<BRAID_BUNDLE>( starts, ends, spine, params );
+
+    if( !m_bundle->IsValid() )
+    {
+        m_bundle.reset();
+        return;
+    }
+
+    const PNS_LAYER_RANGE viaLayers( params.m_frontLayer, params.m_backLayer );
+
+    for( const BRAID_BUNDLE::RUN& run : m_bundle->Runs() )
+    {
+        NET_HANDLE net = m_bundleNets[run.m_net];
+
+        for( const BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind == BRAID_BUNDLE::PIECE_KIND::VIA )
+            {
+                // The preview draws a via at the end of the line before it
+                if( !m_bundleLines.empty() )
+                {
+                    m_bundleLines.back().AppendVia( VIA( piece.m_pos, viaLayers, m_viaDiameter,
+                                                         m_viaDrill, net, m_viaType ) );
+                }
+
+                continue;
+            }
+
+            LINE line;
+            line.SetNet( net );
+            line.SetLayer( piece.m_layer );
+            line.SetWidth( m_width );
+            line.SetShape( piece.m_line );
+            m_bundleLines.push_back( line );
+        }
+    }
+}
+
+
+bool BRAID_PLACER::commitBundle( bool aWithHead )
+{
+    buildBundle( aWithHead );
+
+    if( !m_bundle )
+    {
+        AbortPlacement();
+        return false;
+    }
+
+    m_world->KillChildren();
+    m_branch = m_world->Branch();
+
+    const int             front = Router()->GetInterface()->GetPNSLayerFromBoardLayer( F_Cu );
+    const int             back = Router()->GetInterface()->GetPNSLayerFromBoardLayer( B_Cu );
+    const PNS_LAYER_RANGE viaLayers( front, back );
+
+    for( const BRAID_BUNDLE::RUN& run : m_bundle->Runs() )
+    {
+        NET_HANDLE net = m_bundleNets[run.m_net];
+
+        for( const BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind == BRAID_BUNDLE::PIECE_KIND::VIA )
+            {
+                m_branch->Add( std::make_unique<VIA>( piece.m_pos, viaLayers, m_viaDiameter,
+                                                      m_viaDrill, net, m_viaType ) );
+                continue;
+            }
+
+            if( piece.m_line.SegmentCount() < 1 )
+                continue;
+
+            LINE line;
+            line.SetNet( net );
+            line.SetLayer( piece.m_layer );
+            line.SetWidth( m_width );
+            line.SetShape( piece.m_line );
+            m_branch->Add( line );
+        }
+    }
+
+    // One commit, so one undo step, for every net, track and via
+    Router()->CommitRouting( m_branch );
+
+    m_branch = nullptr;
+    m_idle = true;
+    return true;
 }
 
 
@@ -192,10 +443,13 @@ LINE BRAID_PLACER::buildLine( bool aWithHead ) const
 
 void BRAID_PLACER::rebuildBranch()
 {
-    // The preview is the head line drawn by the router; the branch stays empty until a commit,
-    // so every frame starts from the live world
+    // The preview is the head lines drawn by the router; the branch stays empty until a
+    // commit, so every frame starts from the live world
     m_world->KillChildren();
     m_branch = m_world->Branch();
+
+    if( IsBundle() )
+        buildBundle( true );
 }
 
 

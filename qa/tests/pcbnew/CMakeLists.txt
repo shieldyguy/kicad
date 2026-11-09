@@ -102,6 +102,7 @@ set( QA_PCBNEW_SRCS
     test_pns_basics.cpp
     test_pns_braid_placer.cpp
     test_pns_braid_plan.cpp
+    test_pns_braid_bundle.cpp
     test_pad_check.cpp
     test_pad_flashing.cpp
     test_pad_numbering.cpp

@@ -20,26 +20,36 @@
 #ifndef __PNS_BRAID_PLACER_H
 #define __PNS_BRAID_PLACER_H
 
+#include <memory>
 #include <vector>
 
 #include <math/vector2d.h>
 
+#include "pns_braid_bundle.h"
+
 #include "pns_line.h"
 #include "pns_node.h"
 #include "pns_placement_algo.h"
+#include "pns_via.h"
 
 namespace PNS {
 
 class ROUTER;
 
 /**
- * Braid router placement algorithm (milestone 1 spike).
+ * Braid router placement algorithm.
  *
- * The spike proves the placement, branch and commit plumbing: clicks lay down the vertices
- * of a spine polyline, the head follows the cursor, and finishing commits the spine as one
- * straight-segment track on the start item's net, in one undo step.  No walkaround, no
- * shove, no bundle yet; DRC is the board's business.  See braid-router's
- * docs/kicad-native-plan.md, milestone 1.
+ * Clicks lay down the vertices of a spine polyline and the head follows the cursor.
+ *
+ * With two or more bundle pads (SetBundlePads(), the pads selected when the tool was entered)
+ * the spine carries a static two-layer bundle (milestone 3): each pad's net runs from that pad
+ * to the net's other pad nearest the spine's end, built by BRAID_BUNDLE.  The preview shows the
+ * whole bundle while the spine is edited; finishing commits every track and via, both layers,
+ * in one undo step.  No obstacles yet.
+ *
+ * Without bundle pads it is the milestone 1 spike: finishing commits the spine as one
+ * straight-segment track on the start item's net.  No walkaround, no shove; DRC is the
+ * board's business.  See braid-router's docs/kicad-native-plan.md.
  */
 class BRAID_PLACER : public PLACEMENT_ALGO
 {
@@ -61,7 +71,7 @@ public:
     const ITEM_SET Traces() override;
     const VECTOR2I& CurrentStart() const override { return m_spine.front(); }
     const VECTOR2I& CurrentEnd() const override { return m_head; }
-    const std::vector<NET_HANDLE> CurrentNets() const override { return { m_net }; }
+    const std::vector<NET_HANDLE> CurrentNets() const override;
     int CurrentLayer() const override { return m_layer; }
     NODE* CurrentNode( bool aLoopsRemoved = false ) const override;
 
@@ -70,7 +80,38 @@ public:
     /// The fixed spine vertices, start first (the head is not included).
     const std::vector<VECTOR2I>& Spine() const { return m_spine; }
 
+    /**
+     * The bundle's start pads.  Items that are not pads, have no net, or repeat a net are
+     * skipped; fewer than two left means no bundle (a single track, as milestone 1).
+     */
+    void SetBundlePads( const std::vector<ITEM*>& aPads );
+
+    bool IsBundle() const { return m_bundlePads.size() >= 2; }
+
+    /// The bundle as last previewed or committed; null without bundle pads or a spine.
+    const BRAID_BUNDLE* Bundle() const { return m_bundle.get(); }
+
 private:
+    struct BUNDLE_PAD
+    {
+        ITEM*      m_item;
+        VECTOR2I   m_pos;
+        NET_HANDLE m_net;
+    };
+
+    /// The spine as it would be committed now.
+    std::vector<VECTOR2I> spinePoints( bool aWithHead ) const;
+
+    /// Rebuild m_bundle and its preview lines from the spine (with or without the head).
+    void buildBundle( bool aWithHead );
+
+    /// The pad of aNet, other than aExcept, nearest aNear; false if the net has none.
+    bool findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear,
+                     VECTOR2I& aPos ) const;
+
+    /// Put the whole bundle into a fresh branch and commit it to the board.
+    bool commitBundle( bool aWithHead );
+
     /// The track as it would be committed now: the fixed spine plus the head.
     LINE buildLine( bool aWithHead ) const;
 
@@ -88,7 +129,16 @@ private:
     NET_HANDLE            m_net;
     int                   m_layer;
     int                   m_width;
+    int                   m_clearance;
+    int                   m_viaDiameter;
+    int                   m_viaDrill;
+    VIATYPE               m_viaType;
     bool                  m_idle;
+
+    std::vector<BUNDLE_PAD>       m_bundlePads;
+    std::vector<NET_HANDLE>       m_bundleNets;    ///< Bundle net index -> net, this bundle.
+    std::unique_ptr<BRAID_BUNDLE> m_bundle;
+    std::vector<LINE>             m_bundleLines;   ///< Preview: one line per track piece.
 };
 
 }

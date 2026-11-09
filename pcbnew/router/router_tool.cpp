@@ -87,6 +87,7 @@ using namespace std::placeholders;
 #include "router_tool.h"
 #include "router_status_view_item.h"
 #include "pns_block_dragger.h"
+#include "pns_braid_placer.h"
 #include "pns_component_dragger.h"
 #include "pns_router.h"
 #include "pns_itemset.h"
@@ -1793,6 +1794,33 @@ bool ROUTER_TOOL::prepareInteractive( VECTOR2D aStartPosition )
     m_endItem = nullptr;
     m_endSnapPoint = m_startSnapPoint;
 
+    // Hand the braid its start pads.  They stay for the whole tool invocation, so a cancelled
+    // bundle can be started again; select new pads and re-enter the tool for another bundle.
+    if( m_router->Mode() == PNS::PNS_MODE_ROUTE_BRAID && !m_braidPads.empty() )
+    {
+        if( PNS::BRAID_PLACER* placer = dynamic_cast<PNS::BRAID_PLACER*>( m_router->Placer() ) )
+        {
+            std::vector<PNS::ITEM*> pads;
+
+            for( const KIID& id : m_braidPads )
+            {
+                if( BOARD_ITEM* boardItem = board()->ResolveItem( id, true ) )
+                {
+                    if( PNS::ITEM* pad = m_router->GetWorld()->FindItemByParent( boardItem ) )
+                        pads.push_back( pad );
+                }
+            }
+
+            placer->SetBundlePads( pads );
+
+            if( placer->IsBundle() )
+            {
+                std::vector<PNS::NET_HANDLE> nets = placer->CurrentNets();
+                highlightNets( true, std::set<PNS::NET_HANDLE>( nets.begin(), nets.end() ) );
+            }
+        }
+    }
+
     UpdateMessagePanel();
     frame()->UndoRedoBlock( true );
 
@@ -2446,6 +2474,18 @@ int ROUTER_TOOL::MainLoop( const TOOL_EVENT& aEvent )
             return 0;
         else
             m_router->StopRouting();
+    }
+
+    // Pads selected on entry are a braid's start pads; the selection is cleared just below
+    m_braidPads.clear();
+
+    if( mode == PNS::PNS_MODE_ROUTE_BRAID )
+    {
+        for( EDA_ITEM* item : selection() )
+        {
+            if( item->Type() == PCB_PAD_T )
+                m_braidPads.push_back( item->m_Uuid );
+        }
     }
 
     // Deselect all items

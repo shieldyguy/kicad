@@ -172,6 +172,8 @@ private:
 
     bool                         m_startWithVia;         // User pressed V before routing started
 
+    std::vector<KIID>            m_braidPads;            // Pads selected when Route Braid began
+
     // A staggered via stack queued mid-route, committed after the PNS world is torn down.
     bool         m_pendingViaStack = false;
     VECTOR2I     m_pendingStackHead;
