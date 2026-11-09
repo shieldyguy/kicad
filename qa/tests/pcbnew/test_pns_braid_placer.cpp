@@ -630,11 +630,13 @@ struct BRAID_TEST_BOARD_FIXTURE
     }
 
     /**
-     * Route a band: every pad of aFrom is a bundle pad, the spine runs straight from 3 mm past
-     * aFrom's column to 3 mm short of aTo's, through the middle of aFrom's pads.  Leaves the
-     * bundle previewed, not committed.
+     * Route a band: every pad of aFrom is a bundle pad, the spine runs from 3 mm past aFrom's
+     * column to 3 mm short of aTo's, through the middle of aFrom's pads; straight, or through
+     * aBends (board coordinates, mm) clicked on the way.  Leaves the bundle previewed, not
+     * committed.
      */
-    PNS::BRAID_PLACER* band( const wxString& aFrom, const wxString& aTo )
+    PNS::BRAID_PLACER* band( const wxString& aFrom, const wxString& aTo,
+                             const std::vector<VECTOR2D>& aBends = {} )
     {
         FOOTPRINT* from = m_board->FindFootprintByReference( aFrom );
         FOOTPRINT* to = m_board->FindFootprintByReference( aTo );
@@ -672,6 +674,19 @@ struct BRAID_TEST_BOARD_FIXTURE
 
         placer->SetBundlePads( items );
         BOOST_REQUIRE( placer->IsBundle() );
+
+        m_drawn = { m_spineStart };
+
+        for( const VECTOR2D& bend : aBends )
+        {
+            const VECTOR2I p( pcbIUScale.mmToIU( bend.x ), pcbIUScale.mmToIU( bend.y ) );
+
+            BOOST_REQUIRE( m_router.Move( p, nullptr ) );
+            BOOST_CHECK( !m_router.FixRoute( p, nullptr, false, false ) );
+            m_drawn.push_back( p );
+        }
+
+        m_drawn.push_back( m_spineEnd );
 
         BOOST_REQUIRE( m_router.Move( m_spineEnd, nullptr ) );
         BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, false, false ) );
@@ -779,7 +794,7 @@ struct BRAID_TEST_BOARD_FIXTURE
         BRAID_QA::DrawBoardCopper( svg, m_board.get(), area );
 
         // The spine as the user drew it
-        svg.Polyline( { m_spineStart, m_spineEnd }, pcbIUScale.mmToIU( 0.04 ), "#7f7f7f", 0.6 );
+        svg.Polyline( m_drawn, pcbIUScale.mmToIU( 0.04 ), "#7f7f7f", 0.6 );
 
         const PNS::SIZES_SETTINGS& sizes = m_router.Sizes();
         BRAID_QA::DrawBundle( svg, *bundle, m_front, m_back, sizes.TrackWidth(),
@@ -812,6 +827,7 @@ struct BRAID_TEST_BOARD_FIXTURE
     int                    m_back = 0;
     VECTOR2I               m_spineStart;
     VECTOR2I               m_spineEnd;
+    std::vector<VECTOR2I>  m_drawn;
     double                 m_frameMs = 0.0;
 };
 
@@ -999,6 +1015,123 @@ BOOST_AUTO_TEST_CASE( BandADragTiming )
 
     m_router.AbortPlacement();
     m_router.StopRouting();
+}
+
+
+/**
+ * Band A as the user drew it by hand: a bend right beside H1 (the bundle turns over the hole)
+ * and another shortly before H2, the stretch after it running over H2.  Both holes must be
+ * passed, wherever on the spine they sit.
+ */
+BOOST_AUTO_TEST_CASE( BandABentSpineAroundHoles )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ),
+                                      { VECTOR2D( 86, 60 ), VECTOR2D( 106, 65 ) } );
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    picture( placer );
+
+    BOOST_CHECK_GE( bundle->Deflections().size(), 1 );
+    BOOST_CHECK_EQUAL( bundle->BlockedBothCount(), 0 );
+    BOOST_CHECK( bundle->Fits() );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    m_router.StopRouting();
+}
+
+
+/**
+ * Band C drawn as a zigzag: the diagonal between the two bends passes over both OBS_V vias,
+ * on its straight part, not at a corner.
+ */
+BOOST_AUTO_TEST_CASE( BandCZigzagAroundVias )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J5" ), wxT( "J6" ),
+                                      { VECTOR2D( 114, 114.5 ), VECTOR2D( 130, 125 ) } );
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    picture( placer );
+
+    BOOST_CHECK_GE( bundle->Deflections().size(), 1 );
+    BOOST_CHECK_EQUAL( bundle->BlockedBothCount(), 0 );
+    BOOST_CHECK( bundle->Fits() );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    m_router.StopRouting();
+}
+
+
+/**
+ * Every vertex of a two-vertex and of a three-vertex spine on band A dragged through small
+ * steps, as the tool does while a square handle is dragged: each step must move the vertex,
+ * keep a valid bundle and change it.
+ */
+BOOST_AUTO_TEST_CASE( BandADragEveryVertex )
+{
+    for( const std::vector<VECTOR2D>& bends : { std::vector<VECTOR2D>(),
+                                                std::vector<VECTOR2D>{ VECTOR2D( 80, 62 ) } } )
+    {
+        setUp();
+
+        PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ), bends );
+
+        BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+        BOOST_REQUIRE( placer->IsEditing() );
+
+        for( int vertex = 0; vertex < (int) placer->Spine().size(); vertex++ )
+        {
+            BOOST_TEST_CONTEXT( "spine of " << placer->Spine().size() << ", vertex " << vertex )
+            {
+                const VECTOR2I origin = placer->Spine()[vertex];
+
+                for( int k = 1; k <= 10; k++ )
+                {
+                    const VECTOR2I p = origin + VECTOR2I( pcbIUScale.mmToIU( 0.05 * k ),
+                                                          pcbIUScale.mmToIU( 0.1 * k ) );
+                    const std::vector<VECTOR2I> before = placer->Bundle()->RoundedSpine();
+
+                    BOOST_REQUIRE( placer->MoveSpineVertex( vertex, p ) );
+                    BOOST_REQUIRE( m_router.Move( p, nullptr ) );
+                    BOOST_CHECK( placer->Spine()[vertex] == p );
+                    BOOST_REQUIRE( placer->Bundle() );
+                    BOOST_CHECK( placer->Bundle()->RoundedSpine() != before );
+                    BOOST_CHECK( placer->IsEditing() );
+                }
+
+                BOOST_REQUIRE( placer->MoveSpineVertex( vertex, origin ) );
+            }
+        }
+
+        // A move that leaves no bundle (the only other vertex onto it) still moves the vertex;
+        // the last bundle stays on show, marked stale, and may not be accepted.  Moving the
+        // vertex away again brings a bundle back.
+        if( placer->Spine().size() == 2 )
+        {
+            const VECTOR2I first = placer->Spine()[0];
+            const VECTOR2I second = placer->Spine()[1];
+
+            BOOST_CHECK( placer->MoveSpineVertex( 0, second ) );
+            BOOST_CHECK( placer->Spine()[0] == second );
+            BOOST_REQUIRE( placer->Bundle() );
+            BOOST_CHECK( placer->IsBundleStale() );
+            BOOST_CHECK( !placer->CommitRefusal().IsEmpty() );
+            BOOST_CHECK( !m_router.FixRoute( second, nullptr, true, false ) );
+            BOOST_CHECK( placer->IsEditing() );
+            BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+
+            BOOST_CHECK( placer->MoveSpineVertex( 0, first ) );
+            BOOST_REQUIRE( placer->Bundle() );
+            BOOST_CHECK( !placer->IsBundleStale() );
+        }
+
+        m_router.AbortPlacement();
+        m_router.StopRouting();
+        BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+    }
 }
 
 

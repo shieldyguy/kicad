@@ -65,15 +65,21 @@ namespace PNS {
  *           probe answers across rebuilds; the probes themselves are unchanged).  Probes in the runways know which net rides each lane and let that net's
  *           own copper through; in the body every copper counts.
  *   Push-off  a span blocked on both layers (a hole, a via, a through-hole pad) is passed
- *           sideways: the spine is deflected off the straight it lies on, to the side that
- *           needs the smaller shift, far enough that the whole shifted bundle is no longer
- *           blocked on both layers there.  The detour is four new spine vertices (leave, run
- *           beside, return), so the corner rounding above makes its lead-in and lead-out and
- *           every rule of a rounded spine holds.  A detour is kept only when the bundle built
- *           on it has fewer spans blocked on both layers and no more sharpened corners; an
- *           obstacle that needs more than MAX_DEFLECT_WIDTHS bundle widths, lies on a rounded
- *           corner or in a runway, or whose detour is itself blocked, stays a problem.  The
- *           user's vertices are kept; the deflected spine is what everything below follows.
+ *           sideways, wherever on the spine it lies: the stretch of spine around it is shifted
+ *           to the side that needs the smaller shift (probed along the rounded spine, around
+ *           its corners too), far enough that the whole shifted bundle is no longer blocked on
+ *           both layers there.  A spine corner on that stretch moves out or in with it, by its
+ *           miter.  A ramp leaves the spine before the stretch and one rejoins it after; they
+ *           may cross a corner (the corner goes), start at a corner when they would end too
+ *           close to it, steepen up to 60 degrees and shorten their lead near the spine's ends
+ *           or a corner, and run straight to a moved corner when it is too close to their own
+ *           bend.  The corner rounding above makes every bend, so every rule of a rounded spine
+ *           holds.  A detour is tried only when it sharpens no corner, and kept only when the
+ *           bundle built on it has fewer spans blocked on both layers and none on the detour.
+ *           An obstacle that needs more than MAX_DEFLECT_WIDTHS bundle widths, or whose every
+ *           detour is itself blocked, stays a problem.  The deflected spine is what everything
+ *           below follows; the user's spine itself is not changed, though a moved corner is no
+ *           longer on the deflected one.
  *   Underpasses  a span blocked on the front layer and open on the back one: every net dives
  *           before it and surfaces after it, at the nearest spots where every lane's via is
  *           clear, lane order unchanged.  Blocked on the back layer only: no stage there.
@@ -271,6 +277,9 @@ public:
      */
     double ArclengthAt( const VECTOR2I& aP, double* aDistance = nullptr ) const;
 
+    /// Net aNet's lane from arclength aS0 to aS1, through the rounded spine's vertices between.
+    SHAPE_LINE_CHAIN LaneLine( int aNet, double aS0, double aS1 ) const;
+
     /// Radius the spine's corners are rounded to.
     double CornerRadius() const { return m_radius; }
 
@@ -288,7 +297,7 @@ private:
                     const std::function<void( const std::vector<VECTOR2D>& )>& aShape );
     bool   deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, int aSpans, int& aTrials,
                     const std::function<void( const std::vector<VECTOR2D>& )>& aShape );
-    bool   shiftBlockedBoth( const VECTOR2D& aA, const VECTOR2D& aB, double aShift );
+    bool   shiftBlockedBoth( double aS0, double aS1, double aShift );
     int    countProblems( PROBLEM_KIND aKind ) const;
     void   probeObstacles();
     bool   cellBlocked( double aA, double aB, int aLayer );

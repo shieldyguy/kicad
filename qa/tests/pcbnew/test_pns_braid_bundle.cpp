@@ -1311,6 +1311,81 @@ BOOST_AUTO_TEST_CASE( WallCannotBePassed )
 }
 
 
+/**
+ * A hole of aDiameter mm at aHole (mm) on a spine through aSpine (mm), four nets with a swap:
+ * the bundle must get past it, wherever on the spine it sits, with every spacing and obstacle
+ * check as strict as on a straight.  The user's vertices may move when the detour moves a
+ * corner; the drawn spine itself is not the bundle's to change.
+ */
+void detourCase( const std::vector<VECTOR2D>& aSpine, const VECTOR2D& aHole, double aDiameter )
+{
+    std::vector<VECTOR2I> spine;
+
+    for( const VECTOR2D& p : aSpine )
+        spine.emplace_back( mm( p.x ), mm( p.y ) );
+
+    CASE c{ spine, { 0, 1, 2, 3 }, { 0, 2, 1, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    OBSTACLES obstacles;
+    obstacles.m_holes.push_back( { VECTOR2I( mm( aHole.x ), mm( aHole.y ) ), mm( aDiameter ) } );
+
+    BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
+    picture( bundle, &obstacles );
+    reportDetours( bundle );
+
+    checkBundle( bundle, starts, ends, params() );
+    checkObstacles( bundle, obstacles );
+
+    BOOST_CHECK_EQUAL( bundle.BlockedBothCount(), 0 );
+    BOOST_CHECK_GE( bundle.Deflections().size(), 1 );
+    BOOST_CHECK_EQUAL( bundle.Windows().size(), 1 );
+}
+
+
+const std::vector<VECTOR2D> BENT = { VECTOR2D( 0, 0 ), VECTOR2D( 30, 0 ), VECTOR2D( 55, 25 ) };
+
+
+BOOST_AUTO_TEST_CASE( HoleAtCorner )
+{
+    detourCase( BENT, VECTOR2D( 30, 0 ), 1.5 );
+}
+
+
+BOOST_AUTO_TEST_CASE( HoleJustBeforeCorner )
+{
+    detourCase( BENT, VECTOR2D( 27.5, 0.2 ), 1.5 );
+}
+
+
+BOOST_AUTO_TEST_CASE( HoleJustAfterCorner )
+{
+    detourCase( BENT, VECTOR2D( 31.8, 1.6 ), 1.5 );
+}
+
+
+BOOST_AUTO_TEST_CASE( HoleOnShortStretch )
+{
+    // An 11 mm diagonal between two bends, the hole in its middle
+    detourCase( { VECTOR2D( 0, 0 ), VECTOR2D( 25, 0 ), VECTOR2D( 33, 8 ), VECTOR2D( 60, 8 ) },
+                VECTOR2D( 29, 4.2 ), 1.5 );
+}
+
+
+BOOST_AUTO_TEST_CASE( HoleNearStart )
+{
+    detourCase( { VECTOR2D( 0, 0 ), VECTOR2D( 60, 0 ) }, VECTOR2D( 5, 0.3 ), 1.5 );
+}
+
+
+BOOST_AUTO_TEST_CASE( HoleNearEnd )
+{
+    detourCase( { VECTOR2D( 0, 0 ), VECTOR2D( 60, 0 ) }, VECTOR2D( 55, 0.3 ), 1.5 );
+}
+
+
 BOOST_AUTO_TEST_CASE( ViaMovesOffBlockedSpot )
 {
     // Where the swap's first via would go, vias are not allowed: it moves
@@ -1364,7 +1439,9 @@ BOOST_AUTO_TEST_CASE( MismatchedNetsAreInvalid )
 
 
 /**
- * The placer end to end: four pads of MCIO1 selected, a spine towards IN1, one commit.
+ * The placer end to end: four pads of MCIO1 selected, a spine towards IN1 over the board's
+ * carpet of stitching vias.  The bundle cannot pass it: the blocked stretches are marked, and
+ * accepting is refused, with the reason, while editing goes on.  Nothing is committed.
  */
 namespace
 {
@@ -1412,7 +1489,7 @@ VECTOR2I at( double aX, double aY )
 } // namespace
 
 
-BOOST_FIXTURE_TEST_CASE( PlacerCommitsWholeBundleOnce, BRAID_BUNDLE_FIXTURE )
+BOOST_FIXTURE_TEST_CASE( PlacerRefusesBlockedBundle, BRAID_BUNDLE_FIXTURE )
 {
     KI_TEST::LoadBoard( m_settingsManager, "issue24772/fw16_MCIO8i", m_board );
     BOOST_REQUIRE( m_board );
@@ -1499,17 +1576,40 @@ BOOST_FIXTURE_TEST_CASE( PlacerCommitsWholeBundleOnce, BRAID_BUNDLE_FIXTURE )
     BOOST_CHECK_GT( bundle->ViaCount(), 0 );
     BOOST_CHECK_GT( placer->Traces().Size(), 4 );
 
+    // The lanes through each stretch blocked on both layers are marked as colliding
+    BOOST_CHECK_EQUAL( placer->Marks().size(), both * bundle->Runs().size() );
+
+    for( const PNS::LINE& mark : placer->Marks() )
+        BOOST_CHECK( mark.Marker() & PNS::MK_VIOLATION );
+
     // A double-click finishes drawing on the last fixed vertex and starts editing, committing
-    // nothing; accepting (Enter) commits once
+    // nothing; accepting (Enter) is refused, the reason said, and editing goes on
     BOOST_CHECK( !m_router.FixRoute( spine.back(), nullptr, true, false ) );
     BOOST_CHECK( placer->IsEditing() );
     BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
-    BOOST_CHECK( m_router.FixRoute( spine.back(), nullptr, true, false ) );
+
+    BOOST_CHECK_GT( placer->BodyCollisions(), 0 );
+    BOOST_CHECK( !placer->CommitRefusal().IsEmpty() );
+    BOOST_TEST_MESSAGE( "refusal: " << placer->CommitRefusal() );
+    BOOST_CHECK( !m_router.FixRoute( spine.back(), nullptr, true, false ) );
+    BOOST_CHECK( placer->IsEditing() );
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+
+    bool said = false;
+
+    for( const auto& [label, text] : placer->Status( true ) )
+    {
+        BOOST_TEST_MESSAGE( "status " << label << ": " << text );
+        said |= label == wxT( "Accept" );
+    }
+
+    BOOST_CHECK( said );
+
+    // The counted body collisions are marked too
+    BOOST_CHECK_GT( placer->Marks().size(), both * bundle->Runs().size() );
 
     bundle = placer->Bundle();
     BOOST_REQUIRE( bundle );
-
-    const int expectedVias = bundle->ViaCount();
 
     BOOST_TEST_MESSAGE( "milestone 3 spine on the live board: " << placer->Collisions()
                         << " collisions, " << placer->BodyCollisions() << " in the body; "
@@ -1523,7 +1623,7 @@ BOOST_FIXTURE_TEST_CASE( PlacerCommitsWholeBundleOnce, BRAID_BUNDLE_FIXTURE )
 
     if( BRAID_QA::SVG::Enabled() )
     {
-        BRAID_QA::SVG svg( "PnsBraidBundle_PlacerCommitsWholeBundleOnce" );
+        BRAID_QA::SVG svg( "PnsBraidBundle_PlacerRefusesBlockedBundle" );
         BOX2I         area( bundle->RoundedSpine().front() );
 
         for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
@@ -1565,19 +1665,20 @@ BOOST_FIXTURE_TEST_CASE( PlacerCommitsWholeBundleOnce, BRAID_BUNDLE_FIXTURE )
         BOOST_CHECK_MESSAGE( onIn, "run " << run.m_net << " does not end on IN1" );
     }
 
+    // Editing still works: the spine can be moved, and the bundle follows
+    const std::vector<VECTOR2I> rounded = bundle->RoundedSpine();
+
+    BOOST_CHECK( placer->MoveSpineVertex( 2, spine[1] + VECTOR2I( pcbIUScale.mmToIU( 1 ), 0 ) ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK( placer->Bundle()->RoundedSpine() != rounded );
+    BOOST_CHECK( placer->IsEditing() );
+
+    // Leaving the router commits nothing that collides either
+    m_router.CommitRouting();
     m_router.StopRouting();
 
-    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
-    BOOST_CHECK_EQUAL( m_iface.m_vias, expectedVias );
-    BOOST_CHECK( m_iface.m_segLayers.count( front ) );
-    BOOST_CHECK( m_iface.m_segLayers.count( back ) );
-
-    std::set<PNS::NET_HANDLE> wanted;
-
-    for( PNS::ITEM* item : items )
-        wanted.insert( item->Net() );
-
-    BOOST_CHECK( m_iface.m_nets == wanted );
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+    BOOST_CHECK_EQUAL( m_iface.m_added, 0 );
 }
 
 

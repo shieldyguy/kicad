@@ -89,6 +89,12 @@ using namespace std::placeholders;
 #include "router_status_view_item.h"
 #include "pns_block_dragger.h"
 #include "pns_braid_placer.h"
+
+/**
+ * Trace mask for the braid's edit handling: set WXTRACE=KICAD_BRAID in the environment to log
+ * every drag start, drag step, accept, refusal and early return in handleBraidEdit().
+ */
+static const wxChar traceBraid[] = wxT( "KICAD_BRAID" );
 #include "pns_component_dragger.h"
 #include "pns_router.h"
 #include "pns_itemset.h"
@@ -1938,9 +1944,27 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
         {
             BRAID_EDIT edit = handleBraidEdit( *evt );
 
-            // Accepted: the commit follows the loop, as one undo step
+            // Accepted: the commit follows the loop, as one undo step.  A bundle whose body
+            // collides is not committed: editing goes on, and the panel says why.
             if( edit == BRAID_EDIT::ACCEPT )
+            {
+                if( PNS::BRAID_PLACER* placer = braidEditing() )
+                {
+                    wxString refusal = placer->CommitRefusal();
+
+                    if( !refusal.IsEmpty() )
+                    {
+                        wxLogTrace( traceBraid, wxT( "accept refused: %s" ), refusal );
+                        frame()->ShowInfoBarError( refusal, true );
+                        m_router->Move( m_endSnapPoint, nullptr );
+                        updateBraidStatus();
+                        continue;
+                    }
+                }
+
+                wxLogTrace( traceBraid, wxT( "accepted" ) );
                 break;
+            }
 
             if( edit == BRAID_EDIT::HANDLED )
             {
@@ -3758,6 +3782,11 @@ void ROUTER_TOOL::updateBraidStatus()
 
         for( const auto& [label, text] : placer->Status( count ) )
             status += label + wxT( ": " ) + text + wxT( "\n" );
+
+        // The count marks the colliding body pieces: redraw to show them.  While editing a
+        // redraw does not rebuild, so the marks stay.
+        if( count && placer->IsEditing() && placer->BodyCollisions() > 0 )
+            m_router->Move( m_endSnapPoint, nullptr );
     }
     else
     {
@@ -3870,8 +3899,16 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
 {
     PNS::BRAID_PLACER* placer = braidEditing();
 
-    if( !placer || !placer->Bundle() )
+    if( !placer )
         return BRAID_EDIT::NOT_HANDLED;
+
+    // An edit keeps the last bundle on show when the spine gives none, so there always is one
+    // while editing; should there not be, the event is still the edit's, never drawing's
+    if( !placer->Bundle() )
+    {
+        wxLogTrace( traceBraid, wxT( "editing with no bundle: event swallowed" ) );
+        return BRAID_EDIT::HANDLED;
+    }
 
     const VECTOR2I pos = aEvent.HasPosition() ? VECTOR2I( aEvent.Position() )
                                                : VECTOR2I( controls()->GetCursorPosition( false ) );
@@ -3909,14 +3946,31 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
 
                 if( m_braidDrag < vertices )
                 {
-                    // The cursor snapped as when drawing the spine
-                    updateEndItem( aDrag );
-                    placer->MoveSpineVertex( m_braidDrag, m_endSnapPoint );
+                    // The vertex follows the cursor, on the grid.  Not by updateEndItem(): while
+                    // routing it takes a drag event's origin for its position (a fast click
+                    // arrives as a short drag), which pinned the vertex where the drag began.
+                    GAL* gal = getView()->GetGAL();
+
+                    m_gridHelper->SetUseGrid( gal->GetGridSnapping() && !aDrag.DisableGridSnapping() );
+                    m_gridHelper->SetSnap( false );
+                    m_endSnapPoint = m_gridHelper->Align( VECTOR2I( aDrag.Position() ), GRID_WIRES );
+                    m_endItem = nullptr;
+
+                    bool moved = placer->MoveSpineVertex( m_braidDrag, m_endSnapPoint );
+
+                    wxLogTrace( traceBraid, wxT( "drag vertex %d to (%d, %d): %s%s" ), m_braidDrag,
+                                m_endSnapPoint.x, m_endSnapPoint.y,
+                                moved ? wxT( "moved" ) : wxT( "not moved" ),
+                                placer->IsBundleStale() ? wxT( ", no bundle there (last shown)" )
+                                                        : wxT( "" ) );
                 }
                 else
                 {
                     double s = placer->Bundle()->ArclengthAt( aDrag.Position() );
                     placer->NudgeStage( m_braidDrag - vertices, m_braidDragNudge + s - m_braidDragS );
+
+                    wxLogTrace( traceBraid, wxT( "drag pill %d: nudge %.0f" ), m_braidDrag - vertices,
+                                m_braidDragNudge + s - m_braidDragS );
                 }
 
                 edited();
@@ -3929,6 +3983,10 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
 
                 m_braidDrag = aHandle;
                 m_braidTouched = aHandle;
+
+                wxLogTrace( traceBraid, wxT( "drag start: handle %d (%s) at (%d, %d)" ), aHandle,
+                            aHandle < vertices ? wxT( "vertex" ) : wxT( "pill" ), aOrigin.x,
+                            aOrigin.y );
 
                 if( aHandle >= vertices )
                 {
@@ -3948,6 +4006,7 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
 
         if( aEvent.IsMouseUp( BUT_LEFT ) )
         {
+            wxLogTrace( traceBraid, wxT( "drag end: handle %d" ), m_braidDrag );
             m_braidDrag = -1;
             m_braidCount = true;
             updateBraidHandles();
@@ -3971,6 +4030,11 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         {
             startDrag( handle, origin );
             dragTo( aEvent );
+        }
+        else
+        {
+            wxLogTrace( traceBraid, wxT( "drag at (%d, %d): no handle and not on the bundle" ),
+                        origin.x, origin.y );
         }
 
         return BRAID_EDIT::HANDLED;

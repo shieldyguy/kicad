@@ -228,6 +228,32 @@ VECTOR2I BRAID_BUNDLE::PointAt( double aS, double aOffset ) const
 }
 
 
+SHAPE_LINE_CHAIN BRAID_BUNDLE::LaneLine( int aNet, double aS0, double aS1 ) const
+{
+    SHAPE_LINE_CHAIN chain;
+
+    if( m_path.size() < 2 || !m_plan )
+        return chain;
+
+    auto lanePoint =
+            [&]( double aS )
+            {
+                return toGrid( pointAt( aS, offsetOf( laneAt( aNet, aS ) ) ) );
+            };
+
+    chain.Append( lanePoint( aS0 ) );
+
+    for( double s : m_cum )
+    {
+        if( s > aS0 + S_EPSILON && s < aS1 - S_EPSILON )
+            chain.Append( lanePoint( s ) );
+    }
+
+    chain.Append( lanePoint( aS1 ) );
+    return chain;
+}
+
+
 double BRAID_BUNDLE::StageNudge( int aStage ) const
 {
     for( size_t k = 0; k < m_windows.size() && k < m_baseWindows.size(); k++ )
@@ -628,52 +654,109 @@ void BRAID_BUNDLE::pushOff( std::vector<VECTOR2D>& aSpine,
 }
 
 
+namespace {
+
+/// Arclength along aPts at each of its vertices.
+std::vector<double> arclengths( const std::vector<VECTOR2D>& aPts )
+{
+    std::vector<double> cum = { 0.0 };
+
+    for( size_t i = 0; i + 1 < aPts.size(); i++ )
+        cum.push_back( cum.back() + ( aPts[i + 1] - aPts[i] ).EuclideanNorm() );
+
+    return cum;
+}
+
+
+/// The arclength along aPts (aCum its arclengths) of its point nearest aP.
+double arclengthOf( const std::vector<VECTOR2D>& aPts, const std::vector<double>& aCum,
+                    const VECTOR2D& aP )
+{
+    double best = std::numeric_limits<double>::max();
+    double at = 0.0;
+
+    for( size_t i = 0; i + 1 < aPts.size(); i++ )
+    {
+        const double   len = aCum[i + 1] - aCum[i];
+        const VECTOR2D t = unit( aPts[i + 1] - aPts[i] );
+        const double   u = std::clamp( ( aP - aPts[i] ).Dot( t ), 0.0, len );
+        const double   d = ( aPts[i] + t * u - aP ).EuclideanNorm();
+
+        if( d < best )
+        {
+            best = d;
+            at = aCum[i] + u;
+        }
+    }
+
+    return at;
+}
+
+
+/// The segment arclength aC lies on, by the arclengths aCum of its polyline.
+int segmentAt( const std::vector<double>& aCum, double aC )
+{
+    int i = (int) ( std::upper_bound( aCum.begin(), aCum.end(), aC ) - aCum.begin() ) - 1;
+
+    return std::clamp( i, 0, (int) aCum.size() - 2 );
+}
+
+
+/// The turn at vertex aI of aPts, 0 to pi.
+double turnAt( const std::vector<VECTOR2D>& aPts, size_t aI )
+{
+    const VECTOR2D tin = unit( aPts[aI] - aPts[aI - 1] );
+    const VECTOR2D tout = unit( aPts[aI + 1] - aPts[aI] );
+
+    return std::acos( std::clamp( tin.Dot( tout ), -1.0, 1.0 ) );
+}
+
+
+/// How many corners of aPts a rounding of aRadius sharpens, by the rule roundSpine follows.
+int sharpCorners( const std::vector<VECTOR2D>& aPts, double aRadius )
+{
+    const size_t last = aPts.size() - 1;
+    int          count = 0;
+
+    for( size_t i = 1; i < last; i++ )
+    {
+        const double theta = turnAt( aPts, i );
+        const double availIn = ( aPts[i] - aPts[i - 1] ).EuclideanNorm() * ( i == 1 ? 1.0 : 0.5 );
+        const double availOut = ( aPts[i + 1] - aPts[i] ).EuclideanNorm()
+                                * ( i + 1 == last ? 1.0 : 0.5 );
+
+        if( theta > M_PI - 1e-6 || aRadius * std::tan( theta / 2.0 ) > std::min( availIn, availOut ) )
+            count++;
+    }
+
+    return count;
+}
+
+} // namespace
+
+
 bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, int aSpans,
                             int& aTrials,
                             const std::function<void( const std::vector<VECTOR2D>& )>& aShape )
 {
-    // The straight of the spine the span lies on; a span on a rounded corner gets no detour
-    const double tolerance = 4.0;
-    const VECTOR2D pa = pointAt( aSpan.m_s0, 0.0 );
-    const VECTOR2D pb = pointAt( aSpan.m_s1, 0.0 );
-    int            seg = -1;
-    double         u0 = 0.0;
-    double         u1 = 0.0;
-    double         len = 0.0;
-    VECTOR2D       t;
-    VECTOR2D       n;
+    const std::vector<double> cum = arclengths( aSpine );
+    const double              total = cum.back();
+    const double              width = 2.0 * HalfWidth() + m_pitch;
+    const double              limit = MAX_DEFLECT_WIDTHS * width;
+    const double              step = m_pitch / 2.0;
+    const double              radius = m_radius;
 
-    for( size_t i = 0; i + 1 < aSpine.size() && seg < 0; i++ )
-    {
-        len = ( aSpine[i + 1] - aSpine[i] ).EuclideanNorm();
-        t = unit( aSpine[i + 1] - aSpine[i] );
-        n = leftNormal( t );
+    // Where the span lies on the spine being deflected.  On a rounded corner it is beside the
+    // corner's vertex, which then moves with the detour.
+    double c0 = arclengthOf( aSpine, cum, pointAt( aSpan.m_s0, 0.0 ) );
+    double c1 = arclengthOf( aSpine, cum, pointAt( aSpan.m_s1, 0.0 ) );
 
-        if( std::abs( ( pa - aSpine[i] ).Dot( n ) ) > tolerance
-            || std::abs( ( pb - aSpine[i] ).Dot( n ) ) > tolerance )
-        {
-            continue;
-        }
+    if( c0 > c1 )
+        std::swap( c0, c1 );
 
-        u0 = ( pa - aSpine[i] ).Dot( t );
-        u1 = ( pb - aSpine[i] ).Dot( t );
-
-        if( u0 >= -tolerance && u1 <= len + tolerance )
-            seg = (int) i;
-    }
-
-    if( seg < 0 )
-        return false;
-
-    const VECTOR2D origin = aSpine[seg];
-    const double   width = 2.0 * HalfWidth() + m_pitch;
-    const double   limit = MAX_DEFLECT_WIDTHS * width;
-    const double   step = m_pitch / 2.0;
-    const double   reach = m_pitch;
-    const VECTOR2D a = origin + t * std::max( 0.0, u0 - reach );
-    const VECTOR2D b = origin + t * std::min( len, u1 + reach );
-
-    // The smallest shift on each side that leaves the stretch open on at least one layer
+    // The smallest shift on each side that leaves the bundle open on at least one layer over
+    // the span and a pitch either side, following the rounded spine (around its corners too);
+    // then each a pitch further, should the smallest not do once the detour is rounded
     std::vector<double> shifts;
     bool                found[2] = { false, false };
 
@@ -681,9 +764,9 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, in
     {
         for( int side = 0; side < 2; side++ )
         {
-            double shift = side == 0 ? d : -d;
+            const double shift = side == 0 ? d : -d;
 
-            if( !found[side] && !shiftBlockedBoth( a, b, shift ) )
+            if( !found[side] && !shiftBlockedBoth( aSpan.m_s0 - m_pitch, aSpan.m_s1 + m_pitch, shift ) )
             {
                 found[side] = true;
                 shifts.push_back( shift );
@@ -691,51 +774,226 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, in
         }
     }
 
-    // What this geometry knows, before a trial replaces it
-    const double radius = m_radius;
-    const double runway = m_runway;
-    const int    both = countProblems( PROBLEM_KIND::BLOCKED_BOTH );
-    const int    corners = countProblems( PROBLEM_KIND::CORNER );
-    const bool   lastSeg = seg + 2 == (int) aSpine.size();
-    bool         tried = false;
+    for( size_t i = 0, n = shifts.size(); i < n; i++ )
+    {
+        const double further = shifts[i] + ( shifts[i] > 0.0 ? m_pitch : -m_pitch );
 
-    // shifts is in order of size already, left first on a tie
+        if( std::abs( further ) <= limit + S_EPSILON )
+            shifts.push_back( further );
+    }
+
+    // The tangent length the rounding takes at vertex aV of aSpine
+    auto cornerAt =
+            [&]( size_t aV )
+            {
+                if( aV == 0 || aV + 1 >= aSpine.size() )
+                    return 0.0;
+
+                return radius * std::tan( std::min( turnAt( aSpine, aV ), M_PI - 1e-3 ) / 2.0 );
+            };
+
+    // The point at arclength aC along aSpine, and the left normal there
+    auto pointOn =
+            [&]( double aC, VECTOR2D* aNormal )
+            {
+                const int      i = segmentAt( cum, aC );
+                const VECTOR2D t = unit( aSpine[i + 1] - aSpine[i] );
+
+                if( aNormal )
+                    *aNormal = leftNormal( t );
+
+                return aSpine[i] + t * ( aC - cum[i] );
+            };
+
+    // Where a ramp at aAngle to the spine leaves it before aRun (aDir -1) or rejoins it after
+    // (aDir +1); -1 past either end.  A ramp end too close to the next vertex out for both
+    // corners to round in full goes to that vertex instead: the ramp leaves from the corner.
+    auto rampEnd =
+            [&]( double aRun, double aShift, double aAngle, double aDir )
+            {
+                double c = aRun + aDir * std::abs( aShift ) / std::tan( aAngle );
+
+                if( c < 0.0 || c > total )
+                    return -1.0;
+
+                const int    seg = segmentAt( cum, c );
+                const size_t v = aDir < 0.0 ? seg : seg + 1;
+                const double own = radius * std::tan( aAngle / 2.0 );
+                const bool   end = v == 0 || v + 1 == aSpine.size();
+                const double need = end ? own : 2.0 * std::max( own, cornerAt( v ) );
+
+                if( std::abs( c - cum[v] ) < need )
+                    c = cum[v];
+
+                return c;
+            };
+
+    // The detour: the spine to aA, a ramp to the spine shifted aShift sideways from aRun0 to
+    // aRun1 (each corner on that stretch moved out or in by its miter), a ramp back to the
+    // spine at aB, and the rest of the spine.  Vertices under a ramp go.  With aMerge, a ramp
+    // that would end within a corner's reach of a moved corner runs to that corner instead,
+    // so the moved corner is the detour's bend.  Empty when the shifted stretch would fold.
+    auto detour =
+            [&]( double aA, double aRun0, double aRun1, double aB, double aShift, bool aMerge )
+            {
+                std::vector<VECTOR2D> pts;
+
+                auto push =
+                        [&]( const VECTOR2D& aP )
+                        {
+                            if( pts.empty() || ( aP - pts.back() ).EuclideanNorm() >= 1.0 )
+                                pts.push_back( aP );
+                        };
+
+                std::vector<VECTOR2D> base;
+                std::vector<VECTOR2D> shifted;
+                VECTOR2D              n;
+
+                base.push_back( pointOn( aRun0, &n ) );
+                shifted.push_back( base.back() + n * aShift );
+
+                for( size_t i = 1; i + 1 < aSpine.size(); i++ )
+                {
+                    if( cum[i] <= aRun0 || cum[i] >= aRun1 )
+                        continue;
+
+                    const VECTOR2D n0 = leftNormal( unit( aSpine[i] - aSpine[i - 1] ) );
+                    const VECTOR2D n1 = leftNormal( unit( aSpine[i + 1] - aSpine[i] ) );
+                    const double   k = 1.0 + n0.Dot( n1 );
+
+                    if( k < 0.1 )
+                        return std::vector<VECTOR2D>();
+
+                    base.push_back( aSpine[i] );
+                    shifted.push_back( aSpine[i] + ( n0 + n1 ) / k * aShift );
+                }
+
+                base.push_back( pointOn( aRun1, &n ) );
+                shifted.push_back( base.back() + n * aShift );
+
+                for( size_t j = 0; j + 1 < base.size(); j++ )
+                {
+                    const VECTOR2D along = base[j + 1] - base[j];
+
+                    if( along.EuclideanNorm() >= 1.0
+                        && ( shifted[j + 1] - shifted[j] ).Dot( along ) <= 0.0 )
+                    {
+                        return std::vector<VECTOR2D>();
+                    }
+                }
+
+                if( aMerge && shifted.size() > 2
+                    && ( shifted[1] - shifted[0] ).EuclideanNorm() < 2.0 * radius )
+                {
+                    shifted.erase( shifted.begin() );
+                }
+
+                if( aMerge && shifted.size() > 2
+                    && ( shifted[shifted.size() - 1] - shifted[shifted.size() - 2] ).EuclideanNorm()
+                               < 2.0 * radius )
+                {
+                    shifted.pop_back();
+                }
+
+                for( size_t i = 0; i < aSpine.size() && cum[i] <= aA + 1.0; i++ )
+                    push( aSpine[i] );
+
+                push( pointOn( aA, nullptr ) );
+
+                for( const VECTOR2D& p : shifted )
+                    push( p );
+
+                push( pointOn( aB, nullptr ) );
+
+                for( size_t i = 0; i < aSpine.size(); i++ )
+                {
+                    if( cum[i] >= aB - 1.0 )
+                        push( aSpine[i] );
+                }
+
+                return pts;
+            };
+
+    // What this geometry knows, before a trial replaces it
+    const int both = countProblems( PROBLEM_KIND::BLOCKED_BOTH );
+    const int corners = countProblems( PROBLEM_KIND::CORNER );
+    const int sharp = sharpCorners( aSpine, radius );
+    bool      tried = false;
+
     for( double shift : shifts )
     {
         if( aTrials >= MAX_DETOUR_TRIALS )
             break;
 
-        // The ramp as steep as allowed while its two rounded corners still fit on it
-        double angle = MAX_RAMP_ANGLE;
+        // Ramps as shallow as allowed while their two rounded corners still fit on them; when
+        // that does not fit before an end or a corner, steeper; then with a shorter lead
+        double base = MAX_RAMP_ANGLE;
 
-        while( angle > MIN_RAMP_ANGLE
-               && std::abs( shift ) / std::sin( angle ) < 2.0 * radius * std::tan( angle / 2.0 ) )
+        while( base > MIN_RAMP_ANGLE
+               && std::abs( shift ) / std::sin( base ) < 2.0 * radius * std::tan( base / 2.0 ) )
         {
-            angle *= 0.8;
+            base *= 0.8;
         }
 
-        if( angle <= MIN_RAMP_ANGLE )
+        if( base <= MIN_RAMP_ANGLE )
             continue;
 
-        // The rounded corner at each end of the run beside the obstacle takes this much of
-        // it, so the run starts that much early to be at full shift by the stretch probed
-        const double corner = radius * std::tan( angle / 2.0 );
-        const double ramp = std::abs( shift ) / std::tan( angle );
-        const double run0 = u0 - reach - corner;
-        const double run1 = u1 + reach + corner;
-        const double leave = run0 - ramp;
-        const double rejoin = run1 + ramp;
+        std::vector<double> angles = { base };
 
-        if( leave < ( seg == 0 ? runway : 0.0 ) || rejoin > len - ( lastSeg ? runway : 0.0 ) )
+        for( double steeper : { 2.0 * M_PI / 9.0, 5.0 * M_PI / 18.0, M_PI / 3.0 } )
+        {
+            if( steeper > base
+                && std::abs( shift ) / std::sin( steeper ) >= 2.0 * radius * std::tan( steeper / 2.0 ) )
+            {
+                angles.push_back( steeper );
+            }
+        }
+
+        std::vector<VECTOR2D> trial;
+        double                leave = 0.0;
+        double                rejoin = 0.0;
+
+        for( double lead : { (double) m_pitch, m_pitch / 2.0 } )
+        {
+            for( size_t i = 0; i < angles.size() && trial.empty(); i++ )
+            {
+                for( size_t o = 0; o < angles.size() && trial.empty(); o++ )
+                {
+                    // The rounded corner at each end of the shifted stretch takes this much of
+                    // it, so it starts that much early to be at full shift by the stretch probed
+                    const double run0 = c0 - lead - radius * std::tan( angles[i] / 2.0 );
+                    const double run1 = c1 + lead + radius * std::tan( angles[o] / 2.0 );
+
+                    if( run0 <= 0.0 || run1 >= total )
+                        continue;
+
+                    const double a = rampEnd( run0, shift, angles[i], -1.0 );
+                    const double b = rampEnd( run1, shift, angles[o], 1.0 );
+
+                    if( a < 0.0 || b < 0.0 )
+                        continue;
+
+                    std::vector<VECTOR2D> pts = detour( a, run0, run1, b, shift, false );
+
+                    // Sharpening a corner would fold lanes: not even worth a trial
+                    if( pts.size() >= 2 && sharpCorners( pts, radius ) > sharp )
+                        pts = detour( a, run0, run1, b, shift, true );
+
+                    if( pts.size() < 2 || sharpCorners( pts, radius ) > sharp )
+                        continue;
+
+                    trial = std::move( pts );
+                    leave = a;
+                    rejoin = b;
+                }
+            }
+
+            if( !trial.empty() )
+                break;
+        }
+
+        if( trial.empty() )
             continue;
-
-        std::vector<VECTOR2D> trial( aSpine.begin(), aSpine.begin() + seg + 1 );
-
-        trial.push_back( origin + t * leave );
-        trial.push_back( origin + t * run0 + n * shift );
-        trial.push_back( origin + t * run1 + n * shift );
-        trial.push_back( origin + t * rejoin );
-        trial.insert( trial.end(), aSpine.begin() + seg + 1, aSpine.end() );
 
         aTrials++;
         tried = true;
@@ -746,26 +1004,29 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, in
         bool clean = countProblems( PROBLEM_KIND::BLOCKED_BOTH ) <= both - aSpans
                      && countProblems( PROBLEM_KIND::CORNER ) <= corners;
 
+        const std::vector<double> trialCum = arclengths( trial );
+        const VECTOR2D            from = pointOn( leave, nullptr );
+        const VECTOR2D            to = pointOn( rejoin, nullptr );
+        const double              lo = arclengthOf( trial, trialCum, from ) - radius;
+        const double              hi = arclengthOf( trial, trialCum, to ) + radius;
+
         for( const PROBLEM& problem : m_problems )
         {
             if( !clean || problem.m_kind != PROBLEM_KIND::BLOCKED_BOTH )
                 continue;
 
-            VECTOR2D p = pointAt( ( problem.m_s0 + problem.m_s1 ) / 2.0, 0.0 ) - origin;
-            double   along = p.Dot( t );
+            const VECTOR2D p = pointAt( ( problem.m_s0 + problem.m_s1 ) / 2.0, 0.0 );
+            const double   along = arclengthOf( trial, trialCum, p );
 
-            if( along > leave - corner && along < rejoin + corner
-                && std::abs( p.Dot( n ) ) < std::abs( shift ) + width )
-            {
+            if( along > lo && along < hi )
                 clean = false;
-            }
         }
+
 
         if( clean )
         {
             aSpine = std::move( trial );
-            m_deflections.push_back( { toGrid( origin + t * leave ), toGrid( origin + t * rejoin ),
-                                       shift } );
+            m_deflections.push_back( { toGrid( from ), toGrid( to ), shift } );
             return true;
         }
     }
@@ -778,32 +1039,52 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, in
 }
 
 
-bool BRAID_BUNDLE::shiftBlockedBoth( const VECTOR2D& aA, const VECTOR2D& aB, double aShift )
+bool BRAID_BUNDLE::shiftBlockedBoth( double aS0, double aS1, double aShift )
 {
-    const double   coarse = std::max( m_step, PROBE_CELL_PITCHES * m_pitch );
-    const VECTOR2D t = unit( aB - aA );
-    const VECTOR2D n = leftNormal( t );
-    const double   length = ( aB - aA ).EuclideanNorm();
+    const double coarse = std::max( m_step, PROBE_CELL_PITCHES * m_pitch );
 
-    // Cells cut at fixed steps along the line, as probeObstacles cuts them
-    std::vector<double> cuts = { 0.0 };
+    aS0 = std::max( 0.0, aS0 );
+    aS1 = std::min( m_length, aS1 );
 
-    lineBounds( aA, t, length, coarse, cuts );
-    cuts.push_back( length );
+    // Cells cut at the rounded spine's vertices and at fixed steps along each segment's line,
+    // as probeObstacles cuts them
+    std::vector<double> cuts = { aS0, aS1 };
+    std::vector<double> line;
+
+    for( size_t j = 0; j + 1 < m_cum.size(); j++ )
+    {
+        if( m_cum[j + 1] <= aS0 || m_cum[j] >= aS1 )
+            continue;
+
+        if( m_cum[j] > aS0 )
+            cuts.push_back( m_cum[j] );
+
+        line.clear();
+        lineBounds( m_path[j], m_tangent[j], m_cum[j + 1] - m_cum[j], coarse, line );
+
+        for( double d : line )
+        {
+            if( m_cum[j] + d > aS0 && m_cum[j] + d < aS1 )
+                cuts.push_back( m_cum[j] + d );
+        }
+    }
+
+    std::sort( cuts.begin(), cuts.end() );
 
     // Cell by cell, as probeObstacles does: blocked on both layers within one cell.  Every
     // lane and half lane, every copper, as in the body.
     for( size_t c = 0; c + 1 < cuts.size(); c++ )
     {
-        const VECTOR2D c0 = aA + t * cuts[c];
-        const VECTOR2D c1 = aA + t * cuts[c + 1];
-        bool           front = false;
-        bool           back = false;
+        if( cuts[c + 1] - cuts[c] < S_EPSILON )
+            continue;
+
+        bool front = false;
+        bool back = false;
 
         for( int half = 0; half <= 2 * ( m_lanes - 1 ); half++ )
         {
-            const VECTOR2D o = n * ( offsetOf( half / 2.0 ) + aShift );
-            const SEG      seg( toGrid( c0 + o ), toGrid( c1 + o ) );
+            const double offset = offsetOf( half / 2.0 ) + aShift;
+            const SEG    seg( PointAt( cuts[c], offset ), PointAt( cuts[c + 1], offset ) );
 
             if( !front )
             {

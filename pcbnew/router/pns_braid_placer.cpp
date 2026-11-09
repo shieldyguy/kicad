@@ -54,6 +54,7 @@ BRAID_PLACER::BRAID_PLACER( ROUTER* aRouter ) :
         m_viaType( VIATYPE::THROUGH ),
         m_idle( true ),
         m_collisionsCounted( false ),
+        m_bundleStale( false ),
         m_bundleMs( 0.0 ),
         m_collisionMs( 0.0 ),
         m_editing( false ),
@@ -444,11 +445,23 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
     lines.emplace_back( _( "Problems" ), problems.IsEmpty() ? _( "none" ) : problems );
 
+    if( m_bundleStale )
+    {
+        lines.emplace_back( _( "Spine" ), _( "gives no bundle as it is; the last one is shown, "
+                                             "and cannot be accepted" ) );
+    }
+
     if( aCountCollisions || m_collisionsCounted )
     {
         m_lastCollisions = wxString::Format( _( "%d (%d in the bundle body)" ), Collisions(),
                                              BodyCollisions() );
         lines.emplace_back( _( "Collisions" ), m_lastCollisions );
+
+        if( BodyCollisions() > 0 )
+        {
+            lines.emplace_back( _( "Accept" ), _( "refused while the body collides: move the "
+                                                  "spine clear of what is marked" ) );
+        }
     }
     else if( !m_lastCollisions.IsEmpty() )
     {
@@ -456,11 +469,107 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
                             m_lastCollisions + wxT( " " ) + _( "at the last click" ) );
     }
 
+    if( !( aCountCollisions || m_collisionsCounted ) && m_bundle->BlockedBothCount() > 0 )
+    {
+        lines.emplace_back( _( "Accept" ), _( "refused while the body runs through what is "
+                                              "marked" ) );
+    }
+
     return lines;
 }
 
 
 void BRAID_PLACER::buildBundle( bool aWithHead )
+{
+    // An edit never loses the bundle: when the spine as it is gives none, the last one stays
+    // on show (and may not be committed) until an edit gives one again
+    std::unique_ptr<BRAID_BUNDLE> last = std::move( m_bundle );
+    std::vector<LINE>             lastLines = std::move( m_bundleLines );
+    std::vector<NET_HANDLE>       lastNets = std::move( m_bundleNets );
+
+    m_marks.clear();
+    buildFresh( aWithHead );
+
+    if( !m_bundle && m_editing && last )
+    {
+        m_bundle = std::move( last );
+        m_bundleLines = std::move( lastLines );
+        m_bundleNets = std::move( lastNets );
+        m_bundleStale = true;
+        markBlocked();
+        return;
+    }
+
+    m_bundleStale = false;
+    markBlocked();
+}
+
+
+void BRAID_PLACER::markBlocked()
+{
+    if( !m_bundle )
+        return;
+
+    const int front = Router()->GetInterface()->GetPNSLayerFromBoardLayer( F_Cu );
+    const int back = Router()->GetInterface()->GetPNSLayerFromBoardLayer( B_Cu );
+
+    for( const BRAID_BUNDLE::PROBLEM& problem : m_bundle->Problems() )
+    {
+        if( problem.m_kind != BRAID_BUNDLE::PROBLEM_KIND::BLOCKED_BOTH )
+            continue;
+
+        const double mid = ( problem.m_s0 + problem.m_s1 ) / 2.0;
+
+        for( const BRAID_BUNDLE::RUN& run : m_bundle->Runs() )
+        {
+            bool down = false;
+
+            for( const BRAID_BUNDLE::SPAN& span : run.m_backSpans )
+                down |= span.m_s0 <= mid && mid <= span.m_s1;
+
+            LINE mark;
+            mark.SetNet( m_bundleNets[run.m_net] );
+            mark.SetLayer( down ? back : front );
+            mark.SetWidth( m_width );
+            mark.SetShape( m_bundle->LaneLine( run.m_net, problem.m_s0, problem.m_s1 ) );
+            mark.Mark( MK_VIOLATION );
+            m_marks.push_back( mark );
+        }
+    }
+}
+
+
+wxString BRAID_PLACER::CommitRefusal() const
+{
+    if( !IsBundle() || !m_bundle )
+        return wxEmptyString;
+
+    if( m_bundleStale )
+    {
+        return _( "Not accepted: the spine as it is gives no bundle (the last one is shown); "
+                  "move the vertex back" );
+    }
+
+    const int body = BodyCollisions();
+
+    if( body == 0 )
+        return wxEmptyString;
+
+    const int both = m_bundle->BlockedBothCount();
+
+    if( both > 0 )
+    {
+        return wxString::Format( _( "Not accepted: blocked on both layers at %d place(s), %d "
+                                    "body pieces collide (marked); move the spine clear" ),
+                                 both, body );
+    }
+
+    return wxString::Format( _( "Not accepted: %d body pieces collide (marked); move the spine "
+                                "clear" ), body );
+}
+
+
+void BRAID_PLACER::buildFresh( bool aWithHead )
 {
     using CLOCK = std::chrono::steady_clock;
 
@@ -751,6 +860,19 @@ void BRAID_PLACER::countCollisions() const
         }
 
         m_collisions.push_back( collision );
+
+        if( collision.m_body )
+        {
+            const bool via = item->Kind() == ITEM::VIA_T;
+            LINE       mark;
+
+            mark.SetNet( item->Net() );
+            mark.SetLayer( via ? front : item->Layer() );
+            mark.SetWidth( via ? m_viaDiameter : m_width );
+            mark.SetShape( SHAPE_LINE_CHAIN( std::vector<VECTOR2I>{ collision.m_seg.A, collision.m_seg.B } ) );
+            mark.Mark( MK_VIOLATION );
+            m_marks.push_back( mark );
+        }
     }
 }
 
@@ -764,6 +886,10 @@ bool BRAID_PLACER::commitBundle( bool aWithHead )
         AbortPlacement();
         return false;
     }
+
+    // Copper through what it would hit is not committed: the user moves the spine clear first
+    if( !CommitRefusal().IsEmpty() )
+        return false;
 
     m_world->KillChildren();
     m_branch = m_world->Branch();

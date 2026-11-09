@@ -195,6 +195,26 @@ public:
      */
     std::vector<std::pair<wxString, wxString>> Status( bool aCountCollisions = true ) const;
 
+    /**
+     * Why the bundle may not be committed as it is, in words; empty when it may.  A bundle
+     * whose body collides with the board or with itself (BodyCollisions(), counted here if it
+     * was not yet) is refused, as is one left on show from before an edit that gave no bundle.
+     * Committing it (CommitPlacement(), or FixRoute finishing while editing) then does nothing
+     * and editing goes on.
+     */
+    wxString CommitRefusal() const;
+
+    /**
+     * What the preview marks as colliding, drawn as collision markers: per stretch blocked on
+     * both layers, each lane through it; and, once the collisions are counted, every body piece
+     * that collides.  Rebuilt with the bundle; the braid mode skips the router's own marking.
+     */
+    const std::vector<LINE>& Marks() const { return m_marks; }
+
+    /// True when the bundle on show is the last one an edit left, the spine as it is giving
+    /// none (no length, or no net with a pad to reach).
+    bool IsBundleStale() const { return m_bundleStale; }
+
     /// Milliseconds the last rebuild took: the bundle with its obstacle probes, and the
     /// collision count after it (zero until counted).
     double LastBundleMs() const { return m_bundleMs; }
@@ -256,8 +276,17 @@ private:
     /// The spine as it would be committed now.
     std::vector<VECTOR2I> spinePoints( bool aWithHead ) const;
 
-    /// Rebuild m_bundle and its preview lines from the spine (with or without the head).
+    /**
+     * Rebuild m_bundle and its preview lines from the spine (with or without the head).  While
+     * editing, a spine that gives no bundle keeps the last one on show, marked stale.
+     */
     void buildBundle( bool aWithHead );
+
+    /// buildBundle()'s work, with no bundle at all when the spine gives none.
+    void buildFresh( bool aWithHead );
+
+    /// The marks for a stretch blocked on both layers, per lane.
+    void markBlocked();
 
     /// The pad of aNet, other than aExcept, nearest aNear; false if the net has none.
     bool findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear,
@@ -299,6 +328,8 @@ private:
     mutable std::vector<COLLISION> m_collisions;
     mutable bool                  m_collisionsCounted;
     mutable wxString              m_lastCollisions;   ///< The last count, in words.
+    mutable std::vector<LINE>     m_marks;
+    bool                          m_bundleStale;
     double                        m_bundleMs;
     mutable double                m_collisionMs;
 

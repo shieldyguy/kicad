@@ -883,6 +883,17 @@ bool ROUTER::movePlacing( const VECTOR2I& aP, ITEM* aEndItem )
         }
     }
 
+    // A braid skips markViolations (see updateView) and marks what it knows collides itself:
+    // the lanes through a stretch blocked on both layers, and counted body collisions
+    if( m_mode == PNS_MODE_ROUTE_BRAID )
+    {
+        if( BRAID_PLACER* braid = dynamic_cast<BRAID_PLACER*>( m_placer.get() ) )
+        {
+            for( const LINE& mark : braid->Marks() )
+                m_iface->DisplayItem( &mark, 0 );
+        }
+    }
+
     //ITEM_SET tmp( &current );
 
     updateView( m_placer->CurrentNode( true ), current );
