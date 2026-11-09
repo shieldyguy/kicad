@@ -2529,7 +2529,8 @@ int ROUTER_TOOL::MainLoop( const TOOL_EVENT& aEvent )
         else if( evt->IsClick( BUT_LEFT )
               || evt->IsAction( &ACTIONS::cursorClick )
               || evt->IsAction( &PCB_ACTIONS::routeSingleTrack )
-              || evt->IsAction( &PCB_ACTIONS::routeDiffPair ) )
+              || evt->IsAction( &PCB_ACTIONS::routeDiffPair )
+              || evt->IsAction( &PCB_ACTIONS::routeBraid ) )
         {
             updateStartItem( *evt );
 
@@ -3818,6 +3819,7 @@ void ROUTER_TOOL::setTransitions()
 
     Go( &ROUTER_TOOL::MainLoop,               PCB_ACTIONS::routeSingleTrack.MakeEvent() );
     Go( &ROUTER_TOOL::MainLoop,               PCB_ACTIONS::routeDiffPair.MakeEvent() );
+    Go( &ROUTER_TOOL::MainLoop,               PCB_ACTIONS::routeBraid.MakeEvent() );
     Go( &ROUTER_TOOL::RouteSelected,          PCB_ACTIONS::routerRouteSelected.MakeEvent() );
     Go( &ROUTER_TOOL::RouteSelected,          PCB_ACTIONS::routerRouteSelectedFromEnd.MakeEvent() );
     Go( &ROUTER_TOOL::RouteSelected,          PCB_ACTIONS::routerAutorouteSelected.MakeEvent() );

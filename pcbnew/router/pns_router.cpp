@@ -46,6 +46,7 @@
 #include "pns_block_dragger.h"
 #include "pns_component_dragger.h"
 #include "pns_topology.h"
+#include "pns_braid_placer.h"
 #include "pns_diff_pair_placer.h"
 #include "pns_meander_placer.h"
 #include "pns_meander_skew_placer.h"
@@ -499,6 +500,10 @@ bool ROUTER::StartRouting( const VECTOR2I& aP, ITEM* aStartItem, int aLayer )
 
     case PNS_MODE_TUNE_DIFF_PAIR_SKEW:
         m_placer = std::make_unique<MEANDER_SKEW_PLACER>( this );
+        break;
+
+    case PNS_MODE_ROUTE_BRAID:
+        m_placer = std::make_unique<BRAID_PLACER>( this );
         break;
 
     default:

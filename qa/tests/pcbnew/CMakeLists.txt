@@ -100,6 +100,7 @@ set( QA_PCBNEW_SRCS
     test_issue25074_odb_knockout_textbox.cpp
     test_pcb_control_rehatch.cpp
     test_pns_basics.cpp
+    test_pns_braid_placer.cpp
     test_pad_check.cpp
     test_pad_flashing.cpp
     test_pad_numbering.cpp

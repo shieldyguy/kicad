@@ -3071,6 +3071,16 @@ TOOL_ACTION PCB_ACTIONS::routeDiffPair( TOOL_ACTION_ARGS()
         .Flags( AF_ACTIVATE )
         .Parameter( PNS::PNS_MODE_ROUTE_DIFF_PAIR ) );
 
+TOOL_ACTION PCB_ACTIONS::routeBraid( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.InteractiveRouter.Braid" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Route Braid" ) )
+        .Tooltip( _( "Route a bundle of nets along a spine (experimental)" ) )
+        .Icon( BITMAPS::add_tracks )
+        .ToolbarState( TOOLBAR_STATE::TOGGLE )
+        .Flags( AF_ACTIVATE )
+        .Parameter( PNS::PNS_MODE_ROUTE_BRAID ) );
+
 TOOL_ACTION PCB_ACTIONS::routerSettingsDialog( TOOL_ACTION_ARGS()
         .Name( "pcbnew.InteractiveRouter.SettingsDialog" )
         .Scope( AS_GLOBAL )
