@@ -1,0 +1,462 @@
+/*
+ * This program source code file is part of KiCad, a free EDA CAD application.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 2
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#ifndef BRAID_QA_SVG_H
+#define BRAID_QA_SVG_H
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <board.h>
+#include <footprint.h>
+#include <pad.h>
+#include <pcb_track.h>
+#include <geometry/seg.h>
+#include <geometry/shape_line_chain.h>
+#include <geometry/shape_poly_set.h>
+#include <math/box2.h>
+#include <math/vector2d.h>
+
+#include <router/pns_braid_bundle.h>
+
+
+/**
+ * Pictures of the braid router's test cases.  When BRAID_QA_SVG_DIR is set, each case writes
+ * one SVG there: plain SVG text, millimetres as user units, so every stroke is at true scale;
+ * the picture is scaled to fit with a few millimetres of margin.
+ *
+ * Colours: F.Cu red, B.Cu blue, vias gold rings, pads green, the spine a thin black dash,
+ * obstacle copper grey (F.Cu darker, B.Cu lighter), blocked spans as translucent bands along
+ * the bundle (pink F.Cu, light blue B.Cu), underpasses outlined purple, problems black hatch.
+ */
+namespace BRAID_QA
+{
+
+class SVG
+{
+public:
+    explicit SVG( const std::string& aName ) :
+            m_name( aName ),
+            m_min( std::numeric_limits<double>::max(), std::numeric_limits<double>::max() ),
+            m_max( std::numeric_limits<double>::lowest(), std::numeric_limits<double>::lowest() )
+    {
+    }
+
+    static const char* Dir()
+    {
+        const char* dir = std::getenv( "BRAID_QA_SVG_DIR" );
+        return ( dir && *dir ) ? dir : nullptr;
+    }
+
+    static bool Enabled() { return Dir() != nullptr; }
+
+    /// Grow the picture to hold aP (IU) without drawing anything.
+    void Include( const VECTOR2I& aP, int aRadius = 0 )
+    {
+        if( m_frame )
+            return;
+
+        VECTOR2D p = mm( aP );
+        double   r = aRadius / 1e6;
+
+        m_min.x = std::min( m_min.x, p.x - r );
+        m_min.y = std::min( m_min.y, p.y - r );
+        m_max.x = std::max( m_max.x, p.x + r );
+        m_max.y = std::max( m_max.y, p.y + r );
+    }
+
+    void Polyline( const std::vector<VECTOR2I>& aPts, int aWidth, const std::string& aColor,
+                   double aOpacity = 1.0, const std::string& aExtra = "", bool aGrow = true )
+    {
+        if( aPts.size() < 2 )
+            return;
+
+        std::ostringstream out;
+        out << "<polyline fill=\"none\" stroke=\"" << aColor << "\" stroke-opacity=\"" << aOpacity
+            << "\" stroke-width=\"" << aWidth / 1e6 << "\" stroke-linejoin=\"round\" "
+            << ( aExtra.find( "stroke-linecap" ) == std::string::npos ? "stroke-linecap=\"round\" "
+                                                                       : "" )
+            << aExtra << " points=\"";
+
+        for( const VECTOR2I& p : aPts )
+        {
+            VECTOR2D q = mm( p );
+            out << q.x << "," << q.y << " ";
+
+            if( aGrow )
+                Include( p, aWidth / 2 );
+        }
+
+        out << "\"/>\n";
+        m_body.push_back( out.str() );
+    }
+
+    void Track( const SEG& aSeg, int aWidth, const std::string& aColor, double aOpacity = 0.85 )
+    {
+        Polyline( { aSeg.A, aSeg.B }, aWidth, aColor, aOpacity );
+    }
+
+    void Chain( const SHAPE_LINE_CHAIN& aLine, int aWidth, const std::string& aColor,
+                double aOpacity = 0.85 )
+    {
+        std::vector<VECTOR2I> pts;
+
+        for( int i = 0; i < aLine.PointCount(); i++ )
+            pts.push_back( aLine.CPoint( i ) );
+
+        Polyline( pts, aWidth, aColor, aOpacity );
+    }
+
+    void Circle( const VECTOR2I& aPos, int aDiameter, const std::string& aFill,
+                 double aOpacity = 1.0, const std::string& aStroke = "none", int aStrokeWidth = 0,
+                 bool aGrow = true )
+    {
+        VECTOR2D p = mm( aPos );
+        std::ostringstream out;
+        out << "<circle cx=\"" << p.x << "\" cy=\"" << p.y << "\" r=\"" << aDiameter / 2e6
+            << "\" fill=\"" << aFill << "\" fill-opacity=\"" << aOpacity << "\" stroke=\""
+            << aStroke << "\" stroke-width=\"" << aStrokeWidth / 1e6 << "\"/>\n";
+        m_body.push_back( out.str() );
+
+        if( aGrow )
+            Include( aPos, aDiameter / 2 );
+    }
+
+    void Via( const VECTOR2I& aPos, int aDiameter, int aDrill, const std::string& aColor = "#b8860b" )
+    {
+        Circle( aPos, aDiameter, aColor, 0.9 );
+        Circle( aPos, aDrill, "#ffffff", 1.0 );
+    }
+
+    void Polygon( const SHAPE_LINE_CHAIN& aOutline, const std::string& aFill, double aOpacity = 1.0,
+                  bool aGrow = true )
+    {
+        if( aOutline.PointCount() < 3 )
+            return;
+
+        std::ostringstream out;
+        out << "<polygon fill=\"" << aFill << "\" fill-opacity=\"" << aOpacity << "\" points=\"";
+
+        for( int i = 0; i < aOutline.PointCount(); i++ )
+        {
+            VECTOR2D q = mm( aOutline.CPoint( i ) );
+            out << q.x << "," << q.y << " ";
+
+            if( aGrow )
+                Include( aOutline.CPoint( i ) );
+        }
+
+        out << "\"/>\n";
+        m_body.push_back( out.str() );
+    }
+
+    /// Show only aFrame (IU), whatever else was drawn.
+    void Frame( const BOX2I& aFrame )
+    {
+        m_frame = true;
+        m_min = mm( aFrame.GetOrigin() );
+        m_max = mm( aFrame.GetEnd() );
+    }
+
+    /// A line of text in the caption under the title.
+    void Caption( const std::string& aText ) { m_caption.push_back( aText ); }
+
+    /// Write <dir>/<name>.svg; false when BRAID_QA_SVG_DIR is not set or the file fails.
+    bool Write( double aMarginMm = 3.0 ) const
+    {
+        const char* dir = Dir();
+
+        if( !dir || m_min.x > m_max.x )
+            return false;
+
+        double x0 = m_min.x - aMarginMm;
+        double y0 = m_min.y - aMarginMm;
+        double w = m_max.x - m_min.x + 2 * aMarginMm;
+        double h = m_max.y - m_min.y + 2 * aMarginMm;
+
+        // Room above the drawing for a title and caption, sized to the drawing
+        double font = std::max( 0.35, std::min( w / 45.0, std::max( w, h ) / 70.0 ) );
+        double head = font * ( 2.0 + 1.3 * m_caption.size() );
+
+        y0 -= head;
+        h += head;
+
+        double pxPerMm = std::clamp( 1600.0 / std::max( w, h ), 4.0, 200.0 );
+
+        std::ofstream file( std::string( dir ) + "/" + m_name + ".svg" );
+
+        if( !file )
+            return false;
+
+        file << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" << w * pxPerMm
+             << "\" height=\"" << h * pxPerMm << "\" viewBox=\"" << x0 << " " << y0 << " " << w
+             << " " << h << "\">\n";
+        file << "<defs><pattern id=\"hatch\" patternUnits=\"userSpaceOnUse\" width=\"" << font
+             << "\" height=\"" << font << "\" patternTransform=\"rotate(45)\"><line x1=\"0\" y1=\"0\""
+             << " x2=\"0\" y2=\"" << font << "\" stroke=\"#000\" stroke-width=\"" << font / 5
+             << "\"/></pattern></defs>\n";
+        file << "<rect x=\"" << x0 << "\" y=\"" << y0 << "\" width=\"" << w << "\" height=\"" << h
+             << "\" fill=\"#ffffff\"/>\n";
+
+        for( const std::string& element : m_body )
+            file << element;
+
+        // The title and caption last, on white, so nothing drawn runs through them
+        file << "<rect x=\"" << x0 << "\" y=\"" << y0 << "\" width=\"" << w << "\" height=\""
+             << head << "\" fill=\"#ffffff\" fill-opacity=\"0.92\"/>\n";
+
+        double ty = y0 + font * 1.3;
+
+        file << "<text x=\"" << x0 + font << "\" y=\"" << ty << "\" font-family=\"Helvetica, Arial,"
+             << " sans-serif\" font-size=\"" << font * 1.2 << "\" font-weight=\"bold\">"
+             << escape( m_name ) << "</text>\n";
+
+        for( const std::string& line : m_caption )
+        {
+            ty += font * 1.3;
+            file << "<text x=\"" << x0 + font << "\" y=\"" << ty << "\" font-family=\"Helvetica,"
+                 << " Arial, sans-serif\" font-size=\"" << font << "\">" << escape( line )
+                 << "</text>\n";
+        }
+
+        file << "</svg>\n";
+        return true;
+    }
+
+private:
+    static VECTOR2D mm( const VECTOR2I& aP ) { return VECTOR2D( aP.x / 1e6, aP.y / 1e6 ); }
+
+    static std::string escape( const std::string& aText )
+    {
+        std::string out;
+
+        for( char c : aText )
+        {
+            switch( c )
+            {
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '&': out += "&amp;"; break;
+            default: out += c;
+            }
+        }
+
+        return out;
+    }
+
+    std::string              m_name;
+    bool                     m_frame = false;
+    VECTOR2D                 m_min;
+    VECTOR2D                 m_max;
+    std::vector<std::string> m_body;
+    std::vector<std::string> m_caption;
+};
+
+
+inline const char* FRONT_COLOR = "#d62728";
+inline const char* BACK_COLOR = "#1f77b4";
+inline const char* PAD_COLOR = "#2ca02c";
+inline const char* OBSTACLE_FRONT = "#6e6e6e";
+inline const char* OBSTACLE_BACK = "#b4b4b4";
+
+
+/// The band of the bundle from aS0 to aS1 along its rounded spine.
+inline std::vector<VECTOR2I> bandPoints( const PNS::BRAID_BUNDLE& aBundle, double aS0, double aS1 )
+{
+    std::vector<VECTOR2I> pts;
+    int                   steps = std::max( 1, (int) std::ceil( ( aS1 - aS0 ) / 1e5 ) );
+
+    for( int k = 0; k <= steps; k++ )
+        pts.push_back( aBundle.PointAt( aS0 + ( aS1 - aS0 ) * k / steps ) );
+
+    return pts;
+}
+
+
+/**
+ * Draw a bundle: blocked spans, underpasses and problems as bands under it, then B.Cu tracks,
+ * F.Cu tracks, vias, the spine and the pads.
+ */
+inline void DrawBundle( SVG& aSvg, const PNS::BRAID_BUNDLE& aBundle, int aFrontLayer,
+                        int aBackLayer, int aTrackWidth, int aViaDiameter, int aViaDrill,
+                        int aPadDiameter )
+{
+    if( !aBundle.IsValid() )
+        return;
+
+    int band = (int) ( 2.0 * aBundle.HalfWidth() + 3.0 * aTrackWidth );
+
+    for( const PNS::BRAID_BUNDLE::SPAN& span : aBundle.Blocked( aFrontLayer ) )
+        aSvg.Polyline( bandPoints( aBundle, span.m_s0, span.m_s1 ), band, "#ff9896", 0.45,
+                       "stroke-linecap=\"butt\"" );
+
+    for( const PNS::BRAID_BUNDLE::SPAN& span : aBundle.Blocked( aBackLayer ) )
+        aSvg.Polyline( bandPoints( aBundle, span.m_s0, span.m_s1 ), band, "#9ec5f0", 0.45,
+                       "stroke-linecap=\"butt\"" );
+
+    for( const PNS::BRAID_BUNDLE::SPAN& span : aBundle.Underpasses() )
+    {
+        std::vector<VECTOR2I> pts = bandPoints( aBundle, span.m_s0, span.m_s1 );
+        aSvg.Polyline( pts, band + 2 * aTrackWidth, "#9467bd", 0.18, "stroke-linecap=\"butt\"" );
+    }
+
+    for( const PNS::BRAID_BUNDLE::PROBLEM& problem : aBundle.Problems() )
+    {
+        double s1 = std::max( problem.m_s1, problem.m_s0 + 1e4 );
+        aSvg.Polyline( bandPoints( aBundle, problem.m_s0, s1 ), band + 4 * aTrackWidth,
+                       "url(#hatch)", 0.6, "stroke-linecap=\"butt\"" );
+    }
+
+    for( int pass = 0; pass < 2; pass++ )
+    {
+        int         layer = pass == 0 ? aBackLayer : aFrontLayer;
+        const char* color = pass == 0 ? BACK_COLOR : FRONT_COLOR;
+
+        for( const PNS::BRAID_BUNDLE::RUN& run : aBundle.Runs() )
+        {
+            for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+            {
+                if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::TRACK && piece.m_layer == layer )
+                    aSvg.Chain( piece.m_line, aTrackWidth, color, 0.85 );
+            }
+        }
+    }
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA )
+                aSvg.Via( piece.m_pos, aViaDiameter, aViaDrill );
+        }
+    }
+
+    std::vector<VECTOR2I> spine( aBundle.RoundedSpine() );
+    aSvg.Polyline( spine, std::max( 1, aTrackWidth / 6 ), "#000000", 0.7,
+                   "stroke-dasharray=\"" + std::to_string( aTrackWidth * 2 / 1e6 ) + " "
+                           + std::to_string( aTrackWidth / 1e6 ) + "\"" );
+
+    if( aPadDiameter > 0 )
+    {
+        for( const PNS::BRAID_BUNDLE::RUN& run : aBundle.Runs() )
+        {
+            aSvg.Circle( run.m_startPad, aPadDiameter, PAD_COLOR, 0.8 );
+            aSvg.Circle( run.m_endPad, aPadDiameter, PAD_COLOR, 0.8 );
+        }
+    }
+
+    std::ostringstream caption;
+    caption << aBundle.Runs().size() << " nets, " << aBundle.ViaCount() << " vias, "
+            << aBundle.Windows().size() << " stages, " << aBundle.Underpasses().size()
+            << " underpasses, pitch " << aBundle.Pitch() / 1e6 << " mm"
+            << ( aBundle.Fits() ? "" : ", DOES NOT FIT" );
+    aSvg.Caption( caption.str() );
+
+    for( const PNS::BRAID_BUNDLE::PROBLEM& problem : aBundle.Problems() )
+    {
+        std::ostringstream line;
+        line << "problem: " << PNS::BRAID_BUNDLE::ProblemName( problem.m_kind ) << " at s "
+             << problem.m_s0 / 1e6 << " .. " << problem.m_s1 / 1e6 << " mm";
+        aSvg.Caption( line.str() );
+    }
+
+    aSvg.Caption( "F.Cu red, B.Cu blue, vias gold, pads green, obstacles grey" );
+    aSvg.Caption( "bands: pink F.Cu blocked, blue B.Cu blocked, purple underpass, hatch problem" );
+}
+
+/**
+ * The board's own copper on F.Cu and B.Cu inside aArea, grey: tracks, vias and pads.  B.Cu
+ * first and lighter, so F.Cu reads on top.
+ */
+inline void DrawBoardCopper( SVG& aSvg, BOARD* aBoard, const BOX2I& aArea )
+{
+    for( PCB_LAYER_ID layer : { B_Cu, F_Cu } )
+    {
+        const char* color = layer == F_Cu ? OBSTACLE_FRONT : OBSTACLE_BACK;
+
+        for( PCB_TRACK* track : aBoard->Tracks() )
+        {
+            if( !track->GetBoundingBox().Intersects( aArea ) )
+                continue;
+
+            if( track->Type() == PCB_VIA_T )
+            {
+                if( layer == F_Cu )
+                {
+                    PCB_VIA* via = static_cast<PCB_VIA*>( track );
+                    aSvg.Circle( via->GetPosition(), via->GetWidth( F_Cu ), OBSTACLE_FRONT, 1.0,
+                                 "none", 0, false );
+                    aSvg.Circle( via->GetPosition(), via->GetDrillValue(), "#ffffff", 1.0, "none",
+                                 0, false );
+                }
+
+                continue;
+            }
+
+            if( track->GetLayer() != layer )
+                continue;
+
+            if( track->Type() == PCB_TRACE_T )
+            {
+                aSvg.Polyline( { track->GetStart(), track->GetEnd() }, track->GetWidth(), color,
+                               1.0, "", false );
+            }
+            else
+            {
+                SHAPE_POLY_SET poly;
+                track->TransformShapeToPolygon( poly, layer, 0, pcbIUScale.mmToIU( 0.005 ),
+                                                ERROR_INSIDE );
+
+                for( int i = 0; i < poly.OutlineCount(); i++ )
+                    aSvg.Polygon( poly.COutline( i ), color, 1.0, false );
+            }
+        }
+
+        for( FOOTPRINT* footprint : aBoard->Footprints() )
+        {
+            for( PAD* pad : footprint->Pads() )
+            {
+                if( !pad->IsOnLayer( layer ) || !pad->GetBoundingBox().Intersects( aArea ) )
+                    continue;
+
+                SHAPE_POLY_SET poly;
+                pad->TransformShapeToPolygon( poly, layer, 0, pcbIUScale.mmToIU( 0.005 ),
+                                              ERROR_INSIDE );
+
+                for( int i = 0; i < poly.OutlineCount(); i++ )
+                    aSvg.Polygon( poly.COutline( i ), color, 1.0, false );
+
+                if( pad->HasHole() && layer == F_Cu )
+                    aSvg.Circle( pad->GetPosition(), pad->GetDrillSize().x, "#ffffff", 1.0, "none",
+                                 0, false );
+            }
+        }
+    }
+}
+
+} // namespace BRAID_QA
+
+#endif // BRAID_QA_SVG_H

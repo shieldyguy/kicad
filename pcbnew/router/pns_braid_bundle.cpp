@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <tuple>
@@ -43,6 +45,12 @@ constexpr double ARC_STEP = M_PI / 18.0;
 
 /// Arclengths closer than this are the same place on the spine.
 constexpr double S_EPSILON = 1e-6;
+
+/// Obstacle probes look this many pitches ahead at a time before bisecting a blocked cell.
+constexpr double PROBE_CELL_PITCHES = 2.0;
+
+/// A net's back-layer stretches closer than this many pitches merge into one.
+constexpr double MERGE_PITCHES = 4.0;
 
 
 VECTOR2D unit( const VECTOR2D& aV )
@@ -153,7 +161,9 @@ BRAID_BUNDLE::BRAID_BUNDLE( const std::vector<PAD_END>& aStart, const std::vecto
         m_radius( 0.0 ),
         m_length( 0.0 ),
         m_runway( 0.0 ),
-        m_lead( 0.0 )
+        m_lead( 0.0 ),
+        m_step( 1.0 ),
+        m_probes( 0 )
 {
     build( aStart, aEnd, aSpine );
 }
@@ -171,6 +181,54 @@ const BRAID_BUNDLE::RUN* BRAID_BUNDLE::RunOf( int aNet ) const
     }
 
     return nullptr;
+}
+
+
+const char* BRAID_BUNDLE::ProblemName( PROBLEM_KIND aKind )
+{
+    switch( aKind )
+    {
+    case PROBLEM_KIND::CORNER:       return "corner sharpened";
+    case PROBLEM_KIND::SQUEEZED:     return "stages squeezed";
+    case PROBLEM_KIND::BLOCKED_BOTH: return "blocked on both layers";
+    case PROBLEM_KIND::NO_VIA_SPOT:  return "no via spot for an underpass";
+    }
+
+    return "";
+}
+
+
+const std::vector<BRAID_BUNDLE::SPAN>& BRAID_BUNDLE::Blocked( int aLayer ) const
+{
+    return aLayer == m_params.m_backLayer ? m_blockedBack : m_blockedFront;
+}
+
+
+VECTOR2I BRAID_BUNDLE::PointAt( double aS, double aOffset ) const
+{
+    if( m_path.size() < 2 )
+        return VECTOR2I();
+
+    return toGrid( pointAt( aS, aOffset ) );
+}
+
+
+void BRAID_BUNDLE::addProblem( PROBLEM_KIND aKind, double aS0, double aS1 )
+{
+    m_problems.push_back( { aKind, aS0, aS1 } );
+    m_fits = false;
+}
+
+
+bool BRAID_BUNDLE::overlaps( const std::vector<SPAN>& aSpans, double aA, double aB ) const
+{
+    for( const SPAN& span : aSpans )
+    {
+        if( span.m_s0 <= aB && span.m_s1 >= aA )
+            return true;
+    }
+
+    return false;
 }
 
 
@@ -261,25 +319,46 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
 
     m_lanes = (int) startOrder.size();
 
-    // Every lane is wide enough for a via beside its neighbour's track or via.  Wasteful but
-    // safe; tightening the pitch and staggering vias belong to milestone 4's corridor work.
-    if( m_plan->StageCount() > 0 )
-        m_pitch = m_params.m_viaDiameter + clearance + PITCH_HEADROOM;
-    else
-        m_pitch = width + clearance + PITCH_HEADROOM;
-
     // Keeps the motion in a stage window clear of the window's vias
     m_lead = m_params.m_viaDiameter / 2.0 + width / 2.0 + clearance + PITCH_HEADROOM;
+    m_step = std::max( 1.0, width / 2.0 );
 
-    // The innermost lane keeps a pitch of radius, so no offset folds
-    double halfSpan = ( m_lanes - 1 ) / 2.0 * m_pitch;
-    m_radius = halfSpan + m_pitch;
-    m_fits = true;
+    // The geometry that follows from a pitch: the rounded spine, its runways, and what the
+    // obstacles do along it
+    auto geometry =
+            [&]( int aPitch )
+            {
+                m_pitch = aPitch;
+                m_problems.clear();
+                m_fits = true;
 
-    roundSpine( spine );
+                // The innermost lane keeps a pitch of radius, so no offset folds
+                double halfSpan = ( m_lanes - 1 ) / 2.0 * m_pitch;
+                m_radius = halfSpan + m_pitch;
 
-    m_length = m_cum.back();
-    m_runway = std::max( 2.0 * m_pitch, halfSpan );
+                roundSpine( spine );
+
+                m_length = m_cum.back();
+                m_runway = std::max( 2.0 * m_pitch, halfSpan );
+
+                for( const auto& [a, b] : m_corners )
+                    addProblem( PROBLEM_KIND::CORNER, m_cum[a], m_cum[b] );
+
+                probeObstacles();
+                findUnderpasses();
+            };
+
+    // Every lane is wide enough for a via beside its neighbour's track or via whenever a via
+    // may land in it: with any stage, or once the front layer is blocked somewhere (an
+    // underpass puts a via in every lane).  Wasteful but safe; tightening the pitch and
+    // staggering vias belong to the second half of milestone 4.
+    const int viaPitch = m_params.m_viaDiameter + clearance + PITCH_HEADROOM;
+    const int trackPitch = width + clearance + PITCH_HEADROOM;
+
+    geometry( m_plan->StageCount() > 0 ? viaPitch : trackPitch );
+
+    if( m_pitch != viaPitch && !m_blockedFront.empty() )
+        geometry( viaPitch );
 
     layoutWindows();
     buildRuns( aStart, aEnd );
@@ -292,6 +371,7 @@ void BRAID_BUNDLE::roundSpine( const std::vector<VECTOR2D>& aSpine )
 {
     m_path = { aSpine.front() };
     m_onArc.clear();
+    m_corners.clear();
 
     auto append =
             [&]( const VECTOR2D& aP, bool aArc )
@@ -322,18 +402,19 @@ void BRAID_BUNDLE::roundSpine( const std::vector<VECTOR2D>& aSpine )
         {
             // A reversal cannot be rounded at all
             append( aSpine[i], false );
-            m_fits = false;
+            m_corners.emplace_back( (int) m_path.size() - 1, (int) m_path.size() - 1 );
             continue;
         }
 
         double radius = m_radius;
         double tangent = radius * std::tan( theta / 2.0 );
+        bool   sharpened = false;
 
         if( tangent > avail )
         {
             tangent = avail;
             radius = tangent / std::tan( theta / 2.0 );
-            m_fits = false;
+            sharpened = true;
         }
 
         VECTOR2D a = aSpine[i] - tin * tangent;
@@ -342,11 +423,15 @@ void BRAID_BUNDLE::roundSpine( const std::vector<VECTOR2D>& aSpine )
         int      steps = std::max( 1, (int) std::ceil( theta / ARC_STEP ) );
 
         append( a, false );
+        int first = (int) m_path.size() - 1;
 
         for( int k = 1; k < steps; k++ )
             append( centre + rotate( a - centre, side * theta * k / steps ), true );
 
         append( b, true );
+
+        if( sharpened )
+            m_corners.emplace_back( first, (int) m_path.size() - 1 );
     }
 
     append( aSpine.back(), false );
@@ -369,9 +454,229 @@ void BRAID_BUNDLE::roundSpine( const std::vector<VECTOR2D>& aSpine )
 }
 
 
+void BRAID_BUNDLE::probeObstacles()
+{
+    m_blockedFront.clear();
+    m_blockedBack.clear();
+
+    if( !m_params.m_trackBlocked )
+        return;
+
+    // Cell bounds: every vertex of the rounded spine, so each cell lies on one straight segment
+    // and its probes are exact chords of the lanes; the runway ends, where the probes change
+    // from per-net to every-copper; and a coarse step in between.  The probes run along the
+    // lanes, so a coarse cell cannot miss anything; the bisection only sharpens the ends.
+    const double coarse = std::max( m_step, PROBE_CELL_PITCHES * m_pitch );
+    std::vector<double> bounds = m_cum;
+
+    bounds.push_back( std::clamp( m_runway, 0.0, m_length ) );
+    bounds.push_back( std::clamp( m_length - m_runway, 0.0, m_length ) );
+
+    for( size_t j = 0; j + 1 < m_cum.size(); j++ )
+    {
+        int n = (int) std::ceil( ( m_cum[j + 1] - m_cum[j] ) / coarse );
+
+        for( int k = 1; k < n; k++ )
+            bounds.push_back( m_cum[j] + ( m_cum[j + 1] - m_cum[j] ) * k / n );
+    }
+
+    std::sort( bounds.begin(), bounds.end() );
+
+    std::vector<double> cells;
+
+    for( double b : bounds )
+    {
+        if( cells.empty() || b - cells.back() > S_EPSILON )
+            cells.push_back( b );
+    }
+
+    for( int layer : { m_params.m_frontLayer, m_params.m_backLayer } )
+    {
+        std::vector<SPAN>& out = ( layer == m_params.m_backLayer ) ? m_blockedBack
+                                                                     : m_blockedFront;
+
+        auto mark =
+                [&]( double aA, double aB )
+                {
+                    if( !out.empty() && aA - out.back().m_s1 < S_EPSILON )
+                        out.back().m_s1 = aB;
+                    else
+                        out.push_back( { aA, aB } );
+                };
+
+        std::function<bool( double, double )> refine =
+                [&]( double aA, double aB ) -> bool
+                {
+                    if( !cellBlocked( aA, aB, layer ) )
+                        return false;
+
+                    if( aB - aA <= m_step )
+                    {
+                        mark( aA, aB );
+                        return true;
+                    }
+
+                    double mid = ( aA + aB ) / 2.0;
+                    bool   hit = refine( aA, mid );
+
+                    hit |= refine( mid, aB );
+
+                    // Rounding the halves to the grid can lose a grazing hit: keep the whole cell
+                    if( !hit )
+                        mark( aA, aB );
+
+                    return true;
+                };
+
+        for( size_t i = 0; i + 1 < cells.size(); i++ )
+            refine( cells[i], cells[i + 1] );
+    }
+}
+
+
+bool BRAID_BUNDLE::cellBlocked( double aA, double aB, int aLayer )
+{
+    auto probe =
+            [&]( double aOffset, int aNet )
+            {
+                m_probes++;
+                return m_params.m_trackBlocked( SEG( PointAt( aA, aOffset ), PointAt( aB, aOffset ) ),
+                                                aLayer, aNet );
+            };
+
+    // In the runways the lanes hold still and each carries a known net
+    const std::vector<int>* riders = nullptr;
+
+    if( aB <= m_runway + S_EPSILON )
+        riders = &m_plan->StartOrder();
+    else if( aA >= m_length - m_runway - S_EPSILON )
+        riders = &m_plan->Orders().back();
+
+    if( riders )
+    {
+        for( int lane = 0; lane < m_lanes; lane++ )
+        {
+            if( probe( offsetOf( lane ), ( *riders )[lane] ) )
+                return true;
+        }
+
+        return false;
+    }
+
+    // In the body any net may ride any lane, and lanes move inside stage windows: every lane
+    // and half lane, every copper
+    for( int half = 0; half <= 2 * ( m_lanes - 1 ); half++ )
+    {
+        if( probe( offsetOf( half / 2.0 ), -1 ) )
+            return true;
+    }
+
+    return false;
+}
+
+
+bool BRAID_BUNDLE::viaSpotOk( double aS, const std::vector<std::pair<double, int>>& aLanes ) const
+{
+    if( !m_params.m_viaBlocked )
+        return true;
+
+    for( const auto& [offset, net] : aLanes )
+    {
+        m_probes++;
+
+        if( m_params.m_viaBlocked( PointAt( aS, offset ), net ) )
+            return false;
+    }
+
+    return true;
+}
+
+
+void BRAID_BUNDLE::findUnderpasses()
+{
+    m_underpasses.clear();
+
+    // A via reaches further than a lane-width track: start looking for its spot this far out
+    const double margin = std::max( 0.0, ( m_params.m_viaDiameter - m_params.m_trackWidth ) / 2.0 );
+    std::vector<std::pair<double, int>> lanes;
+
+    for( int lane = 0; lane < m_lanes; lane++ )
+        lanes.emplace_back( offsetOf( lane ), -1 );
+
+    // Walk from aFrom in aDir to the first spot where every lane's via is clear.  It must not
+    // be blocked on either layer, and the run to it is on the back layer, so the walk gives up
+    // at back-layer copper.
+    auto search =
+            [&]( double aFrom, double aDir, double& aSpot )
+            {
+                for( double s = aFrom; s > 0.0 && s < m_length; s += aDir * m_step )
+                {
+                    if( overlaps( m_blockedBack, s, s ) )
+                        return false;
+
+                    if( overlaps( m_blockedFront, s, s ) )
+                        continue;
+
+                    if( viaSpotOk( s, lanes ) )
+                    {
+                        aSpot = s;
+                        return true;
+                    }
+                }
+
+                return false;
+            };
+
+    for( const SPAN& front : m_blockedFront )
+    {
+        // Already inside the underpass before
+        if( !m_underpasses.empty() && front.m_s1 <= m_underpasses.back().m_s1 )
+            continue;
+
+        bool both = false;
+
+        for( const SPAN& back : m_blockedBack )
+        {
+            double a = std::max( front.m_s0, back.m_s0 );
+            double b = std::min( front.m_s1, back.m_s1 );
+
+            if( a <= b )
+            {
+                addProblem( PROBLEM_KIND::BLOCKED_BOTH, a, b );
+                both = true;
+            }
+        }
+
+        if( both )
+            continue;
+
+        double dive = 0.0;
+        double surface = 0.0;
+
+        if( !search( front.m_s0 - margin, -1.0, dive )
+            || !search( front.m_s1 + margin, 1.0, surface ) )
+        {
+            addProblem( PROBLEM_KIND::NO_VIA_SPOT, front.m_s0, front.m_s1 );
+            continue;
+        }
+
+        if( !m_underpasses.empty() && dive < m_underpasses.back().m_s1 + m_pitch
+            && !overlaps( m_blockedBack, m_underpasses.back().m_s1, dive ) )
+        {
+            m_underpasses.back().m_s1 = std::max( m_underpasses.back().m_s1, surface );
+        }
+        else
+        {
+            m_underpasses.push_back( { dive, surface } );
+        }
+    }
+}
+
+
 void BRAID_BUNDLE::layoutWindows()
 {
     m_windows.clear();
+    m_straights.clear();
 
     const int stages = m_plan->StageCount();
 
@@ -405,48 +710,28 @@ void BRAID_BUNDLE::layoutWindows()
 
     // Straight stretches of the rounded spine: a window on a straight keeps lane-space
     // distances true distances
-    std::vector<std::pair<double, double>> straights;
-
     for( size_t j = 0; j < m_onArc.size(); j++ )
     {
         if( m_onArc[j] )
             continue;
 
-        if( !straights.empty() && std::abs( straights.back().second - m_cum[j] ) < S_EPSILON )
-            straights.back().second = m_cum[j + 1];
+        if( !m_straights.empty() && std::abs( m_straights.back().m_s1 - m_cum[j] ) < S_EPSILON )
+            m_straights.back().m_s1 = m_cum[j + 1];
         else
-            straights.emplace_back( m_cum[j], m_cum[j + 1] );
+            m_straights.push_back( { m_cum[j], m_cum[j + 1] } );
     }
 
-    // First fit, one after another
-    double cursor = begin;
-    bool   placed = true;
+    // Right before an underpass first, so diving groups stay down through it; then plain
+    // first fit
+    if( placeWindows( motion, true ) )
+        return;
 
-    for( int k = 0; k < stages && placed; k++ )
-    {
-        double length = 2.0 * m_lead + motion[k];
-        placed = false;
-
-        for( const auto& [a, b] : straights )
-        {
-            double s0 = std::max( cursor, a );
-
-            if( s0 + length <= b )
-            {
-                m_windows.push_back( { k, s0, s0 + length } );
-                cursor = s0 + length + gap;
-                placed = true;
-                break;
-            }
-        }
-    }
-
-    if( placed && m_windows.back().m_s1 <= end )
+    if( !m_underpasses.empty() && placeWindows( motion, false ) )
         return;
 
     // They do not fit: lay them out back to back over the whole body, squeezing the motion
-    // evenly.  Spacing is no longer promised.
-    m_fits = false;
+    // evenly.  Spacing is no longer promised, nor are the obstacles kept clear.
+    addProblem( PROBLEM_KIND::SQUEEZED, begin, std::max( begin, end ) );
     m_windows.clear();
 
     double total = 0.0;
@@ -457,7 +742,7 @@ void BRAID_BUNDLE::layoutWindows()
     double room = end - begin - stages * 2.0 * m_lead - ( stages - 1 ) * gap;
     double squeeze = room > 0.0 ? std::min( 1.0, room / total ) : 0.0;
 
-    cursor = begin;
+    double cursor = begin;
 
     for( int k = 0; k < stages; k++ )
     {
@@ -465,6 +750,183 @@ void BRAID_BUNDLE::layoutWindows()
         m_windows.push_back( { k, cursor, cursor + length } );
         cursor += length + gap;
     }
+}
+
+
+double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
+{
+    const double never = std::numeric_limits<double>::max();
+    const double s1 = aS0 + aLength;
+    const double gap = m_pitch;
+
+    // On one straight, or the next straight's start
+    bool onStraight = false;
+
+    for( const SPAN& straight : m_straights )
+    {
+        if( straight.m_s0 <= aS0 + S_EPSILON && aS0 < straight.m_s1 )
+        {
+            onStraight = s1 <= straight.m_s1 + S_EPSILON;
+            break;
+        }
+    }
+
+    if( !onStraight )
+    {
+        for( const SPAN& straight : m_straights )
+        {
+            if( straight.m_s0 > aS0 + S_EPSILON )
+                return straight.m_s0;
+        }
+
+        return never;
+    }
+
+    // Clear of everything blocked on either layer, and a gap clear of the underpasses
+    double past = aS0;
+
+    for( const std::vector<SPAN>* spans : { &m_blockedFront, &m_blockedBack } )
+    {
+        for( const SPAN& span : *spans )
+        {
+            if( span.m_s0 <= s1 && span.m_s1 >= aS0 )
+                past = std::max( past, span.m_s1 + m_step );
+        }
+    }
+
+    for( const SPAN& under : m_underpasses )
+    {
+        if( under.m_s0 - gap < s1 && under.m_s1 + gap > aS0 )
+            past = std::max( past, under.m_s1 + gap );
+    }
+
+    if( past > aS0 )
+        return past;
+
+    // The diving group's vias at both ends
+    std::vector<std::pair<double, int>> before;
+    std::vector<std::pair<double, int>> after;
+
+    for( int net : m_plan->StageNets( aStage ) )
+    {
+        before.emplace_back( offsetOf( m_plan->LaneAt( net, aStage ) ), net );
+        after.emplace_back( offsetOf( m_plan->LaneAt( net, aStage + 1 ) ), net );
+    }
+
+    if( !viaSpotOk( aS0, before ) || !viaSpotOk( s1, after ) )
+        return aS0 + m_step;
+
+    return aS0;
+}
+
+
+bool BRAID_BUNDLE::placeWindows( const std::vector<double>& aMotion, bool aBeforeUnderpasses )
+{
+    m_windows.clear();
+
+    const double end = m_length - m_runway - m_pitch;
+    const double gap = m_pitch;
+    const double slide = ( MERGE_PITCHES - 1.0 ) * m_pitch;
+    double       cursor = m_runway + m_pitch;
+
+    for( int k = 0; k < (int) aMotion.size(); k++ )
+    {
+        const double length = 2.0 * m_lead + aMotion[k];
+        double       at = -1.0;
+
+        if( aBeforeUnderpasses )
+        {
+            // The first underpass with room before it: end the window a gap short of it, or
+            // a little earlier, close enough that the diving group's stretches merge
+            for( const SPAN& under : m_underpasses )
+            {
+                double s0 = under.m_s0 - gap - length;
+
+                if( s0 < cursor )
+                    continue;
+
+                for( double s = s0; s >= cursor && s >= s0 - slide && at < 0.0; s -= m_step )
+                {
+                    if( windowFrom( k, s, length ) == s )
+                        at = s;
+                }
+
+                break;
+            }
+        }
+
+        for( double s = cursor; at < 0.0 && s + length <= end; )
+        {
+            double next = windowFrom( k, s, length );
+
+            if( next == s )
+                at = s;
+            else
+                s = next;
+        }
+
+        if( at < 0.0 )
+            return false;
+
+        m_windows.push_back( { k, at, at + length } );
+        cursor = at + length + gap;
+    }
+
+    return true;
+}
+
+
+std::vector<BRAID_BUNDLE::SPAN> BRAID_BUNDLE::backSpansOf( int aNet ) const
+{
+    std::vector<SPAN> mine;
+
+    for( const WINDOW& w : m_windows )
+    {
+        const std::vector<int>& divers = m_plan->StageNets( w.m_stage );
+
+        if( std::find( divers.begin(), divers.end(), aNet ) != divers.end() )
+            mine.push_back( { w.m_s0, w.m_s1 } );
+    }
+
+    for( const SPAN& under : m_underpasses )
+        mine.push_back( under );
+
+    std::sort( mine.begin(), mine.end(),
+               []( const SPAN& aA, const SPAN& aB )
+               {
+                   return aA.m_s0 < aB.m_s0;
+               } );
+
+    // Stretches that nearly touch merge, saving two vias, when the back layer is open between
+    // them and no other stage moves its group through the gap
+    std::vector<SPAN> merged;
+
+    for( const SPAN& span : mine )
+    {
+        if( !merged.empty() )
+        {
+            SPAN&  last = merged.back();
+            double a = last.m_s1;
+            double b = span.m_s0;
+            bool   join = b - a < MERGE_PITCHES * m_pitch && !overlaps( m_blockedBack, a, b );
+
+            for( const WINDOW& w : m_windows )
+            {
+                if( w.m_s0 < b && w.m_s1 > a )
+                    join = false;
+            }
+
+            if( join )
+            {
+                last.m_s1 = std::max( last.m_s1, span.m_s1 );
+                continue;
+            }
+        }
+
+        merged.push_back( span );
+    }
+
+    return merged;
 }
 
 
@@ -548,6 +1010,12 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
     for( size_t j = 1; j + 1 < m_cum.size(); j++ )
         samples.push_back( m_cum[j] );
 
+    for( const SPAN& under : m_underpasses )
+    {
+        samples.push_back( under.m_s0 );
+        samples.push_back( under.m_s1 );
+    }
+
     for( const WINDOW& w : m_windows )
     {
         double m0 = w.m_s0 + m_lead;
@@ -613,22 +1081,20 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
                     return simplify( pts );
                 };
 
-        // The stretches on each layer: front, then back through the net's stage, then front
+        // The stretches on each layer: front, back, front, ... from the net's back spans
         std::vector<std::pair<double, double>> spans;
-        const WINDOW* dive = nullptr;
+        double                                 cursor = 0.0;
 
-        for( const WINDOW& w : m_windows )
+        run.m_backSpans = backSpansOf( net );
+
+        for( const SPAN& back : run.m_backSpans )
         {
-            const std::vector<int>& divers = m_plan->StageNets( w.m_stage );
-
-            if( std::find( divers.begin(), divers.end(), net ) != divers.end() )
-                dive = &w;
+            spans.emplace_back( cursor, back.m_s0 );
+            spans.emplace_back( back.m_s0, back.m_s1 );
+            cursor = back.m_s1;
         }
 
-        if( dive )
-            spans = { { 0.0, dive->m_s0 }, { dive->m_s0, dive->m_s1 }, { dive->m_s1, m_length } };
-        else
-            spans = { { 0.0, m_length } };
+        spans.emplace_back( cursor, m_length );
 
         run.m_bodyStart = lanePoint( 0.0 );
         run.m_bodyEnd = lanePoint( m_length );
@@ -656,7 +1122,7 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
 
             PIECE track;
             track.m_kind = PIECE_KIND::TRACK;
-            track.m_layer = ( i == 1 ) ? m_params.m_backLayer : m_params.m_frontLayer;
+            track.m_layer = ( i % 2 == 1 ) ? m_params.m_backLayer : m_params.m_frontLayer;
             track.m_line = chainOf( pts );
             run.m_pieces.push_back( track );
         }

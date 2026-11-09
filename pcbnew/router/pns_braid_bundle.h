@@ -20,9 +20,11 @@
 #ifndef __PNS_BRAID_BUNDLE_H
 #define __PNS_BRAID_BUNDLE_H
 
+#include <functional>
 #include <memory>
 #include <vector>
 
+#include <geometry/seg.h>
 #include <geometry/shape_line_chain.h>
 #include <math/vector2d.h>
 
@@ -34,7 +36,9 @@ namespace PNS {
  * Geometry of a static two-layer braid (milestone 3): start pads, end pads and a spine
  * become, per net, a run of tracks and vias from its start pad to its end pad.
  *
- * Pure: nets are plain ints, nothing here touches a board, so it runs headless.  No obstacles.
+ * Pure: nets are plain ints, nothing here touches a board, so it runs headless.  Obstacles
+ * (milestone 4) come in through two optional callbacks in PARAMS; without them the board is
+ * empty and the bundle is milestone 3's.
  *
  *   Lanes   are offsets from the spine by lane index times pitch, centred on the spine.  The
  *           spine's corners are rounded (segment-approximated arcs) so offset lanes never fold.
@@ -49,6 +53,19 @@ namespace PNS {
  *           lanes are still.
  *   Ends    a straight piece from each start pad to its lane at the bundle start, and from its
  *           lane at the bundle end to its end pad.  Real fanout is milestone 8.
+ *
+ *   Obstacles  the rounded spine is probed in cells along its arclength, on each layer, by
+ *           lane-width segments along every lane and half lane (so a moving lane is covered
+ *           too); blocked cells are bisected down to half a track width and become blocked
+ *           spans.  Probes in the runways know which net rides each lane and let that net's
+ *           own copper through; in the body every copper counts.
+ *   Underpasses  a span blocked on the front layer and open on the back one: every net dives
+ *           before it and surfaces after it, at the nearest spots where every lane's via is
+ *           clear, lane order unchanged.  Blocked on the back layer only: no stage there.
+ *           Blocked on both: a problem, reported, never routed around.
+ *   Merging  a net's back-layer stretches (its stage, the underpasses) that nearly touch, with
+ *           the back layer open between them, merge and save two vias; stages go right before
+ *           an underpass when they can, so the diving group stays down through it.
  *
  * Nets sharing a layer never cross: the nets on the front layer through a stage keep their
  * relative order (BRAID_PLAN guarantees it), so do the nets of the diving group, and the lane
@@ -71,7 +88,41 @@ public:
         int m_viaDrill = 0;
         int m_frontLayer = 0;   ///< The layer every net starts and ends on (PNS layer).
         int m_backLayer = 0;    ///< The layer the diving groups run on (PNS layer).
+
+        /**
+         * Would a track of the bundle's width along aSeg on aLayer collide with something?
+         * aNet is the bundle net riding there, whose own copper is no obstacle to it, or -1
+         * when every copper counts.  Optional.
+         */
+        std::function<bool( const SEG& aSeg, int aLayer, int aNet )> m_trackBlocked;
+
+        /// Would a via of aNet (or -1, as above) at aPos collide with something?  Optional.
+        std::function<bool( const VECTOR2I& aPos, int aNet )> m_viaBlocked;
     };
+
+    /// A stretch of the rounded spine, in arclength (IU).
+    struct SPAN
+    {
+        double m_s0;
+        double m_s1;
+    };
+
+    enum class PROBLEM_KIND
+    {
+        CORNER,         ///< A corner got less than the full radius.
+        SQUEEZED,       ///< The stages did not fit around the obstacles and were squeezed.
+        BLOCKED_BOTH,   ///< Copper on both layers across the bundle: it cannot pass there.
+        NO_VIA_SPOT     ///< An underpass found no clear spot for its vias on one side.
+    };
+
+    struct PROBLEM
+    {
+        PROBLEM_KIND m_kind;
+        double       m_s0;
+        double       m_s1;
+    };
+
+    static const char* ProblemName( PROBLEM_KIND aKind );
 
     enum class PIECE_KIND
     {
@@ -95,6 +146,7 @@ public:
         VECTOR2I           m_endPad;
         VECTOR2I           m_bodyStart;   ///< The net's lane at the bundle start.
         VECTOR2I           m_bodyEnd;     ///< The net's lane at the bundle end.
+        std::vector<SPAN>  m_backSpans;   ///< Where the net runs on the back layer.
         std::vector<PIECE> m_pieces;
     };
 
@@ -120,10 +172,22 @@ public:
 
     /**
      * False when the geometry had to give way: a corner got less than the full radius (its
-     * segments were too short), or the stages did not fit on the straight stretches between
-     * the runways and were squeezed.  The runs are still built, but spacing is not promised.
+     * segments were too short), the stages did not fit on the open straight stretches between
+     * the runways and were squeezed, or an obstacle could not be passed.  The runs are still
+     * built, but spacing and clearance are not promised.  Problems() says where and why.
      */
     bool Fits() const { return m_fits; }
+
+    const std::vector<PROBLEM>& Problems() const { return m_problems; }
+
+    /// Spans where a lane-width track on aLayer (front or back) would hit an obstacle.
+    const std::vector<SPAN>& Blocked( int aLayer ) const;
+
+    /// Stretches where every net runs on the back layer, vias at both ends.
+    const std::vector<SPAN>& Underpasses() const { return m_underpasses; }
+
+    /// Obstacle callbacks made while building, for timing.
+    int ProbeCount() const { return m_probes; }
 
     /// The topology the geometry follows; null when invalid.
     const BRAID_PLAN* Plan() const { return m_plan.get(); }
@@ -151,12 +215,27 @@ public:
     /// Radius the spine's corners are rounded to.
     double CornerRadius() const { return m_radius; }
 
+    /// The point at arclength aS, aOffset to the left of the rounded spine.
+    VECTOR2I PointAt( double aS, double aOffset = 0.0 ) const;
+
+    /// Distance from the spine to the outermost lanes.
+    double HalfWidth() const { return ( m_lanes - 1 ) / 2.0 * m_pitch; }
+
 private:
     void   build( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                   const std::vector<VECTOR2I>& aSpine );
     void   roundSpine( const std::vector<VECTOR2D>& aSpine );
+    void   probeObstacles();
+    bool   cellBlocked( double aA, double aB, int aLayer );
+    void   findUnderpasses();
     void   layoutWindows();
+    bool   placeWindows( const std::vector<double>& aMotion, bool aBeforeUnderpasses );
+    double windowFrom( int aStage, double aS0, double aLength ) const;
+    bool   viaSpotOk( double aS, const std::vector<std::pair<double, int>>& aLanes ) const;
     void   buildRuns( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd );
+    std::vector<SPAN> backSpansOf( int aNet ) const;
+    bool   overlaps( const std::vector<SPAN>& aSpans, double aA, double aB ) const;
+    void   addProblem( PROBLEM_KIND aKind, double aS0, double aS1 );
 
     double   laneAt( int aNet, double aS ) const;
     double   offsetOf( double aLane ) const;
@@ -173,6 +252,8 @@ private:
     double                      m_length;
     double                      m_runway;
     double                      m_lead;
+    double                      m_step;     ///< Finest obstacle resolution along the spine.
+    mutable int                 m_probes;
 
     // The rounded spine: vertices, per segment unit tangent and left normal, cumulative
     // arclength at each vertex, and whether a segment belongs to a rounded corner.
@@ -182,6 +263,14 @@ private:
     std::vector<double>         m_cum;
     std::vector<bool>           m_onArc;
     std::vector<VECTOR2I>       m_roundedSpine;
+
+    std::vector<std::pair<int, int>> m_corners;   ///< Path vertices of sharpened corners.
+    std::vector<SPAN>           m_straights;      ///< Straight stretches of the rounded spine.
+
+    std::vector<SPAN>           m_blockedFront;
+    std::vector<SPAN>           m_blockedBack;
+    std::vector<SPAN>           m_underpasses;
+    std::vector<PROBLEM>        m_problems;
 
     std::vector<WINDOW>         m_windows;
     std::vector<RUN>            m_runs;

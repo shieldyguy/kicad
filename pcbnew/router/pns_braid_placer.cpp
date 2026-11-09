@@ -19,12 +19,14 @@
 
 #include "pns_braid_placer.h"
 
+#include <chrono>
 #include <set>
 
 #include <board_item.h>
 #include <geometry/shape_line_chain.h>
 
 #include "pns_router.h"
+#include "pns_segment.h"
 #include "pns_sizes_settings.h"
 #include "pns_solid.h"
 
@@ -41,7 +43,9 @@ BRAID_PLACER::BRAID_PLACER( ROUTER* aRouter ) :
         m_viaDiameter( 0 ),
         m_viaDrill( 0 ),
         m_viaType( VIATYPE::THROUGH ),
-        m_idle( true )
+        m_idle( true ),
+        m_bundleMs( 0.0 ),
+        m_collisionMs( 0.0 )
 {
 }
 
@@ -293,11 +297,30 @@ bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTO
 }
 
 
+int BRAID_PLACER::BodyCollisions() const
+{
+    int count = 0;
+
+    for( const COLLISION& collision : m_collisions )
+    {
+        if( collision.m_body )
+            count++;
+    }
+
+    return count;
+}
+
+
 void BRAID_PLACER::buildBundle( bool aWithHead )
 {
+    using CLOCK = std::chrono::steady_clock;
+
     m_bundle.reset();
     m_bundleLines.clear();
     m_bundleNets.clear();
+    m_collisions.clear();
+    m_bundleMs = 0.0;
+    m_collisionMs = 0.0;
 
     std::vector<VECTOR2I> spine = spinePoints( aWithHead );
 
@@ -332,7 +355,42 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
     params.m_frontLayer = Router()->GetInterface()->GetPNSLayerFromBoardLayer( F_Cu );
     params.m_backLayer = Router()->GetInterface()->GetPNSLayerFromBoardLayer( B_Cu );
 
+    // The probes ask the live world, with the rule resolver's clearances.  A probe carrying a
+    // bundle net lets that net's own copper through; without one (-1) every copper counts.
+    NODE*                   world = m_world;
+    std::vector<NET_HANDLE> nets = m_bundleNets;
+    const int               width = m_width;
+    const int               viaDiameter = m_viaDiameter;
+    const int               viaDrill = m_viaDrill;
+    const VIATYPE           viaType = m_viaType;
+    const PNS_LAYER_RANGE   probeVia( params.m_frontLayer, params.m_backLayer );
+
+    params.m_trackBlocked =
+            [world, nets, width]( const SEG& aSeg, int aLayer, int aNet )
+            {
+                SEGMENT probe( aSeg, aNet >= 0 ? nets[aNet] : nullptr );
+                probe.SetWidth( width );
+                probe.SetLayer( aLayer );
+                return world->CheckColliding( &probe ).has_value();
+            };
+
+    params.m_viaBlocked =
+            [world, nets, viaDiameter, viaDrill, viaType, probeVia]( const VECTOR2I& aPos, int aNet )
+            {
+                VIA probe( aPos, probeVia, viaDiameter, viaDrill, aNet >= 0 ? nets[aNet] : nullptr,
+                           viaType );
+                return world->CheckColliding( &probe ).has_value();
+            };
+
+    // Every probe is a new temporary item to the resolver's cache; keep it to this rebuild
+    if( Router()->GetRuleResolver() )
+        Router()->GetRuleResolver()->ClearTemporaryCaches();
+
+    CLOCK::time_point t0 = CLOCK::now();
+
     m_bundle = std::make_unique<BRAID_BUNDLE>( starts, ends, spine, params );
+
+    m_bundleMs = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
 
     if( !m_bundle->IsValid() )
     {
@@ -367,6 +425,117 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
             line.SetShape( piece.m_line );
             m_bundleLines.push_back( line );
         }
+    }
+
+    t0 = CLOCK::now();
+    countCollisions();
+    m_collisionMs = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+}
+
+
+void BRAID_PLACER::countCollisions()
+{
+    m_collisions.clear();
+
+    if( !m_bundle || !m_world )
+        return;
+
+    // A scratch branch holding the whole bundle, so pieces of different bundle nets see each
+    // other as well as the board
+    std::unique_ptr<NODE> scratch( m_world->Branch() );
+
+    const int             front = Router()->GetInterface()->GetPNSLayerFromBoardLayer( F_Cu );
+    const int             back = Router()->GetInterface()->GetPNSLayerFromBoardLayer( B_Cu );
+    const PNS_LAYER_RANGE viaLayers( front, back );
+
+    std::vector<std::pair<ITEM*, bool>> added;
+
+    for( const BRAID_BUNDLE::RUN& run : m_bundle->Runs() )
+    {
+        NET_HANDLE net = m_bundleNets[run.m_net];
+
+        for( size_t i = 0; i < run.m_pieces.size(); i++ )
+        {
+            const BRAID_BUNDLE::PIECE& piece = run.m_pieces[i];
+
+            if( piece.m_kind == BRAID_BUNDLE::PIECE_KIND::VIA )
+            {
+                std::unique_ptr<VIA> via = std::make_unique<VIA>( piece.m_pos, viaLayers,
+                                                                  m_viaDiameter, m_viaDrill, net,
+                                                                  m_viaType );
+                added.emplace_back( via.get(), true );
+                scratch->Add( std::move( via ) );
+                continue;
+            }
+
+            const SHAPE_LINE_CHAIN& line = piece.m_line;
+
+            for( int k = 0; k < line.SegmentCount(); k++ )
+            {
+                SEG  seg = line.CSegment( k );
+                bool fromPad = i == 0 && k == 0 && seg.A == run.m_startPad;
+                bool toPad = i + 1 == run.m_pieces.size() && k == line.SegmentCount() - 1
+                             && seg.B == run.m_endPad;
+
+                std::unique_ptr<SEGMENT> item = std::make_unique<SEGMENT>( seg, net );
+                item->SetWidth( m_width );
+                item->SetLayer( piece.m_layer );
+
+                ITEM* raw = item.get();
+
+                if( scratch->Add( std::move( item ) ) )
+                    added.emplace_back( raw, !fromPad && !toPad );
+            }
+        }
+    }
+
+    std::set<const ITEM*> padPieces;
+
+    for( const auto& [item, body] : added )
+    {
+        if( !body )
+            padPieces.insert( item );
+    }
+
+    for( const auto& [item, body] : added )
+    {
+        NODE::OBSTACLES obstacles;
+
+        if( scratch->QueryColliding( item, obstacles ) == 0 )
+            continue;
+
+        // A body piece is blamed only for what it hits besides the pad pieces: those are
+        // fanout's business, and they carry the collision themselves
+        const ITEM* hit = nullptr;
+
+        for( const OBSTACLE& obstacle : obstacles )
+        {
+            if( !hit || ( padPieces.count( hit ) && !padPieces.count( obstacle.m_item ) ) )
+                hit = obstacle.m_item;
+        }
+
+        COLLISION collision;
+        collision.m_body = body && !padPieces.count( hit );
+        collision.m_padPiece = !body;
+        collision.m_net = item->Net();
+        collision.m_kind = item->Kind();
+        collision.m_layer = item->Layer();
+        collision.m_obstacleKind = hit ? hit->Kind() : ITEM::INVALID_T;
+        collision.m_obstacleNet = hit ? hit->Net() : nullptr;
+        collision.m_obstacleParent = hit ? hit->Parent() : nullptr;
+        collision.m_obstacleLayers = hit ? hit->Layers() : PNS_LAYER_RANGE();
+
+        if( item->Kind() == ITEM::VIA_T )
+        {
+            VECTOR2I pos = static_cast<VIA*>( item )->Pos();
+            collision.m_seg = SEG( pos, pos );
+        }
+        else
+        {
+            collision.m_seg = static_cast<SEGMENT*>( item )->Seg();
+        }
+
+        m_collisions.push_back( collision );
     }
 }
 

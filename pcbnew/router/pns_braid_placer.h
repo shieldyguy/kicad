@@ -45,7 +45,13 @@ class ROUTER;
  * the spine carries a static two-layer bundle (milestone 3): each pad's net runs from that pad
  * to the net's other pad nearest the spine's end, built by BRAID_BUNDLE.  The preview shows the
  * whole bundle while the spine is edited; finishing commits every track and via, both layers,
- * in one undo step.  No obstacles yet.
+ * in one undo step.
+ *
+ * Milestone 4 (first half): the bundle reads the live board.  Each rebuild hands BRAID_BUNDLE
+ * two probes into the world node, a lane-width track and a via, with the rule resolver's
+ * clearances; a probe of a bundle net lets that net's own copper through.  After each rebuild
+ * every bundle piece is put into a scratch branch and checked against everything else there
+ * (Collisions()): the honest DRC readout until fanout exists.
  *
  * Without bundle pads it is the milestone 1 spike: finishing commits the spine as one
  * straight-segment track on the start item's net.  No walkaround, no shove; DRC is the
@@ -91,6 +97,40 @@ public:
     /// The bundle as last previewed or committed; null without bundle pads or a spine.
     const BRAID_BUNDLE* Bundle() const { return m_bundle.get(); }
 
+    /// A bundle piece that collides with something on the board or in the bundle.
+    struct COLLISION
+    {
+        bool             m_body;       ///< A body piece hitting the board or another body piece;
+                                       ///< false for the straight pieces to and from the pads
+                                       ///< and for whatever only they hit.
+        bool             m_padPiece;   ///< One of the straight pieces to or from the pads.
+        NET_HANDLE       m_net;
+        ITEM::PnsKind    m_kind;       ///< SEGMENT_T or VIA_T.
+        int              m_layer;      ///< SEGMENT_T only.
+        SEG              m_seg;        ///< SEGMENT_T: the segment; VIA_T: A == B, the via.
+        ITEM::PnsKind    m_obstacleKind;   ///< What it hits.
+        NET_HANDLE       m_obstacleNet;
+        BOARD_ITEM*      m_obstacleParent; ///< Null for another bundle piece.
+        PNS_LAYER_RANGE  m_obstacleLayers;
+    };
+
+    /**
+     * Bundle pieces (track segments and vias, the straight pieces to and from the pads
+     * included) that collide with the board or with another bundle net, after the last
+     * rebuild.
+     */
+    int Collisions() const { return (int) m_collisions.size(); }
+
+    /// Body pieces that collide with the board or with another net's body piece.
+    int BodyCollisions() const;
+
+    const std::vector<COLLISION>& CollisionList() const { return m_collisions; }
+
+    /// Milliseconds the last rebuild took: the bundle with its obstacle probes, and the
+    /// collision count after it.
+    double LastBundleMs() const { return m_bundleMs; }
+    double LastCollisionMs() const { return m_collisionMs; }
+
 private:
     struct BUNDLE_PAD
     {
@@ -111,6 +151,9 @@ private:
 
     /// Put the whole bundle into a fresh branch and commit it to the board.
     bool commitBundle( bool aWithHead );
+
+    /// Fill m_collisions from the current bundle.
+    void countCollisions();
 
     /// The track as it would be committed now: the fixed spine plus the head.
     LINE buildLine( bool aWithHead ) const;
@@ -139,6 +182,9 @@ private:
     std::vector<NET_HANDLE>       m_bundleNets;    ///< Bundle net index -> net, this bundle.
     std::unique_ptr<BRAID_BUNDLE> m_bundle;
     std::vector<LINE>             m_bundleLines;   ///< Preview: one line per track piece.
+    std::vector<COLLISION>        m_collisions;
+    double                        m_bundleMs;
+    double                        m_collisionMs;
 };
 
 }

@@ -38,6 +38,8 @@
 #include <router/pns_sizes_settings.h>
 #include <router/pns_via.h>
 
+#include "braid_qa_svg.h"
+
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -47,12 +49,16 @@
 
 
 /**
- * Braid router, milestone 3: the static bundle.
+ * Braid router, milestone 3: the static bundle, and milestone 4's first half: obstacles.
  *
  * The builder cases check what the milestone is for: every net's run is connected from its
- * start pad to its end pad with a via at every layer change, the vias are the plan's, and no
- * two nets on the same layer come closer than track width plus clearance anywhere along the
- * bundle (the straight pieces from and to the pads excepted; real fanout is milestone 8).
+ * start pad to its end pad with a via at every layer change, the vias are the plan's (plus the
+ * underpasses'), and no two nets on the same layer come closer than track width plus clearance
+ * anywhere along the bundle (the straight pieces from and to the pads excepted; real fanout is
+ * milestone 8).  With obstacles, no track lies in a span blocked on its layer, no via in a
+ * blocked or via-blocked spot, and every piece keeps its clearance from the obstacle copper.
+ *
+ * With BRAID_QA_SVG_DIR set, every case writes a picture of itself there.
  */
 namespace
 {
@@ -140,15 +146,22 @@ struct LAID_VIA
  * same-layer distance seen between different nets' tracks.
  */
 void checkBundle( const BUNDLE& aBundle, const std::vector<BUNDLE::PAD_END>& aStarts,
-                  const std::vector<BUNDLE::PAD_END>& aEnds, const BUNDLE::PARAMS& aParams )
+                  const std::vector<BUNDLE::PAD_END>& aEnds, const BUNDLE::PARAMS& aParams,
+                  int aExpectedVias = -1 )
 {
     BOOST_REQUIRE( aBundle.IsValid() );
     BOOST_REQUIRE( aBundle.Plan() );
-    BOOST_CHECK_MESSAGE( aBundle.Fits(), "the bundle had to squeeze or sharpen a corner" );
+    BOOST_CHECK_MESSAGE( aBundle.Fits(), "the bundle had to give way" );
+
+    for( const BUNDLE::PROBLEM& problem : aBundle.Problems() )
+    {
+        BOOST_TEST_MESSAGE( "problem: " << BUNDLE::ProblemName( problem.m_kind ) << " at "
+                                        << problem.m_s0 << " .. " << problem.m_s1 );
+    }
 
     const PNS::BRAID_PLAN& plan = *aBundle.Plan();
 
-    BOOST_CHECK_EQUAL( aBundle.ViaCount(), plan.ViaCount() );
+    BOOST_CHECK_EQUAL( aBundle.ViaCount(), aExpectedVias < 0 ? plan.ViaCount() : aExpectedVias );
     BOOST_REQUIRE_EQUAL( aBundle.Runs().size(), aStarts.size() );
 
     std::map<int, VECTOR2I> startOf;
@@ -231,7 +244,11 @@ void checkBundle( const BUNDLE& aBundle, const std::vector<BUNDLE::PAD_END>& aSt
                 }
             }
 
-            BOOST_CHECK_EQUAL( vianum, plan.Dives( run.m_net ) ? 2 : 0 );
+            // Two vias per back-layer stretch; with no underpass that is the plan's stage
+            BOOST_CHECK_EQUAL( vianum, 2 * (int) run.m_backSpans.size() );
+
+            if( aBundle.Underpasses().empty() )
+                BOOST_CHECK_EQUAL( vianum, plan.Dives( run.m_net ) ? 2 : 0 );
         }
     }
 
@@ -322,6 +339,250 @@ std::vector<VECTOR2I> straightSpine()
     return { VECTOR2I( 0, 0 ), VECTOR2I( mm( 60 ), 0 ) };
 }
 
+
+/**
+ * Synthetic copper for the pure builder: tracks on one layer, through holes (a pad or via,
+ * both layers) and via keepouts.  It answers the bundle's probes the way the placer's world
+ * would, by plain distances, and checks the result by the same distances.
+ */
+struct OBSTACLES
+{
+    struct TRACK
+    {
+        SEG m_seg;
+        int m_width;
+        int m_layer;
+    };
+
+    struct ROUND
+    {
+        VECTOR2I m_pos;
+        int      m_diameter;
+    };
+
+    std::vector<TRACK> m_tracks;
+    std::vector<ROUND> m_holes;     ///< Copper on both layers.
+    std::vector<ROUND> m_noVia;     ///< No via centre inside (diameter = keepout).
+    BUNDLE::PARAMS     m_params = params();
+
+    bool TrackBlocked( const SEG& aSeg, int aLayer ) const
+    {
+        const int half = m_params.m_trackWidth / 2 + m_params.m_clearance;
+
+        for( const TRACK& t : m_tracks )
+        {
+            if( t.m_layer == aLayer && aSeg.Distance( t.m_seg ) < t.m_width / 2 + half )
+                return true;
+        }
+
+        for( const ROUND& h : m_holes )
+        {
+            if( aSeg.Distance( h.m_pos ) < h.m_diameter / 2 + half )
+                return true;
+        }
+
+        return false;
+    }
+
+    bool ViaBlocked( const VECTOR2I& aPos ) const
+    {
+        const int half = m_params.m_viaDiameter / 2 + m_params.m_clearance;
+
+        for( const TRACK& t : m_tracks )
+        {
+            if( t.m_seg.Distance( aPos ) < t.m_width / 2 + half )
+                return true;
+        }
+
+        for( const ROUND& h : m_holes )
+        {
+            if( ( h.m_pos - aPos ).EuclideanNorm() < h.m_diameter / 2 + half )
+                return true;
+        }
+
+        for( const ROUND& k : m_noVia )
+        {
+            if( ( k.m_pos - aPos ).EuclideanNorm() < k.m_diameter / 2 )
+                return true;
+        }
+
+        return false;
+    }
+
+    BUNDLE::PARAMS Params() const
+    {
+        BUNDLE::PARAMS p = m_params;
+
+        p.m_trackBlocked = [this]( const SEG& aSeg, int aLayer, int aNet )
+                           {
+                               return TrackBlocked( aSeg, aLayer );
+                           };
+
+        p.m_viaBlocked = [this]( const VECTOR2I& aPos, int aNet )
+                         {
+                             return ViaBlocked( aPos );
+                         };
+
+        return p;
+    }
+
+    void Draw( BRAID_QA::SVG& aSvg ) const
+    {
+        for( const TRACK& t : m_tracks )
+        {
+            aSvg.Track( t.m_seg, t.m_width,
+                        t.m_layer == FRONT ? BRAID_QA::OBSTACLE_FRONT : BRAID_QA::OBSTACLE_BACK,
+                        1.0 );
+        }
+
+        for( const ROUND& h : m_holes )
+            aSvg.Circle( h.m_pos, h.m_diameter, BRAID_QA::OBSTACLE_FRONT, 1.0 );
+
+        for( const ROUND& k : m_noVia )
+            aSvg.Circle( k.m_pos, k.m_diameter, "none", 1.0, "#000000", mm( 0.03 ) );
+    }
+};
+
+
+/// The case's picture, when BRAID_QA_SVG_DIR is set.
+void picture( const BUNDLE& aBundle, const OBSTACLES* aObstacles = nullptr )
+{
+    if( !BRAID_QA::SVG::Enabled() )
+        return;
+
+    std::string name = "PnsBraidBundle_"
+                       + boost::unit_test::framework::current_test_case().p_name.get();
+    BRAID_QA::SVG svg( name );
+
+    if( aObstacles )
+        aObstacles->Draw( svg );
+
+    const BUNDLE::PARAMS p = params();
+    BRAID_QA::DrawBundle( svg, aBundle, FRONT, BACK, p.m_trackWidth, p.m_viaDiameter,
+                          p.m_viaDrill, mm( 0.6 ) );
+
+    BOOST_CHECK( svg.Write() );
+}
+
+
+/**
+ * The obstacle promises: no track piece on a layer lies in a span blocked on that layer, no
+ * via in a blocked span or on a via-blocked spot, and every piece clear of the obstacle copper
+ * by the clearance (the straight pieces to and from the pads excepted, as in checkBundle).
+ */
+void checkObstacles( const BUNDLE& aBundle, const OBSTACLES& aObstacles )
+{
+    const BUNDLE::PARAMS& p = aObstacles.m_params;
+    int                   problems = 0;
+
+    auto inside =
+            []( const std::vector<BUNDLE::SPAN>& aSpans, double aA, double aB )
+            {
+                // Open overlap: touching a blocked span's end is not lying in it
+                for( const BUNDLE::SPAN& span : aSpans )
+                {
+                    if( aA < span.m_s1 && aB > span.m_s0 )
+                        return true;
+                }
+
+                return false;
+            };
+
+    auto at =
+            []( const std::vector<BUNDLE::SPAN>& aSpans, double aS )
+            {
+                for( const BUNDLE::SPAN& span : aSpans )
+                {
+                    if( aS >= span.m_s0 && aS <= span.m_s1 )
+                        return true;
+                }
+
+                return false;
+            };
+
+    for( const BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        BOOST_TEST_CONTEXT( "net " << run.m_net )
+        {
+            // In arclength: the back stretches, and the front ones between them
+            double cursor = 0.0;
+
+            for( const BUNDLE::SPAN& back : run.m_backSpans )
+            {
+                BOOST_CHECK_MESSAGE( !inside( aBundle.Blocked( FRONT ), cursor, back.m_s0 ),
+                                     "front stretch " << cursor << " .. " << back.m_s0
+                                                      << " runs through blocked front copper" );
+                BOOST_CHECK_MESSAGE( !inside( aBundle.Blocked( BACK ), back.m_s0, back.m_s1 ),
+                                     "back stretch " << back.m_s0 << " .. " << back.m_s1
+                                                     << " runs through blocked back copper" );
+
+                for( double s : { back.m_s0, back.m_s1 } )
+                {
+                    BOOST_CHECK_MESSAGE( !at( aBundle.Blocked( FRONT ), s )
+                                                 && !at( aBundle.Blocked( BACK ), s ),
+                                         "via at s " << s << " in a blocked span" );
+                }
+
+                cursor = back.m_s1;
+            }
+
+            BOOST_CHECK_MESSAGE( !inside( aBundle.Blocked( FRONT ), cursor, aBundle.Length() ),
+                                 "front stretch " << cursor << " .. end runs through blocked "
+                                                  "front copper" );
+
+            // And in the plane, by distance
+            for( size_t i = 0; i < run.m_pieces.size(); i++ )
+            {
+                const BUNDLE::PIECE& piece = run.m_pieces[i];
+
+                if( piece.m_kind == BUNDLE::PIECE_KIND::VIA )
+                {
+                    if( aObstacles.ViaBlocked( piece.m_pos ) && problems++ < 5 )
+                        BOOST_ERROR( "via at " << piece.m_pos << " on a blocked spot" );
+
+                    continue;
+                }
+
+                for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
+                {
+                    SEG  seg = piece.m_line.CSegment( k );
+                    bool fromPad = i == 0 && k == 0 && seg.A == run.m_startPad;
+                    bool toPad = i + 1 == run.m_pieces.size()
+                                 && k == piece.m_line.SegmentCount() - 1 && seg.B == run.m_endPad;
+
+                    if( fromPad || toPad )
+                        continue;
+
+                    if( aObstacles.TrackBlocked( seg, piece.m_layer ) && problems++ < 5 )
+                    {
+                        BOOST_ERROR( "track " << seg << " on layer " << piece.m_layer
+                                              << " too close to obstacle copper" );
+                    }
+                }
+            }
+        }
+    }
+
+    BOOST_CHECK_EQUAL( problems, 0 );
+
+    // Stage windows keep clear of every blocked span
+    for( const BUNDLE::WINDOW& w : aBundle.Windows() )
+    {
+        BOOST_CHECK_MESSAGE( !inside( aBundle.Blocked( FRONT ), w.m_s0, w.m_s1 )
+                                     && !inside( aBundle.Blocked( BACK ), w.m_s0, w.m_s1 ),
+                             "stage " << w.m_stage << " window " << w.m_s0 << " .. " << w.m_s1
+                                      << " overlaps a blocked span" );
+    }
+}
+
+
+/// A track across the straight spine at x, from y = -aHalf to y = aHalf (mm).
+OBSTACLES::TRACK across( double aX, double aHalf, double aWidth, int aLayer, double aLean = 0.0 )
+{
+    return { SEG( VECTOR2I( mm( aX - aLean ), mm( -aHalf ) ), VECTOR2I( mm( aX + aLean ), mm( aHalf ) ) ),
+             mm( aWidth ), aLayer };
+}
+
 } // namespace
 
 
@@ -336,6 +597,7 @@ BOOST_AUTO_TEST_CASE( IdentityStaysOnFront )
     std::unique_ptr<BUNDLE>      bundle = buildCase( c, starts, ends );
 
     checkBundle( *bundle, starts, ends, params() );
+    picture( *bundle );
 
     BOOST_CHECK_EQUAL( bundle->Plan()->StageCount(), 0 );
     BOOST_CHECK_EQUAL( bundle->ViaCount(), 0 );
@@ -357,6 +619,7 @@ BOOST_AUTO_TEST_CASE( SwapDivesOneNet )
     std::unique_ptr<BUNDLE>      bundle = buildCase( c, starts, ends );
 
     checkBundle( *bundle, starts, ends, params() );
+    picture( *bundle );
 
     BOOST_CHECK_EQUAL( bundle->Plan()->StageCount(), 1 );
     BOOST_CHECK_EQUAL( bundle->ViaCount(), 2 );
@@ -372,6 +635,7 @@ BOOST_AUTO_TEST_CASE( FullReversal )
     std::unique_ptr<BUNDLE>      bundle = buildCase( c, starts, ends );
 
     checkBundle( *bundle, starts, ends, params() );
+    picture( *bundle );
 
     BOOST_CHECK_EQUAL( bundle->Plan()->StageCount(), 5 );
     BOOST_CHECK_EQUAL( bundle->ViaCount(), 10 );
@@ -398,6 +662,7 @@ BOOST_AUTO_TEST_CASE( MixedOrder )
     std::unique_ptr<BUNDLE>      bundle = buildCase( c, starts, ends );
 
     checkBundle( *bundle, starts, ends, params() );
+    picture( *bundle );
     BOOST_CHECK_GT( bundle->ViaCount(), 0 );
 }
 
@@ -413,6 +678,7 @@ BOOST_AUTO_TEST_CASE( CornerIsRounded )
     std::unique_ptr<BUNDLE>      bundle = buildCase( c, starts, ends );
 
     checkBundle( *bundle, starts, ends, params() );
+    picture( *bundle );
 
     BOOST_CHECK_EQUAL( bundle->ViaCount(), 6 );
     BOOST_CHECK_GE( bundle->CornerRadius(), 1.5 * bundle->Pitch() + params().m_trackWidth / 2 );
@@ -437,6 +703,7 @@ BOOST_AUTO_TEST_CASE( ZigzagSpine )
     std::unique_ptr<BUNDLE>      bundle = buildCase( c, starts, ends );
 
     checkBundle( *bundle, starts, ends, params() );
+    picture( *bundle );
 }
 
 
@@ -448,10 +715,246 @@ BOOST_AUTO_TEST_CASE( ShortSpineSaysItDoesNotFit )
     std::unique_ptr<BUNDLE>      bundle = buildCase( c, starts, ends );
 
     BOOST_REQUIRE( bundle->IsValid() );
+    picture( *bundle );
     BOOST_CHECK( !bundle->Fits() );
 
     // Still the plan's vias, still connected
     BOOST_CHECK_EQUAL( bundle->ViaCount(), bundle->Plan()->ViaCount() );
+}
+
+
+BOOST_AUTO_TEST_CASE( NoCallbacksIsMilestoneThree )
+{
+    // Callbacks that never block change nothing: same windows, same runs
+    CASE c{ straightSpine(), { 0, 1, 2, 3, 4 }, { 2, 0, 4, 1, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    OBSTACLES empty;
+    BUNDLE    plain( starts, ends, c.m_spine, params() );
+    BUNDLE    probed( starts, ends, c.m_spine, empty.Params() );
+
+    BOOST_REQUIRE( plain.IsValid() && probed.IsValid() );
+    BOOST_CHECK_EQUAL( plain.ProbeCount(), 0 );
+    BOOST_CHECK_GT( probed.ProbeCount(), 0 );
+    BOOST_CHECK( probed.Blocked( FRONT ).empty() && probed.Blocked( BACK ).empty() );
+    BOOST_REQUIRE_EQUAL( plain.Windows().size(), probed.Windows().size() );
+
+    for( size_t k = 0; k < plain.Windows().size(); k++ )
+    {
+        BOOST_CHECK_EQUAL( plain.Windows()[k].m_s0, probed.Windows()[k].m_s0 );
+        BOOST_CHECK_EQUAL( plain.Windows()[k].m_s1, probed.Windows()[k].m_s1 );
+    }
+
+    for( size_t i = 0; i < plain.Runs().size(); i++ )
+    {
+        const BUNDLE::RUN& a = plain.Runs()[i];
+        const BUNDLE::RUN& b = probed.Runs()[i];
+        BOOST_REQUIRE_EQUAL( a.m_pieces.size(), b.m_pieces.size() );
+
+        for( size_t k = 0; k < a.m_pieces.size(); k++ )
+        {
+            BOOST_CHECK( a.m_pieces[k].m_pos == b.m_pieces[k].m_pos );
+            BOOST_CHECK( a.m_pieces[k].m_line.CPoints() == b.m_pieces[k].m_line.CPoints() );
+        }
+    }
+
+    checkBundle( probed, starts, ends, params() );
+    picture( probed, &empty );
+}
+
+
+BOOST_AUTO_TEST_CASE( FrontCrossingIsAnUnderpass )
+{
+    // Straight through, no stage; an F.Cu track crosses the middle
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 1, 2, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    OBSTACLES obstacles;
+    obstacles.m_tracks.push_back( across( 30, 5, 0.3, FRONT, 1.0 ) );
+
+    BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
+    BUNDLE without( starts, ends, c.m_spine, params() );
+
+    // Every net down and up: two vias per net more than without
+    checkBundle( bundle, starts, ends, params(), without.ViaCount() + 2 * 4 );
+    checkObstacles( bundle, obstacles );
+    picture( bundle, &obstacles );
+
+    BOOST_CHECK( bundle.Blocked( BACK ).empty() );
+    BOOST_REQUIRE_EQUAL( bundle.Blocked( FRONT ).size(), 1 );
+    BOOST_REQUIRE_EQUAL( bundle.Underpasses().size(), 1 );
+
+    const BUNDLE::SPAN& under = bundle.Underpasses().front();
+    const BUNDLE::SPAN& front = bundle.Blocked( FRONT ).front();
+
+    BOOST_CHECK_LT( under.m_s0, front.m_s0 );
+    BOOST_CHECK_GT( under.m_s1, front.m_s1 );
+
+    // A via in every lane needs a via's pitch, even with no stage
+    BOOST_CHECK_GE( bundle.Pitch(), params().m_viaDiameter + params().m_clearance );
+
+    // Lane order unchanged: every net on B.Cu across it in its own lane
+    for( const BUNDLE::RUN& run : bundle.Runs() )
+    {
+        BOOST_REQUIRE_EQUAL( run.m_backSpans.size(), 1 );
+        BOOST_CHECK_EQUAL( run.m_backSpans[0].m_s0, under.m_s0 );
+        BOOST_CHECK_EQUAL( run.m_backSpans[0].m_s1, under.m_s1 );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( BackCrossingKeepsStagesClear )
+{
+    // The full reversal's stages would run through x = 20 mm; a B.Cu track crosses there
+    CASE c{ straightSpine(), { 0, 1, 2, 3, 4, 5 }, { 5, 4, 3, 2, 1, 0 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    BUNDLE without( starts, ends, c.m_spine, params() );
+
+    bool overlapped = false;
+
+    for( const BUNDLE::WINDOW& w : without.Windows() )
+        overlapped |= w.m_s0 < mm( 21 ) && w.m_s1 > mm( 19 );
+
+    BOOST_REQUIRE_MESSAGE( overlapped, "the crossing must sit where a stage would go" );
+
+    OBSTACLES obstacles;
+    obstacles.m_tracks.push_back( across( 20, 6, 0.25, BACK, 2.0 ) );
+
+    BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
+
+    checkBundle( bundle, starts, ends, params() );
+    checkObstacles( bundle, obstacles );
+    picture( bundle, &obstacles );
+
+    BOOST_CHECK( bundle.Underpasses().empty() );
+    BOOST_CHECK( bundle.Blocked( FRONT ).empty() );
+    BOOST_CHECK_EQUAL( bundle.Blocked( BACK ).size(), 1 );
+    BOOST_CHECK_EQUAL( bundle.ViaCount(), 10 );
+}
+
+
+BOOST_AUTO_TEST_CASE( GroupStaysDownThroughUnderpass )
+{
+    // One swap, then an F.Cu crossing: the diving net stays down from its stage through the
+    // underpass instead of surfacing and diving again
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 2, 1, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    OBSTACLES obstacles;
+    obstacles.m_tracks.push_back( across( 30, 5, 0.3, FRONT ) );
+
+    BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
+
+    const int separately = bundle.Plan()->ViaCount() + 2 * 4;
+
+    checkBundle( bundle, starts, ends, params(), separately - 2 );
+    checkObstacles( bundle, obstacles );
+    picture( bundle, &obstacles );
+
+    BOOST_CHECK_LT( bundle.ViaCount(), separately );
+    BOOST_REQUIRE_EQUAL( bundle.Windows().size(), 1 );
+    BOOST_REQUIRE_EQUAL( bundle.Underpasses().size(), 1 );
+
+    const BUNDLE::WINDOW& w = bundle.Windows().front();
+    const BUNDLE::SPAN&   under = bundle.Underpasses().front();
+
+    BOOST_CHECK_LT( w.m_s1, under.m_s0 );
+
+    const int diver = bundle.Plan()->StageNets( 0 ).front();
+    const BUNDLE::RUN* run = bundle.RunOf( diver );
+    BOOST_REQUIRE( run );
+    BOOST_REQUIRE_EQUAL( run->m_backSpans.size(), 1 );
+    BOOST_CHECK_EQUAL( run->m_backSpans[0].m_s0, w.m_s0 );
+    BOOST_CHECK_EQUAL( run->m_backSpans[0].m_s1, under.m_s1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( BothLayersBlockedIsReported )
+{
+    // A through-hole pad in the middle of the bundle: copper on both layers.  No detour, no
+    // underpass through it: a problem, with where.
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 2, 1, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    OBSTACLES obstacles;
+    obstacles.m_holes.push_back( { VECTOR2I( mm( 30 ), mm( 0.3 ) ), mm( 1.5 ) } );
+
+    BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
+    picture( bundle, &obstacles );
+
+    BOOST_REQUIRE( bundle.IsValid() );
+    BOOST_CHECK( !bundle.Fits() );
+
+    int both = 0;
+
+    for( const BUNDLE::PROBLEM& problem : bundle.Problems() )
+    {
+        if( problem.m_kind == BUNDLE::PROBLEM_KIND::BLOCKED_BOTH )
+        {
+            both++;
+            BOOST_CHECK_LE( problem.m_s0, mm( 30 ) );
+            BOOST_CHECK_GE( problem.m_s1, mm( 30 ) );
+        }
+    }
+
+    BOOST_CHECK_EQUAL( both, 1 );
+
+    for( const BUNDLE::SPAN& under : bundle.Underpasses() )
+        BOOST_CHECK( under.m_s1 < mm( 29 ) || under.m_s0 > mm( 31 ) );
+
+    // The stage still keeps clear of it, and nothing else went wrong
+    for( const BUNDLE::WINDOW& w : bundle.Windows() )
+        BOOST_CHECK( w.m_s1 < mm( 29 ) || w.m_s0 > mm( 31 ) );
+
+    BOOST_CHECK_EQUAL( bundle.Problems().size(), 1 );
+    BOOST_CHECK_EQUAL( bundle.ViaCount(), bundle.Plan()->ViaCount() );
+}
+
+
+BOOST_AUTO_TEST_CASE( ViaMovesOffBlockedSpot )
+{
+    // Where the swap's first via would go, vias are not allowed: it moves
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 2, 1, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    BUNDLE without( starts, ends, c.m_spine, params() );
+
+    const int          diver = without.Plan()->StageNets( 0 ).front();
+    const BUNDLE::RUN* before = without.RunOf( diver );
+    BOOST_REQUIRE( before && before->m_pieces.size() == 5 );
+
+    const VECTOR2I spot = before->m_pieces[1].m_pos;
+
+    OBSTACLES obstacles;
+    obstacles.m_noVia.push_back( { spot, mm( 0.8 ) } );
+
+    BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
+
+    checkBundle( bundle, starts, ends, params() );
+    checkObstacles( bundle, obstacles );
+    picture( bundle, &obstacles );
+
+    // Nothing on the tracks' layers, so nothing blocked, but the via moved off the spot
+    BOOST_CHECK( bundle.Blocked( FRONT ).empty() && bundle.Blocked( BACK ).empty() );
+
+    const BUNDLE::RUN* after = bundle.RunOf( diver );
+    BOOST_REQUIRE( after && after->m_pieces.size() == 5 );
+    BOOST_CHECK( after->m_pieces[1].m_pos != spot );
+    BOOST_CHECK_GE( ( after->m_pieces[1].m_pos - spot ).EuclideanNorm(), mm( 0.4 ) );
+    BOOST_CHECK_GT( bundle.Windows().front().m_s0, without.Windows().front().m_s0 );
 }
 
 
@@ -586,8 +1089,24 @@ BOOST_FIXTURE_TEST_CASE( PlacerCommitsWholeBundleOnce, BRAID_BUNDLE_FIXTURE )
 
     const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
     BOOST_REQUIRE( bundle );
-    BOOST_CHECK( bundle->Fits() );
     BOOST_CHECK_EQUAL( bundle->Runs().size(), 4 );
+
+    // Since milestone 4 the bundle reads the board, and this spine runs over its carpet of
+    // stitching vias: copper on both layers nearly all the way.  The bundle says so instead of
+    // pretending; its own geometry (the corner) still holds.
+    BOOST_CHECK( !bundle->Fits() );
+
+    int both = 0;
+
+    for( const PNS::BRAID_BUNDLE::PROBLEM& problem : bundle->Problems() )
+    {
+        BOOST_CHECK( problem.m_kind != PNS::BRAID_BUNDLE::PROBLEM_KIND::CORNER );
+
+        if( problem.m_kind == PNS::BRAID_BUNDLE::PROBLEM_KIND::BLOCKED_BOTH )
+            both++;
+    }
+
+    BOOST_CHECK_GT( both, 0 );
     BOOST_CHECK_GT( bundle->ViaCount(), 0 );
     BOOST_CHECK_GT( placer->Traces().Size(), 4 );
 
@@ -598,6 +1117,40 @@ BOOST_FIXTURE_TEST_CASE( PlacerCommitsWholeBundleOnce, BRAID_BUNDLE_FIXTURE )
     BOOST_REQUIRE( bundle );
 
     const int expectedVias = bundle->ViaCount();
+
+    BOOST_TEST_MESSAGE( "milestone 3 spine on the live board: " << placer->Collisions()
+                        << " collisions, " << placer->BodyCollisions() << " in the body; "
+                        << bundle->Problems().size() << " problems" );
+
+    for( const PNS::BRAID_BUNDLE::PROBLEM& problem : bundle->Problems() )
+    {
+        BOOST_TEST_MESSAGE( "problem: " << PNS::BRAID_BUNDLE::ProblemName( problem.m_kind )
+                            << " at " << problem.m_s0 << " .. " << problem.m_s1 );
+    }
+
+    if( BRAID_QA::SVG::Enabled() )
+    {
+        BRAID_QA::SVG svg( "PnsBraidBundle_PlacerCommitsWholeBundleOnce" );
+        BOX2I         area( bundle->RoundedSpine().front() );
+
+        for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+        {
+            for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+            {
+                if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA )
+                    area.Merge( piece.m_pos );
+                else
+                    area.Merge( piece.m_line.BBox() );
+            }
+        }
+
+        area.Inflate( pcbIUScale.mmToIU( 1 ) );
+        BRAID_QA::DrawBoardCopper( svg, m_board.get(), area );
+        BRAID_QA::DrawBundle( svg, *bundle, front, back, m_router.Sizes().TrackWidth(),
+                              m_router.Sizes().ViaDiameter(), m_router.Sizes().ViaDrill(),
+                              pcbIUScale.mmToIU( 0.4 ) );
+        BOOST_CHECK( svg.Write() );
+    }
 
     // Each net runs to its pad on IN1
     for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
