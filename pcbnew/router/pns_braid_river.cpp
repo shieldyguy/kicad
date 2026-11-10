@@ -34,6 +34,15 @@ namespace
 
 constexpr double EPS = 1e-9;
 
+/// How far out of a pad its approach is taken (IU), for where its event stands.
+constexpr double APPROACH = 2e6;
+
+/// Lanes this much (IU) further apart than the clearance asks.
+constexpr int LANE_MARGIN = 15000;
+
+/// The lanes' offsets are tabulated this often along the spine (IU).
+constexpr double TABLE_STEP = 100000.0;
+
 /// Indices into aSeq of a longest strictly increasing subsequence (patience, earliest ties).
 std::vector<int> lis( const std::vector<int>& aSeq )
 {
@@ -807,7 +816,10 @@ BRAID_RIVER_BUILD::BRAID_RIVER_BUILD( const std::vector<VECTOR2I>& aSpine,
     if( aSpine.size() < 2 )
         return;
 
-    m_pitch = m_params.m_trackWidth + m_params.m_clearance;
+    // A hair over the clearance: where bubbles move lanes together their spacing across the
+    // slope is a little less than along the normal, and the arcs stand within a few um of
+    // their chords
+    m_pitch = m_params.m_trackWidth + m_params.m_clearance + LANE_MARGIN;
 
     const double viaR = m_params.m_viaDiameter / 2.0;
     const double tw2 = m_params.m_trackWidth / 2.0;
@@ -817,13 +829,16 @@ BRAID_RIVER_BUILD::BRAID_RIVER_BUILD( const std::vector<VECTOR2I>& aSpine,
     m_bubble = std::max( { 0.0, viaR + m_params.m_clearance + tw2 - m_pitch,
                            ( 2.0 * viaR + m_params.m_clearance - m_pitch ) / 2.0 } );
     m_bubbleFlat = viaR + m_params.m_clearance + tw2;
-    m_bubbleRamp = std::max( 6.0 * m_bubble, 1.2e6 );
+    m_bubbleRamp = std::max( 16.0 * m_bubble, 4e6 );
 
+    // Neighbouring peels on one side are parallel curves: a little more than a pitch apart
+    // along the spine keeps them a pitch apart.  A freed lane waits longer: the peel leaving it
+    // and the one coming in must not meet
     if( m_params.m_eventGap <= 0.0 )
-        m_params.m_eventGap = 2.0 * ( m_params.m_viaDiameter + m_params.m_clearance );
+        m_params.m_eventGap = 1.5 * m_pitch;
 
     if( m_params.m_reuseGap <= 0.0 )
-        m_params.m_reuseGap = m_params.m_eventGap;
+        m_params.m_reuseGap = 2.0 * ( m_params.m_viaDiameter + m_params.m_clearance );
 
     // The radius depends on the width, the width on the plan, the plan on the rounded spine:
     // round, plan, and round again when the river came out wider than the corners hold
@@ -1111,19 +1126,23 @@ double BRAID_RIVER_BUILD::Project( const VECTOR2D& aP, double* aAcross ) const
 }
 
 
-double BRAID_RIVER_BUILD::Offset( int aLane, double aS ) const
+double BRAID_RIVER_BUILD::rawOffset( int aLane, double aS ) const
 {
     const int W = m_plan ? m_plan->Width() : 1;
     double    off = ( aLane - ( W - 1 ) / 2.0 ) * m_pitch;
 
+    if( m_bubbles.empty() )
+        return off;
+
+    // Per lane, the strongest bubble of a via standing in it here; each gap between two lanes
+    // opens by the bubbles of both its lanes (two vias side by side need both)
+    std::vector<double> in( W, 0.0 );
+
     for( const BUBBLE& b : m_bubbles )
     {
-        if( b.m_lane == aLane )
-            continue;
-
         const double x = std::abs( aS - b.m_s );
 
-        if( x >= m_bubbleFlat + m_bubbleRamp )
+        if( x >= m_bubbleFlat + m_bubbleRamp || b.m_lane < 0 || b.m_lane >= W )
             continue;
 
         double bump = 1.0;
@@ -1134,10 +1153,140 @@ double BRAID_RIVER_BUILD::Offset( int aLane, double aS ) const
             bump = 1.0 - u * u * ( 3.0 - 2.0 * u );
         }
 
-        off += ( aLane > b.m_lane ? 1.0 : -1.0 ) * m_bubble * bump;
+        in[b.m_lane] = std::max( in[b.m_lane], bump );
     }
 
-    return off;
+    double before = 0.0;
+    double total = 0.0;
+
+    for( int j = 0; j + 1 < W; j++ )
+    {
+        const double gap = m_bubble * ( in[j] + in[j + 1] );
+        total += gap;
+
+        if( j < aLane )
+            before += gap;
+    }
+
+    return off + before - total / 2.0;
+}
+
+
+double BRAID_RIVER_BUILD::Offset( int aLane, double aS ) const
+{
+    if( m_table.empty() || aLane < 0 || aLane >= (int) m_table.front().size() )
+        return rawOffset( aLane, aS );
+
+    const double x = std::clamp( aS / TABLE_STEP, 0.0, (double) m_table.size() - 1.0 );
+    const size_t i = std::min( (size_t) x, m_table.size() - 2 );
+    const double f = x - i;
+    return m_table[i][aLane] * ( 1.0 - f ) + m_table[i + 1][aLane] * f;
+}
+
+
+void BRAID_RIVER_BUILD::tabulate()
+{
+    // The lanes' offsets along the spine, then opened where they slope: two lanes a pitch
+    // apart across the spine, both sloping by m, are only pitch / sqrt( 1 + m^2 ) apart across
+    // themselves.  Each gap gets what its steeper lane takes from it, a few times over (the
+    // opening moves the slopes a little).  The bubbles' ramps and the spine's corners never
+    // made that true on their own
+    m_table.clear();
+
+    if( !m_plan || m_length <= 0.0 )
+        return;
+
+    const int    W = m_plan->Width();
+    const size_t n = (size_t) std::ceil( m_length / TABLE_STEP ) + 1;
+    std::vector<std::vector<double>> t( n, std::vector<double>( W ) );
+
+    for( size_t i = 0; i < n; i++ )
+    {
+        for( int k = 0; k < W; k++ )
+            t[i][k] = rawOffset( k, i * TABLE_STEP );
+    }
+
+    for( int pass = 0; pass < 4 && W > 1; pass++ )
+    {
+        std::vector<std::vector<double>> extra( n, std::vector<double>( W - 1, 0.0 ) );
+        bool                             any = false;
+
+        for( size_t i = 0; i < n; i++ )
+        {
+            const size_t a = i > 0 ? i - 1 : i;
+            const size_t b = i + 1 < n ? i + 1 : i;
+
+            if( a == b )
+                continue;
+
+            for( int j = 0; j + 1 < W; j++ )
+            {
+                const double m0 = ( t[b][j] - t[a][j] ) / ( ( b - a ) * TABLE_STEP );
+                const double m1 = ( t[b][j + 1] - t[a][j + 1] ) / ( ( b - a ) * TABLE_STEP );
+                const double m = std::max( std::abs( m0 ), std::abs( m1 ) );
+                const double need = m_pitch * std::sqrt( 1.0 + m * m );
+                const double have = t[i][j + 1] - t[i][j];
+
+                if( need > have + 1.0 )
+                {
+                    extra[i][j] = need - have;
+                    any = true;
+                }
+            }
+        }
+
+        if( !any )
+            break;
+
+        // Held over a ramp's length either side so the opening itself is gentle
+        const int reach = (int) std::ceil( m_bubbleRamp / TABLE_STEP );
+
+        for( int j = 0; j + 1 < W; j++ )
+        {
+            std::vector<double> held( n, 0.0 );
+
+            for( size_t i = 0; i < n; i++ )
+            {
+                if( extra[i][j] <= 0.0 )
+                    continue;
+
+                for( int d = -reach; d <= reach; d++ )
+                {
+                    const long q = (long) i + d;
+
+                    if( q < 0 || q >= (long) n )
+                        continue;
+
+                    const double u = std::abs( d ) / (double) ( reach + 1 );
+                    const double w = 1.0 - u * u * ( 3.0 - 2.0 * u );
+                    held[q] = std::max( held[q], extra[i][j] * w );
+                }
+            }
+
+            for( size_t i = 0; i < n; i++ )
+                extra[i][j] = held[i];
+        }
+
+        for( size_t i = 0; i < n; i++ )
+        {
+            double total = 0.0;
+
+            for( int j = 0; j + 1 < W; j++ )
+                total += extra[i][j];
+
+            double before = 0.0;
+
+            for( int k = 0; k < W; k++ )
+            {
+                t[i][k] += before - total / 2.0;
+
+                if( k + 1 < W )
+                    before += extra[i][k];
+            }
+        }
+    }
+
+    m_table = std::move( t );
 }
 
 
@@ -1191,6 +1340,7 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
 
     m_nets.clear();
     m_bubbles.clear();
+    m_table.clear();
     m_plan.reset();
     m_problems.erase( std::remove_if( m_problems.begin(), m_problems.end(),
                                       []( const PROBLEM& p ) { return p.m_kind != "corner"; } ),
@@ -1272,7 +1422,22 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                 break;
             }
 
-            SIDE_CONTACT sc{ net, pi, d < 0 ? SIDE::LEFT : SIDE::RIGHT, sp, d, sp };
+            // Placed by where the trace comes in to the pad from (a little way out along the
+            // way it leaves the pad), not by the pad itself: pins reached from beyond them
+            // then leave the river after the ones reached from before
+            const SIDE     side = d < 0 ? SIDE::LEFT : SIDE::RIGHT;
+            const VECTOR2D tp = TangentAt( sp );
+            const VECTOR2D toRiver = side == SIDE::LEFT ? VECTOR2D( -tp.y, tp.x )
+                                                        : VECTOR2D( tp.y, -tp.x );
+            VECTOR2D       way = toRiver;
+
+            if( pad.m_outward.EuclideanNorm() > 0.5 && pad.m_outward.Dot( toRiver ) > -0.2 )
+                way = pad.m_outward;
+
+            double       dq = 0.0;
+            const double sq = Project( VECTOR2D( pad.m_pos ) + way * APPROACH, &dq );
+
+            SIDE_CONTACT sc{ net, pi, side, sq, dq, sq };
             sides.push_back( sc );
         }
 
@@ -1435,6 +1600,8 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
         }
     }
 
+    tabulate();
+
     const double viaR = m_params.m_viaDiameter / 2.0;
     const double clr = m_params.m_clearance;
     const double tw2 = m_params.m_trackWidth / 2.0;
@@ -1477,12 +1644,15 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                     aRes.m_pieces.push_back( p );
             };
 
+    std::vector<VECTOR2D> placedVias;
+
     auto via =
             [&]( NET_RESULT& aRes, const VECTOR2D& aAt, const std::string& aWhat )
             {
                 PIECE p;
                 p.m_kind = PIECE_KIND::VIA;
                 p.m_pos = VECTOR2I( KiROUND( aAt.x ), KiROUND( aAt.y ) );
+                placedVias.push_back( aAt );
                 p.m_what = aWhat;
                 aRes.m_pieces.push_back( p );
             };
@@ -1606,7 +1776,10 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                 const VECTOR2D A = lanePoint( run.m_lane, s );
                 const VECTOR2D t = TangentAt( s );
                 const VECTOR2D away = atEnd ? t : -t;    // from the lane toward the pad
-                const double   h = m_params.m_peelHandle * ( P - A ).EuclideanNorm();
+                // Handles along the spine only: every fan curve then has the same profile
+                // along it, so curves in order across stay in order (nested), whatever their
+                // reach across
+                const double   h = std::max( 1e6, 0.5 * std::abs( ( P - A ).Dot( t ) ) );
                 std::vector<VECTOR2D> pts = bezier( A, A + away * h, P - away * h, P );
 
                 if( e.m_unresolved )
@@ -1616,8 +1789,9 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                     p.m_net = run.m_net;
                     p.m_at = pad.m_pos;
                     p.m_words = std::string( "crosses the " ) + ( atEnd ? "end" : "start" )
-                                + " fan on both layers: drawn on the front, crossing";
+                                + " fan on both layers: left out there";
                     m_problems.push_back( p );
+                    continue;
                 }
 
                 if( !e.m_dives )
@@ -1690,7 +1864,12 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                 const double edge = out < 0 ? Offset( run.m_lane, sq ) : Offset( out, sq );
                 const double beyond = left ? edge - dq : dq - edge;
 
-                if( beyond >= viaR + clr + tw2 + 20000.0
+                bool apart = true;
+
+                for( const VECTOR2D& v : placedVias )
+                    apart &= ( pts[k] - v ).EuclideanNorm() >= 2.0 * viaR + clr + 20000.0;
+
+                if( apart && beyond >= viaR + clr + tw2 + 20000.0
                     && ( pts[k] - P ).EuclideanNorm() >= padExtent( pad ) + viaR + clr )
                 {
                     q = k;

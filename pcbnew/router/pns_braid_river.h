@@ -304,8 +304,8 @@ public:
         double m_lead = 0.6;
         double m_reach = 25e6;
         double m_localLength = 6e6;
-        double m_eventGap = 0.0;      ///< 0: two via pitches.
-        double m_reuseGap = 0.0;      ///< 0: m_eventGap.
+        double m_eventGap = 0.0;      ///< 0: one and a half track pitches.
+        double m_reuseGap = 0.0;      ///< 0: two via pitches.
         double m_endRoom = 2e6;       ///< No side event nearer the ends than this.
         int    m_extraLanes = 0;
         bool   m_freeStartOrder = true;
@@ -383,6 +383,8 @@ private:
         int    m_lane;
     };
 
+    double rawOffset( int aLane, double aS ) const;
+    void   tabulate();
     void   roundSpine( const std::vector<VECTOR2I>& aSpine, int aRadius );
     VECTOR2D lanePoint( int aLane, double aS ) const;
     void   build( const std::vector<PAD>& aPads );
@@ -400,6 +402,7 @@ private:
     double                       m_length = 0.0;
     std::unique_ptr<BRAID_RIVER> m_plan;
     std::vector<BUBBLE>          m_bubbles;
+    std::vector<std::vector<double>> m_table;   ///< Offsets per TABLE_STEP, per lane.
     std::vector<NET_RESULT>      m_nets;
     std::vector<PROBLEM>         m_problems;
 };
