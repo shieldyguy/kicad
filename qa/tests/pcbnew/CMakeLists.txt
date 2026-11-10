@@ -103,6 +103,7 @@ set( QA_PCBNEW_SRCS
     test_pns_braid_placer.cpp
     test_pns_braid_exits.cpp
     test_pns_braid_plan.cpp
+    test_pns_braid_river.cpp
     test_pns_braid_bundle.cpp
     test_pns_braid_geometry.cpp
     test_braid_drive.cpp
