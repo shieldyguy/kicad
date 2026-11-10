@@ -138,6 +138,7 @@
 #include <tools/multichannel_tool.h>
 #include <tools/match_properties_tool.h>
 #include <tools/graphic_edit_tool.h>
+#include <router/braid_panel.h>
 #include <router/router_tool.h>
 #include <autorouter/autoplace_tool.h>
 #include <netlist_reader/netlist_reader.h>
@@ -318,6 +319,7 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     m_netInspectorPanel = new PCB_NET_INSPECTOR_PANEL( this, this );
     m_designBlocksPane = new PCB_DESIGN_BLOCK_PANE( this, nullptr, m_designBlockHistoryList );
     m_constraintsPanel = new PANEL_CONSTRAINTS( this );
+    m_braidPanel = new BRAID_PANEL( this, this );
 
     m_auimgr.SetManagedWindow( this );
 
@@ -396,6 +398,18 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
                       .FloatingSize( wxSize( 300, 200 ) )
                       .CloseButton( true ) );
 
+    // The braid router's pane: in the Properties pane's dock, shown in its place while Route
+    // Braid is active (ShowBraidPanel()); floatable as any pane
+    m_auimgr.AddPane( m_braidPanel, EDA_PANE().Name( BraidPaneName() )
+                      .Left().Layer( 5 ).Position( 1 )
+                      .Caption( _( "Braid" ) ).PaneBorder( false )
+                      .MinSize( FromDIP( wxSize( 240, 60 ) ) )
+                      .BestSize( FromDIP( wxSize( 340, 560 ) ) )
+                      .FloatingSize( FromDIP( wxSize( 400, 640 ) ) )
+                      .DestroyOnClose( false )
+                      .CloseButton( true )
+                      .Hide() );
+
     // Center
     m_auimgr.AddPane( GetCanvas(), EDA_PANE().Canvas().Name( wxS( "DrawFrame" ) )
                       .Center() );
@@ -436,6 +450,9 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     m_auimgr.GetPane( NetInspectorPanelName() ).Show( m_ShowNetInspector );
     m_auimgr.GetPane( SearchPaneName() ).Show( m_ShowSearch );
     m_auimgr.GetPane( DesignBlocksPaneName() ).Show( GetPcbNewSettings()->m_AuiPanels.design_blocks_show );
+
+    // Shown by Route Braid only: a layout saved with it up (or closed) never decides
+    m_auimgr.GetPane( BraidPaneName() ).Hide();
 
     wxAuiPaneInfo& selectionFilterPane = m_auimgr.GetPane( wxS( "SelectionFilter" ) );
 
@@ -825,6 +842,77 @@ PCB_EDIT_FRAME::~PCB_EDIT_FRAME()
     // delete m_netInspectorPanel;
 
     delete m_exportNetlistAction;
+}
+
+
+void PCB_EDIT_FRAME::ShowBraidPanel( bool aShow )
+{
+    wxAuiPaneInfo& braid = m_auimgr.GetPane( BraidPaneName() );
+    wxAuiPaneInfo& properties = m_auimgr.GetPane( PropertiesPaneName() );
+
+    if( !braid.IsOk() )
+        return;
+
+    if( aShow )
+    {
+        if( !m_braidMode )
+        {
+            m_braidMode = true;
+            m_propertiesBeforeBraid = properties.IsOk() && properties.IsShown();
+        }
+
+        // In the Properties pane's place: they share a dock, so Properties step aside
+        if( properties.IsOk() && properties.IsShown() && braid.IsDocked() && properties.IsDocked()
+            && braid.dock_direction == properties.dock_direction
+            && braid.dock_layer == properties.dock_layer && braid.dock_row == properties.dock_row )
+        {
+            properties.Hide();
+        }
+
+        braid.Show( true );
+    }
+    else
+    {
+        if( m_braidPanel )
+            m_braidPanel->EndRun();
+
+        braid.Hide();
+
+        if( m_braidMode && m_propertiesBeforeBraid && properties.IsOk() )
+            properties.Show( true );
+
+        m_braidMode = false;
+    }
+
+    m_auimgr.Update();
+}
+
+
+void PCB_EDIT_FRAME::ToggleBraidPanel()
+{
+    wxAuiPaneInfo& braid = m_auimgr.GetPane( BraidPaneName() );
+
+    if( !braid.IsOk() )
+        return;
+
+    if( braid.IsShown() )
+    {
+        if( m_braidPanel )
+            m_braidPanel->EndRun();
+
+        braid.Hide();
+        m_auimgr.Update();
+    }
+    else
+    {
+        ShowBraidPanel( true );
+    }
+}
+
+
+bool PCB_EDIT_FRAME::IsBraidPanelShown()
+{
+    return m_auimgr.GetPane( BraidPaneName() ).IsShown();
 }
 
 
@@ -1297,6 +1385,18 @@ void PCB_EDIT_FRAME::setupUIConditions()
                 return m_auimgr.GetPane( ConstraintsPaneName() ).IsShown();
             };
 
+    auto braidPaneCond =
+            [this] ( const SELECTION& )
+            {
+                return IsBraidPanelShown();
+            };
+
+    auto braidModeCond =
+            [this] ( const SELECTION& )
+            {
+                return BraidModeActive();
+            };
+
     auto designBlockCond =
             [ this ] (const SELECTION& aSel )
             {
@@ -1359,6 +1459,8 @@ void PCB_EDIT_FRAME::setupUIConditions()
     mgr->SetConditions( PCB_ACTIONS::showNetInspector,     CHECK( netInspectorCond ) );
     mgr->SetConditions( PCB_ACTIONS::showSearch,           CHECK( searchPaneCond ) );
     mgr->SetConditions( PCB_ACTIONS::showConstraintsPanel, CHECK( constraintsPaneCond ) );
+    mgr->SetConditions( PCB_ACTIONS::showBraidPanel,       CHECK( braidPaneCond )
+                                                           .Enable( braidModeCond ) );
     mgr->SetConditions( PCB_ACTIONS::showDesignBlockPanel, CHECK( designBlockCond ) );
 
     mgr->SetConditions( PCB_ACTIONS::saveBoardAsDesignBlock,     ENABLE( hasElements ) );
@@ -2027,7 +2129,9 @@ void PCB_EDIT_FRAME::SaveSettings( APP_SETTINGS_BASE* aCfg )
 
         if( m_propertiesPanel )
         {
-            cfg->m_AuiPanels.show_properties        = m_propertiesPanel->IsShownOnScreen();
+            // Properties stepped aside for the braid pane are still the user's choice
+            cfg->m_AuiPanels.show_properties        = m_propertiesPanel->IsShownOnScreen()
+                                                      || ( m_braidMode && m_propertiesBeforeBraid );
             cfg->m_AuiPanels.properties_panel_width = m_propertiesPanel->GetSize().x;
             cfg->m_AuiPanels.properties_splitter    = m_propertiesPanel->SplitterProportion();
         }

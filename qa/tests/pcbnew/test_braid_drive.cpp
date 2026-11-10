@@ -4746,6 +4746,53 @@ BOOST_AUTO_TEST_CASE( BraidReopenEditAccept )
 
 
 /**
+ * A committed braid is selected by clicking its copper: its members are a generator's, never
+ * selectable on their own, so the braid answers the hit tests for them (the group base hit
+ * nothing, and a braid once accepted could not be clicked, boxed or reopened): a point on a
+ * member track hits it (as GENERAL_COLLECTOR asks under the cursor; the collector itself needs
+ * a GAL), a box round it contains it, and it is in the view on its copper layers (VIEW::Query
+ * skips the anchor layer alone).
+ */
+BOOST_AUTO_TEST_CASE( BraidHitsWhereItsCopperIs )
+{
+    BRAID_DRIVE drive;
+    runBraidJob( drive, "drive_braid" );
+
+    PCB_BRAID* braid = onlyBraid( drive.Board() );
+    BOOST_REQUIRE( braid );
+    BOOST_REQUIRE( !braid->GetItems().empty() );
+
+    PCB_TRACK* member = nullptr;
+
+    for( BOARD_ITEM* item : braid->GetBoardItems() )
+    {
+        if( item->Type() == PCB_TRACE_T )
+        {
+            member = static_cast<PCB_TRACK*>( item );
+            break;
+        }
+    }
+
+    BOOST_REQUIRE( member );
+
+    const VECTOR2I on = ( member->GetStart() + member->GetEnd() ) / 2;
+    const BOX2I    box = braid->GetBoundingBox();
+
+    BOOST_CHECK( braid->HitTest( on, 0 ) );
+    BOOST_CHECK( !braid->HitTest( box.GetEnd() + VECTOR2I( pcbIUScale.mmToIU( 5 ), 0 ), 0 ) );
+    BOOST_CHECK( braid->HitTest( box.GetInflated( pcbIUScale.mmToIU( 1 ) ), true, 0 ) );
+    BOOST_CHECK( braid->HitTest( BOX2I( on - VECTOR2I( 10, 10 ), VECTOR2I( 20, 20 ) ), false, 0 ) );
+    BOOST_CHECK( braid->ViewBBox() == box );
+
+    std::vector<int> layers = braid->ViewGetLayers();
+    BOOST_CHECK( std::find( layers.begin(), layers.end(), (int) member->GetLayer() )
+                 != layers.end() );
+
+    BOOST_CHECK( braid->IsSelectableAsConnected() );
+}
+
+
+/**
  * A pin swap at the start pads (A1 and A2 trade J1's pads 1 and 2, as Update PCB from schematic
  * would): the braid builds itself again, a new plan from the pads' nets, the spine kept, and
  * every start pad reaches its net's destination through copper of its own net.

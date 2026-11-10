@@ -272,6 +272,14 @@ TOOL_ACTION PCB_ACTIONS::removeConstraints( TOOL_ACTION_ARGS()
         .Tooltip( _( "Remove geometric constraints referencing the selected items" ) )
         .Icon( BITMAPS::measurement ) );
 
+// Taken by the router tool while Route Braid is active; its name is the one the router's own
+// toggle had, so a hotkey given to it is kept.  No default hotkey.
+TOOL_ACTION PCB_ACTIONS::showBraidPanel( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.InteractiveRouter.BraidPanelToggle" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Braid" ) )
+        .Tooltip( _( "Show/hide the braid router's panel (while Route Braid is active)" ) ) );
+
 TOOL_ACTION PCB_ACTIONS::showConstraintsPanel( TOOL_ACTION_ARGS()
         .Name( "pcbnew.EditorControl.showConstraintsPanel" )
         .Scope( AS_GLOBAL )

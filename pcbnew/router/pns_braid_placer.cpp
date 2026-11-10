@@ -1131,15 +1131,50 @@ void BRAID_PLACER::rulesBetweenNets( const LAYERS& aLayers )
 }
 
 
+wxString BRAID_PLACER::LengthIn( EDA_UNITS aUnits, double aIU, int aMmDigits )
+{
+    const double mm = aIU / 1e6;
+
+    switch( aUnits )
+    {
+    case EDA_UNITS::MILS:
+        return wxString::FromCDouble( mm / 0.0254, std::max( 0, aMmDigits - 2 ) ) + wxT( " " )
+               + EDA_UNIT_UTILS::GetLabel( EDA_UNITS::MILS );
+
+    case EDA_UNITS::INCH:
+        return wxString::FromCDouble( mm / 25.4, aMmDigits + 1 ) + wxT( " " )
+               + EDA_UNIT_UTILS::GetLabel( EDA_UNITS::INCH );
+
+    case EDA_UNITS::UM:
+        return wxString::FromCDouble( mm * 1000.0, std::max( 0, aMmDigits - 3 ) ) + wxT( " " )
+               + EDA_UNIT_UTILS::GetLabel( EDA_UNITS::UM );
+
+    case EDA_UNITS::CM:
+        return wxString::FromCDouble( mm / 10.0, aMmDigits + 1 ) + wxT( " " )
+               + EDA_UNIT_UTILS::GetLabel( EDA_UNITS::CM );
+
+    default:
+        return wxString::FromCDouble( mm, aMmDigits ) + wxT( " mm" );
+    }
+}
+
+
+wxString BRAID_PLACER::LengthText( double aIU, int aMmDigits ) const
+{
+    return m_lengthText ? m_lengthText( aIU, aMmDigits )
+                        : LengthIn( EDA_UNITS::MM, aIU, aMmDigits );
+}
+
+
 wxString BRAID_PLACER::sizesText() const
 {
     auto mm =
-            []( int aIU )
+            [this]( int aIU )
             {
-                return wxString::FromCDouble( aIU / 1e6, 3 );
+                return LengthText( aIU, 3 );
             };
 
-    wxString text = wxString::Format( _( "tracks %s mm" ), mm( m_width ) );
+    wxString text = wxString::Format( _( "tracks %s" ), mm( m_width ) );
 
     if( MixedWidths() )
     {
@@ -1148,29 +1183,29 @@ wxString BRAID_PLACER::sizesText() const
         for( const auto& [net, width] : m_netWidths )
             narrowest = std::min( narrowest, width );
 
-        text = wxString::Format( _( "tracks %s to %s mm (each net its class's; spaced for the "
+        text = wxString::Format( _( "tracks %s to %s (each net its class's; spaced for the "
                                     "widest)" ),
                                  mm( narrowest ), mm( m_width ) );
     }
     else if( m_widthAsked > 0 && m_width != m_widthAsked )
-        text += wxT( " " ) + wxString::Format( _( "(%s mm asked: the rules' minimum is %s mm)" ),
+        text += wxT( " " ) + wxString::Format( _( "(%s asked: the rules' minimum is %s)" ),
                                                mm( m_widthAsked ), mm( m_minWidth ) );
     else if( m_widthAsked == 0 )
         text += wxT( " " ) + _( "(the net class's)" );
     else if( !m_netWidths.empty() )
         text += wxT( " " ) + _( "(asked: every net, though their classes differ)" );
 
-    text += wxT( "; " ) + wxString::Format( _( "vias %s / %s mm" ), mm( m_viaDiameter ),
+    text += wxT( "; " ) + wxString::Format( _( "vias %s / %s" ), mm( m_viaDiameter ),
                                             mm( m_viaDrill ) );
 
     if( m_viaDrillAsked > 0 && m_viaDrill != m_viaDrillAsked )
-        text += wxT( " " ) + wxString::Format( _( "(drill %s mm asked: the rules' minimum is "
-                                                  "%s mm)" ),
+        text += wxT( " " ) + wxString::Format( _( "(drill %s asked: the rules' minimum is "
+                                                  "%s)" ),
                                                mm( m_viaDrillAsked ), mm( m_minViaDrill ) );
 
     if( m_viaDiameterAsked > 0 && m_viaDiameter != m_viaDiameterAsked )
-        text += wxT( " " ) + wxString::Format( _( "(size %s mm asked: the rules' minimum is %s "
-                                                  "mm, the drill plus a %s mm ring)" ),
+        text += wxT( " " ) + wxString::Format( _( "(size %s asked: the rules' minimum is %s, "
+                                                  "the drill plus a %s ring)" ),
                                                mm( m_viaDiameterAsked ),
                                                mm( m_minViaDiameter ), mm( m_minAnnular ) );
 
@@ -1657,8 +1692,9 @@ wxString BRAID_PLACER::PairText() const
             continue;
         }
 
-        text += wxString::Format( _( "%s skew %.2f mm" ), name,
-                                  std::abs( lengthOf( runP ) - lengthOf( runN ) ) / 1e6 );
+        text += wxString::Format( _( "%s skew %s" ), name,
+                                  LengthText( std::abs( lengthOf( runP ) - lengthOf( runN ) ),
+                                              2 ) );
 
         if( !kept )
             text += wxT( " " ) + _( "(planned apart: not side by side at both ends)" );
@@ -1668,9 +1704,9 @@ wxString BRAID_PLACER::PairText() const
 
     if( m_pairGap > 0 && m_pairGap < m_clearance && m_laneGap == 0 )
     {
-        text += wxString::Format( _( "; lanes %.3f mm apart, wider than the pairs' %.3f mm gap "
+        text += wxString::Format( _( "; lanes %s apart, wider than the pairs' %s gap "
                                      "(the clearance)" ),
-                                  m_clearance / 1e6, m_pairGap / 1e6 );
+                                  LengthText( m_clearance, 3 ), LengthText( m_pairGap, 3 ) );
     }
 
     return text;
@@ -1739,12 +1775,11 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
     lines.emplace_back( _( "Braid" ), bundle );
 
     // Lane spacing: the gap where no via is near, and the vias' pitch where the lanes spread
-    wxString spacing = wxString::Format( _( "lane gap %s mm" ),
-                                         wxString::FromCDouble( m_bundle->LaneGap() / 1e6, 3 ) );
+    wxString spacing = wxString::Format( _( "lane gap %s" ), LengthText( m_bundle->LaneGap(), 3 ) );
 
     if( m_bundle->LaneGapRaised() )
-        spacing += wxT( " " ) + wxString::Format( _( "(%s mm asked: below the clearance)" ),
-                                                  wxString::FromCDouble( m_laneGap / 1e6, 3 ) );
+        spacing += wxT( " " ) + wxString::Format( _( "(%s asked: below the clearance)" ),
+                                                  LengthText( m_laneGap, 3 ) );
 
     if( m_bundle->UniformFallback() )
         spacing += wxT( "; " ) + _( "one pitch throughout (shown: the spreads did not settle, "
@@ -1752,8 +1787,8 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
     else if( m_bundle->UniformPitch() )
         spacing += wxT( "; " ) + _( "one pitch throughout" );
     else if( !m_bundle->Spreads().empty() )
-        spacing += wxT( "; " ) + wxString::Format( _( "spread to %s mm at the vias" ),
-                                                   wxString::FromCDouble( m_bundle->Pitch() / 1e6, 3 ) );
+        spacing += wxT( "; " ) + wxString::Format( _( "spread to %s at the vias" ),
+                                                   LengthText( m_bundle->Pitch(), 3 ) );
 
     // The bends, and the crossings when not as short as they go
     if( m_minBendRadius > 0 )
@@ -1761,15 +1796,13 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         const int own = OwnBendRadius();
 
         if( m_minBendRadius > own )
-            spacing += wxT( "; " ) + wxString::Format( _( "bends at least %s mm" ),
-                                                       wxString::FromCDouble( m_minBendRadius / 1e6,
-                                                                              3 ) );
+            spacing += wxT( "; " ) + wxString::Format( _( "bends at least %s" ),
+                                                       LengthText( m_minBendRadius, 3 ) );
         else
-            spacing += wxT( "; " ) + wxString::Format( _( "bends %s mm (%s mm asked: the "
+            spacing += wxT( "; " ) + wxString::Format( _( "bends %s (%s asked: the "
                                                           "bundle's own is the least)" ),
-                                                       wxString::FromCDouble( own / 1e6, 3 ),
-                                                       wxString::FromCDouble( m_minBendRadius / 1e6,
-                                                                              3 ) );
+                                                       LengthText( own, 3 ),
+                                                       LengthText( m_minBendRadius, 3 ) );
     }
 
     if( m_crossingSlope != MAX_CROSSING_SLOPE || m_crossingSlopeAsked != m_crossingSlope )
@@ -1784,8 +1817,8 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
     if( m_crossingLead > 0 )
     {
         spacing += wxT( "; " )
-                   + wxString::Format( _( "%s mm lead at the stage vias" ),
-                                       wxString::FromCDouble( m_crossingLead / 1e6, 3 ) );
+                   + wxString::Format( _( "%s lead at the stage vias" ),
+                                       LengthText( m_crossingLead, 3 ) );
     }
 
     lines.emplace_back( _( "Spacing" ), spacing );
@@ -1926,11 +1959,12 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
             wxString text;
 
             if( note.m_stop == BRAID_BUNDLE::NUDGE_STOP::NONE )
-                text = wxString::Format( _( "stage %d moved %.1f mm as asked" ), note.m_stage + 1,
-                                         note.m_got / 1e6 );
+                text = wxString::Format( _( "stage %d moved %s as asked" ), note.m_stage + 1,
+                                         LengthText( note.m_got, 1 ) );
             else
-                text = wxString::Format( _( "stage %d moved %.1f mm (%.1f asked); in the way: %s" ),
-                                         note.m_stage + 1, note.m_got / 1e6, note.m_asked / 1e6,
+                text = wxString::Format( _( "stage %d moved %s (%s asked); in the way: %s" ),
+                                         note.m_stage + 1, LengthText( note.m_got, 1 ),
+                                         LengthText( note.m_asked, 1 ),
                                          wxString::FromUTF8( BRAID_BUNDLE::NudgeStopWords(
                                                  note.m_stop ) ) );
 
@@ -1957,9 +1991,9 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
         if( trim > 0.0 )
         {
-            add( wxString::Format( _( "body cut back %.1f / %.1f mm from the spine's ends for "
-                                      "room" ),
-                                   m_bundle->TrimStart() / 1e6, m_bundle->TrimEnd() / 1e6 ) );
+            add( wxString::Format( _( "body cut back %s / %s from the spine's ends for room" ),
+                                   LengthText( m_bundle->TrimStart(), 1 ),
+                                   LengthText( m_bundle->TrimEnd(), 1 ) ) );
         }
 
         if( m_bundle->FanHops() == 1 )
@@ -1995,9 +2029,9 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
             add( _( "facing rows: no body, every net one curve from pad to pad" ) );
 
         if( m_bundle->LayerChange() )
-            add( wxString::Format( _( "the bundle changes to %s at %.1f mm" ),
+            add( wxString::Format( _( "the bundle changes to %s at %s" ),
                                    LayerName( m_bundleLayers.m_other ),
-                                   *m_bundle->LayerChange() / 1e6 ) );
+                                   LengthText( *m_bundle->LayerChange(), 1 ) ) );
         else if( m_layerChange )
             add( _( "the layer change asked for has no room on the body" ) );
 
@@ -2351,9 +2385,9 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::HintText() const
     std::vector<std::pair<wxString, wxString>> lines;
 
     auto mm =
-            []( double aIU )
+            [this]( double aIU )
             {
-                return wxString::FromCDouble( aIU / 1e6, 2 );
+                return LengthText( aIU, 2 );
             };
 
     wxString approach;
@@ -2394,14 +2428,14 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::HintText() const
             netName = static_cast<NETINFO_ITEM*>( hint.m_net )->GetNetname();
 
         const wxString place = netName.IsEmpty()
-                                       ? wxString::Format( _( "the underpass at (%s, %s) mm" ),
+                                       ? wxString::Format( _( "the underpass at (%s, %s)" ),
                                                            mm( hint.m_at.x ), mm( hint.m_at.y ) )
                                        : wxString::Format( _( "the underpass under %s at (%s, "
-                                                              "%s) mm" ),
+                                                              "%s)" ),
                                                            netName, mm( hint.m_at.x ),
                                                            mm( hint.m_at.y ) );
 
-        const wxString way = wxString::Format( _( "%s mm to the %s" ), mm( hint.m_endDistance ),
+        const wxString way = wxString::Format( _( "%s to the %s" ), mm( hint.m_endDistance ),
                                                compassWord( hint.m_at, hint.m_trackEnd ) );
 
         const wxString text =
@@ -5183,7 +5217,7 @@ std::vector<std::pair<double, wxString>> BRAID_PLACER::ExitProblemText() const
     for( const BRAID_EXITS::PROBLEM& p : m_bundle->ExitProblems() )
     {
         const wxString net = NetName( p.m_net );
-        const wxString by = wxString::FromCDouble( p.m_by / 1e6, 2 );
+        const wxString by = LengthText( p.m_by, 2 );
 
         switch( p.m_kind )
         {
@@ -5203,7 +5237,7 @@ std::vector<std::pair<double, wxString>> BRAID_PLACER::ExitProblemText() const
         case BRAID_EXITS::PROBLEM_KIND::LATE:
             out.emplace_back( p.m_s,
                               wxString::Format( _( "%s would leave before its crossing is done "
-                                                   "(%s mm short): there is no room after it; "
+                                                   "(%s short): there is no room after it; "
                                                    "lengthen the spine or regroup" ),
                                                 net, by ) );
             break;
@@ -5211,7 +5245,7 @@ std::vector<std::pair<double, wxString>> BRAID_PLACER::ExitProblemText() const
         case BRAID_EXITS::PROBLEM_KIND::CROWDED:
             out.emplace_back( p.m_s,
                               wxString::Format( _( "%s leaves too close after the net before it "
-                                                   "on its side (%s mm short of the peel length): "
+                                                   "on its side (%s short of the peel length): "
                                                    "the spine's end leaves no room; move an exit "
                                                    "earlier" ),
                                                 net, by ) );
@@ -5220,7 +5254,7 @@ std::vector<std::pair<double, wxString>> BRAID_PLACER::ExitProblemText() const
         case BRAID_EXITS::PROBLEM_KIND::PAST_END:
             out.emplace_back( p.m_s,
                               wxString::Format( _( "the last crossing ends too near the spine's "
-                                                   "end (%s mm): lengthen the spine" ),
+                                                   "end (%s): lengthen the spine" ),
                                                 by ) );
             break;
         }
@@ -5246,9 +5280,9 @@ wxString BRAID_PLACER::ExitText() const
         if( !text.IsEmpty() )
             text += wxT( ", " );
 
-        text += wxString::Format( _( "%s %s at %s mm" ), NetName( exit.m_net ),
+        text += wxString::Format( _( "%s %s at %s" ), NetName( exit.m_net ),
                                   exit.m_side == BRAID_EXITS::SIDE::LEFT ? _( "left" ) : _( "right" ),
-                                  wxString::FromCDouble( exit.m_s / 1e6, 1 ) );
+                                  LengthText( exit.m_s, 1 ) );
 
         if( exit.m_net >= 0 && exit.m_net < (int) m_dests.size() && m_dests[exit.m_net].m_pad )
             text += wxT( " " ) + wxString::Format( _( "to %s" ), padText( m_dests[exit.m_net].m_pad ) );
@@ -5513,8 +5547,8 @@ wxString BRAID_PLACER::DestinationText() const
         if( name.IsEmpty() && far.m_net )
             name = static_cast<NETINFO_ITEM*>( far.m_net )->GetNetname();
 
-        add( wxString::Format( _( "%s ends at %s, %s mm from the spine: not reached" ), name,
-                               where( far.m_pad ), wxString::FromCDouble( far.m_off / 1e6, 1 ) ) );
+        add( wxString::Format( _( "%s ends at %s, %s from the spine: not reached" ), name,
+                               where( far.m_pad ), LengthText( far.m_off, 1 ) ) );
     }
 
     return text;

@@ -251,6 +251,79 @@ void PCB_BRAID::transformSpine( const std::function<void( VECTOR2I& )>& aTransfo
 }
 
 
+std::vector<int> PCB_BRAID::ViewGetLayers() const
+{
+    std::vector<int> layers = { LAYER_ANCHOR };
+    LSET             copper = ( PCB_GROUP::GetLayerSet() | LSET( { m_front } ) ) & LSET::AllCuMask();
+
+    if( const BOARD* board = GetBoard() )
+        copper &= board->GetEnabledLayers();
+
+    for( PCB_LAYER_ID layer : copper.Seq() )
+        layers.push_back( layer );
+
+    return layers;
+}
+
+
+bool PCB_BRAID::HitTest( const VECTOR2I& aPosition, int aAccuracy ) const
+{
+    for( BOARD_ITEM* item : GetBoardItems() )
+    {
+        if( item->HitTest( aPosition, aAccuracy ) )
+            return true;
+    }
+
+    return false;
+}
+
+
+bool PCB_BRAID::HitTest( const BOX2I& aRect, bool aContained, int aAccuracy ) const
+{
+    bool anyItems = false;
+
+    for( BOARD_ITEM* item : GetBoardItems() )
+    {
+        anyItems = true;
+
+        if( aContained )
+        {
+            if( !item->HitTest( aRect, true, aAccuracy ) )
+                return false;
+        }
+        else if( item->HitTest( aRect, false, aAccuracy ) )
+        {
+            return true;
+        }
+    }
+
+    return anyItems && aContained;
+}
+
+
+bool PCB_BRAID::HitTest( const SHAPE_LINE_CHAIN& aPoly, bool aContained ) const
+{
+    bool anyItems = false;
+
+    for( BOARD_ITEM* item : GetBoardItems() )
+    {
+        anyItems = true;
+
+        if( aContained )
+        {
+            if( !item->HitTest( aPoly, true ) )
+                return false;
+        }
+        else if( item->HitTest( aPoly, false ) )
+        {
+            return true;
+        }
+    }
+
+    return anyItems && aContained;
+}
+
+
 void PCB_BRAID::Move( const VECTOR2I& aMoveVector )
 {
     transformSpine( [&]( VECTOR2I& p ) { p += aMoveVector; } );

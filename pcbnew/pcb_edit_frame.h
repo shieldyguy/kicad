@@ -63,6 +63,7 @@ class DIALOG_BOARD_SETUP;
 class DIALOG_FOOTPRINT_FIELDS_TABLE;
 class PCB_DESIGN_BLOCK_PANE;
 class PANEL_CONSTRAINTS;
+class BRAID_PANEL;
 class WX_INFOBAR;
 
 class KICAD_API_SERVER;
@@ -125,6 +126,28 @@ public:
      */
     static const wxString SearchPaneName() { return wxT( "Search" ); }
     static const wxString ConstraintsPaneName() { return wxT( "Constraints" ); }
+    static const wxString BraidPaneName() { return wxT( "Braid" ); }
+
+    /// The braid router's pane (the router tool fills it and takes its changes).
+    BRAID_PANEL* GetBraidPanel() const { return m_braidPanel; }
+
+    /**
+     * Route Braid starts (aShow true) or ends: the braid pane is shown in the Properties
+     * pane's place (Properties hidden while it is, when they share the dock), whatever was
+     * done to it before (closed, floated); at the end it is hidden and Properties come back
+     * as they were.  Its dock, size and floating place are the frame's layout's.
+     */
+    void ShowBraidPanel( bool aShow );
+
+    /// Mid-mode, from the menus: show the braid pane or hide it (it comes back at the next
+    /// Route Braid regardless).
+    void ToggleBraidPanel();
+
+    /// Route Braid is active (the braid pane belongs on screen).
+    bool BraidModeActive() const { return m_braidMode; }
+
+    /// The braid pane is shown.
+    bool IsBraidPanelShown();
 
     /// Show/hide the dockable geometric-constraint list pane, refreshing it when shown (#2329).
     void ToggleConstraintsPanel();
@@ -857,6 +880,9 @@ private:
     std::vector<LIB_ID>    m_designBlockHistoryList;
     PCB_DESIGN_BLOCK_PANE* m_designBlocksPane;
     // Tool Reset() reads this before the ctor creates the panel.
+    BRAID_PANEL*       m_braidPanel = nullptr;      ///< The braid router's pane.
+    bool               m_braidMode = false;         ///< Route Braid is active.
+    bool               m_propertiesBeforeBraid = false; ///< Properties were shown then.
     PANEL_CONSTRAINTS* m_constraintsPanel = nullptr; ///< Dockable geometric-constraint list (#2329).
 
     /// Secondary infobar that stacks above the main one; reserved for load-time

@@ -21,6 +21,7 @@
 #define __PNS_BRAID_PLACER_H
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -30,6 +31,8 @@
 #include <vector>
 
 #include <wx/string.h>
+
+#include <eda_units.h>
 
 #include <math/vector2d.h>
 
@@ -760,6 +763,24 @@ public:
     std::vector<std::pair<wxString, wxString>> Status( bool aCountCollisions = true ) const;
 
     /**
+     * How the words (Status(), the hints, the problems) show a length: aIU with its unit, in
+     * aMmDigits decimals were it in millimetres (other units scale them).  Set by the router
+     * tool to the frame's units; millimetres without one.
+     */
+    using LENGTH_TEXT = std::function<wxString( double aIU, int aMmDigits )>;
+
+    void SetLengthText( LENGTH_TEXT aText ) { m_lengthText = std::move( aText ); }
+
+    /// aIU as the words show it (SetLengthText()).
+    wxString LengthText( double aIU, int aMmDigits ) const;
+
+    /**
+     * aIU in aUnits with its unit: millimetres in aMmDigits decimals, mils two fewer (whole
+     * mils for one), inches one more; "0.200 mm", "7.9 mils", "0.0079 in".
+     */
+    static wxString LengthIn( EDA_UNITS aUnits, double aIU, int aMmDigits );
+
+    /**
      * Why the bundle may not be committed as it is, in words; empty when it may.  A bundle
      * any piece of which collides with the board or with itself (Collisions(), counted here if
      * it was not yet; fans included) is refused, as is one whose body runs past the spine's end
@@ -959,6 +980,8 @@ public:
     wxString DestinationText() const;
 
 private:
+    LENGTH_TEXT m_lengthText;   ///< How the words show a length; null: mm.
+
     struct BUNDLE_PAD
     {
         ITEM*      m_item;
