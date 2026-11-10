@@ -184,6 +184,25 @@ public:
         m_max = mm( aFrame.GetEnd() );
     }
 
+    /**
+     * A label at aPos (IU), aSize high (IU), centred on it; on a white halo so it reads over
+     * copper.  Does not grow the picture.
+     */
+    void Text( const VECTOR2I& aPos, const std::string& aText, int aSize,
+               const std::string& aColor = "#000000", bool aBold = true )
+    {
+        VECTOR2D p = mm( aPos );
+        double   size = aSize / 1e6;
+
+        std::ostringstream out;
+        out << "<text x=\"" << p.x << "\" y=\"" << p.y + size * 0.35 << "\" font-family=\""
+            << "Helvetica, Arial, sans-serif\" font-size=\"" << size << "\" text-anchor=\"middle\""
+            << ( aBold ? " font-weight=\"bold\"" : "" ) << " fill=\"" << aColor
+            << "\" stroke=\"#ffffff\" stroke-width=\"" << size / 5 << "\" stroke-opacity=\"0.9\""
+            << " paint-order=\"stroke\">" << escape( aText ) << "</text>\n";
+        m_body.push_back( out.str() );
+    }
+
     /// A line of text in the caption under the title.
     void Caption( const std::string& aText ) { m_caption.push_back( aText ); }
 
@@ -192,7 +211,16 @@ public:
     {
         const char* dir = Dir();
 
-        if( !dir || m_min.x > m_max.x )
+        if( !dir )
+            return false;
+
+        return WriteTo( std::string( dir ) + "/" + m_name + ".svg", aMarginMm );
+    }
+
+    /// Write the picture to aPath; false when nothing was drawn or the file fails.
+    bool WriteTo( const std::string& aPath, double aMarginMm = 3.0 ) const
+    {
+        if( m_min.x > m_max.x )
             return false;
 
         double x0 = m_min.x - aMarginMm;
@@ -209,7 +237,7 @@ public:
 
         double pxPerMm = std::clamp( 1600.0 / std::max( w, h ), 4.0, 200.0 );
 
-        std::ofstream file( std::string( dir ) + "/" + m_name + ".svg" );
+        std::ofstream file( aPath );
 
         if( !file )
             return false;

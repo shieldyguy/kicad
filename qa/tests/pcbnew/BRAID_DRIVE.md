@@ -1,0 +1,167 @@
+# BraidDrive: the braid router without its window
+
+BraidDrive (`test_braid_drive.cpp`) runs the braid router headless from a JSON job: pads and a
+spine in, edits step by step, a picture and a status file after any step you ask for, accept,
+and a real `.kicad_pcb` out. Each run replays the whole job from scratch on the board as it is
+on disk, so it is deterministic: iterate by editing the job and running it again.
+
+It drives the same `PNS::BRAID_PLACER` the GUI does, through the same calls (draw clicks,
+finish, `MoveSpineVertex`, `InsertSpineVertex`, `NudgeStage`, regroup, undo, accept), so what
+the snapshot says is what the tool's message panel would say.
+
+## Run
+
+    cd kicad/build
+    nice -n 19 ninja -j6 qa_pcbnew
+    BRAID_JOB=/abs/job.json ./qa/tests/pcbnew/qa_pcbnew --run_test=BraidDrive/Job --log_level=message
+
+- `BRAID_JOB` names the job. Without it, `BraidDrive/Job` does nothing.
+- `BRAID_OUT=/abs/dir`, when set, is the out folder whatever the job says.
+- `--log_level=message` prints one line per step (ok, or why not) and one per bundle.
+- `BraidDrive/Example` runs the checked-in example below to a temporary folder; it runs with
+  every `--run_test='Pns*,BraidDrive'` so the driver cannot rot.
+
+The test fails only for a malformed job (bad JSON, unknown step, missing key) or an exception.
+A step that does not go through is a result, not a failure: see "Failed steps".
+
+## Job
+
+Coordinates are **absolute KiCad millimetres**, as the board file and the GUI show them (not
+the board-local numbers of `make_board.py`; add its `OX, OY`). Spine vertices are numbered
+**from 0**; stages **from 1**, as the tool says "join stage 2". JSON `//` comments are allowed.
+
+    {
+      "board":     "in.kicad_pcb",      // relative paths: to the job file's folder
+      "out_dir":   "dir",               // optional; relative: to the job file's folder;
+                                        // default ./braid_drive_<job name>
+      "out_board": "out.kicad_pcb",     // optional; relative: to out_dir
+      "bundles": [
+        { "name": "A",
+          "pads": ["J1"],               // every pad of a footprint, or named pads ["J1.1", ...]
+          "layer": "F.Cu",              // optional: the front (start) layer, F.Cu by default
+          "layer_pair": ["F.Cu", "In2.Cu"],   // optional: the routing layer pair (the frame's);
+                                              // none by default: the other layer falls back
+                                              // to the opposite outer layer
+          "steps": [ ... ] } ] }
+
+The board's `.kicad_pro` (net classes: track width, clearance, via size) and `.kicad_dru`
+(custom rules, e.g. no blind vias) are loaded from beside it.
+
+### Steps
+
+Each step is an object with one key.
+
+| step | does |
+|---|---|
+| `{"spine": [[x,y], [x,y], ...]}` | First time: start at the first vertex, click the rest, finish drawing; editing begins (nothing committed). Later: replace the whole spine in one edit. |
+| `{"snapshot": "a-1"}` | Write `a-1.json`, `a-1.svg` (and `a-1.png` when `rsvg-convert` is on PATH). |
+| `{"move": [index, x, y]}` | Move spine vertex `index`. |
+| `{"insert": [x, y]}` or `[x, y, reach_mm]` | Insert a vertex at the foot of (x, y) on the nearest drawn segment, if within `reach` (2 mm by default) of the spine or the bundle. The status records the new index. |
+| `{"remove": index}` | Remove a vertex (a spine keeps two). |
+| `{"nudge": [stage, mm]}` | Ask stage `stage` (from 1) to sit `mm` along the spine from where the layout puts it; it lands on the nearest legal spot (the status records where). 0 takes the nudge back. |
+| `{"regroup": {"net": "A3", "to": "stage 2"}}` | Regroup a net: `"stage N"` (join that stage, or stay in it if it is the net's own), `"alone"` (dive alone, a new stage), `"front"` (stay on the front layer), `"current"`. Works for any bundle net, a front-layer one too. |
+| `{"regroup": {"net": "A3", "option": 2}}` | The same, by an option index from a snapshot's `regroup_handles`. |
+| `{"lane_gap": mm}` | The copper gap between lanes where no via is near; 0 is the clearance, less is raised to it. |
+| `{"other_layer": "B.Cu"}` | The bundle's other layer (vias span the pair; blind or buried when the board allows). |
+| `{"undo": n}`, `{"redo": n}` | Step back or forward through the edits made while editing. |
+| `{"accept": true}` | Commit. Refused bundles record why and stop. Accepted copper goes into the board as real tracks and vias, and the router's world is synced again, so later bundles see it as obstacles. |
+
+### Failed steps
+
+A step fails on a bad vertex index, a stage that is not there, a regroup option that is closed
+or not offered, an unknown layer, nothing to undo, a refused accept, or any step before the
+first `spine`. The failure goes into `status.json` with its reason, a snapshot
+`<bundle>-failed` is written (when there is a bundle to show), the bundle is dropped, and the
+run goes on with the next bundle.
+
+## Output (out_dir)
+
+- `status.json`: per bundle, every step with `ok`, its reason when not, and what it returned
+  (`vertex` for insert, `nudged_mm`, the regroup `options` and `chosen`, `tracks`/`vias`/
+  `tracks_per_layer` for accept, `ms`); then `accepted`, `failed`, `why`.
+- `board.svg` / `.png`: the whole board at the end, accepted bundles in layer colours and
+  named, footprints labelled.
+- `out_board` (when asked): the board with every accepted bundle, saved by KiCad's own writer,
+  with the source's `.kicad_pro` (and `.kicad_dru`) copied beside it under the new name. It
+  loads in pcbnew and in `kicad-cli` (`pcb drc`, `pcb export svg`).
+- One `.json` + `.svg` (+ `.png`) per snapshot.
+
+## Reading a snapshot
+
+The picture and the JSON go together: vertex numbers in the picture are `spine[].index` and
+the `move`/`remove` index; `S1`, `S2`... in the picture are `stages[].stage` and the `nudge`
+stage. Regroup handles (dive vias that have somewhere open to go) are ringed teal with their
+net named. Collisions are circled (magenta: body, grey: fans). The grey line is the spine as
+drawn; the dashed black line is the bundle's rounded spine.
+
+JSON fields (all positions `[x, y]` in board mm, `s_mm` arclength along the bundle):
+
+| field | what |
+|---|---|
+| `status` | every line of the tool's message panel, `label` and `text`, collisions counted |
+| `accept` | `refused` and `why` (empty when accepting would go through) |
+| `editing`, `stale`, `fits`, `undo_steps`, `redo_steps` | state; `stale`: the spine as it is gives no bundle and the last one is shown (cannot be accepted) |
+| `nets` | bundle nets, in bundle order |
+| `counts` | nets, vias, stages, detours, underpasses, left_out |
+| `problems` | `kind` (CORNER, SQUEEZED, BLOCKED_BOTH, NO_VIA_SPOT, OVERRUN, FAN_ROOM, PAD_LAYER), `words`, `from`/`to`/`at`, `s_mm` |
+| `collisions` | `total`, `body`, `fans`, and `list`: where (body/fan), net, piece (segment/via), layer, from/to or at, and `hits` (`what`: "pad J1.3", "hole H2", "track", "via", "bundle piece"; its kind, net, layers) |
+| `left_out` | nets a fan could not reach cleanly: net, end (start/end), lane end, pad. They stay ratsnest; accepting is not refused for them |
+| `runs` | per net: its pads, how each fan reached its pad (STRAIGHT, SHAPED, HOP, DOWN, WALKED, NONE), whether it dives |
+| `track_mm_per_layer`, `via_count` | copper totals |
+| `width_mm` | `plain` (bundle width on tight stretches), `at_vias` (spread), the two pitches, `lane_gap`, `lane_gap_raised`, `uniform_pitch`, `spreads` |
+| `plan` | the plan text ("F.Cu A1 A2; B.Cu (A3 A6) (A8)"), hand-made groups in use or dropped |
+| `stages` | per stage: number, window `from`/`to`, `s_mm`, nets diving, `nudge_mm` |
+| `spine` | the drawn vertices with their indices; `length_mm` the bundle's |
+| `detours`, `underpasses` | where; detours with the obstacle they pass and the shift |
+| `regroup_handles` | per handle: net, `at`, and every option: `option` index, `kind`, `words`, `target_stage`, `vias`, `stages`, `open`, `why` (closed) |
+| `layers` | front, other, where the other came from (chosen / layer pair / fallback), `via_type`, `via_span`, the pair in words |
+| `ms` | the last rebuild and collision count, milliseconds |
+
+A good loop: snapshot after drawing, read `accept.why`, `problems` and `collisions.list`, move
+or insert vertices away from what is hit, snapshot again; accept when `accept.refused` is false.
+
+## Worked example: band A of the 2-layer test board
+
+`qa/data/pcbnew/braid_test/drive_example.json`: J1 -> J2, eight nets shuffled, holes H1
+(88, 57) and H2 (112, 66) near the way. J1's pads run from (52, 52) down at 2.54 mm, so their
+middle is y = 60.89; the spine runs from 3 mm right of J1 to 3 mm left of J2.
+
+    {
+      "board": "braid_test.kicad_pcb",
+      "out_board": "braid_test_bandA.kicad_pcb",
+      "bundles": [
+        { "name": "A",
+          "pads": ["J1"],
+          "steps": [
+            {"spine": [[55, 60.89], [145, 60.89]]},
+            {"snapshot": "a-drawn"},
+            {"insert": [130, 60.89]},
+            {"move": [1, 130, 61.89]},
+            {"snapshot": "a-bent"},
+            {"undo": 1},
+            {"snapshot": "a-undone"},
+            {"accept": true}
+          ] } ] }
+
+Run it to a folder of your own:
+
+    BRAID_OUT=/abs/out BRAID_JOB=$PWD/../qa/data/pcbnew/braid_test/drive_example.json \
+        ./qa/tests/pcbnew/qa_pcbnew --run_test=BraidDrive/Job --log_level=message
+
+Result: every step ok; `a-drawn` reads "8 nets, 8 vias, 2 stages", plan
+"F.Cu A1 A2 A4 A5; B.Cu (A3 A6 A7) (A8)", 0 collisions, every pad reached, 3.2 mm wide on
+plain stretches and 6.4 mm at the vias; accepted as 308 track segments and 8 through vias.
+`kicad-cli pcb drc` on the saved board finds no clearance or short violations and band A's
+eight nets connected; what it does report (footprint library warnings, the board's own
+dangling obstacle tracks and vias, bands B and C unrouted) is the unrouted board's too.
+
+## What the driver cannot do that the GUI can
+
+- Drag in between: a drag is many frames; the driver makes each edit at once (the end state
+  is the same, and so is the undo step).
+- Choose a regrouping by dropping on a point: it chooses by stage, kind or option index.
+- Draw with the head following the mouse before finishing (no preview frames), or go back to
+  drawing from editing; replace the spine with a later `spine` step instead.
+- Cycle the other layer with +/-: name the layer.
+- Interactive router options outside the braid (shove, walkaround of other modes), zone refill,
+  and the GUI's own undo of an accepted bundle: rerun the job without the accept.

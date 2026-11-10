@@ -1,0 +1,1720 @@
+/*
+ * This program source code file is part of KiCad, a free EDA CAD application.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 2
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include <qa_utils/wx_utils/unit_test_utils.h>
+
+#include <board.h>
+#include <board_design_settings.h>
+#include <drc/drc_engine.h>
+#include <footprint.h>
+#include <netinfo.h>
+#include <pad.h>
+#include <pcb_track.h>
+#include <pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h>
+#include <pcbnew_utils/board_file_utils.h>
+#include <pcbnew_utils/board_test_utils.h>
+#include <settings/settings_manager.h>
+
+#include <router/pns_arc.h>
+#include <router/pns_braid_placer.h>
+#include <router/pns_kicad_iface.h>
+#include <router/pns_node.h>
+#include <router/pns_router.h>
+#include <router/pns_routing_settings.h>
+#include <router/pns_segment.h>
+#include <router/pns_sizes_settings.h>
+#include <router/pns_via.h>
+
+#include <nlohmann/json.hpp>
+
+#include "braid_qa_svg.h"
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+
+/**
+ * BraidDrive: the braid router without its window.  An agent writes a job, runs this suite, and
+ * reads back pictures and status files; the job is replayed from scratch on every run, so the
+ * agent iterates by editing the job and running it again.  See BRAID_DRIVE.md beside this file.
+ *
+ *   BRAID_JOB=/abs/job.json ./qa/tests/pcbnew/qa_pcbnew --run_test=BraidDrive/Job
+ *
+ * Job schema (JSON; // comments allowed).  Coordinates are absolute KiCad millimetres, as the
+ * board file and the GUI show them.  Spine vertices are numbered from 0 (as "move" and "remove"
+ * take them); stages from 1 (as the tool says "join stage 2").
+ *
+ *   {
+ *     "board":     "in.kicad_pcb",     // relative: to the job file's folder
+ *     "out_dir":   "dir",              // relative: to the job file's folder; made if missing.
+ *                                      // Optional: ./braid_drive_<job name> by default; the
+ *                                      // environment's BRAID_OUT, when set, wins over both
+ *     "out_board": "out.kicad_pcb",    // optional; relative: to out_dir.  Saved at the end with
+ *                                      // every accepted bundle, its .kicad_pro (and .kicad_dru)
+ *                                      // copied beside it
+ *     "bundles": [
+ *       { "name": "A",
+ *         "pads": ["J1"] | ["J1.1", "J1.2", ...],   // a footprint's pads, or named pads
+ *         "layer": "F.Cu",                          // optional: the front (start) layer
+ *         "layer_pair": ["F.Cu", "In2.Cu"],         // optional: the routing layer pair, as
+ *                                                   // the frame's; none by default
+ *         "steps": [
+ *           {"spine": [[x, y], [x, y], ...]},   // first: draw it and finish drawing (editing
+ *                                               // begins); later: replace the whole spine
+ *           {"snapshot": "a-1"},                // a-1.svg (.png), a-1.json in out_dir
+ *           {"move": [index, x, y]},
+ *           {"insert": [x, y]} | {"insert": [x, y, reach_mm]},  // reach 2 mm by default
+ *           {"remove": index},
+ *           {"nudge": [stage, mm]},             // 0 mm takes the nudge back
+ *           {"regroup": {"net": "A5", "to": "stage 2" | "alone" | "front" | "current"}},
+ *           {"regroup": {"net": "A5", "option": 2}},   // an option index from a snapshot
+ *           {"lane_gap": mm},                   // 0: the clearance
+ *           {"other_layer": "B.Cu"},
+ *           {"undo": 1}, {"redo": 1},
+ *           {"accept": true}
+ *         ] } ] }
+ *
+ * A step that fails (a bad index, a closed regroup option, a refused accept, a step before the
+ * spine) is recorded with its reason in status.json, a snapshot "<bundle>-failed" is written,
+ * and the run goes on with the next bundle.  The test fails only on a malformed job or an
+ * exception.  An accepted bundle's tracks and vias go into the board as real items, and the
+ * router's world is synced again, so later bundles see them as obstacles; board.svg shows
+ * every accepted bundle.
+ *
+ * BraidDrive/Example runs qa/data/pcbnew/braid_test/drive_example.json (band A of the 2-layer
+ * test board) to a temporary folder, so the driver cannot rot.
+ */
+namespace
+{
+
+using json = nlohmann::ordered_json;
+
+/// Board items made from what the router commits, kept until the driver hands them to the board.
+struct DRIVE_IFACE : public PNS_KICAD_IFACE_BASE
+{
+    void AddItem( PNS::ITEM* aItem ) override
+    {
+        BOARD*        board = GetBoard();
+        NETINFO_ITEM* net = static_cast<NETINFO_ITEM*>( aItem->Net() );
+
+        if( !net )
+            net = NETINFO_LIST::OrphanedItem();
+
+        // As PNS_KICAD_IFACE::createBoardItem() makes them
+        switch( aItem->Kind() )
+        {
+        case PNS::ITEM::SEGMENT_T:
+        {
+            PNS::SEGMENT* seg = static_cast<PNS::SEGMENT*>( aItem );
+            auto          track = std::make_unique<PCB_TRACK>( board );
+
+            track->SetStart( seg->Seg().A );
+            track->SetEnd( seg->Seg().B );
+            track->SetWidth( seg->Width() );
+            track->SetLayer( GetBoardLayerFromPNSLayer( seg->Layers().Start() ) );
+            track->SetNet( net );
+            m_made.push_back( std::move( track ) );
+            break;
+        }
+
+        case PNS::ITEM::ARC_T:
+        {
+            PNS::ARC* arc = static_cast<PNS::ARC*>( aItem );
+            auto      track = std::make_unique<PCB_ARC>(
+                    board, static_cast<const SHAPE_ARC*>( arc->Shape( -1 ) ) );
+
+            track->SetWidth( arc->Width() );
+            track->SetLayer( GetBoardLayerFromPNSLayer( arc->Layers().Start() ) );
+            track->SetNet( net );
+            m_made.push_back( std::move( track ) );
+            break;
+        }
+
+        case PNS::ITEM::VIA_T:
+        {
+            PNS::VIA* via = static_cast<PNS::VIA*>( aItem );
+            auto      board_via = std::make_unique<PCB_VIA>( board );
+
+            board_via->SetPosition( via->Pos() );
+            board_via->SetWidth( PADSTACK::ALL_LAYERS, via->Diameter( 0 ) );
+            board_via->SetDrill( via->Drill() );
+            board_via->SetNet( net );
+            board_via->SetViaType( via->ViaType() );     // before SetLayerPair()
+            board_via->Padstack().SetUnconnectedLayerMode( via->UnconnectedLayerMode() );
+            board_via->SetIsFree( via->IsFree() );
+            board_via->SetLayerPair( GetBoardLayerFromPNSLayer( via->Layers().Start() ),
+                                     GetBoardLayerFromPNSLayer( via->Layers().End() ) );
+            m_made.push_back( std::move( board_via ) );
+            break;
+        }
+
+        default:
+            break;
+        }
+    }
+
+    void Commit() override { m_commits++; }
+
+    /// The net names the tool would show (the base interface knows none).
+    wxString GetNetName( PNS::NET_HANDLE aNet ) const override
+    {
+        return aNet ? static_cast<NETINFO_ITEM*>( aNet )->GetNetname() : wxString();
+    }
+
+    int GetNetCode( PNS::NET_HANDLE aNet ) const override
+    {
+        return aNet ? static_cast<NETINFO_ITEM*>( aNet )->GetNetCode() : -1;
+    }
+
+    std::vector<std::unique_ptr<PCB_TRACK>> m_made;
+    int                                     m_commits = 0;
+};
+
+
+std::string utf8( const wxString& aText )
+{
+    return std::string( aText.ToUTF8() );
+}
+
+
+double toMm( double aIU )
+{
+    return std::round( aIU ) / 1e6;
+}
+
+
+json pointJson( const VECTOR2I& aP )
+{
+    return json::array( { aP.x / 1e6, aP.y / 1e6 } );
+}
+
+
+VECTOR2I fromMm( double aX, double aY )
+{
+    return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+}
+
+
+const char* problemKind( PNS::BRAID_BUNDLE::PROBLEM_KIND aKind )
+{
+    using KIND = PNS::BRAID_BUNDLE::PROBLEM_KIND;
+
+    switch( aKind )
+    {
+    case KIND::CORNER:       return "CORNER";
+    case KIND::SQUEEZED:     return "SQUEEZED";
+    case KIND::BLOCKED_BOTH: return "BLOCKED_BOTH";
+    case KIND::NO_VIA_SPOT:  return "NO_VIA_SPOT";
+    case KIND::OVERRUN:      return "OVERRUN";
+    case KIND::FAN_ROOM:     return "FAN_ROOM";
+    }
+
+    return "?";
+}
+
+
+const char* fanHow( PNS::BRAID_BUNDLE::FAN_HOW aHow )
+{
+    using HOW = PNS::BRAID_BUNDLE::FAN_HOW;
+
+    switch( aHow )
+    {
+    case HOW::NONE:     return "NONE";
+    case HOW::STRAIGHT: return "STRAIGHT";
+    case HOW::SHAPED:   return "SHAPED";
+    case HOW::HOP:      return "HOP";
+    case HOW::DOWN:     return "DOWN";
+    case HOW::WALKED:   return "WALKED";
+    }
+
+    return "?";
+}
+
+
+const char* viaTypeName( VIATYPE aType )
+{
+    switch( aType )
+    {
+    case VIATYPE::THROUGH:     return "through";
+    case VIATYPE::BLIND:       return "blind";
+    case VIATYPE::BURIED:      return "buried";
+    case VIATYPE::MICROVIA:    return "micro";
+    case VIATYPE::NOT_DEFINED: return "undefined";
+    }
+
+    return "?";
+}
+
+
+const char* kindName( PNS::ITEM::PnsKind aKind )
+{
+    switch( aKind )
+    {
+    case PNS::ITEM::SOLID_T:   return "pad";
+    case PNS::ITEM::SEGMENT_T: return "segment";
+    case PNS::ITEM::ARC_T:     return "arc";
+    case PNS::ITEM::VIA_T:     return "via";
+    case PNS::ITEM::HOLE_T:    return "hole";
+    default:                   return "item";
+    }
+}
+
+
+/// A board item in words, as an agent would look for it: "pad J1.3", "hole H2", "track", "via".
+std::string itemWords( const BOARD_ITEM* aItem )
+{
+    if( !aItem )
+        return "bundle piece";
+
+    switch( aItem->Type() )
+    {
+    case PCB_PAD_T:
+    {
+        const PAD*       pad = static_cast<const PAD*>( aItem );
+        const FOOTPRINT* fp = pad->GetParentFootprint();
+        const std::string ref = fp ? utf8( fp->GetReference() ) : std::string( "?" );
+
+        if( pad->GetAttribute() == PAD_ATTRIB::NPTH )
+            return "hole " + ref;
+
+        return "pad " + ref + "." + utf8( pad->GetNumber() );
+    }
+
+    case PCB_TRACE_T: return "track";
+    case PCB_ARC_T:   return "arc track";
+    case PCB_VIA_T:   return "via";
+    case PCB_ZONE_T:  return "zone";
+    default:          return utf8( aItem->GetClass() );
+    }
+}
+
+
+/// A job's path: absolute as it is, else relative to aBase.
+std::filesystem::path resolve( const std::string& aPath, const std::filesystem::path& aBase )
+{
+    std::filesystem::path p( aPath );
+    return p.is_absolute() ? p : aBase / p;
+}
+
+
+/// A job the driver cannot read.
+struct MALFORMED : public std::runtime_error
+{
+    using std::runtime_error::runtime_error;
+};
+
+
+/// One bundle's record in status.json.
+struct BUNDLE_RECORD
+{
+    std::string name;
+    json        steps = json::array();
+    bool        accepted = false;
+    bool        failed = false;
+    std::string why;
+    int         tracks = 0;
+    int         vias = 0;
+    VECTOR2I    label;          ///< Where board.svg names it.
+    bool        hasLabel = false;
+};
+
+
+class BRAID_DRIVE
+{
+public:
+    BRAID_DRIVE() : m_routingSettings( nullptr, "" ) {}
+
+    /**
+     * Run the job in aJobFile; aOutDir, when given, replaces the job's out_dir.  False when the
+     * job is malformed or something threw (the reason in Error()); a failed step is not that.
+     */
+    bool Run( const std::filesystem::path& aJobFile,
+              const std::optional<std::filesystem::path>& aOutDir = std::nullopt )
+    {
+        try
+        {
+            std::ifstream in( aJobFile );
+
+            if( !in )
+                return fail( "cannot read the job " + aJobFile.string() );
+
+            m_job = json::parse( in, nullptr, true, true );
+            m_base = aJobFile.parent_path();
+
+            if( !m_job.contains( "board" ) || !m_job.contains( "bundles" ) )
+                return fail( "the job needs \"board\" and \"bundles\"" );
+
+            if( aOutDir )
+                m_outDir = *aOutDir;
+            else if( m_job.contains( "out_dir" ) )
+                m_outDir = resolve( m_job["out_dir"].get<std::string>(), m_base );
+            else
+                m_outDir = std::filesystem::current_path()
+                           / ( "braid_drive_" + aJobFile.stem().string() );
+            std::filesystem::create_directories( m_outDir );
+
+            if( !loadBoard( resolve( m_job["board"].get<std::string>(), m_base ) ) )
+                return false;
+
+            for( const json& bundle : m_job["bundles"] )
+                runBundle( bundle );
+
+            if( m_job.contains( "out_board" ) )
+                saveBoard( resolve( m_job["out_board"].get<std::string>(), m_outDir ) );
+
+            boardPicture();
+            writeStatus();
+            return m_error.empty();
+        }
+        catch( const std::exception& e )
+        {
+            fail( std::string( "exception: " ) + e.what() );
+            writeStatus();
+            return false;
+        }
+    }
+
+    const std::string& Error() const { return m_error; }
+
+    const std::vector<BUNDLE_RECORD>& Records() const { return m_records; }
+
+    const std::filesystem::path& OutBoard() const { return m_outBoard; }
+
+    const std::filesystem::path& OutDir() const { return m_outDir; }
+
+private:
+    bool fail( const std::string& aWhy )
+    {
+        if( m_error.empty() )
+            m_error = aWhy;
+
+        return false;
+    }
+
+    /// As KI_TEST::LoadBoard(), from any path: the project, the board, its custom rules.
+    bool loadBoard( const std::filesystem::path& aPath )
+    {
+        std::filesystem::path pro = aPath;
+        std::filesystem::path dru = aPath;
+
+        pro.replace_extension( ".kicad_pro" );
+        dru.replace_extension( ".kicad_dru" );
+        m_boardPath = aPath;
+
+        if( std::filesystem::exists( pro ) )
+            m_settingsManager.LoadProject( wxString::FromUTF8( pro.string() ) );
+
+        m_board = KI_TEST::ReadBoardFromFileOrStream( aPath.string() );
+
+        if( !m_board )
+            return fail( "cannot load the board " + aPath.string() );
+
+        if( std::filesystem::exists( pro ) )
+            m_board->SetProject( &m_settingsManager.Prj() );
+
+        auto drc = std::make_shared<DRC_ENGINE>( m_board.get(), &m_board->GetDesignSettings() );
+
+        drc->InitEngine( std::filesystem::exists( dru )
+                                 ? wxFileName( wxString::FromUTF8( dru.string() ) )
+                                 : wxFileName() );
+        m_board->GetDesignSettings().m_DRCEngine = drc;
+        m_board->BuildListOfNets();
+        m_board->BuildConnectivity();
+
+        m_iface.SetBoard( m_board.get() );
+        m_router.SetInterface( &m_iface );
+        m_router.SyncWorld();
+        m_router.LoadSettings( &m_routingSettings );
+        m_router.SetMode( PNS::PNS_MODE_ROUTE_BRAID );
+        m_router.Settings().SetAllowDRCViolations( true );
+        return true;
+    }
+
+    PCB_LAYER_ID layerByName( const std::string& aName ) const
+    {
+        PCB_LAYER_ID layer = m_board->GetLayerID( wxString::FromUTF8( aName ) );
+
+        if( layer == UNDEFINED_LAYER || !IsCopperLayer( layer )
+            || !m_board->GetEnabledLayers().Contains( layer ) )
+        {
+            return UNDEFINED_LAYER;
+        }
+
+        return layer;
+    }
+
+    /// The bundle's pads as router items, in the order named; empty with the reason in aWhy.
+    std::vector<PNS::ITEM*> findPads( const json& aPads, std::string& aWhy )
+    {
+        std::vector<PNS::ITEM*> items;
+
+        auto add =
+                [&]( PAD* aPad )
+                {
+                    if( PNS::ITEM* item = m_router.GetWorld()->FindItemByParent( aPad ) )
+                        items.push_back( item );
+                };
+
+        for( const json& entry : aPads )
+        {
+            const std::string name = entry.get<std::string>();
+            const size_t      dot = name.find( '.' );
+            const wxString    ref = wxString::FromUTF8( name.substr( 0, dot ) );
+            FOOTPRINT*        fp = m_board->FindFootprintByReference( ref );
+
+            if( !fp )
+            {
+                aWhy = "no footprint " + name.substr( 0, dot );
+                return {};
+            }
+
+            if( dot == std::string::npos )
+            {
+                for( PAD* pad : fp->Pads() )
+                    add( pad );
+
+                continue;
+            }
+
+            PAD* pad = fp->FindPadByNumber( wxString::FromUTF8( name.substr( dot + 1 ) ) );
+
+            if( !pad )
+            {
+                aWhy = "no pad " + name;
+                return {};
+            }
+
+            add( pad );
+        }
+
+        return items;
+    }
+
+    std::string netName( PNS::NET_HANDLE aNet ) const { return utf8( m_iface.GetNetName( aNet ) ); }
+
+    /// The bundle net named aName, or null.
+    PNS::NET_HANDLE netByName( const std::string& aName ) const
+    {
+        for( PNS::NET_HANDLE net : m_placer->BundleNets() )
+        {
+            if( netName( net ) == aName )
+                return net;
+        }
+
+        return nullptr;
+    }
+
+    void runBundle( const json& aBundle )
+    {
+        BUNDLE_RECORD record;
+        record.name = aBundle.value( "name", "bundle" + std::to_string( m_records.size() + 1 ) );
+
+        m_name = record.name;
+        m_placer = nullptr;
+        m_items.clear();
+        m_iface.m_made.clear();
+
+        std::string why;
+
+        try
+        {
+            m_items = findPads( aBundle.at( "pads" ), why );
+
+            if( m_items.size() < 2 && why.empty() )
+                why = "fewer than two pads found";
+
+            m_front = F_Cu;
+
+            if( aBundle.contains( "layer" ) )
+            {
+                m_front = layerByName( aBundle["layer"].get<std::string>() );
+
+                if( m_front == UNDEFINED_LAYER && why.empty() )
+                    why = "no copper layer " + aBundle["layer"].get<std::string>();
+            }
+
+            m_pair.reset();
+
+            if( aBundle.contains( "layer_pair" ) )
+            {
+                PCB_LAYER_ID a = layerByName( aBundle["layer_pair"].at( 0 ).get<std::string>() );
+                PCB_LAYER_ID b = layerByName( aBundle["layer_pair"].at( 1 ).get<std::string>() );
+
+                if( ( a == UNDEFINED_LAYER || b == UNDEFINED_LAYER ) && why.empty() )
+                    why = "the layer pair names a layer the board does not have";
+                else
+                    m_pair = std::make_pair( a, b );
+            }
+
+            if( !why.empty() )
+            {
+                record.failed = true;
+                record.why = why;
+                m_records.push_back( record );
+                return;
+            }
+
+            int index = 0;
+
+            for( const json& step : aBundle.at( "steps" ) )
+            {
+                json result = { { "index", index }, { "step", step } };
+
+                using CLOCK = std::chrono::steady_clock;
+                CLOCK::time_point t0 = CLOCK::now();
+                std::string       stepWhy;
+                bool              ok = runStep( step, result, stepWhy, record );
+
+                result["ok"] = ok;
+                result["ms"] = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+
+                if( !ok )
+                    result["why"] = stepWhy;
+
+                record.steps.push_back( result );
+                BOOST_TEST_MESSAGE( "BraidDrive " << m_name << " step " << index << " "
+                                    << step.dump() << ": " << ( ok ? "ok" : "FAILED: " + stepWhy ) );
+
+                if( !ok )
+                {
+                    record.failed = true;
+                    record.why = "step " + std::to_string( index ) + ": " + stepWhy;
+
+                    if( m_placer && m_placer->Bundle() )
+                        snapshot( m_name + "-failed", index, &result );
+
+                    break;
+                }
+
+                if( record.accepted )
+                    break;
+
+                index++;
+            }
+        }
+        catch( const std::exception& e )
+        {
+            record.failed = true;
+            record.why = std::string( "malformed job: " ) + e.what();
+            fail( "bundle " + m_name + ": " + record.why );
+        }
+
+        // Whatever is left in hand is dropped
+        if( m_router.RoutingInProgress() )
+        {
+            m_router.AbortPlacement();
+            m_router.StopRouting();
+        }
+
+        m_placer = nullptr;
+        m_records.push_back( record );
+    }
+
+    /// Start the placement and draw aSpine: click its vertices, finish, edit.
+    bool draw( const std::vector<VECTOR2I>& aSpine, std::string& aWhy )
+    {
+        PNS::SIZES_SETTINGS sizes( m_router.Sizes() );
+        m_iface.SetStartLayerFromPCBNew( m_front );
+
+        if( !m_iface.ImportSizes( sizes, m_items[0], nullptr, aSpine.front() ) )
+        {
+            aWhy = "the router could not work out the track and via sizes";
+            return false;
+        }
+
+        if( m_pair )
+        {
+            sizes.ClearLayerPairs();
+            sizes.AddLayerPair( m_iface.GetPNSLayerFromBoardLayer( m_pair->first ),
+                                m_iface.GetPNSLayerFromBoardLayer( m_pair->second ) );
+        }
+
+        m_router.UpdateSizes( sizes );
+
+        if( !m_router.StartRouting( aSpine.front(), nullptr,
+                                    m_iface.GetPNSLayerFromBoardLayer( m_front ) ) )
+        {
+            aWhy = "the router did not start: " + utf8( m_router.FailureReason() );
+            return false;
+        }
+
+        m_placer = dynamic_cast<PNS::BRAID_PLACER*>( m_router.Placer() );
+
+        if( !m_placer )
+        {
+            aWhy = "the router is not in braid mode";
+            return false;
+        }
+
+        m_placer->SetBundlePads( m_items );
+
+        if( !m_placer->IsBundle() )
+        {
+            aWhy = "fewer than two of the pads have a net of their own";
+            return false;
+        }
+
+        for( size_t i = 1; i < aSpine.size(); i++ )
+        {
+            m_router.Move( aSpine[i], nullptr );
+            m_router.FixRoute( aSpine[i], nullptr, false, false );
+        }
+
+        // Finishing the drawing starts editing; it commits nothing
+        m_router.FixRoute( aSpine.back(), nullptr, true, false );
+
+        if( !m_placer->IsEditing() )
+        {
+            aWhy = "editing did not begin: the spine gives no bundle";
+            return false;
+        }
+
+        return true;
+    }
+
+    bool runStep( const json& aStep, json& aResult, std::string& aWhy, BUNDLE_RECORD& aRecord )
+    {
+        if( !aStep.is_object() || aStep.size() != 1 )
+            throw MALFORMED( "a step is an object with one key: " + aStep.dump() );
+
+        const std::string op = aStep.begin().key();
+        const json&       arg = aStep.begin().value();
+
+        if( op == "spine" )
+        {
+            std::vector<VECTOR2I> spine;
+
+            for( const json& p : arg )
+                spine.push_back( fromMm( p.at( 0 ).get<double>(), p.at( 1 ).get<double>() ) );
+
+            if( spine.size() < 2 )
+            {
+                aWhy = "a spine needs at least two vertices";
+                return false;
+            }
+
+            if( !m_placer )
+                return draw( spine, aWhy );
+
+            if( !m_placer->SetSpine( spine ) )
+            {
+                aWhy = "the spine was not taken";
+                return false;
+            }
+
+            return true;
+        }
+
+        if( op != "snapshot" && op != "accept" && ( !m_placer || !m_placer->IsEditing() ) )
+        {
+            aWhy = "no bundle in hand: a \"spine\" step comes first";
+            return false;
+        }
+
+        if( op == "snapshot" )
+        {
+            if( !m_placer || !m_placer->Bundle() )
+            {
+                aWhy = "no bundle to take a snapshot of";
+                return false;
+            }
+
+            snapshot( arg.get<std::string>(), (int) aRecord.steps.size(), nullptr );
+            aResult["files"] = { arg.get<std::string>() + ".json", arg.get<std::string>() + ".svg" };
+            return true;
+        }
+
+        if( op == "move" )
+        {
+            const int index = arg.at( 0 ).get<int>();
+
+            if( index < 0 || index >= (int) m_placer->Spine().size() )
+            {
+                aWhy = "no spine vertex " + std::to_string( index ) + " (there are "
+                       + std::to_string( m_placer->Spine().size() ) + ")";
+                return false;
+            }
+
+            if( !m_placer->MoveSpineVertex( index, fromMm( arg.at( 1 ).get<double>(),
+                                                           arg.at( 2 ).get<double>() ) ) )
+            {
+                aWhy = "the vertex was not moved";
+                return false;
+            }
+
+            return true;
+        }
+
+        if( op == "insert" )
+        {
+            const double reach = arg.size() > 2 ? arg.at( 2 ).get<double>() : 2.0;
+            const int    index = m_placer->InsertSpineVertex(
+                    fromMm( arg.at( 0 ).get<double>(), arg.at( 1 ).get<double>() ),
+                    pcbIUScale.mmToIU( reach ) );
+
+            if( index < 0 )
+            {
+                aWhy = "the point is not within " + std::to_string( reach ) + " mm of the spine "
+                       "or the bundle";
+                return false;
+            }
+
+            aResult["vertex"] = index;
+            aResult["at"] = pointJson( m_placer->Spine()[index] );
+            return true;
+        }
+
+        if( op == "remove" )
+        {
+            const int index = arg.get<int>();
+
+            if( !m_placer->RemoveSpineVertex( index ) )
+            {
+                aWhy = "vertex " + std::to_string( index ) + " was not removed (there are "
+                       + std::to_string( m_placer->Spine().size() )
+                       + "; a spine keeps at least two)";
+                return false;
+            }
+
+            return true;
+        }
+
+        if( op == "nudge" )
+        {
+            const int    stage = arg.at( 0 ).get<int>();
+            const double mm = arg.at( 1 ).get<double>();
+
+            if( !m_placer->NudgeStage( stage - 1, pcbIUScale.mmToIU( mm ) ) )
+            {
+                aWhy = "no stage " + std::to_string( stage ) + " (stages are numbered from 1; "
+                       "there are " + std::to_string( m_placer->Bundle()
+                                                      ? m_placer->Bundle()->Windows().size()
+                                                      : 0 ) + ")";
+                return false;
+            }
+
+            aResult["nudged_mm"] = toMm( m_placer->Bundle()->StageNudge( stage - 1 ) );
+            return true;
+        }
+
+        if( op == "regroup" )
+            return regroup( arg, aResult, aWhy );
+
+        if( op == "lane_gap" )
+        {
+            if( !m_placer->SetLaneGap( pcbIUScale.mmToIU( arg.get<double>() ) ) )
+                aResult["note"] = "no change";
+
+            return true;
+        }
+
+        if( op == "other_layer" )
+        {
+            PCB_LAYER_ID layer = layerByName( arg.get<std::string>() );
+
+            if( layer == UNDEFINED_LAYER )
+            {
+                aWhy = "no copper layer " + arg.get<std::string>() + " on this board";
+                return false;
+            }
+
+            const int pns = m_iface.GetPNSLayerFromBoardLayer( layer );
+
+            if( pns == m_placer->BundleLayers().m_other )
+            {
+                aResult["note"] = "already the other layer";
+                return true;
+            }
+
+            if( !m_placer->SetOtherLayer( pns ) )
+            {
+                aWhy = arg.get<std::string>() + " is the front layer";
+                return false;
+            }
+
+            return true;
+        }
+
+        if( op == "undo" || op == "redo" )
+        {
+            const int count = arg.is_number() ? arg.get<int>() : 1;
+
+            for( int k = 0; k < count; k++ )
+            {
+                if( !( op == "undo" ? m_placer->UndoEdit() : m_placer->RedoEdit() ) )
+                {
+                    aWhy = "nothing to " + op + " after " + std::to_string( k ) + " of "
+                           + std::to_string( count );
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if( op == "accept" )
+            return accept( aResult, aWhy, aRecord );
+
+        throw MALFORMED( "unknown step \"" + op + "\"" );
+    }
+
+    bool regroup( const json& aArg, json& aResult, std::string& aWhy )
+    {
+        const std::string name = aArg.at( "net" ).get<std::string>();
+        PNS::NET_HANDLE   net = netByName( name );
+
+        if( !net )
+        {
+            aWhy = "no bundle net " + name;
+            return false;
+        }
+
+        if( !m_placer->BeginRegroup( net ) )
+        {
+            aWhy = "the bundle cannot be regrouped as it is (stale, or no plan)";
+            return false;
+        }
+
+        const std::vector<PNS::BRAID_PLACER::REGROUP_OPTION>& options = m_placer->RegroupOptions();
+        int                                                   choice = -1;
+
+        if( aArg.contains( "option" ) )
+        {
+            choice = aArg["option"].get<int>();
+        }
+        else
+        {
+            using KIND = PNS::BRAID_PLAN::REGROUP_KIND;
+
+            const std::string to = aArg.at( "to" ).get<std::string>();
+            std::optional<KIND> kind;
+            int                 stage = -1;
+
+            if( to == "current" )
+                kind = KIND::CURRENT;
+            else if( to == "alone" )
+                kind = KIND::ALONE;
+            else if( to == "front" || to == "surface" )
+                kind = KIND::SURFACE;
+            else if( to.rfind( "stage ", 0 ) == 0 )
+                stage = std::atoi( to.c_str() + 6 ) - 1;
+
+            for( int i = 0; i < (int) options.size() && choice < 0; i++ )
+            {
+                const PNS::BRAID_PLACER::REGROUP_OPTION& o = options[i];
+
+                if( kind && o.m_regroup.m_kind == *kind )
+                    choice = i;
+
+                // A stage: joining it, or the net's own (as it is)
+                if( stage >= 0 && o.m_stage == stage
+                    && ( o.m_regroup.m_kind == KIND::JOIN || o.m_regroup.m_kind == KIND::CURRENT ) )
+                {
+                    choice = i;
+                }
+            }
+
+            if( !kind && stage < 0 )
+            {
+                m_placer->EndRegroup( false );
+                aWhy = "\"to\" is \"stage N\", \"alone\", \"front\" or \"current\", not \"" + to
+                       + "\"";
+                return false;
+            }
+        }
+
+        json listed = json::array();
+
+        for( int i = 0; i < (int) options.size(); i++ )
+            listed.push_back( utf8( m_placer->RegroupWords( i ) ) );
+
+        aResult["options"] = listed;
+
+        if( choice < 0 || choice >= (int) options.size() )
+        {
+            m_placer->EndRegroup( false );
+            aWhy = "no such regrouping of " + name + "; its options are " + listed.dump();
+            return false;
+        }
+
+        if( !m_placer->ChooseRegroup( choice ) )
+        {
+            aWhy = "cannot " + utf8( m_placer->RegroupWords( choice ) ) + ": "
+                   + utf8( options[choice].m_why );
+            m_placer->EndRegroup( false );
+            return false;
+        }
+
+        aResult["chosen"] = utf8( m_placer->RegroupWords( choice ) );
+        m_placer->EndRegroup( true );
+        return true;
+    }
+
+    bool accept( json& aResult, std::string& aWhy, BUNDLE_RECORD& aRecord )
+    {
+        if( !m_placer || !m_placer->IsEditing() )
+        {
+            aWhy = "no bundle in hand";
+            return false;
+        }
+
+        const wxString refusal = m_placer->CommitRefusal();
+
+        if( !refusal.IsEmpty() )
+        {
+            aWhy = utf8( refusal );
+            return false;
+        }
+
+        // Where board.svg names the bundle: the middle of its spine
+        const PNS::BRAID_BUNDLE* bundle = m_placer->Bundle();
+
+        aRecord.label = bundle->PointAt( bundle->Length() / 2.0,
+                                         -bundle->HalfWidth() - pcbIUScale.mmToIU( 1.5 ) );
+        aRecord.hasLabel = true;
+
+        const int commits = m_iface.m_commits;
+
+        m_iface.m_made.clear();
+
+        if( !m_router.FixRoute( m_placer->Spine().back(), nullptr, true, false )
+            || m_iface.m_commits == commits )
+        {
+            aWhy = "the router did not commit: " + utf8( m_placer->CommitRefusal() );
+            return false;
+        }
+
+        m_router.StopRouting();
+        m_placer = nullptr;
+
+        // Into the board as real items, and the world synced again: later bundles see them
+        std::map<std::string, int> perLayer;
+
+        for( std::unique_ptr<PCB_TRACK>& item : m_iface.m_made )
+        {
+            if( item->Type() == PCB_VIA_T )
+            {
+                aRecord.vias++;
+            }
+            else
+            {
+                aRecord.tracks++;
+                perLayer[utf8( m_board->GetLayerName( item->GetLayer() ) )]++;
+            }
+
+            m_accepted.insert( item.get() );
+            m_board->Add( item.release(), ADD_MODE::APPEND, true );
+        }
+
+        m_iface.m_made.clear();
+        m_board->BuildConnectivity();
+        m_router.SyncWorld();
+
+        aRecord.accepted = true;
+        aResult["tracks"] = aRecord.tracks;
+        aResult["vias"] = aRecord.vias;
+        aResult["tracks_per_layer"] = perLayer;
+        return true;
+    }
+
+    /// The bundle on show, in full: aName.json and aName.svg (and .png) in the out folder.
+    void snapshot( const std::string& aName, int aStep, const json* aFailed )
+    {
+        PNS::BRAID_PLACER*       placer = m_placer;
+        const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+        const auto&              layers = placer->BundleLayers();
+        const auto&              nets = placer->BundleNets();
+        json                     out;
+
+        auto name =
+                [&]( int aNet ) -> std::string
+                {
+                    return aNet >= 0 && aNet < (int) nets.size() ? netName( nets[aNet] )
+                                                                 : "#" + std::to_string( aNet );
+                };
+
+        out["name"] = aName;
+        out["bundle"] = m_name;
+        out["step"] = aStep;
+
+        if( aFailed )
+            out["failed_step"] = *aFailed;
+
+        // Every status line as the tool shows it (collisions counted)
+        json status = json::array();
+
+        for( const auto& [label, text] : placer->Status( true ) )
+            status.push_back( { { "label", utf8( label ) }, { "text", utf8( text ) } } );
+
+        out["status"] = status;
+
+        const wxString refusal = placer->CommitRefusal();
+        out["accept"] = { { "refused", !refusal.IsEmpty() }, { "why", utf8( refusal ) } };
+        out["editing"] = placer->IsEditing();
+        out["stale"] = placer->IsBundleStale();
+        out["fits"] = bundle->Fits();
+        out["undo_steps"] = placer->UndoSteps();
+        out["redo_steps"] = placer->RedoSteps();
+
+        json netList = json::array();
+
+        for( PNS::NET_HANDLE net : nets )
+            netList.push_back( netName( net ) );
+
+        out["nets"] = netList;
+
+        out["counts"] = { { "nets", (int) bundle->Runs().size() },
+                          { "vias", bundle->ViaCount() },
+                          { "stages", (int) bundle->Windows().size() },
+                          { "detours", (int) bundle->Deflections().size() },
+                          { "underpasses", (int) bundle->Underpasses().size() },
+                          { "left_out", (int) bundle->FanGaps().size() } };
+
+        json problems = json::array();
+
+        for( const PNS::BRAID_BUNDLE::PROBLEM& p : bundle->Problems() )
+        {
+            problems.push_back( { { "kind", problemKind( p.m_kind ) },
+                                  { "words", PNS::BRAID_BUNDLE::ProblemName( p.m_kind ) },
+                                  { "s_mm", { toMm( p.m_s0 ), toMm( p.m_s1 ) } },
+                                  { "from", pointJson( bundle->PointAt( p.m_s0 ) ) },
+                                  { "to", pointJson( bundle->PointAt( p.m_s1 ) ) },
+                                  { "at", pointJson( bundle->PointAt( ( p.m_s0 + p.m_s1 ) / 2 ) ) } } );
+        }
+
+        for( const wxString& p : layers.m_problems )
+            problems.push_back( { { "kind", "PAD_LAYER" }, { "words", utf8( p ) } } );
+
+        out["problems"] = problems;
+
+        json collisions = json::array();
+
+        for( const PNS::BRAID_PLACER::COLLISION& c : placer->CollisionList() )
+        {
+            json entry = { { "where", c.m_body ? "body" : c.m_fan ? "fan" : "body hit by a fan" },
+                           { "net", netName( c.m_net ) },
+                           { "piece", kindName( c.m_kind ) } };
+
+            if( c.m_kind == PNS::ITEM::VIA_T )
+            {
+                entry["at"] = pointJson( c.m_seg.A );
+            }
+            else
+            {
+                entry["layer"] = utf8( placer->LayerName( c.m_layer ) );
+                entry["from"] = pointJson( c.m_seg.A );
+                entry["to"] = pointJson( c.m_seg.B );
+            }
+
+            entry["hits"] = { { "what", itemWords( c.m_obstacleParent ) },
+                              { "kind", kindName( c.m_obstacleKind ) },
+                              { "net", netName( c.m_obstacleNet ) },
+                              { "layers", utf8( placer->LayerName( c.m_obstacleLayers.Start() ) )
+                                                  + ( c.m_obstacleLayers.Start()
+                                                                      == c.m_obstacleLayers.End()
+                                                              ? std::string()
+                                                              : ".." + utf8( placer->LayerName(
+                                                                        c.m_obstacleLayers.End() ) ) ) } };
+            collisions.push_back( entry );
+        }
+
+        out["collisions"] = { { "total", placer->Collisions() },
+                              { "body", placer->BodyCollisions() },
+                              { "fans", placer->FanCollisions() },
+                              { "list", collisions } };
+
+        json leftOut = json::array();
+
+        for( const PNS::BRAID_BUNDLE::FAN_GAP& gap : bundle->FanGaps() )
+        {
+            leftOut.push_back( { { "net", name( gap.m_net ) },
+                                 { "end", gap.m_atEnd ? "end" : "start" },
+                                 { "lane", pointJson( gap.m_lane ) },
+                                 { "pad", pointJson( gap.m_pad ) } } );
+        }
+
+        out["left_out"] = leftOut;
+
+        json fans = json::array();
+
+        for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+        {
+            fans.push_back( { { "net", name( run.m_net ) },
+                              { "start_pad", pointJson( run.m_startPad ) },
+                              { "end_pad", pointJson( run.m_endPad ) },
+                              { "start", fanHow( run.m_startFan ) },
+                              { "end", fanHow( run.m_endFan ) },
+                              { "dives", bundle->Plan() && bundle->Plan()->Dives( run.m_net ) } } );
+        }
+
+        out["runs"] = fans;
+
+        std::map<std::string, double> length;
+        int                           vias = 0;
+
+        for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+        {
+            for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+            {
+                if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA )
+                    vias++;
+                else
+                    length[utf8( placer->LayerName( piece.m_layer ) )] += piece.m_line.Length() / 1e6;
+            }
+        }
+
+        out["track_mm_per_layer"] = length;
+        out["via_count"] = vias;
+
+        out["width_mm"] = { { "plain", toMm( bundle->TightWidth() ) },
+                            { "at_vias", toMm( bundle->Width() ) },
+                            { "pitch_plain", toMm( bundle->TightPitch() ) },
+                            { "pitch_at_vias", toMm( bundle->Pitch() ) },
+                            { "lane_gap", toMm( bundle->LaneGap() ) },
+                            { "lane_gap_raised", bundle->LaneGapRaised() },
+                            { "uniform_pitch", bundle->UniformPitch() },
+                            { "spreads", (int) bundle->Spreads().size() } };
+
+        out["plan"] = { { "text", utf8( placer->PlanText() ) },
+                        { "hand_made_groups", placer->UsesHandMadeGroups() },
+                        { "hand_made_dropped", placer->HandMadeGroupsDropped() } };
+
+        json stages = json::array();
+
+        for( int k = 0; k < (int) bundle->Windows().size(); k++ )
+        {
+            const PNS::BRAID_BUNDLE::WINDOW& w = bundle->Windows()[k];
+            json                             stageNets = json::array();
+
+            if( bundle->Plan() && w.m_stage < bundle->Plan()->StageCount() )
+            {
+                for( int n : bundle->Plan()->StageNets( w.m_stage ) )
+                    stageNets.push_back( name( n ) );
+            }
+
+            stages.push_back( { { "stage", w.m_stage + 1 },
+                                { "from", pointJson( bundle->PointAt( w.m_s0 ) ) },
+                                { "to", pointJson( bundle->PointAt( w.m_s1 ) ) },
+                                { "s_mm", { toMm( w.m_s0 ), toMm( w.m_s1 ) } },
+                                { "nets", stageNets },
+                                { "nudge_mm", toMm( bundle->StageNudge( w.m_stage ) ) } } );
+        }
+
+        out["stages"] = stages;
+
+        json spine = json::array();
+
+        for( size_t i = 0; i < placer->Spine().size(); i++ )
+            spine.push_back( { { "index", (int) i }, { "at", pointJson( placer->Spine()[i] ) } } );
+
+        out["spine"] = spine;
+        out["length_mm"] = toMm( bundle->Length() );
+
+        json detours = json::array();
+
+        for( const PNS::BRAID_BUNDLE::DEFLECTION& d : bundle->Deflections() )
+        {
+            detours.push_back( { { "from", pointJson( d.m_from ) },
+                                 { "to", pointJson( d.m_to ) },
+                                 { "around", pointJson( d.m_at ) },
+                                 { "shift_mm", toMm( d.m_shift ) } } );
+        }
+
+        out["detours"] = detours;
+
+        json underpasses = json::array();
+
+        for( const PNS::BRAID_BUNDLE::SPAN& span : bundle->Underpasses() )
+        {
+            underpasses.push_back( { { "from", pointJson( bundle->PointAt( span.m_s0 ) ) },
+                                     { "to", pointJson( bundle->PointAt( span.m_s1 ) ) } } );
+        }
+
+        out["underpasses"] = underpasses;
+
+        auto otherFrom =
+                [&]() -> const char*
+                {
+                    switch( layers.m_otherFrom )
+                    {
+                    case PNS::BRAID_PLACER::OTHER_FROM::CHOSEN:   return "chosen";
+                    case PNS::BRAID_PLACER::OTHER_FROM::PAIR:     return "layer pair";
+                    case PNS::BRAID_PLACER::OTHER_FROM::FALLBACK: return "fallback";
+                    }
+
+                    return "?";
+                };
+
+        out["layers"] = { { "front", utf8( placer->LayerName( layers.m_front ) ) },
+                          { "other", utf8( placer->LayerName( layers.m_other ) ) },
+                          { "other_from", otherFrom() },
+                          { "via_type", viaTypeName( layers.m_viaType ) },
+                          { "via_span", { utf8( placer->LayerName( layers.m_viaLayers.Start() ) ),
+                                          utf8( placer->LayerName( layers.m_viaLayers.End() ) ) } },
+                          { "blind_refused", layers.m_blindRefused },
+                          { "text", utf8( placer->LayerPairText() ) } };
+
+        out["ms"] = { { "rebuild", placer->LastBundleMs() },
+                      { "collisions", placer->LastCollisionMs() } };
+
+        // The regroup handles last: working them out builds every option (and puts back what
+        // was on show)
+        json handles = json::array();
+        std::vector<PNS::BRAID_PLACER::REGROUP_HANDLE> found;
+
+        if( placer->IsEditing() )
+            found = placer->RegroupHandles();
+
+        for( const PNS::BRAID_PLACER::REGROUP_HANDLE& h : found )
+        {
+            json options = json::array();
+
+            if( placer->BeginRegroup( h.m_net ) )
+            {
+                const auto& list = placer->RegroupOptions();
+
+                for( int i = 0; i < (int) list.size(); i++ )
+                {
+                    const auto& o = list[i];
+
+                    options.push_back( { { "option", i },
+                                         { "kind", PNS::BRAID_PLAN::RegroupName( o.m_regroup.m_kind ) },
+                                         { "words", utf8( placer->RegroupWords( i ) ) },
+                                         { "target_stage", o.m_stage >= 0 ? json( o.m_stage + 1 )
+                                                                          : json() },
+                                         { "vias", o.m_vias },
+                                         { "plan_vias", o.m_regroup.m_viaCount },
+                                         { "stages", o.m_stages },
+                                         { "open", o.m_available },
+                                         { "why", utf8( o.m_why ) } } );
+                }
+
+                placer->EndRegroup( false );
+            }
+
+            handles.push_back( { { "net", netName( h.m_net ) },
+                                 { "at", pointJson( h.m_pos ) },
+                                 { "options", options } } );
+        }
+
+        out["regroup_handles"] = handles;
+        out["picture"] = aName + ".svg";
+
+        std::ofstream( m_outDir / ( aName + ".json" ) ) << out.dump( 2 ) << "\n";
+
+        picture( aName, found );
+    }
+
+    /// The bundle on show over the board's copper, its vertices and stages numbered.
+    void picture( const std::string& aName,
+                  const std::vector<PNS::BRAID_PLACER::REGROUP_HANDLE>& aHandles )
+    {
+        PNS::BRAID_PLACER*       placer = m_placer;
+        const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+        const auto&              layers = placer->BundleLayers();
+        const PNS::SIZES_SETTINGS& sizes = m_router.Sizes();
+        BRAID_QA::SVG            svg( m_name + ": " + aName );
+        BOX2I                    area( bundle->RoundedSpine().front() );
+
+        for( const VECTOR2I& p : placer->Spine() )
+            area.Merge( p );
+
+        for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+        {
+            area.Merge( run.m_startPad );
+            area.Merge( run.m_endPad );
+
+            for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+            {
+                if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA )
+                    area.Merge( piece.m_pos );
+                else
+                    area.Merge( piece.m_line.BBox() );
+            }
+        }
+
+        area.Inflate( pcbIUScale.mmToIU( 2 ) );
+        BRAID_QA::DrawBoardCopper( svg, m_board.get(), area );
+
+        // Copper accepted earlier in this run, in colour
+        drawAccepted( svg, &area );
+
+        // The spine as drawn
+        svg.Polyline( placer->Spine(), pcbIUScale.mmToIU( 0.04 ), "#7f7f7f", 0.6 );
+
+        BRAID_QA::DrawBundle( svg, *bundle, layers.m_front, layers.m_other, sizes.TrackWidth(),
+                              sizes.ViaDiameter(), sizes.ViaDrill(), 0,
+                              m_iface.GetBoardLayerFromPNSLayer( layers.m_front ),
+                              m_iface.GetBoardLayerFromPNSLayer( layers.m_other ),
+                              utf8( placer->LayerPairText() ) );
+
+        for( const PNS::BRAID_PLACER::COLLISION& c : placer->CollisionList() )
+        {
+            svg.Circle( ( c.m_seg.A + c.m_seg.B ) / 2, pcbIUScale.mmToIU( 0.5 ), "none", 1.0,
+                        c.m_body ? "#ff00ff" : "#7f7f7f", pcbIUScale.mmToIU( 0.05 ) );
+        }
+
+        const int label = pcbIUScale.mmToIU( 1.1 );
+
+        // Stages: "S1" beside each window, on the left of the spine's direction
+        for( const PNS::BRAID_BUNDLE::WINDOW& w : bundle->Windows() )
+        {
+            const double s = ( w.m_s0 + w.m_s1 ) / 2.0;
+            const double side = bundle->HalfWidthAt( s ) + pcbIUScale.mmToIU( 1.6 );
+
+            svg.Polyline( { bundle->PointAt( w.m_s0, side - label ),
+                            bundle->PointAt( w.m_s1, side - label ) },
+                          pcbIUScale.mmToIU( 0.12 ), "#6a3d9a", 0.9 );
+            svg.Text( bundle->PointAt( s, side ), "S" + std::to_string( w.m_stage + 1 ), label,
+                      "#6a3d9a" );
+        }
+
+        // Regroup handles: a ring on each dive via, the net named
+        for( const PNS::BRAID_PLACER::REGROUP_HANDLE& h : aHandles )
+        {
+            svg.Circle( h.m_pos, sizes.ViaDiameter() * 2, "none", 1.0, "#17becf",
+                        pcbIUScale.mmToIU( 0.08 ) );
+            svg.Text( h.m_pos + VECTOR2I( 0, -sizes.ViaDiameter() * 3 / 2 ), netName( h.m_net ),
+                      label * 2 / 3, "#0e7c86", false );
+        }
+
+        // Spine vertices, numbered as "move" and "remove" take them
+        for( size_t i = 0; i < placer->Spine().size(); i++ )
+        {
+            const VECTOR2I& p = placer->Spine()[i];
+
+            svg.Circle( p, pcbIUScale.mmToIU( 0.5 ), "#000000", 0.85 );
+            svg.Text( p + VECTOR2I( 0, -pcbIUScale.mmToIU( 1.0 ) ), std::to_string( i ), label );
+        }
+
+        const wxString refusal = placer->CommitRefusal();
+
+        svg.Caption( "black dots: spine vertices, numbered from 0; S1..: stages (purple); teal "
+                     "rings: regroup handles, net named" );
+        svg.Caption( "circled: collisions (magenta body, grey fans); grey line: the spine as "
+                     "drawn" );
+        svg.Caption( refusal.IsEmpty() ? std::string( "accept: would be taken" )
+                                       : "accept: " + utf8( refusal ) );
+
+        for( const auto& [label2, text] : placer->Status( true ) )
+        {
+            if( label2 != wxT( "Editing" ) )
+                svg.Caption( utf8( label2 ) + ": " + utf8( text ) );
+        }
+
+        writePicture( svg, aName );
+    }
+
+    /// Accepted copper in its layer colours, within aArea (null: everywhere).
+    void drawAccepted( BRAID_QA::SVG& aSvg, const BOX2I* aArea )
+    {
+        for( int pass = 0; pass < 2; pass++ )
+        {
+            for( PCB_TRACK* track : m_board->Tracks() )
+            {
+                if( !m_accepted.count( track ) )
+                    continue;
+
+                if( aArea && !track->GetBoundingBox().Intersects( *aArea ) )
+                    continue;
+
+                if( pass == 0 && track->Type() != PCB_VIA_T )
+                {
+                    aSvg.Polyline( { track->GetStart(), track->GetEnd() }, track->GetWidth(),
+                                   BRAID_QA::LayerColor( track->GetLayer() ), 0.85, "", false );
+                }
+                else if( pass == 1 && track->Type() == PCB_VIA_T )
+                {
+                    PCB_VIA* via = static_cast<PCB_VIA*>( track );
+                    aSvg.Circle( via->GetPosition(), via->GetWidth( via->TopLayer() ), "#b8860b",
+                                 0.9, "none", 0, false );
+                    aSvg.Circle( via->GetPosition(), via->GetDrillValue(), "#ffffff", 1.0, "none",
+                                 0, false );
+                }
+            }
+        }
+    }
+
+    /// board.svg: the whole board, every accepted bundle in colour and named.
+    void boardPicture()
+    {
+        if( !m_board )
+            return;
+
+        BOX2I area = m_board->GetBoardEdgesBoundingBox();
+
+        if( area.GetWidth() <= 0 )
+            area = m_board->ComputeBoundingBox( false );
+
+        BRAID_QA::SVG svg( "board: " + m_boardPath.filename().string() );
+
+        svg.Include( area.GetOrigin() );
+        svg.Include( area.GetEnd() );
+        BRAID_QA::DrawBoardCopper( svg, m_board.get(), area );
+        drawAccepted( svg, nullptr );
+
+        SHAPE_LINE_CHAIN edge;
+        edge.Append( area.GetOrigin() );
+        edge.Append( VECTOR2I( area.GetRight(), area.GetTop() ) );
+        edge.Append( area.GetEnd() );
+        edge.Append( VECTOR2I( area.GetLeft(), area.GetBottom() ) );
+        edge.SetClosed( true );
+        edge.Append( area.GetOrigin() );
+        svg.Chain( edge, pcbIUScale.mmToIU( 0.15 ), "#000000", 0.6 );
+
+        // Footprint references, small, so pads named in a job can be found
+        for( FOOTPRINT* fp : m_board->Footprints() )
+        {
+            svg.Text( fp->GetPosition() + VECTOR2I( 0, -pcbIUScale.mmToIU( 2.2 ) ),
+                      utf8( fp->GetReference() ), pcbIUScale.mmToIU( 1.2 ), "#2ca02c", false );
+        }
+
+        for( const BUNDLE_RECORD& r : m_records )
+        {
+            if( r.hasLabel && r.accepted )
+                svg.Text( r.label, r.name, pcbIUScale.mmToIU( 2.0 ) );
+        }
+
+        int accepted = 0;
+
+        for( const BUNDLE_RECORD& r : m_records )
+        {
+            accepted += r.accepted ? 1 : 0;
+            svg.Caption( r.name + ": " + ( r.accepted ? "accepted, " + std::to_string( r.tracks )
+                                                                + " tracks, "
+                                                                + std::to_string( r.vias ) + " vias"
+                                                      : r.failed ? "not accepted: " + r.why
+                                                                 : std::string( "not accepted" ) ) );
+        }
+
+        svg.Caption( std::to_string( accepted ) + " bundles accepted; accepted copper in layer "
+                     "colours (F.Cu red, B.Cu blue, In1.Cu olive, In2.Cu orange), the board's own "
+                     "grey" );
+        writePicture( svg, "board" );
+    }
+
+    void writePicture( const BRAID_QA::SVG& aSvg, const std::string& aName )
+    {
+        const std::filesystem::path svgPath = m_outDir / ( aName + ".svg" );
+        const std::filesystem::path pngPath = m_outDir / ( aName + ".png" );
+
+        if( !aSvg.WriteTo( svgPath.string() ) )
+            return;
+
+        static const bool rsvg = std::system( "command -v rsvg-convert > /dev/null 2>&1" ) == 0;
+
+        if( rsvg )
+        {
+            std::string cmd = "rsvg-convert -b white -o '" + pngPath.string() + "' '"
+                              + svgPath.string() + "'";
+            std::system( cmd.c_str() );
+        }
+    }
+
+    void saveBoard( const std::filesystem::path& aPath )
+    {
+        std::filesystem::create_directories( aPath.parent_path() );
+
+        PCB_IO_KICAD_SEXPR io;
+        io.SaveBoard( wxString::FromUTF8( aPath.string() ), *m_board );
+        m_outBoard = aPath;
+
+        // The project (net classes, rules) and custom rules beside it, named to match
+        for( const char* ext : { ".kicad_pro", ".kicad_dru" } )
+        {
+            std::filesystem::path from = m_boardPath;
+            std::filesystem::path to = aPath;
+
+            from.replace_extension( ext );
+            to.replace_extension( ext );
+
+            if( std::filesystem::exists( from ) )
+                std::filesystem::copy_file( from, to,
+                                            std::filesystem::copy_options::overwrite_existing );
+        }
+    }
+
+    void writeStatus()
+    {
+        json bundles = json::array();
+
+        for( const BUNDLE_RECORD& r : m_records )
+        {
+            bundles.push_back( { { "name", r.name },
+                                 { "accepted", r.accepted },
+                                 { "failed", r.failed },
+                                 { "why", r.why },
+                                 { "tracks", r.tracks },
+                                 { "vias", r.vias },
+                                 { "steps", r.steps } } );
+        }
+
+        json status = { { "board", m_boardPath.string() },
+                        { "out_board", m_outBoard.empty() ? json() : json( m_outBoard.string() ) },
+                        { "error", m_error },
+                        { "bundles", bundles },
+                        { "board_picture", "board.svg" } };
+
+        if( !m_outDir.empty() )
+            std::ofstream( m_outDir / "status.json" ) << status.dump( 2 ) << "\n";
+    }
+
+    SETTINGS_MANAGER          m_settingsManager;
+    std::unique_ptr<BOARD>    m_board;
+    PNS::ROUTER               m_router;
+    DRIVE_IFACE               m_iface;
+    PNS::ROUTING_SETTINGS     m_routingSettings;
+
+    json                      m_job;
+    std::filesystem::path     m_base;
+    std::filesystem::path     m_outDir;
+    std::filesystem::path     m_boardPath;
+    std::filesystem::path     m_outBoard;
+    std::string               m_error;
+
+    std::string               m_name;
+    PNS::BRAID_PLACER*        m_placer = nullptr;
+    std::vector<PNS::ITEM*>   m_items;
+    PCB_LAYER_ID              m_front = F_Cu;
+    std::optional<std::pair<PCB_LAYER_ID, PCB_LAYER_ID>> m_pair;
+
+    std::vector<BUNDLE_RECORD> m_records;
+    std::set<const PCB_TRACK*> m_accepted;
+};
+
+} // namespace
+
+
+BOOST_AUTO_TEST_SUITE( BraidDrive )
+
+
+/// The job BRAID_JOB names, if any; nothing without it.
+BOOST_AUTO_TEST_CASE( Job )
+{
+    const char* job = std::getenv( "BRAID_JOB" );
+
+    if( !job || !*job )
+    {
+        BOOST_TEST_MESSAGE( "BraidDrive: BRAID_JOB is not set, nothing to do" );
+        return;
+    }
+
+    // BRAID_OUT, when set, is the out folder whatever the job says
+    const char*                          outEnv = std::getenv( "BRAID_OUT" );
+    std::optional<std::filesystem::path> out;
+
+    if( outEnv && *outEnv )
+        out = std::filesystem::path( outEnv );
+
+    BRAID_DRIVE drive;
+    const bool  ok = drive.Run( std::filesystem::path( job ), out );
+
+    for( const BUNDLE_RECORD& r : drive.Records() )
+    {
+        BOOST_TEST_MESSAGE( "BraidDrive " << r.name << ": "
+                            << ( r.accepted ? "accepted, " + std::to_string( r.tracks )
+                                                      + " tracks, " + std::to_string( r.vias )
+                                                      + " vias"
+                                            : "not accepted" + ( r.why.empty() ? std::string()
+                                                                               : ": " + r.why ) ) );
+    }
+
+    BOOST_TEST_MESSAGE( "BraidDrive: status in " << ( drive.OutDir() / "status.json" ).string() );
+    BOOST_CHECK_MESSAGE( ok, "BraidDrive: " << drive.Error() );
+}
+
+
+/**
+ * The worked example of BRAID_DRIVE.md: band A of the 2-layer test board, drawn, edited, undone
+ * and accepted, saved and loaded again.
+ */
+BOOST_AUTO_TEST_CASE( Example )
+{
+    const std::filesystem::path job =
+            std::filesystem::path( KI_TEST::GetPcbnewTestDataDir() ) / "braid_test"
+            / "drive_example.json";
+    const std::filesystem::path out =
+            std::filesystem::temp_directory_path() / "braid_drive_example";
+
+    std::filesystem::remove_all( out );
+
+    BRAID_DRIVE drive;
+    BOOST_REQUIRE_MESSAGE( drive.Run( job, out ), drive.Error() );
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+
+    const BUNDLE_RECORD& a = drive.Records().front();
+
+    BOOST_CHECK_MESSAGE( a.accepted, "band A not accepted: " << a.why );
+    BOOST_CHECK( !a.failed );
+    BOOST_CHECK_GT( a.tracks, 0 );
+    BOOST_CHECK_GT( a.vias, 0 );
+
+    for( const char* file : { "status.json", "board.svg", "a-drawn.json", "a-drawn.svg",
+                              "a-bent.json", "a-undone.json" } )
+    {
+        BOOST_CHECK_MESSAGE( std::filesystem::exists( out / file ), file << " not written" );
+    }
+
+    // The undo took the bend's move back: the spine is the inserted vertex where it went in
+    std::ifstream undone( out / "a-undone.json" );
+    json          snap = json::parse( undone );
+    BOOST_CHECK_EQUAL( snap["spine"].size(), 3 );
+    BOOST_CHECK_EQUAL( snap["collisions"]["total"].get<int>(), 0 );
+    BOOST_CHECK( !snap["accept"]["refused"].get<bool>() );
+
+    // The saved board loads, with the accepted tracks and vias on the right nets
+    BOOST_REQUIRE( !drive.OutBoard().empty() );
+    std::unique_ptr<BOARD> saved = KI_TEST::ReadBoardFromFileOrStream( drive.OutBoard().string() );
+    BOOST_REQUIRE( saved );
+
+    int tracks = 0;
+    int vias = 0;
+
+    for( PCB_TRACK* track : saved->Tracks() )
+    {
+        const wxString net = track->GetNetname();
+
+        if( !net.StartsWith( wxT( "A" ) ) )
+            continue;
+
+        if( track->Type() == PCB_VIA_T )
+            vias++;
+        else
+            tracks++;
+    }
+
+    BOOST_CHECK_EQUAL( tracks, a.tracks );
+    BOOST_CHECK_EQUAL( vias, a.vias );
+
+    std::filesystem::path pro = drive.OutBoard();
+    pro.replace_extension( ".kicad_pro" );
+    BOOST_CHECK( std::filesystem::exists( pro ) );
+}
+
+
+BOOST_AUTO_TEST_SUITE_END()

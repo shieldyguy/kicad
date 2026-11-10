@@ -1,0 +1,25 @@
+// BraidDrive worked example (qa/tests/pcbnew/BRAID_DRIVE.md): band A of the 2-layer test board,
+// J1 -> J2, eight nets shuffled, mounting holes H1 (88, 57) and H2 (112, 66) near the way.
+// Coordinates are absolute KiCad millimetres.  No out_dir: the pictures and status go to
+// ./braid_drive_drive_example, or to BRAID_OUT when that is set.
+{
+  "board": "braid_test.kicad_pcb",
+  "out_board": "braid_test_bandA.kicad_pcb",
+  "bundles": [
+    { "name": "A",
+      "pads": ["J1"],
+      "steps": [
+        // Straight across, 3 mm right of J1's pads to 3 mm left of J2's, through their middle
+        {"spine": [[55, 60.89], [145, 60.89]]},
+        {"snapshot": "a-drawn"},
+        // A vertex on the spine near the end, then pulled down a millimetre
+        {"insert": [130, 60.89]},
+        {"move": [1, 130, 61.89]},
+        {"snapshot": "a-bent"},
+        // Take the pull back: the vertex stays where it went in
+        {"undo": 1},
+        {"snapshot": "a-undone"},
+        {"accept": true}
+      ] }
+  ]
+}

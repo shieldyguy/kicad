@@ -1923,7 +1923,10 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
 
     // A segment shorter than its two corners' inside offsets take (the outermost lane's, at its
     // widest) would fold the lanes there: where two fillets meet a hair apart, say.  Its two
-    // ends become one point midway; the spine moves by a fraction of that hair.
+    // ends become one point where the segments either side of it meet, so neither of them
+    // turns: a long straight after the hair must not tilt with it, or what it passes far off
+    // moves with an edit far away.  Where they do not meet near it, midway; the spine moves by
+    // a fraction of that hair.
     const double half = HalfWidth();
 
     auto turnTan =
@@ -1949,7 +1952,21 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
             continue;
         }
 
-        aPath.m_pts[j] = ( aPath.m_pts[j] + aPath.m_pts[j + 1] ) / 2.0;
+        const VECTOR2D d0 = aPath.m_pts[j] - aPath.m_pts[j - 1];
+        const VECTOR2D d1 = aPath.m_pts[j + 2] - aPath.m_pts[j + 1];
+        const double   den = cross( d0, d1 );
+        VECTOR2D       merged = ( aPath.m_pts[j] + aPath.m_pts[j + 1] ) / 2.0;
+
+        if( den != 0.0 )
+        {
+            const double   u = cross( aPath.m_pts[j + 1] - aPath.m_pts[j], d1 ) / den;
+            const VECTOR2D meet = aPath.m_pts[j] + d0 * u;
+
+            if( ( meet - merged ).EuclideanNorm() <= length )
+                merged = meet;
+        }
+
+        aPath.m_pts[j] = merged;
         aPath.m_pts.erase( aPath.m_pts.begin() + j + 1 );
         aPath.m_onArc.erase( aPath.m_onArc.begin() + j );
 
