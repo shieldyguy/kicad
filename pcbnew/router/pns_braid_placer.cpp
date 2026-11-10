@@ -1563,7 +1563,22 @@ wxString BRAID_PLACER::PairText() const
 
         if( leftOut )
         {
-            text += wxString::Format( _( "%s: a net left out, no skew" ), name );
+            using HOW = BRAID_BUNDLE::FAN_HOW;
+
+            // (trial 2, finding 5) Out together at an end: the pair is out, not half of it
+            const bool startOut = runP->m_startFan == HOW::NONE && runN->m_startFan == HOW::NONE;
+            const bool endOut = runP->m_endFan == HOW::NONE && runN->m_endFan == HOW::NONE;
+            const bool half = ( ( runP->m_startFan == HOW::NONE ) != ( runN->m_startFan == HOW::NONE ) )
+                              || ( ( runP->m_endFan == HOW::NONE ) != ( runN->m_endFan == HOW::NONE ) );
+
+            if( half )
+                text += wxString::Format( _( "%s: one net left out, the pair split" ), name );
+            else
+                text += wxString::Format( _( "%s: the pair is out at %s (both nets left out)" ),
+                                          name, startOut && endOut ? _( "both ends" )
+                                                : startOut         ? _( "the start" )
+                                                                   : _( "the end" ) );
+
             continue;
         }
 
