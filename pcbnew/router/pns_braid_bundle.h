@@ -820,6 +820,36 @@ public:
      */
     bool Direct() const { return m_direct; }
 
+    /// (trial 2, finding 4) Why facing rows did not go pad to pad, when the body left nets out.
+    enum class DIRECT_REFUSAL
+    {
+        NONE,        ///< Not tried: every net connects through the body, or no rows.
+        STAGES,      ///< The rows' orders cross: m_count stages.
+        PEELS,       ///< Nets leave along the way.
+        NOT_FACING,  ///< m_net's pads do not face each other (m_angle degrees off).
+        OFF_FRONT,   ///< m_net's pads are not both on the front layer.
+        UNPAIRED,    ///< Not every net has one pad in each row.
+        ORDER,       ///< The rows are not in the same order across.
+        TOO_CLOSE,   ///< The rows are closer than a track's room.
+        BLOCKED,     ///< m_net's curve is blocked: by other copper at m_seg on m_layer (m_other)
+                     ///< or, m_other false, by the pads or its neighbour's curve.
+        NO_BETTER    ///< m_count nets pad to pad, no more than the body connects.
+    };
+
+    struct DIRECT_WHY
+    {
+        DIRECT_REFUSAL m_kind = DIRECT_REFUSAL::NONE;
+        int            m_net = -1;
+        int            m_count = 0;
+        int            m_blocked = 0;   ///< BLOCKED: how many nets' curves are.
+        double         m_angle = 0.0;
+        SEG            m_seg;
+        int            m_layer = -1;
+        bool           m_other = false;
+    };
+
+    const DIRECT_WHY& DirectWhy() const { return m_directWhy; }
+
     /// Where the bundle changes layer as a whole (PARAMS::m_layerChange, clamped to the body),
     /// or unset.
     std::optional<double> LayerChange() const
@@ -1032,6 +1062,7 @@ private:
     bool                        m_fanReused[2] = { false, false };
     int                         m_viaFanRows[2] = { 0, 0 };
     bool                        m_direct = false;
+    DIRECT_WHY                  m_directWhy;
     int                         m_altViaFanRows[2] = { 0, 0 };
     int                         m_fanProbes = 0;
 

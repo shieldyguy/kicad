@@ -606,11 +606,10 @@ BRAID_BUNDLE::BRAID_BUNDLE( const std::vector<PAD_END>& aStart, const std::vecto
 
 void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd )
 {
-    if( !m_valid || !m_plan || !m_params.m_fan.m_facingRows || m_plan->StageCount() > 0
-        || !m_exits.empty() || aStart.size() < 2 )
-    {
+    m_directWhy = DIRECT_WHY();
+
+    if( !m_valid || !m_plan || !m_params.m_fan.m_facingRows || aStart.size() < 2 )
         return;
-    }
 
     // Only where the body has no room for its fans
     int bodyConnected = 0;
@@ -620,6 +619,24 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
 
     if( !m_cramped[0] && !m_cramped[1] && bodyConnected == (int) m_runs.size() )
         return;
+
+    // (trial 2, finding 4) From here on, a refusal is said (DirectWhy())
+    auto refuse =
+            [&]( DIRECT_REFUSAL aKind, int aNet = -1 )
+            {
+                m_directWhy.m_kind = aKind;
+                m_directWhy.m_net = aNet;
+            };
+
+    if( m_plan->StageCount() > 0 )
+    {
+        refuse( DIRECT_REFUSAL::STAGES );
+        m_directWhy.m_count = m_plan->StageCount();
+        return;
+    }
+
+    if( !m_exits.empty() )
+        return refuse( DIRECT_REFUSAL::PEELS );
 
     auto centre =
             []( const std::vector<PAD_END>& aPads )
@@ -668,8 +685,16 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
             const VECTOR2D ex = BRAID_FAN::ExitOf( e, from - VECTOR2D( e.m_pos ), sx );
 
             // Rows facing: each pad leaves toward the other row
-            if( sx.Dot( out ) < 0.7 || ex.Dot( -out ) < 0.7 || !s.m_onFront || !e.m_onFront )
+            if( !s.m_onFront || !e.m_onFront )
+                return refuse( DIRECT_REFUSAL::OFF_FRONT, s.m_net );
+
+            if( sx.Dot( out ) < 0.7 || ex.Dot( -out ) < 0.7 )
+            {
+                refuse( DIRECT_REFUSAL::NOT_FACING, s.m_net );
+                m_directWhy.m_angle = std::acos( std::clamp( std::min( sx.Dot( out ), ex.Dot( -out ) ),
+                                                             -1.0, 1.0 ) ) * 180.0 / M_PI;
                 return;
+            }
 
             nets.push_back( { s.m_net,
                               VECTOR2D( s.m_pos ) + sx * ( BRAID_FAN::PadExtent( s, sx ) + escape ),
@@ -679,7 +704,7 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
     }
 
     if( nets.size() != aStart.size() )
-        return;
+        return refuse( DIRECT_REFUSAL::UNPAIRED );
 
     // The same order across at both ends, or no nested curves
     std::sort( nets.begin(), nets.end(),
@@ -691,7 +716,7 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
     for( size_t i = 1; i < nets.size(); i++ )
     {
         if( nets[i].m_endExit.Dot( left ) <= nets[i - 1].m_endExit.Dot( left ) )
-            return;
+            return refuse( DIRECT_REFUSAL::ORDER );
     }
 
     // The delta from row to row: leaving the start row along its pads' way out, arriving along
@@ -720,7 +745,7 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
     }
 
     if( ( end - origin ).Dot( leave ) < m_params.m_trackWidth + m_params.m_clearance )
-        return;
+        return refuse( DIRECT_REFUSAL::TOO_CLOSE );
 
     // Each net's own curve, tangent to its pads' runs at both ends: where the rows are shifted
     // alike the curves are copies of each other, nested at the rows' pitch (offsets of one
@@ -795,7 +820,28 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
             }
         }
 
-        if( spaced && fan.Clear( { piece }, nets[i].m_net ) )
+        const bool clear = spaced && fan.Clear( { piece }, nets[i].m_net );
+
+        // What blocks the first curve that does not come clear: the board's copper (the probe
+        // says where), else the pads or its neighbour
+        if( !clear && m_directWhy.m_blocked++ == 0 )
+        {
+            refuse( DIRECT_REFUSAL::BLOCKED, nets[i].m_net );
+
+            for( int k = 0; k < piece.m_line.SegmentCount() && m_params.m_fanTrackBlocked; k++ )
+            {
+                if( m_params.m_fanTrackBlocked( piece.m_line.CSegment( k ), piece.m_layer,
+                                                nets[i].m_net ) )
+                {
+                    m_directWhy.m_seg = piece.m_line.CSegment( k );
+                    m_directWhy.m_layer = piece.m_layer;
+                    m_directWhy.m_other = true;
+                    break;
+                }
+            }
+        }
+
+        if( clear )
         {
             last.clear();
 
@@ -811,8 +857,17 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
     }
 
     // Every net, and more than the body connects
-    if( pieces.size() != nets.size() || (int) pieces.size() <= bodyConnected )
+    if( pieces.size() != nets.size() )
         return;
+
+    if( (int) pieces.size() <= bodyConnected )
+    {
+        refuse( DIRECT_REFUSAL::NO_BETTER );
+        m_directWhy.m_count = (int) pieces.size();
+        return;
+    }
+
+    m_directWhy = DIRECT_WHY();
 
     // No body: one curve each.  The fans built for the body are not these: none to reuse
     m_direct = true;

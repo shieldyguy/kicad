@@ -2640,6 +2640,45 @@ BOOST_AUTO_TEST_CASE( TrialRowAtTheEnd )
 
 
 /**
+ * Trial 2, finding 4: facing rows (D1 on the interf board, W1 on the video board) never went pad
+ * to pad, and no status line said why.  The test for facing holds there (same order, the pads'
+ * ways toward each other); other copper between the rows blocks the curves (a via of /PC-A9, a
+ * track of 14MHZOUT).  The "Facing rows" line now says what blocks them.  pads_wall is
+ * pads_board with a V1 track between J5 and J6.
+ */
+BOOST_AUTO_TEST_CASE( TrialFacingRowsSay )
+{
+    auto line =
+            []( const json& aSnap, const std::string& aLabel )
+            {
+                for( const json& status : aSnap["status"] )
+                {
+                    if( status["label"].get<std::string>() == aLabel )
+                        return status["text"].get<std::string>();
+                }
+
+                return std::string();
+            };
+
+    BRAID_DRIVE free;
+    const json  open = loadJson( runTrial( free, "facing_free" ) / "free.json" );
+
+    BOOST_CHECK( line( open, "Fanout" ).find( "facing rows: no body" ) != std::string::npos );
+    BOOST_CHECK( line( open, "Facing rows" ).empty() );
+
+    BRAID_DRIVE       walled;
+    const json        wall = loadJson( runTrial( walled, "facing_wall" ) / "wall.json" );
+    const std::string why = line( wall, "Facing rows" );
+
+    BOOST_TEST_MESSAGE( "facing rows: " << why );
+    BOOST_CHECK( line( wall, "Fanout" ).find( "facing rows: no body" ) == std::string::npos );
+    BOOST_CHECK_MESSAGE( why.find( "blocked" ) != std::string::npos
+                                 && why.find( "a track of V1" ) != std::string::npos,
+                         why );
+}
+
+
+/**
  * Trial finding 22: the router holds keepouts and board edges as solids, as it holds pads, so
  * collisions with them were labelled "pad".  They are named for what they are now.
  */

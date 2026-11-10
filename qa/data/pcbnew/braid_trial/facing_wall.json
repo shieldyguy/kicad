@@ -1,0 +1,11 @@
+// Trial 2, finding 4: facing rows (pads_board's J5 and J6, 9 mm apart, the same order) did not
+// go pad to pad on the real boards, and nothing said why.  FREE: as built, pad to pad.  WALL:
+// pads_wall.kicad_pcb is pads_board with a V1 track on F.Cu between the rows: the status says
+// the curves are blocked, and by what.
+{
+ "board": "pads_wall.kicad_pcb",
+ "bundles": [
+  { "name": "WALL", "pads": ["J5"],
+    "steps": [ {"spine": [[53.5, 115], [59.5, 115]]}, {"snapshot": "wall"} ] }
+ ]
+}

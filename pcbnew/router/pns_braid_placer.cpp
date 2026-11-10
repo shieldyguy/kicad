@@ -1951,6 +1951,13 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         }
     }
 
+    // (trial 2, finding 4) Facing rows that did not go pad to pad, and why
+    if( m_bundle && !m_bundle->Direct()
+        && m_bundle->DirectWhy().m_kind != BRAID_BUNDLE::DIRECT_REFUSAL::NONE )
+    {
+        lines.emplace_back( _( "Facing rows" ), DirectWhyText() );
+    }
+
     // Differential pairs: each kept together or not, and its skew
     if( !m_pairs.empty() )
         lines.emplace_back( _( "Pairs" ), PairText() );
@@ -2444,6 +2451,100 @@ int BRAID_PLACER::FanCollisions() const
     }
 
     return count;
+}
+
+
+wxString BRAID_PLACER::DirectWhyText() const
+{
+    using KIND = BRAID_BUNDLE::DIRECT_REFUSAL;
+
+    if( !m_bundle )
+        return wxEmptyString;
+
+    const BRAID_BUNDLE::DIRECT_WHY& why = m_bundle->DirectWhy();
+    const wxString net = why.m_net >= 0 ? NetName( why.m_net ) : wxString();
+
+    switch( why.m_kind )
+    {
+    case KIND::NONE:
+        return wxEmptyString;
+
+    case KIND::STAGES:
+        return wxString::Format( _( "not pad to pad: the rows' orders cross (%d stages)" ),
+                                 why.m_count );
+
+    case KIND::PEELS:
+        return _( "not pad to pad: nets leave along the way (peel-offs)" );
+
+    case KIND::NOT_FACING:
+        return wxString::Format( _( "not pad to pad: %s's pads do not face each other (%.0f "
+                                    "degrees off)" ),
+                                 net, why.m_angle );
+
+    case KIND::OFF_FRONT:
+        return wxString::Format( _( "not pad to pad: %s's pads are not both on %s" ), net,
+                                 LayerName( m_bundleLayers.m_front ) );
+
+    case KIND::UNPAIRED:
+        return _( "not pad to pad: not every net has a pad in each row" );
+
+    case KIND::ORDER:
+        return _( "not pad to pad: the rows are not in the same order across" );
+
+    case KIND::TOO_CLOSE:
+        return _( "not pad to pad: the rows are too close" );
+
+    case KIND::NO_BETTER:
+        return wxString::Format( _( "not pad to pad: it connects %d nets, no more than the body" ),
+                                 why.m_count );
+
+    case KIND::BLOCKED:
+    {
+        wxString what = _( "the pads or the next net's curve" );
+
+        if( why.m_other )
+        {
+            // What the probe hit, by name
+            SEGMENT probe( why.m_seg, why.m_net >= 0 && why.m_net < (int) m_bundleNets.size()
+                                              ? m_bundleNets[why.m_net]
+                                              : nullptr );
+            probe.SetWidth( m_width );
+            probe.SetLayer( why.m_layer );
+
+            COLLISION_SEARCH_OPTIONS opts;
+            opts.m_limitCount = 1;
+
+            what = wxString::Format( _( "other copper at (%.2f, %.2f) on %s" ),
+                                     ( why.m_seg.A.x + why.m_seg.B.x ) / 2e6,
+                                     ( why.m_seg.A.y + why.m_seg.B.y ) / 2e6,
+                                     LayerName( why.m_layer ) );
+
+            if( std::optional<OBSTACLE> hit = m_world->CheckColliding( &probe, opts ) )
+            {
+                const ITEM*    item = hit->m_item;
+                const wxString itemNet = item ? Router()->GetInterface()->GetNetName( item->Net() )
+                                              : wxString();
+
+                if( item && item->Parent() && item->Parent()->Type() == PCB_PAD_T )
+                    what = padText( item );
+                else if( item && item->Kind() == ITEM::VIA_T )
+                    what = wxString::Format( _( "a via of %s" ), itemNet );
+                else if( item && ( item->Kind() == ITEM::SEGMENT_T || item->Kind() == ITEM::ARC_T ) )
+                    what = wxString::Format( _( "a track of %s" ), itemNet );
+
+                what += wxString::Format( _( " at (%.2f, %.2f) on %s" ),
+                                          ( why.m_seg.A.x + why.m_seg.B.x ) / 2e6,
+                                          ( why.m_seg.A.y + why.m_seg.B.y ) / 2e6,
+                                          LayerName( why.m_layer ) );
+            }
+        }
+
+        return wxString::Format( _( "not pad to pad: %d of the nets' curves blocked, %s's by %s" ),
+                                 why.m_blocked, net, what );
+    }
+    }
+
+    return wxEmptyString;
 }
 
 
