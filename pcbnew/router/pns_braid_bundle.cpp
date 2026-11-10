@@ -1420,6 +1420,11 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
     double bestNeed = std::numeric_limits<double>::max();
     double firstClear = -1.0;
 
+    // Curved fans: the delta's depth on the stretch it was worked out for
+    const bool curved = m_params.m_fan.m_style == BRAID_FAN_PARAMS::STYLE::CURVED;
+    int        deltaSegment = -1;
+    double     deltaDepth = std::numeric_limits<double>::max();
+
     for( double t = 0.0; t <= most + S_EPSILON; t += step )
     {
         VECTOR2D       tangent;
@@ -1481,7 +1486,52 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
                                            + stair - depth );
         }
 
-        if( ahead && need <= 0.0 )
+        // Curved: room for the delta (BRAID_FAN::DeltaDepth(), the same all along a straight)
+        // does too, when it comes first; never cut back further than for the staircase (where
+        // the delta has no room, the nets take curves of their own)
+        bool deltaFits = false;
+
+        if( curved && ahead )
+        {
+            if( segmentAt( cum, t ) != deltaSegment )
+            {
+                deltaSegment = segmentAt( cum, t );
+
+                std::vector<std::pair<double, double>> lanePad;
+
+                for( const PAD_END* pad : near )
+                {
+                    lanePad.emplace_back( ( laneOf[pad->m_net] - ( lanes - 1 ) / 2.0 ) * aPitch,
+                                          ( VECTOR2D( pad->m_pos ) - at ).Dot( across ) );
+                }
+
+                std::sort( lanePad.begin(), lanePad.end() );
+
+                std::vector<double> laneAt;
+                std::vector<double> padAt;
+
+                for( const auto& [l, p] : lanePad )
+                {
+                    laneAt.push_back( l );
+                    padAt.push_back( p );
+                }
+
+                deltaDepth = BRAID_FAN::DeltaDepth( m_params, laneAt, padAt );
+            }
+
+            double nearest = std::numeric_limits<double>::max();
+
+            for( const PAD_END* pad : near )
+            {
+                nearest = std::min( nearest, ( VECTOR2D( pad->m_pos ) - at ).Dot( out )
+                                                     - BRAID_FAN::PadExtent( *pad, out ) - escape
+                                                     - std::max( 0, m_params.m_fan.m_padRun ) );
+            }
+
+            deltaFits = deltaDepth <= nearest;
+        }
+
+        if( ahead && ( need <= 0.0 || deltaFits ) )
             return t;
 
         if( ahead && need < bestNeed )
@@ -1624,6 +1674,20 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
         key.Add( m_params.m_viaDiameter );
         key.Add( front );
         key.Add( back );
+
+        // The fans' shape
+        const BRAID_FAN_PARAMS& shape = m_params.m_fan;
+
+        key.Add( (int) shape.m_style * 8 + shape.m_delta * 4 + shape.m_sharpFallback * 2
+                 + shape.m_walk );
+        key.Add( shape.m_minRadius );
+        key.Add( KiROUND( shape.m_maxAngle * 1e6 ) );
+        key.Add( KiROUND( shape.m_arcStep * 1e6 ) );
+        key.Add( KiROUND( shape.m_handle * 1e6 ) );
+        key.Add( KiROUND( shape.m_deltaStagger * 1e6 ) );
+        key.Add( KiROUND( shape.m_cornerRadii * 1e6 ) );
+        key.Add( shape.m_spacingMargin );
+        key.Add( shape.m_padRun );
 
         for( const BRAID_FAN::NET_END& net : nets )
         {

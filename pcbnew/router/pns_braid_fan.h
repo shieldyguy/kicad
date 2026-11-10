@@ -21,6 +21,7 @@
 #define __PNS_BRAID_FAN_H
 
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <vector>
@@ -41,12 +42,24 @@ namespace PNS {
  *
  * The lane order at an end is the pads' order across the spine there, so a fan without crossings
  * exists.  The frame is the bundle's at that end: a, out of the body toward the pads, and n
- * across it.  Each net's piece by construction:
+ * across it.  Every piece leaves its pad along the pad's long axis, toward the bundle (a square
+ * or round pad: straight toward the body), at least a track and its clearance clear of the
+ * pad's copper (its exit point), and joins its lane's end, in one of two styles
+ * (BRAID_FAN_PARAMS::m_style):
  *
- *   leaves its pad along the pad's long axis, toward the bundle (a square or round pad: straight
- *   toward the body), at least a track and its clearance clear of the pad's copper;
- *   runs out of its lane's end along a for a stagger s;
- *   joins the two by one 45 degree diagonal (in the bundle's frame).
+ *   Curved (the default) in the language of the body: no corners, curves drawn as chords turning
+ *   at most m_arcStep each, no bend tighter than m_minRadius.  The pads that go in one way are
+ *   a row, and the fan to them a delta: a centre curve (a cubic tangent to a at the body's end
+ *   and to the pads' way in at the row) and every net's piece an offset of it, mitred at each
+ *   chord as the body's lanes are offsets of its spine, the offset blending by a smoothstep
+ *   from its lane's to its pad's.  Nets turning together turn on concentric curves; nets
+ *   shifting sideways spread as they go, as the body's spreads do; each piece is tangent to its
+ *   lane and to its pad's run.  A net the delta does not serve (its pad off the row, the delta
+ *   too cramped for the radius, the steepest angle or the spacing, or its piece not clean)
+ *   gets its own curve, out of its lane for a stagger s and then a cubic to its exit point.
+ *
+ *   Staircase (milestone 8): runs out of its lane's end along a for a stagger s, and joins the
+ *   exit point by one 45 degree diagonal (in the bundle's frame).
  *
  * Nets turning the same way are taken in the order of that way (the one furthest along it
  * first), each net's stagger the smallest, from the last one's on, that keeps its piece clear;
@@ -54,7 +67,8 @@ namespace PNS {
  * against every other net's copper (the body near the end, the fan pieces placed, the bundle's
  * pads, and a short reserved stub out of each lane end and pad not yet reached) and then against
  * the board by the probes.  When the construction does not come clean the fan tries, in turn:
- * other shapes on the same layer (straight on, square, direct, and other staggers); a hop to the
+ * other shapes on the same layer (straight on, square, direct, and other staggers; curved, their
+ * corners rounded to the largest radius that fits, never below the minimum); a hop to the
  * other layer (a via near the pad for a pad on the other layer only, else a via out of the lane
  * and a run on the other layer, landing on a through-hole pad there or surfacing by a via near
  * it); a walk around (PARAMS::m_fanWalk).  What still fails is left out, after one more go
@@ -121,6 +135,9 @@ public:
     /// Board probes made.
     int Probes() const { return m_probes; }
 
+    /// Curved: nets the last Build() reached only by the staircase's shapes (m_sharpFallback).
+    int SharpFallbacks() const { return m_sharp; }
+
     /// Distance from aSeg to aPad's copper; 0 when they touch.
     static double PadDistance( const PAD_END& aPad, const SEG& aSeg );
 
@@ -129,6 +146,35 @@ public:
 
     /// The direction a track leaves aPad in toward aToward: its long axis, else straight.
     static VECTOR2D ExitOf( const PAD_END& aPad, const VECTOR2D& aToward, const VECTOR2D& aOut );
+
+    /// The tightest bend a curved fan track takes for aParams (BRAID_FAN_PARAMS::m_minRadius).
+    static double MinRadius( const BRAID_BUNDLE::PARAMS& aParams );
+
+    /**
+     * A curved fan's delta: from aOrigin, leaving along unit aOut, to aEnd, arriving along unit
+     * aIn, the centre curve; per net, its offset from it at aOrigin (aLanes, across aOut, left
+     * positive) and at aEnd (aPads, across aIn).  Per net, the chords of its piece from its
+     * lane's end to the row, or none where the piece would bend tighter than aMinRadius, run
+     * steeper across the centre than aFan.m_maxAngle or turn back on it.
+     */
+    static std::vector<std::vector<VECTOR2D>> DeltaCurves( const BRAID_FAN_PARAMS& aFan,
+                                                           double aMinRadius,
+                                                           const VECTOR2D& aOrigin,
+                                                           const VECTOR2D& aOut,
+                                                           const VECTOR2D& aEnd,
+                                                           const VECTOR2D& aIn,
+                                                           const std::vector<double>& aLanes,
+                                                           const std::vector<double>& aPads );
+
+    /**
+     * How far ahead of the body's end a row of pads straight ahead must have its exit points for
+     * a clean curved delta to it: lanes at offsets aLanes (in order across the end), their pads'
+     * exit points at aPads across the same line.  Every net keeps the minimum radius and the
+     * steepest angle, neighbours the spacing.  The largest double when no depth does (pads out of
+     * the lanes' order, or closer than the spacing).
+     */
+    static double DeltaDepth( const BRAID_BUNDLE::PARAMS& aParams,
+                              const std::vector<double>& aLanes, const std::vector<double>& aPads );
 
 private:
     struct LAID
@@ -154,17 +200,41 @@ private:
                                                  const VECTOR2D& aDir, const VECTOR2D& aPad,
                                                  const VECTOR2D& aExit, double aTmin ) const;
 
+    /**
+     * Curved: from aFrom, out along a for aS, then a cubic to the exit point aTmin out of aPad
+     * along aExit, tangent at both ends, then into the pad.  nullopt when it would bend tighter
+     * than the minimum radius or the exit point is not ahead.
+     */
+    std::optional<std::vector<VECTOR2D>> curve( const VECTOR2D& aFrom, double aS,
+                                                const VECTOR2D& aPad, const VECTOR2D& aExit,
+                                                double aTmin ) const;
+
+    /**
+     * aPts with every corner rounded (BRAID_FAN_PARAMS::m_cornerRadii), the last segment's
+     * aKeep before its end left straight; nullopt when a corner has no room for the minimum
+     * radius.
+     */
+    std::optional<std::vector<VECTOR2D>> rounded( const std::vector<VECTOR2D>& aPts,
+                                                  double aKeep ) const;
+
+    /// Curved: the delta's piece for each net it serves (m_deltaPaths).
+    void planDelta( const std::vector<NET_END>& aNets );
+
+    bool curved() const { return m_fan.m_style == BRAID_FAN_PARAMS::STYLE::CURVED; }
+
     struct FAN_PATH
     {
         std::vector<VECTOR2D> m_pts;
-        bool                  m_primary;   ///< The 45 degree construction (or straight in line).
+        bool                  m_primary;   ///< The construction: the curve, or the 45 degree
+                                           ///< turn (or straight in line).
         double                m_stagger;   ///< How far it runs out of the lane before turning.
     };
 
-    /// Candidate paths from aFrom to aTarget on one layer, best first.
+    /// Candidate paths from aFrom to aTarget on one layer, best first; aFromVia, aFrom is a via
+    /// (a curve may leave it any way).
     std::vector<FAN_PATH> paths( const VECTOR2D& aFrom, const VECTOR2D& aTarget,
                                   const VECTOR2D& aExit, double aTmin, double aSFirst,
-                                  bool aPrimaryOnly ) const;
+                                  bool aPrimaryOnly, bool aFromVia = false ) const;
 
     RESULT place( const NET_END& aNet, double& aStagger );
 
@@ -172,16 +242,19 @@ private:
     std::vector<RESULT> attempt( const std::vector<NET_END>& aNets, const std::set<int>& aFirst );
 
     BRAID_BUNDLE::PARAMS m_params;
+    BRAID_FAN_PARAMS     m_fan;
     VECTOR2D             m_origin;
     VECTOR2D             m_a;          ///< Out of the body.
     VECTOR2D             m_n;          ///< Across it, left of m_a.
     int                  m_width;
     int                  m_clearance;
     int                  m_viaRadius;
+    double               m_minRadius;  ///< The tightest bend of a curved piece.
     double               m_escape;     ///< How far a track runs out of its pad before turning.
     double               m_step;       ///< Stagger step.
     double               m_reach = std::numeric_limits<double>::max();
     int                  m_walks = 0;
+    int                  m_sharp = 0;
     std::optional<BOX2I> m_region;
     int                  m_probes;
 
@@ -189,6 +262,8 @@ private:
     std::vector<PAD_END> m_pads;
     std::vector<LAID>  m_placed;     ///< This end's pieces so far.
     std::vector<COPPER>  m_reserved;   ///< Stubs of the nets not yet placed.
+
+    std::map<int, std::vector<VECTOR2D>> m_deltaPaths;   ///< Curved: per net, the delta's piece.
 };
 
 } // namespace PNS
