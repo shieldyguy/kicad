@@ -73,6 +73,7 @@ using namespace std::placeholders;
 #include <tools/pcb_selection_tool.h>
 #include <board_commit.h>
 #include <generators/pcb_via_stack.h>
+#include <generators/pcb_braid.h>
 #include <tools/drawing_tool.h>
 #include <tools/pcb_grid_helper.h>
 #include <tools/drc_tool.h>
@@ -295,6 +296,14 @@ static const TOOL_ACTION ACT_CustomTrackWidth( TOOL_ACTION_ARGS()
 static const TOOL_ACTION ACT_BraidPanelChange( TOOL_ACTION_ARGS()
         .Name( "pcbnew.InteractiveRouter.BraidPanelChange" )
         .Scope( AS_CONTEXT ) );
+
+/// Edit an accepted braid again: posted by PCB_BRAID::ShowPropertiesDialog() (double-click, E),
+/// the braid as a PCB_GENERATOR*.
+static const TOOL_ACTION ACT_EditBraid( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.InteractiveRouter.EditBraid" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Edit Braid" ) )
+        .Tooltip( _( "Edits the selected braid again in the braid router." ) ) );
 
 /// Show or hide the braid panel (it stays as left, across sessions).  No default hotkey; one
 /// may be given in the hotkey preferences.
@@ -1864,8 +1873,17 @@ bool ROUTER_TOOL::prepareInteractive( VECTOR2D aStartPosition )
                 }
             }
 
-            // Every new bundle starts from the project's braid settings
-            if( BRAID_SETTINGS* settings = braidSettings() )
+            PCB_BRAID* reopen = m_braidReopen != niluuid
+                                        ? dynamic_cast<PCB_BRAID*>( board()->ResolveItem( m_braidReopen, true ) )
+                                        : nullptr;
+
+            // A braid edited again starts from its own values; every new bundle from the
+            // project's braid settings
+            if( reopen )
+            {
+                reopen->ApplySettingsTo( *placer );
+            }
+            else if( BRAID_SETTINGS* settings = braidSettings() )
             {
                 settings->ApplyTo( *placer );
 
@@ -1877,6 +1895,15 @@ bool ROUTER_TOOL::prepareInteractive( VECTOR2D aStartPosition )
             }
 
             placer->SetBundlePads( pads );
+
+            // Edited again: straight into editing, the spine and everything on it as accepted
+            if( reopen && placer->IsBundle() )
+            {
+                if( placer->BeginEditingWith( reopen->Edits( board(), *m_iface, pads ) ) )
+                    BRAID_TRACE( wxT( "braid %s edited again" ), reopen->GetName() );
+                else
+                    BRAID_TRACE( wxT( "braid %s gives no bundle to edit" ), reopen->GetName() );
+            }
 
             if( placer->IsBundle() )
             {
@@ -1939,6 +1966,91 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
 
     if( !prepareInteractive( aStartPosition ) )
         return;
+
+    // An accepted bundle becomes a braid (PCB_BRAID) in the commit that adds its copper: a new
+    // one, or the one edited again, its old copper replaced
+    if( m_router->Mode() == PNS::PNS_MODE_ROUTE_BRAID )
+    {
+        m_iface->SetCommitHook(
+                [this]( BOARD_COMMIT& aCommit, const std::vector<BOARD_ITEM*>& aAdded )
+                {
+                    PNS::BRAID_PLACER* placer =
+                            dynamic_cast<PNS::BRAID_PLACER*>( m_router->Placer() );
+
+                    if( !placer || !placer->IsBundle() || aAdded.empty() )
+                        return;
+
+                    PCB_BRAID* braid = nullptr;
+
+                    if( m_braidReopen != niluuid )
+                        braid = dynamic_cast<PCB_BRAID*>( board()->ResolveItem( m_braidReopen, true ) );
+
+                    if( braid )
+                    {
+                        aCommit.Modify( braid );
+
+                        for( BOARD_ITEM* old : braid->Copper() )
+                        {
+                            getView()->Hide( old, false );
+                            braid->RemoveItem( old );
+                            aCommit.Remove( old );
+                        }
+
+                        m_braidHidden.clear();
+                    }
+                    else
+                    {
+                        int last = 0;
+
+                        for( PCB_GENERATOR* gen : board()->Generators() )
+                        {
+                            long n = 0;
+
+                            if( gen->GetGeneratorType() == PCB_BRAID::GENERATOR_TYPE
+                                && gen->GetName().StartsWith( wxS( "Braid " ) )
+                                && gen->GetName().Mid( 6 ).ToLong( &n ) )
+                            {
+                                last = std::max( last, (int) n );
+                            }
+                        }
+
+                        braid = new PCB_BRAID( board() );
+                        braid->SetName( wxString::Format( wxS( "Braid %d" ), last + 1 ) );
+                        aCommit.Add( braid );
+                    }
+
+                    braid->TakeFrom( *placer, *m_iface, board() );
+
+                    for( BOARD_ITEM* item : aAdded )
+                        braid->AddItem( item );
+
+                    BRAID_TRACE( wxT( "accepted as %s: %d items" ), braid->GetName(),
+                                 (int) aAdded.size() );
+                } );
+    }
+
+    // A braid edited again: it is in editing already, with its handles
+    if( m_braidReopen != niluuid )
+    {
+        PNS::BRAID_PLACER* placer = braidEditing();
+
+        if( !placer )
+        {
+            frame()->ShowInfoBarError( _( "This braid could not be built again for editing with "
+                                          "the board as it is (its pads changed or are gone)." ),
+                                       true );
+            m_router->AbortPlacement();
+            m_router->StopRouting();
+            m_iface->SetCommitHook( nullptr );
+            finishInteractive();
+            return;
+        }
+
+        m_router->Move( m_endSnapPoint, nullptr );
+        m_braidCount = true;
+        updateBraidHandles();
+        updateBraidStatus();
+    }
 
     auto setCursor =
             [&]()
@@ -2259,6 +2371,7 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
     m_router->CommitRouting();
     // Reset to normal for next route
     m_iface->SetCommitFlags( 0 );
+    m_iface->SetCommitHook( nullptr );
 
     // The routing is over: no braid handles any more
     m_braidDrag = -1;
@@ -2772,6 +2885,82 @@ int ROUTER_TOOL::MainLoop( const TOOL_EVENT& aEvent )
     // The tool ends: so does the braid panel
     showBraidPanel( false );
 
+    return 0;
+}
+
+
+int ROUTER_TOOL::EditBraid( const TOOL_EVENT& aEvent )
+{
+    PCB_BRAID* braid = dynamic_cast<PCB_BRAID*>( aEvent.Parameter<PCB_GENERATOR*>() );
+
+    if( !braid || m_inRouterTool || braid->Spine().size() < 2 )
+        return 0;
+
+    PCB_EDIT_FRAME* frame = getEditFrame<PCB_EDIT_FRAME>();
+
+    if( braid->IsLocked() )
+    {
+        frame->ShowInfoBarError( _( "The braid is locked." ), true );
+        return 0;
+    }
+
+    REENTRANCY_GUARD guard( &m_inRouterTool );
+
+    if( m_router->RoutingInProgress() )
+        m_router->StopRouting();
+
+    m_toolMgr->RunAction( ACTIONS::selectionClear );
+
+    TOOL_EVENT         originalEvent = aEvent;
+    SCOPED_TOOL_PUSHER raii( frame, originalEvent );
+
+    Activate();
+    controls()->ShowCursor( true );
+    controls()->ForceCursorPosition( false );
+
+    m_router->SetMode( PNS::PNS_MODE_ROUTE_BRAID );
+    m_cancelled = false;
+    m_startWithVia = false;
+
+    // The start pads as the board has them now, and the world without the braid's own copper
+    m_braidPads.clear();
+
+    for( PAD* pad : braid->FindStartPads( board() ) )
+        m_braidPads.push_back( pad->m_Uuid );
+
+    m_braidReopen = braid->m_Uuid;
+    m_router->SyncWorld();
+    braid->TakeOutOfWorld( m_router->GetWorld() );
+
+    m_braidHidden = braid->Copper();
+
+    for( BOARD_ITEM* item : m_braidHidden )
+        getView()->Hide( item, true );
+
+    std::vector<PAD*> pads = braid->FindStartPads( board() );
+
+    m_startItem = pads.empty() ? nullptr : m_router->GetWorld()->FindItemByParent( pads.front() );
+    m_startSnapPoint = braid->Spine().front();
+    frame->SetActiveLayer( braid->FrontLayer() );
+
+    BRAID_TRACE( wxT( "edit braid %s: %d start pads, %d items of its own" ), braid->GetName(),
+                 (int) m_braidPads.size(), (int) m_braidHidden.size() );
+
+    performRouting( braid->Spine().front() );
+
+    // Left as it was (Esc), or replaced: its copper shows again, the world is the board's
+    for( BOARD_ITEM* item : m_braidHidden )
+        getView()->Hide( item, false );
+
+    m_braidHidden.clear();
+    m_braidReopen = niluuid;
+    m_braidPads.clear();
+    m_router->SyncWorld();
+
+    m_savedSizes = m_router->Sizes();
+    m_router->ClearViewDecorations();
+    showBraidPanel( false );
+    frame->GetCanvas()->Refresh();
     return 0;
 }
 
@@ -5286,6 +5475,7 @@ void ROUTER_TOOL::setTransitions()
     Go( &ROUTER_TOOL::MainLoop,               PCB_ACTIONS::routeSingleTrack.MakeEvent() );
     Go( &ROUTER_TOOL::MainLoop,               PCB_ACTIONS::routeDiffPair.MakeEvent() );
     Go( &ROUTER_TOOL::MainLoop,               PCB_ACTIONS::routeBraid.MakeEvent() );
+    Go( &ROUTER_TOOL::EditBraid,              ACT_EditBraid.MakeEvent() );
     Go( &ROUTER_TOOL::RouteSelected,          PCB_ACTIONS::routerRouteSelected.MakeEvent() );
     Go( &ROUTER_TOOL::RouteSelected,          PCB_ACTIONS::routerRouteSelectedFromEnd.MakeEvent() );
     Go( &ROUTER_TOOL::RouteSelected,          PCB_ACTIONS::routerAutorouteSelected.MakeEvent() );

@@ -21,6 +21,7 @@
 #include "generator_tool.h"
 
 #include <collectors.h>
+#include <generators/pcb_braid.h>
 #include <generators/pcb_tuning_pattern.h>
 #include <generators/pcb_via_stack.h>
 #include <tool/tool_manager.h>
@@ -124,6 +125,21 @@ bool GENERATOR_TOOL::Init()
         CONDITIONAL_MENU& menu = toolMenu.GetMenu();
 
         menu.AddItem( PCB_ACTIONS::regenerateAllTuning, tuningPatternCondition, 100 );
+
+        // A braid: built again from its definition against the board as it is
+        auto braidCondition =
+                []( const SELECTION& aSel )
+                {
+                    for( EDA_ITEM* item : aSel )
+                    {
+                        if( dynamic_cast<PCB_BRAID*>( item ) )
+                            return true;
+                    }
+
+                    return false;
+                };
+
+        menu.AddItem( PCB_ACTIONS::regenerateSelected, braidCondition, 100 );
     }
 
     ROUTER_TOOL* routerTool = m_toolMgr->GetTool<ROUTER_TOOL>();
@@ -416,6 +432,65 @@ int GENERATOR_TOOL::RemoveDeselectedEmptyPatterns( const TOOL_EVENT& aEvent )
 }
 
 
+int GENERATOR_TOOL::CheckBraids( const TOOL_EVENT& aEvent )
+{
+    BOARD* brd = board();
+
+    if( m_checkingBraids || !brd || ( frame() && !frame()->ToolStackIsEmpty() ) )
+        return 0;
+
+    std::vector<PCB_BRAID*> changed;
+
+    for( PCB_GENERATOR* generator : brd->Generators() )
+    {
+        PCB_BRAID* braid = dynamic_cast<PCB_BRAID*>( generator );
+
+        if( braid && !braid->IsLocked() && !braid->HasFlag( IN_EDIT ) && braid->PadsChanged( brd ) )
+            changed.push_back( braid );
+    }
+
+    if( changed.empty() )
+        return 0;
+
+    m_checkingBraids = true;
+
+    BOARD_COMMIT commit( this );
+    wxString     attention;
+
+    for( PCB_BRAID* braid : changed )
+    {
+        braid->EditStart( this, brd, &commit );
+
+        if( !braid->Update( this, brd, &commit ) )
+        {
+            attention += ( attention.IsEmpty() ? wxString() : wxString( wxS( "; " ) ) )
+                         + wxString::Format( _( "%s: %s" ), braid->GetName(), braid->Attention() );
+        }
+
+        braid->EditFinish( this, brd, &commit );
+    }
+
+    // The same undo step as the change that moved the pads
+    commit.Push( _( "Update Braids" ), APPEND_UNDO );
+
+    m_checkingBraids = false;
+
+    if( frame() )
+    {
+        if( !attention.IsEmpty() )
+        {
+            frame()->ShowInfoBarWarning( wxString::Format( _( "Braids kept as they were, they need "
+                                                              "attention: %s" ),
+                                                           attention ) );
+        }
+
+        frame()->RefreshCanvas();
+    }
+
+    return 0;
+}
+
+
 void GENERATOR_TOOL::setTransitions()
 {
     // Generator actions
@@ -436,4 +511,6 @@ void GENERATOR_TOOL::setTransitions()
     Go( &GENERATOR_TOOL::RemoveDeselectedEmptyPatterns, EVENTS::SelectedEvent );
     Go( &GENERATOR_TOOL::RemoveDeselectedEmptyPatterns, EVENTS::UnselectedEvent );
     Go( &GENERATOR_TOOL::RemoveDeselectedEmptyPatterns, EVENTS::ClearedEvent );
+
+    Go( &GENERATOR_TOOL::CheckBraids, TOOL_EVENT( TC_MESSAGE, TA_MODEL_CHANGE, AS_GLOBAL ) );
 }

@@ -21,6 +21,7 @@
 
 #include <board.h>
 #include <board_design_settings.h>
+#include <connectivity/connectivity_data.h>
 #include <drc/drc_engine.h>
 #include <drc/drc_item.h>
 #include <footprint.h>
@@ -33,6 +34,7 @@
 #include <pcbnew_utils/board_test_utils.h>
 #include <settings/settings_manager.h>
 #include <zone.h>
+#include <generators/pcb_braid.h>
 
 #include <router/pns_arc.h>
 #include <router/pns_braid_placer.h>
@@ -118,12 +120,29 @@
  *           {"layer_change": {"at": mm, "to": "B.Cu"}},   // the whole bundle, at mm along
  *                                                   // the spine, to its other layer; "none
  *           {"undo": 1}, {"redo": 1},
- *           {"accept": true}
- *         ] } ] }
+ *           {"accept": true}                    // as a braid (PCB_BRAID) named as the bundle;
+ *                                               // {"accept": {"generator": false}}: loose copper
+ *         ] },
+ *       { "name": "A2", "reopen": "A",          // an accepted braid (by name, or its index from
+ *         "steps": [ ... ] }                    // 0) edited again: steps as above, its copper
+ *     ] }                                       // replaced in place at the accept
  *
  * The board's own steps ({"unfill_zones": true}, {"delete": {...}}, {"drc": true} or
  * {"drc": {"refill_zones": true}}) go before the spine or after the accept (drc anywhere); after
- * an accept only they run, any other step is recorded as skipped.
+ * an accept only they run, any other step is recorded as skipped.  Board steps on braids:
+ *
+ *   {"regenerate": "A" | 0 | "all"}       // Update: build again from the definition (a no-op
+ *                                         // when the copper comes out the same)
+ *   {"pad_net": {"pad": "J1.3", "net": "A5"}} | {"pad_net": [{...}, {...}]}   // a pin swap:
+ *                                         // all at once, then the braids check themselves
+ *   {"move_footprint": {"ref": "J2", "by": [dx, dy]}}   // then the braids check themselves
+ *   {"delete": {"pad": "J1.3"}}           // a pad gone; then the braids check themselves
+ *
+ * "Check themselves" is what pcbnew does after every change (GENERATOR_TOOL::CheckBraids): a
+ * braid whose pads changed is built again when the new bundle is clean and no worse, else it
+ * keeps its copper and needs attention, the reason with it.  Snapshots and status.json carry
+ * "braids": each braid's members, status, nets, digest and which start pads reach their
+ * destinations through copper.
  *
  * A step that fails (a bad index, a closed regroup option, a refused accept, a step before the
  * spine) is recorded with its reason in status.json, a snapshot "<bundle>-failed" is written,
@@ -467,6 +486,11 @@ public:
 
     const std::filesystem::path& OutDir() const { return m_outDir; }
 
+    /// The accepted braids, in order (owned by Board()).
+    const std::vector<PCB_BRAID*>& Braids() const { return m_braids; }
+
+    BOARD* Board() const { return m_board.get(); }
+
 private:
     bool fail( const std::string& aWhy )
     {
@@ -646,6 +670,32 @@ private:
 
         try
         {
+          if( aBundle.contains( "reopen" ) )
+          {
+            PCB_BRAID* braid = findBraid( aBundle["reopen"] );
+
+            if( !braid )
+            {
+                why = "no braid " + aBundle["reopen"].dump();
+            }
+            else
+            {
+                if( !aBundle.contains( "name" ) )
+                    record.name = m_name = utf8( braid->GetName() ) + "-edit";
+
+                reopen( braid, why );
+            }
+
+            if( !why.empty() )
+            {
+                record.failed = true;
+                record.why = why;
+                m_records.push_back( record );
+                return;
+            }
+          }
+          else
+          {
             m_pads = aBundle.at( "pads" );
             m_items = findPads( m_pads, why );
 
@@ -682,6 +732,7 @@ private:
                 m_records.push_back( record );
                 return;
             }
+          }
 
             int index = 0;
 
@@ -757,6 +808,14 @@ private:
         }
 
         m_placer = nullptr;
+
+        // A braid edited again and not accepted keeps its copper: back in the world
+        if( m_reopen )
+        {
+            m_reopen = nullptr;
+            boardChanged();
+        }
+
         m_records.push_back( record );
     }
 
@@ -767,7 +826,8 @@ private:
             return false;
 
         const std::string op = aStep.begin().key();
-        return op == "drc" || op == "unfill_zones" || op == "delete";
+        return op == "drc" || op == "unfill_zones" || op == "delete" || op == "regenerate"
+               || op == "pad_net" || op == "move_footprint";
     }
 
     /// Start the placement and draw aSpine: click its vertices, finish, edit.
@@ -901,13 +961,23 @@ private:
 
         // The board as a designer would ready it, before a bundle is drawn (or after one is
         // accepted); DRC of the board as it is, any time (a bundle in hand is not in it)
-        if( op == "unfill_zones" || op == "delete" )
+        if( op == "unfill_zones" || op == "delete" || op == "regenerate" || op == "pad_net"
+            || op == "move_footprint" )
         {
             if( m_placer )
             {
                 aWhy = op + " changes the board: it goes before the bundle's \"spine\" step";
                 return false;
             }
+
+            if( op == "regenerate" )
+                return regenerate( arg, aResult, aWhy );
+
+            if( op == "pad_net" )
+                return padNet( arg, aResult, aWhy );
+
+            if( op == "move_footprint" )
+                return moveFootprint( arg, aResult, aWhy );
 
             return op == "delete" ? deleteItems( arg, aResult, aWhy ) : unfillZones( aResult );
         }
@@ -1373,7 +1443,10 @@ private:
         }
 
         if( op == "accept" )
-            return accept( aResult, aWhy, aRecord );
+        {
+            const bool asBraid = !( arg.is_object() && !arg.value( "generator", true ) );
+            return accept( aResult, aWhy, aRecord, asBraid );
+        }
 
         throw MALFORMED( "unknown step \"" + op + "\"" );
     }
@@ -1470,7 +1543,7 @@ private:
         return true;
     }
 
-    bool accept( json& aResult, std::string& aWhy, BUNDLE_RECORD& aRecord )
+    bool accept( json& aResult, std::string& aWhy, BUNDLE_RECORD& aRecord, bool aAsBraid )
     {
         if( !m_placer || !m_placer->IsEditing() )
         {
@@ -1504,8 +1577,25 @@ private:
             return false;
         }
 
+        // As a braid: its definition from the placer, before the routing stops
+        PCB_BRAID* braid = nullptr;
+
+        if( aAsBraid || m_reopen )
+        {
+            braid = m_reopen ? m_reopen : new PCB_BRAID( m_board.get() );
+
+            if( !m_reopen )
+                braid->SetName( wxString::FromUTF8( m_name ) );
+
+            braid->TakeFrom( *m_placer, m_iface, m_board.get() );
+        }
+
         m_router.StopRouting();
         m_placer = nullptr;
+
+        // Edited again: the old copper goes
+        if( m_reopen )
+            dropCopper( m_reopen );
 
         // Into the board as real items, and the world synced again: later bundles see them
         std::map<std::string, int>         perLayer;     // by standard layer names
@@ -1530,12 +1620,26 @@ private:
             }
 
             m_accepted.insert( item.get() );
+
+            if( braid )
+                braid->AddItem( item.get() );
+
             m_board->Add( item.release(), ADD_MODE::APPEND, true );
         }
 
+        if( braid && !m_reopen )
+        {
+            m_board->Add( braid, ADD_MODE::APPEND, true );
+            m_braids.push_back( braid );
+        }
+
+        m_reopen = nullptr;
         m_iface.m_made.clear();
         m_board->BuildConnectivity();
         m_router.SyncWorld();
+
+        if( braid )
+            aResult["braid"] = braidJson( braid );
 
         aRecord.accepted = true;
         aResult["tracks"] = aRecord.tracks;
@@ -1629,9 +1733,30 @@ private:
                 }
             }
         }
+        else if( aArg.contains( "pad" ) )
+        {
+            std::string why;
+            PAD*        pad = padByName( aArg["pad"].get<std::string>(), why );
+
+            if( !pad )
+            {
+                aWhy = why;
+                return false;
+            }
+
+            aResult["deleted"] = json::array( { { { "kind", "pad" },
+                                                  { "net", utf8( pad->GetNetname() ) },
+                                                  { "at", pointJson( pad->GetPosition() ) } } } );
+            pad->GetParentFootprint()->Remove( pad );
+            delete pad;
+            boardChanged();
+            checkBraids( aResult );
+            return true;
+        }
         else
         {
-            throw MALFORMED( "delete takes {\"via_at\": [x, y]}, {\"track_at\": [x, y]} or "
+            throw MALFORMED( "delete takes {\"via_at\": [x, y]}, {\"track_at\": [x, y]}, "
+                             "{\"pad\": \"J1.3\"} or "
                              "{\"net\": name, \"within\": [x0, y0, x1, y1]}: " + aArg.dump() );
         }
 
@@ -1715,6 +1840,336 @@ private:
         return true;
     }
 
+    // ---- Braids: accepted bundles as generators ----
+
+    /// A braid by name, or by its index (from 0) among those accepted.
+    PCB_BRAID* findBraid( const json& aWhich ) const
+    {
+        if( aWhich.is_number_integer() )
+        {
+            const int i = aWhich.get<int>();
+            return i >= 0 && i < (int) m_braids.size() ? m_braids[i] : nullptr;
+        }
+
+        if( aWhich.is_string() )
+        {
+            for( PCB_BRAID* braid : m_braids )
+            {
+                if( utf8( braid->GetName() ) == aWhich.get<std::string>() )
+                    return braid;
+            }
+        }
+
+        return nullptr;
+    }
+
+    /// A pad named "J1.3" (the first pad of that number).
+    PAD* padByName( const std::string& aName, std::string& aWhy ) const
+    {
+        const size_t dot = aName.find( '.' );
+        FOOTPRINT*   fp = dot == std::string::npos
+                                  ? nullptr
+                                  : m_board->FindFootprintByReference(
+                                            wxString::FromUTF8( aName.substr( 0, dot ) ) );
+
+        if( fp )
+        {
+            for( PAD* pad : fp->Pads() )
+            {
+                if( utf8( pad->GetNumber() ) == aName.substr( dot + 1 ) )
+                    return pad;
+            }
+        }
+
+        aWhy = "no pad " + aName;
+        return nullptr;
+    }
+
+    /// Edit aBraid again: the placer editing its definition, its copper out of the world.
+    bool reopen( PCB_BRAID* aBraid, std::string& aWhy )
+    {
+        m_router.SyncWorld();
+
+        wxString why;
+
+        m_placer = aBraid->StartEditing( &m_router, m_iface, m_board.get(), why );
+
+        if( !m_placer )
+        {
+            aWhy = "the braid cannot be edited: " + utf8( why );
+            boardChanged();
+            return false;
+        }
+
+        m_reopen = aBraid;
+        m_front = aBraid->FrontLayer();
+        m_pair = std::make_pair( aBraid->FrontLayer(), aBraid->OtherLayer() );
+        m_items = m_placer->BundlePadItems();
+        return true;
+    }
+
+    /// aBraid's copper off the board.
+    void dropCopper( PCB_BRAID* aBraid )
+    {
+        for( BOARD_ITEM* item : aBraid->Copper() )
+        {
+            aBraid->RemoveItem( item );
+            m_accepted.erase( static_cast<PCB_TRACK*>( item ) );
+            m_board->Remove( item );
+            delete item;
+        }
+    }
+
+    /**
+     * Build aBraid again from its definition (PCB_BRAID::Rebuild()): its copper replaced when it
+     * comes out different, kept when the same; kept, and the braid needing attention, when the
+     * new bundle is not clean or worse.  True when it was built.
+     */
+    bool rebuildBraid( PCB_BRAID* aBraid, json& aOut )
+    {
+        const std::string signature = aBraid->PadSignature( m_board.get() );
+        const std::string before = PCB_BRAID::CopperDigest( aBraid->Copper() );
+        wxString          why;
+
+        m_iface.m_made.clear();
+        m_router.SyncWorld();
+
+        aOut = { { "braid", utf8( aBraid->GetName() ) } };
+
+        if( !aBraid->Rebuild( &m_router, m_iface, m_board.get(), why ) )
+        {
+            aBraid->SetAttention( why );
+            aBraid->SetTried( signature );
+            m_iface.m_made.clear();
+            boardChanged();
+            aOut["rebuilt"] = false;
+            aOut["why"] = utf8( why );
+            aOut["digest"] = std::to_string(
+                    std::hash<std::string>()( PCB_BRAID::CopperDigest( aBraid->Copper() ) ) );
+            return false;
+        }
+
+        std::vector<BOARD_ITEM*> made;
+
+        for( std::unique_ptr<PCB_TRACK>& item : m_iface.m_made )
+            made.push_back( item.get() );
+
+        const bool same = PCB_BRAID::CopperDigest( made ) == before;
+
+        if( same )
+        {
+            m_iface.m_made.clear();
+        }
+        else
+        {
+            dropCopper( aBraid );
+
+            for( std::unique_ptr<PCB_TRACK>& item : m_iface.m_made )
+            {
+                m_accepted.insert( item.get() );
+                aBraid->AddItem( item.get() );
+                m_board->Add( item.release(), ADD_MODE::APPEND, true );
+            }
+
+            m_iface.m_made.clear();
+        }
+
+        boardChanged();
+        aOut["rebuilt"] = true;
+        aOut["changed"] = !same;
+        aOut["digest"] = std::to_string(
+                std::hash<std::string>()( PCB_BRAID::CopperDigest( aBraid->Copper() ) ) );
+        return true;
+    }
+
+    /// What pcbnew does after a change: each braid whose pads changed is built again (or
+    /// marked); aResult["braids_checked"] says what happened to each.
+    void checkBraids( json& aResult )
+    {
+        json checked = json::array();
+
+        for( PCB_BRAID* braid : m_braids )
+        {
+            if( !braid->PadsChanged( m_board.get() ) )
+                continue;
+
+            json one;
+            rebuildBraid( braid, one );
+            checked.push_back( one );
+        }
+
+        aResult["braids_checked"] = checked;
+    }
+
+    /// {"regenerate": "A" | 0 | "all"}
+    bool regenerate( const json& aArg, json& aResult, std::string& aWhy )
+    {
+        std::vector<PCB_BRAID*> braids;
+
+        if( aArg.is_string() && aArg.get<std::string>() == "all" )
+            braids = m_braids;
+        else if( PCB_BRAID* braid = findBraid( aArg ) )
+            braids.push_back( braid );
+
+        if( braids.empty() )
+        {
+            aWhy = "no braid " + aArg.dump();
+            return false;
+        }
+
+        json done = json::array();
+
+        for( PCB_BRAID* braid : braids )
+        {
+            json one;
+            rebuildBraid( braid, one );
+            done.push_back( one );
+        }
+
+        aResult["regenerated"] = done;
+        return true;
+    }
+
+    /// {"pad_net": {"pad": "J1.3", "net": "A5"}} or a list of them, all at once (a pin swap).
+    bool padNet( const json& aArg, json& aResult, std::string& aWhy )
+    {
+        std::vector<std::pair<PAD*, NETINFO_ITEM*>> changes;
+
+        for( const json& one : aArg.is_array() ? aArg : json::array( { aArg } ) )
+        {
+            PAD*          pad = padByName( one.at( "pad" ).get<std::string>(), aWhy );
+            NETINFO_ITEM* net = m_board->FindNet( wxString::FromUTF8( one.at( "net" ).get<std::string>() ) );
+
+            if( !pad )
+                return false;
+
+            if( !net )
+            {
+                aWhy = "no net " + one["net"].get<std::string>();
+                return false;
+            }
+
+            changes.emplace_back( pad, net );
+        }
+
+        for( auto& [pad, net] : changes )
+            pad->SetNet( net );
+
+        boardChanged();
+        checkBraids( aResult );
+        return true;
+    }
+
+    /// {"move_footprint": {"ref": "J2", "by": [dx, dy]}}
+    bool moveFootprint( const json& aArg, json& aResult, std::string& aWhy )
+    {
+        FOOTPRINT* fp = m_board->FindFootprintByReference(
+                wxString::FromUTF8( aArg.at( "ref" ).get<std::string>() ) );
+
+        if( !fp )
+        {
+            aWhy = "no footprint " + aArg["ref"].get<std::string>();
+            return false;
+        }
+
+        const json& by = aArg.at( "by" );
+
+        fp->Move( fromMm( by.at( 0 ).get<double>(), by.at( 1 ).get<double>() ) );
+        boardChanged();
+        checkBraids( aResult );
+        return true;
+    }
+
+    /// A braid in words for the snapshots: what it holds, its status, which start pads reach
+    /// their destinations through copper.
+    json braidJson( PCB_BRAID* aBraid )
+    {
+        int tracks = 0;
+        int vias = 0;
+
+        for( BOARD_ITEM* item : aBraid->Copper() )
+            ( item->Type() == PCB_VIA_T ? vias : tracks )++;
+
+        json joined = json::array();
+        int  reached = 0;
+
+        std::shared_ptr<CONNECTIVITY_DATA> connectivity = m_board->GetConnectivity();
+
+        for( const PCB_BRAID::PAD_REF& ref : aBraid->StartPads() )
+        {
+            PAD* pad = PCB_BRAID::FindPad( m_board.get(), ref );
+
+            if( !pad )
+            {
+                joined.push_back( { { "pad", utf8( ref.m_reference + wxS( "." ) + ref.m_number ) },
+                                    { "gone", true } } );
+                continue;
+            }
+
+            PAD* dest = nullptr;
+
+            for( const PCB_BRAID::PAD_REF& d : aBraid->Destinations() )
+            {
+                PAD* candidate = PCB_BRAID::FindPad( m_board.get(), d );
+
+                if( candidate && candidate->GetNetCode() == pad->GetNetCode() )
+                    dest = candidate;
+            }
+
+            bool reaches = false;
+
+            // Through copper of the pad's own net (a track of another net touching it is no
+            // connection)
+            if( dest && connectivity )
+            {
+                for( BOARD_CONNECTED_ITEM* item : connectivity->GetConnectedItems( pad, EXCLUDE_ZONES ) )
+                    reaches |= item == dest;
+            }
+
+            reached += reaches ? 1 : 0;
+
+            joined.push_back( { { "pad", utf8( ref.m_reference + wxS( "." ) + ref.m_number ) },
+                                { "net", utf8( pad->GetNetname() ) },
+                                { "to", dest ? utf8( dest->GetParentFootprint()->GetReference()
+                                                     + wxS( "." ) + dest->GetNumber() )
+                                             : std::string() },
+                                { "reaches", reaches } } );
+        }
+
+        json spine = json::array();
+
+        for( const VECTOR2I& p : aBraid->Spine() )
+            spine.push_back( pointJson( p ) );
+
+        const std::string digest = PCB_BRAID::CopperDigest( aBraid->Copper() );
+
+        return { { "name", utf8( aBraid->GetName() ) },
+                 { "uuid", utf8( aBraid->m_Uuid.AsString() ) },
+                 { "members", (int) aBraid->GetItems().size() },
+                 { "tracks", tracks },
+                 { "vias", vias },
+                 { "status", aBraid->NeedsAttention() ? "attention" : "ok" },
+                 { "attention", utf8( aBraid->Attention() ) },
+                 { "front", utf8( LSET::Name( aBraid->FrontLayer() ) ) },
+                 { "other", utf8( LSET::Name( aBraid->OtherLayer() ) ) },
+                 { "nets", aBraid->BuiltNets().size() },
+                 { "connected", aBraid->ConnectedNets().size() },
+                 { "spine", spine },
+                 { "digest", std::to_string( std::hash<std::string>()( digest ) ) },
+                 { "reached", reached },
+                 { "start_pads", joined } };
+    }
+
+    json braidsJson()
+    {
+        json braids = json::array();
+
+        for( PCB_BRAID* braid : m_braids )
+            braids.push_back( braidJson( braid ) );
+
+        return braids;
+    }
+
     /// The bundle on show, in full: aName.json and aName.svg (and .png) in the out folder.
     void snapshot( const std::string& aName, int aStep, const json* aFailed )
     {
@@ -1734,6 +2189,7 @@ private:
         out["name"] = aName;
         out["bundle"] = m_name;
         out["step"] = aStep;
+        out["braids"] = braidsJson();
 
         if( aFailed )
             out["failed_step"] = *aFailed;
@@ -2437,6 +2893,7 @@ private:
                         { "out_board", m_outBoard.empty() ? json() : json( m_outBoard.string() ) },
                         { "error", m_error },
                         { "bundles", bundles },
+                        { "braids", m_board ? braidsJson() : json::array() },
                         { "board_picture", "board.svg" } };
 
         if( !m_outDir.empty() )
@@ -2465,6 +2922,8 @@ private:
 
     std::vector<BUNDLE_RECORD> m_records;
     std::set<const PCB_TRACK*> m_accepted;
+    std::vector<PCB_BRAID*>    m_braids;    ///< Accepted as braids, in order (the board's)
+    PCB_BRAID*                 m_reopen = nullptr;   ///< The braid edited again, if any
 };
 
 /// A job of qa/data/pcbnew/braid_trial (boards cut down from the trial on real boards), run
@@ -3493,6 +3952,340 @@ BOOST_AUTO_TEST_CASE( LayerChangeSteps )
 
     // Taken away, and that undone
     BOOST_CHECK_CLOSE( a.steps[12]["layer_change_mm"].get<double>(), 60.0, 1e-6 );
+}
+
+
+// ---- Braids: an accepted bundle as a generator (PCB_BRAID) ----
+
+
+/// A job of qa/data/pcbnew/braid_test run into a temporary folder.
+static std::filesystem::path runBraidJob( BRAID_DRIVE& aDrive, const std::string& aJob )
+{
+    const std::filesystem::path job =
+            std::filesystem::path( KI_TEST::GetPcbnewTestDataDir() ) / "braid_test" / ( aJob + ".json" );
+    const std::filesystem::path out =
+            std::filesystem::temp_directory_path() / ( "braid_job_" + aJob );
+
+    std::filesystem::remove_all( out );
+    BOOST_REQUIRE_MESSAGE( aDrive.Run( job, out ), aDrive.Error() );
+    return out;
+}
+
+
+/// A step's result in status.json by bundle and step index.
+static json stepResult( const std::filesystem::path& aOut, int aBundle, int aStep )
+{
+    return loadJson( aOut / "status.json" )["bundles"][aBundle]["steps"][aStep];
+}
+
+
+static PCB_BRAID* onlyBraid( BOARD* aBoard )
+{
+    PCB_BRAID* found = nullptr;
+    int        count = 0;
+
+    for( PCB_GENERATOR* gen : aBoard->Generators() )
+    {
+        if( PCB_BRAID* braid = dynamic_cast<PCB_BRAID*>( gen ) )
+        {
+            found = braid;
+            count++;
+        }
+    }
+
+    BOOST_CHECK_EQUAL( count, 1 );
+    return found;
+}
+
+
+/**
+ * Accepted, built again with nothing changed (the same copper: no change), edited again and
+ * accepted (new copper, the same braid), built again (no change).  One braid on the board all
+ * along, and its members are the accepted copper.
+ */
+BOOST_AUTO_TEST_CASE( BraidReopenEditAccept )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runBraidJob( drive, "drive_braid" );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 2 );
+    BOOST_CHECK_MESSAGE( drive.Records()[0].accepted, drive.Records()[0].why );
+    BOOST_CHECK_MESSAGE( drive.Records()[1].accepted, drive.Records()[1].why );
+    BOOST_REQUIRE_EQUAL( drive.Braids().size(), 1 );
+
+    const json accepted = stepResult( out, 0, 2 );
+    const json regen = stepResult( out, 0, 3 );
+    const json edited = stepResult( out, 1, 4 );
+    const json regen2 = stepResult( out, 1, 5 );
+
+    BOOST_CHECK_EQUAL( accepted["braid"]["status"].get<std::string>(), "ok" );
+    BOOST_CHECK_EQUAL( accepted["braid"]["reached"].get<int>(), 8 );
+    BOOST_CHECK( regen["regenerated"][0]["rebuilt"].get<bool>() );
+    BOOST_CHECK( !regen["regenerated"][0]["changed"].get<bool>() );
+    BOOST_CHECK( !regen2["regenerated"][0]["changed"].get<bool>() );
+    BOOST_CHECK_EQUAL( regen["regenerated"][0]["digest"].get<std::string>(),
+                       accepted["braid"]["digest"].get<std::string>() );
+
+    // The edit changed the copper, in place: the same braid, its members the new copper
+    BOOST_CHECK_NE( edited["braid"]["digest"].get<std::string>(),
+                    accepted["braid"]["digest"].get<std::string>() );
+    BOOST_CHECK_EQUAL( edited["braid"]["uuid"].get<std::string>(),
+                       accepted["braid"]["uuid"].get<std::string>() );
+    BOOST_CHECK_EQUAL( edited["braid"]["members"].get<int>(),
+                       edited["tracks"].get<int>() + edited["vias"].get<int>() );
+    BOOST_CHECK_EQUAL( edited["braid"]["spine"].size(), 3 );
+
+    // The reopened bundle was the accepted one: its spine and plan, nothing in the way
+    const json reopened = loadJson( out / "a-reopened.json" );
+
+    BOOST_CHECK_EQUAL( reopened["spine"].size(), 2 );
+    BOOST_CHECK_EQUAL( reopened["collisions"]["total"].get<int>(), 0 );
+    BOOST_CHECK( !reopened["accept"]["refused"].get<bool>() );
+    BOOST_CHECK_EQUAL( reopened["via_count"].get<int>(), loadJson( out / "a-drawn.json" )["via_count"].get<int>() );
+
+    // Every board track of the bundle's nets is the braid's
+    PCB_BRAID* braid = onlyBraid( drive.Board() );
+    BOOST_REQUIRE( braid );
+
+    int bandA = 0;
+
+    for( PCB_TRACK* track : drive.Board()->Tracks() )
+    {
+        if( track->GetNetname().StartsWith( wxT( "A" ) ) )
+        {
+            bandA++;
+            BOOST_CHECK( track->GetParentGroup() == braid );
+        }
+    }
+
+    BOOST_CHECK_EQUAL( bandA, (int) braid->GetItems().size() );
+}
+
+
+/**
+ * A pin swap at the start pads (A1 and A2 trade J1's pads 1 and 2, as Update PCB from schematic
+ * would): the braid builds itself again, a new plan from the pads' nets, the spine kept, and
+ * every start pad reaches its net's destination through copper of its own net.
+ */
+BOOST_AUTO_TEST_CASE( BraidPinSwap )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runBraidJob( drive, "drive_braid" );
+    const json                  swap = stepResult( out, 1, 6 );
+
+    BOOST_REQUIRE_EQUAL( swap["braids_checked"].size(), 1 );
+    BOOST_CHECK( swap["braids_checked"][0]["rebuilt"].get<bool>() );
+    BOOST_CHECK( swap["braids_checked"][0]["changed"].get<bool>() );
+
+    const json braid = loadJson( out / "status.json" )["braids"][0];
+
+    BOOST_CHECK_EQUAL( braid["status"].get<std::string>(), "ok" );
+    BOOST_CHECK_EQUAL( braid["reached"].get<int>(), 8 );
+    BOOST_CHECK_EQUAL( braid["spine"].size(), 3 );
+
+    for( const json& pad : braid["start_pads"] )
+    {
+        BOOST_CHECK_MESSAGE( pad["reaches"].get<bool>(), pad.dump() );
+
+        if( pad["pad"].get<std::string>() == "J1.1" )
+        {
+            BOOST_CHECK_EQUAL( pad["net"].get<std::string>(), "A2" );
+            BOOST_CHECK_EQUAL( pad["to"].get<std::string>(), "J2.3" );
+        }
+    }
+
+    // No braid copper of one net touches a pad of another: every track of a braid net that
+    // touches a J1 pad is on that pad's net
+    PCB_BRAID* b = onlyBraid( drive.Board() );
+    BOOST_REQUIRE( b );
+
+    FOOTPRINT* j1 = drive.Board()->FindFootprintByReference( wxT( "J1" ) );
+    BOOST_REQUIRE( j1 );
+
+    for( BOARD_ITEM* item : b->Copper() )
+    {
+        PCB_TRACK* track = static_cast<PCB_TRACK*>( item );
+
+        for( PAD* pad : j1->Pads() )
+        {
+            for( const VECTOR2I& end : { track->GetStart(), track->GetEnd() } )
+            {
+                if( item->Type() != PCB_VIA_T && pad->HitTest( end ) )
+                    BOOST_CHECK_EQUAL( track->GetNetname(), pad->GetNetname() );
+            }
+        }
+    }
+}
+
+
+/**
+ * Saved and loaded again: the same definition and the same copper, one braid.  In the file it is
+ * a plain group with its definition in a custom property; read by a KiCad that does not know the
+ * braid (the property under another name here), it is a group of the same copper and the
+ * property is kept when saved.
+ */
+BOOST_AUTO_TEST_CASE( BraidSaveLoad )
+{
+    BRAID_DRIVE drive;
+    runBraidJob( drive, "drive_braid" );
+
+    BOOST_REQUIRE_EQUAL( drive.Braids().size(), 1 );
+
+    PCB_BRAID*        before = drive.Braids().front();
+    const std::string definition = before->ToJson();
+    const std::string copper = PCB_BRAID::CopperDigest( before->Copper() );
+
+    std::unique_ptr<BOARD> saved = KI_TEST::ReadBoardFromFileOrStream( drive.OutBoard().string() );
+    BOOST_REQUIRE( saved );
+
+    PCB_BRAID* after = onlyBraid( saved.get() );
+    BOOST_REQUIRE( after );
+
+    BOOST_CHECK_EQUAL( after->m_Uuid.AsString(), before->m_Uuid.AsString() );
+    BOOST_CHECK_EQUAL( after->GetName(), before->GetName() );
+    BOOST_CHECK_EQUAL( after->ToJson(), definition );
+    BOOST_CHECK_EQUAL( PCB_BRAID::CopperDigest( after->Copper() ), copper );
+    BOOST_CHECK_EQUAL( after->GetItems().size(), before->GetItems().size() );
+    BOOST_CHECK( !after->PadsChanged( saved.get() ) );
+
+    // In the file: a group, no generated item
+    std::ifstream in( drive.OutBoard() );
+    std::string   text( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+
+    BOOST_CHECK( text.find( "(generated" ) == std::string::npos );
+    BOOST_CHECK( text.find( "(group \"A\"" ) != std::string::npos );
+    BOOST_CHECK( text.find( "(custom_property \"kicad_braid\"" ) != std::string::npos );
+
+    // As a KiCad without the braid reads it: a plain group of the same copper, the property kept
+    const std::string           renamed = "(custom_property \"kicad_braid_unknown\"";
+    std::string                 stock = text;
+    const size_t                at = stock.find( "(custom_property \"kicad_braid\"" );
+    const std::filesystem::path stockPath = drive.OutDir() / "as_stock.kicad_pcb";
+
+    stock.replace( at, std::string( "(custom_property \"kicad_braid\"" ).size(), renamed );
+    std::ofstream( stockPath ) << stock;
+
+    std::unique_ptr<BOARD> plain = KI_TEST::ReadBoardFromFileOrStream( stockPath.string() );
+    BOOST_REQUIRE( plain );
+    BOOST_CHECK( plain->Generators().empty() );
+    BOOST_REQUIRE_EQUAL( plain->Groups().size(), 1 );
+
+    PCB_GROUP* group = plain->Groups().front();
+
+    BOOST_CHECK_EQUAL( group->GetName(), wxString( wxT( "A" ) ) );
+    BOOST_CHECK_EQUAL( group->GetItems().size(), before->GetItems().size() );
+    BOOST_CHECK( group->GetCustomProperties().count( wxT( "kicad_braid_unknown" ) ) == 1 );
+
+    std::vector<BOARD_ITEM*> members;
+
+    for( EDA_ITEM* item : group->GetItems() )
+        members.push_back( static_cast<BOARD_ITEM*>( item ) );
+
+    BOOST_CHECK_EQUAL( PCB_BRAID::CopperDigest( members ), copper );
+}
+
+
+/**
+ * The braid's pads change under it: J2 moved (built again to the pads where they are now), then
+ * a start pad deleted (A1 would be left out: the old copper is kept, untouched, and the braid
+ * needs attention, saying why; an Update leaves it so; the reason is saved with it).
+ */
+BOOST_AUTO_TEST_CASE( BraidNeedsAttention )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runBraidJob( drive, "drive_braid_attention" );
+
+    const json moved = stepResult( out, 0, 2 );
+    const json deleted = stepResult( out, 0, 3 );
+    const json regen = stepResult( out, 0, 4 );
+
+    BOOST_CHECK( moved["braids_checked"][0]["rebuilt"].get<bool>() );
+    BOOST_CHECK( moved["braids_checked"][0]["changed"].get<bool>() );
+
+    BOOST_CHECK( !deleted["braids_checked"][0]["rebuilt"].get<bool>() );
+    BOOST_CHECK( deleted["braids_checked"][0]["why"].get<std::string>().find( "A1" ) != std::string::npos );
+    BOOST_CHECK_EQUAL( deleted["braids_checked"][0]["digest"].get<std::string>(),
+                       moved["braids_checked"][0]["digest"].get<std::string>() );
+
+    BOOST_CHECK( !regen["regenerated"][0]["rebuilt"].get<bool>() );
+    BOOST_CHECK_EQUAL( regen["regenerated"][0]["digest"].get<std::string>(),
+                       moved["braids_checked"][0]["digest"].get<std::string>() );
+
+    const json braid = loadJson( out / "status.json" )["braids"][0];
+
+    BOOST_CHECK_EQUAL( braid["status"].get<std::string>(), "attention" );
+    BOOST_CHECK( braid["attention"].get<std::string>().find( "A1" ) != std::string::npos );
+
+    // Not tried again until something changes
+    BOOST_REQUIRE_EQUAL( drive.Braids().size(), 1 );
+    BOOST_CHECK( !drive.Braids().front()->PadsChanged( drive.Board() ) );
+
+    std::unique_ptr<BOARD> saved = KI_TEST::ReadBoardFromFileOrStream( drive.OutBoard().string() );
+    BOOST_REQUIRE( saved );
+
+    PCB_BRAID* after = onlyBraid( saved.get() );
+    BOOST_REQUIRE( after );
+    BOOST_CHECK( after->NeedsAttention() );
+    BOOST_CHECK( after->Attention() == drive.Braids().front()->Attention() );
+}
+
+
+/**
+ * Undo and redo of an edit session as KiCad's undo does them for a generator (the commit's
+ * copy swapped back in, BOARD_ITEM::SwapItemData()): the braid gets its copper and definition
+ * back, the members name it again; redo the same the other way.
+ */
+BOOST_AUTO_TEST_CASE( BraidUndoRedoSwap )
+{
+    BOARD board;
+
+    auto track =
+            [&]( int aX )
+            {
+                PCB_TRACK* t = new PCB_TRACK( &board );
+                t->SetStart( VECTOR2I( aX, 0 ) );
+                t->SetEnd( VECTOR2I( aX, 1000000 ) );
+                t->SetWidth( 200000 );
+                board.Add( t );
+                return t;
+            };
+
+    PCB_TRACK* old1 = track( 0 );
+    PCB_TRACK* old2 = track( 1000000 );
+    PCB_TRACK* made = track( 2000000 );
+
+    PCB_BRAID* braid = new PCB_BRAID( &board );
+    braid->SetName( wxT( "A" ) );
+    BOOST_REQUIRE( braid->FromJson( R"({"spine": [[0, 0], [1000000, 1000000]]})" ) );
+    board.Add( braid );
+    braid->AddItem( old1 );
+    braid->AddItem( old2 );
+
+    // What BOARD_COMMIT::Modify() keeps of it when an edit session begins
+    std::unique_ptr<BOARD_ITEM> image( static_cast<BOARD_ITEM*>( braid->Clone() ) );
+
+    // The edit: the copper replaced, the definition changed
+    braid->RemoveItem( old1 );
+    braid->RemoveItem( old2 );
+    braid->AddItem( made );
+    BOOST_REQUIRE( braid->FromJson( R"({"spine": [[0, 0], [2000000, 2000000]]})" ) );
+
+    // Undo
+    braid->SwapItemData( image.get() );
+
+    BOOST_CHECK_EQUAL( braid->GetItems().size(), 2 );
+    BOOST_CHECK( braid->GetItems().count( old1 ) && braid->GetItems().count( old2 ) );
+    BOOST_CHECK( old1->GetParentGroup() == braid && old2->GetParentGroup() == braid );
+    BOOST_CHECK( braid->Spine().back() == VECTOR2I( 1000000, 1000000 ) );
+    BOOST_CHECK_EQUAL( braid->GetName(), wxString( wxT( "A" ) ) );
+
+    // Redo
+    braid->SwapItemData( image.get() );
+
+    BOOST_CHECK_EQUAL( braid->GetItems().size(), 1 );
+    BOOST_CHECK( braid->GetItems().count( made ) );
+    BOOST_CHECK( made->GetParentGroup() == braid );
+    BOOST_CHECK( braid->Spine().back() == VECTOR2I( 2000000, 2000000 ) );
 }
 
 

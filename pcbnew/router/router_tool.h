@@ -83,6 +83,14 @@ public:
     void Reset( RESET_REASON aReason ) override;
 
     int MainLoop( const TOOL_EVENT& aEvent );
+
+    /**
+     * Edit an accepted braid again (the event's parameter, a PCB_BRAID as PCB_GENERATOR*): the
+     * braid mode on its definition, handles and panel as they were, its own copper out of the
+     * way of the checks.  Accepting replaces its copper in place, one undo step; Esc leaves it.
+     */
+    int EditBraid( const TOOL_EVENT& aEvent );
+
     int RouteSelected( const TOOL_EVENT& aEvent );
     int OptimizeSelected( const TOOL_EVENT& aEvent );
 
@@ -261,6 +269,8 @@ private:
     bool                         m_startWithVia;         // User pressed V before routing started
 
     std::vector<KIID>            m_braidPads;            // Pads selected when Route Braid began
+    KIID                         m_braidReopen = niluuid; // The braid edited again, or nil
+    std::vector<BOARD_ITEM*>     m_braidHidden;          // Its copper, hidden while edited
     wxString                     m_braidStatus;          // The braid status last shown
     size_t                       m_braidVertices = 0;    // Spine vertices when last counted
     bool                         m_braidCount = false;   // Count collisions at the next update

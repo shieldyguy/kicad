@@ -3801,6 +3801,56 @@ bool BRAID_PLACER::BeginEditing()
 }
 
 
+BRAID_PLACER::EDITS BRAID_PLACER::Edits() const
+{
+    EDITS edits;
+    edits.m_spine = m_spine;
+    edits.m_nudges = m_stageNudges;
+    edits.m_groups = m_groups;
+    edits.m_other = m_otherChosen;
+    edits.m_peelNudges = m_peelNudges;
+    edits.m_peelToEnd = m_peelToEnd;
+    edits.m_layerChange = m_layerChange;
+    edits.m_detourHints = m_detourHints;
+    return edits;
+}
+
+
+bool BRAID_PLACER::BeginEditingWith( const EDITS& aEdits )
+{
+    if( m_idle || m_editing || !IsBundle() || aEdits.m_spine.size() < 2 )
+        return false;
+
+    m_spine = aEdits.m_spine;
+    m_head = m_spine.back();
+    m_stageNudges = aEdits.m_nudges;
+    m_groups = aEdits.m_groups;
+    m_otherChosen = aEdits.m_other;
+    m_peelNudges = aEdits.m_peelNudges;
+    m_peelToEnd = aEdits.m_peelToEnd;
+    m_layerChange = aEdits.m_layerChange;
+    m_detourHints = aEdits.m_detourHints;
+    applySizes();
+
+    // Nothing on show before (a bundle there would lend its detours instead of the hints)
+    m_bundle.reset();
+    m_bundleLines.clear();
+
+    return BeginEditing();
+}
+
+
+std::vector<ITEM*> BRAID_PLACER::BundlePadItems() const
+{
+    std::vector<ITEM*> items;
+
+    for( const BUNDLE_PAD& pad : m_bundlePads )
+        items.push_back( pad.m_item );
+
+    return items;
+}
+
+
 void BRAID_PLACER::EndEditing()
 {
     if( !m_editing )

@@ -1,0 +1,30 @@
+// BraidDrive: a braid as a living object (qa/tests/pcbnew/BRAID_DRIVE.md, "Braids").  Band A
+// of the 2-layer test board accepted as a braid, built again with nothing changed (the same
+// copper), edited again (a bend, accepted in place), then its pins swapped at J1 (A1 and A2
+// trade pads, as "Update PCB from schematic" would after a pin swap): the braid builds itself
+// again.  Saved to braid_test_braid.kicad_pcb.
+{
+  "board": "braid_test.kicad_pcb",
+  "out_board": "braid_test_braid.kicad_pcb",
+  "bundles": [
+    { "name": "A",
+      "pads": ["J1"],
+      "steps": [
+        {"spine": [[55, 60.89], [145, 60.89]]},
+        {"snapshot": "a-drawn"},
+        {"accept": true},
+        {"regenerate": "A"}
+      ] },
+    { "name": "A-edit",
+      "reopen": "A",
+      "steps": [
+        {"snapshot": "a-reopened"},
+        {"insert": [130, 60.89]},
+        {"move": [1, 130, 61.89]},
+        {"snapshot": "a-bent"},
+        {"accept": true},
+        {"regenerate": "A"},
+        {"pad_net": [{"pad": "J1.1", "net": "A2"}, {"pad": "J1.2", "net": "A1"}]}
+      ] }
+  ]
+}

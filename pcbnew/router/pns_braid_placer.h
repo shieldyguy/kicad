@@ -311,6 +311,37 @@ public:
      */
     bool BeginEditing();
 
+    /**
+     * What a person shaped on the spine, beyond the panel's values (BRAID_SETTINGS holds those):
+     * the spine and everything placed along it.  An accepted braid keeps it (PCB_BRAID), with
+     * the detours of its bundle as hints, so a bundle built again from it is the same bundle.
+     */
+    struct EDITS
+    {
+        std::vector<VECTOR2I>                               m_spine;
+        std::vector<double>                                 m_nudges;
+        std::optional<std::vector<std::vector<NET_HANDLE>>> m_groups;
+        std::optional<int>                                  m_other;   ///< PNS layer, chosen.
+        std::map<NET_HANDLE, double>                        m_peelNudges;
+        std::set<NET_HANDLE>                                m_peelToEnd;
+        std::optional<double>                               m_layerChange;
+        std::vector<BRAID_BUNDLE::PARAMS::DETOUR_HINT>      m_detourHints;
+    };
+
+    /// The edits as they are now (after a commit too: the placer keeps them until it starts
+    /// again).
+    EDITS Edits() const;
+
+    /**
+     * Edit at once from aEdits, without drawing: just after Start() and SetBundlePads() (the
+     * panel's values handed already), the spine and everything on it as aEdits has them, one
+     * rebuild.  The edit history starts here.  False when that gives no bundle.
+     */
+    bool BeginEditingWith( const EDITS& aEdits );
+
+    /// The bundle's start pads as SetBundlePads() kept them, in order (one per net).
+    std::vector<ITEM*> BundlePadItems() const;
+
     /// Back to drawing from the last spine vertex; stage nudges are kept.
     void EndEditing();
 

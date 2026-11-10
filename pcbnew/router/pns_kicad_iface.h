@@ -23,6 +23,7 @@
 #define __PNS_KICAD_IFACE_H
 
 #include <set>
+#include <functional>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -188,6 +189,16 @@ public:
     /// Pads that move on their own. A moved pad otherwise carries its footprint.
     void SetIndependentPads( const std::set<PAD*>& aPads ) { m_independentPads = aPads; }
 
+    /**
+     * Called once at the next Commit(), just before it is pushed, with the commit and the board
+     * items AddItem() made for it: what is added may be put into a generator there (an
+     * accepted braid becomes a PCB_BRAID), in the same undo step.  Cleared by that Commit().
+     */
+    using COMMIT_HOOK = std::function<void( BOARD_COMMIT& aCommit,
+                                            const std::vector<BOARD_ITEM*>& aAdded )>;
+
+    void SetCommitHook( COMMIT_HOOK aHook ) { m_commitHook = std::move( aHook ); }
+
 protected:
     BOARD_CONNECTED_ITEM* createBoardItem( PNS::ITEM* aItem );
     void                  modifyBoardItem( PNS::ITEM* aItem, BOARD_COMMIT& aCommit );
@@ -219,6 +230,8 @@ protected:
     PCB_TOOL_BASE*                  m_tool;
     std::unique_ptr<BOARD_COMMIT>   m_commit;
     int                             m_commitFlags;
+    COMMIT_HOOK                     m_commitHook;
+    std::vector<BOARD_ITEM*>        m_added;        ///< AddItem()'s, since the last Commit().
 };
 
 
