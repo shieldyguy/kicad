@@ -442,6 +442,35 @@ inline void DrawBundle( SVG& aSvg, const PNS::BRAID_BUNDLE& aBundle, int aFrontL
         aSvg.Circle( gap.m_pad, 4 * aTrackWidth, "none", 1.0, "#ff00ff", aTrackWidth / 2 );
     }
 
+    // Peel-offs: each exit numbered by where it leaves, a ring where its peel starts; a problem
+    // with an exit hatched across the bundle there
+    for( const PNS::BRAID_EXITS::PROBLEM& problem : aBundle.ExitProblems() )
+    {
+        const double s0 = std::max( 0.0, problem.m_s - 2.0 * aTrackWidth );
+        const double s1 = std::min( aBundle.Length(), problem.m_s + 2.0 * aTrackWidth );
+
+        aSvg.Polyline( bandPoints( aBundle, s0, s1 ), band + 4 * aTrackWidth, "url(#hatch)", 0.8,
+                       "stroke-linecap=\"butt\"" );
+    }
+
+    for( size_t k = 0; k < aBundle.Exits().size(); k++ )
+    {
+        const PNS::BRAID_BUNDLE::EXIT& exit = aBundle.Exits()[k];
+        const double side = exit.m_side == PNS::BRAID_EXITS::SIDE::LEFT ? -1.0 : 1.0;
+        double       lo = 0.0;
+        double       hi = 0.0;
+
+        aBundle.LaneOffsets( std::max( 0.0, exit.m_s - 1.0 ), lo, hi );
+
+        const double   edge = side < 0.0 ? lo - 3.0 * aTrackWidth : hi + 3.0 * aTrackWidth;
+        const VECTOR2I at = aBundle.PointAt( exit.m_s, edge );
+
+        aSvg.Circle( exit.m_lane, 3 * aTrackWidth, "none", 1.0,
+                     exit.m_drawn ? "#2ca02c" : "#ff00ff", aTrackWidth / 3 );
+        aSvg.Text( at, std::to_string( k + 1 ), 5 * aTrackWidth,
+                   exit.m_drawn ? "#2ca02c" : "#ff00ff" );
+    }
+
     std::vector<VECTOR2I> spine( aBundle.RoundedSpine() );
     aSvg.Polyline( spine, std::max( 1, aTrackWidth / 6 ), "#000000", 0.7,
                    "stroke-dasharray=\"" + std::to_string( aTrackWidth * 2 / 1e6 ) + " "
@@ -494,6 +523,27 @@ inline void DrawBundle( SVG& aSvg, const PNS::BRAID_BUNDLE& aBundle, int aFrontL
         std::ostringstream line;
         line << "problem: " << PNS::BRAID_BUNDLE::ProblemName( problem.m_kind ) << " at s "
              << problem.m_s0 / 1e6 << " .. " << problem.m_s1 / 1e6 << " mm";
+        aSvg.Caption( line.str() );
+    }
+
+    static const char* const HOW[] = { "left out", "straight", "shaped", "hop", "down", "walked" };
+
+    for( size_t k = 0; k < aBundle.Exits().size(); k++ )
+    {
+        const PNS::BRAID_BUNDLE::EXIT& exit = aBundle.Exits()[k];
+        std::ostringstream             line;
+
+        line << "exit " << k + 1 << ": net " << exit.m_net << " "
+             << PNS::BRAID_EXITS::SideName( exit.m_side ) << " at s " << exit.m_s / 1e6
+             << " mm, " << ( exit.m_drawn ? HOW[(int) exit.m_how] : "left out at its exit" );
+        aSvg.Caption( line.str() );
+    }
+
+    for( const PNS::BRAID_EXITS::PROBLEM& problem : aBundle.ExitProblems() )
+    {
+        std::ostringstream line;
+        line << "exit problem: " << PNS::BRAID_EXITS::ProblemName( problem.m_kind ) << ", net "
+             << problem.m_net << " at s " << problem.m_s / 1e6 << " mm (hatched)";
         aSvg.Caption( line.str() );
     }
 
@@ -675,6 +725,24 @@ inline uint64_t Digest( const PNS::BRAID_BUNDLE& aBundle )
 
     mixS( aBundle.TrimStart() );
     mixS( aBundle.TrimEnd() );
+
+    // Peel-offs, only when some net leaves along the way: a bundle with none digests as before
+    for( const PNS::BRAID_BUNDLE::EXIT& e : aBundle.Exits() )
+    {
+        mix( e.m_net );
+        mix( (int) e.m_side );
+        mixS( e.m_s );
+        mix( e.m_drawn );
+        mix( (int) e.m_how );
+    }
+
+    for( const PNS::BRAID_EXITS::PROBLEM& p : aBundle.ExitProblems() )
+    {
+        mix( (int) p.m_kind );
+        mix( p.m_net );
+        mixS( p.m_s );
+    }
+
     return h;
 }
 

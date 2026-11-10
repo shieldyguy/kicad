@@ -107,6 +107,10 @@
  *           {"fan_handle": x},                  // 0.1 (tight) .. 0.5 (loose); 1/3 by default
  *           {"fan_pad_run": mm},                // straight out of the pad first; 0 by default
  *           {"other_layer": "B.Cu"},
+ *           {"peel_offs": true | false},        // nets leave along the way; on by default
+ *           {"exit": {"net": "A3", "at": mm | "end" | "auto"}},   // mm along the spine
+ *           {"narrowing": "far_edge" | "fixed"},
+ *           {"peel_length": mm},                // 0: three track pitches
  *           {"undo": 1}, {"redo": 1},
  *           {"accept": true}
  *         ] } ] }
@@ -982,6 +986,112 @@ private:
             return true;
         }
 
+        // Peel-offs: on or off, the narrowing, the peel length, and one net's exit
+        if( op == "peel_offs" )
+        {
+            if( !arg.is_boolean() )
+            {
+                aWhy = "peel_offs is true or false";
+                return false;
+            }
+
+            if( !m_placer->SetPeelOffs( arg.get<bool>() ) )
+                aResult["note"] = "no change";
+
+            return true;
+        }
+
+        if( op == "narrowing" )
+        {
+            const std::string kind = arg.is_string() ? arg.get<std::string>() : std::string();
+
+            if( kind != "far_edge" && kind != "fixed" )
+            {
+                aWhy = "narrowing is \"far_edge\" or \"fixed\"";
+                return false;
+            }
+
+            if( !m_placer->SetNarrowing( kind == "fixed" ? PNS::BRAID_PLACER::NARROWING::FIXED
+                                                          : PNS::BRAID_PLACER::NARROWING::FAR_EDGE ) )
+            {
+                aResult["note"] = "no change";
+            }
+
+            return true;
+        }
+
+        if( op == "peel_length" )
+        {
+            if( !arg.is_number() || arg.get<double>() < 0.0 )
+            {
+                aWhy = "peel_length is a length in mm, 0 or more";
+                return false;
+            }
+
+            if( !m_placer->SetPeelLength( pcbIUScale.mmToIU( arg.get<double>() ) ) )
+                aResult["note"] = "no change";
+
+            aResult["used_mm"] = toMm( m_placer->PeelLength() );
+            return true;
+        }
+
+        if( op == "exit" )
+        {
+            if( !arg.is_object() || !arg.contains( "net" ) || !arg.contains( "at" ) )
+                throw MALFORMED( "exit needs {\"net\": name, \"at\": mm | \"end\" | \"auto\"}" );
+
+            const std::string name = arg["net"].get<std::string>();
+            PNS::NET_HANDLE   net = netByName( name );
+
+            if( !net )
+            {
+                aWhy = "no bundle net " + name;
+                return false;
+            }
+
+            const json& at = arg["at"];
+            bool        changed = false;
+
+            if( at.is_number() )
+            {
+                changed = m_placer->SetExit( net, PNS::BRAID_PLACER::EXIT_AT::ALONG,
+                                             pcbIUScale.mmToIU( at.get<double>() ) );
+            }
+            else if( at.is_string() && ( at.get<std::string>() == "end" || at.get<std::string>() == "auto" ) )
+            {
+                changed = m_placer->SetExit( net, at.get<std::string>() == "end"
+                                                          ? PNS::BRAID_PLACER::EXIT_AT::END
+                                                          : PNS::BRAID_PLACER::EXIT_AT::AUTO );
+            }
+            else
+            {
+                aWhy = "exit at is a length in mm along the spine, \"end\" or \"auto\"";
+                return false;
+            }
+
+            if( !changed )
+                aResult["note"] = "no change";
+
+            // Where it went
+            const PNS::BRAID_BUNDLE* bundle = m_placer->Bundle();
+            int                      index = -1;
+
+            for( int i = 0; i < (int) m_placer->BundleNets().size(); i++ )
+            {
+                if( m_placer->BundleNets()[i] == net )
+                    index = i;
+            }
+
+            const PNS::BRAID_BUNDLE::EXIT* exit = bundle ? bundle->ExitOf( index ) : nullptr;
+
+            if( exit )
+                aResult["s_mm"] = toMm( exit->m_s );
+            else
+                aResult["at"] = "end";
+
+            return true;
+        }
+
         if( op == "undo" || op == "redo" )
         {
             const int count = arg.is_number() ? arg.get<int>() : 1;
@@ -1275,7 +1385,7 @@ private:
         for( const PNS::BRAID_BUNDLE::FAN_GAP& gap : bundle->FanGaps() )
         {
             leftOut.push_back( { { "net", name( gap.m_net ) },
-                                 { "end", gap.m_atEnd ? "end" : "start" },
+                                 { "end", gap.m_peel ? "exit" : gap.m_atEnd ? "end" : "start" },
                                  { "lane", pointJson( gap.m_lane ) },
                                  { "pad", pointJson( gap.m_pad ) } } );
         }
@@ -1295,6 +1405,106 @@ private:
         }
 
         out["runs"] = fans;
+
+        // Peel-offs: how many nets connect, where each goes, who leaves where, the stretches
+        out["connected"] = { { "nets", placer->ConnectedNets() },
+                             { "of", (int) placer->Destinations().size()
+                                             + (int) placer->NotReached().size() } };
+
+        json dests = json::array();
+
+        for( int i = 0; i < (int) placer->Destinations().size(); i++ )
+        {
+            const PNS::BRAID_PLACER::DESTINATION& d = placer->Destinations()[i];
+
+            dests.push_back( { { "net", name( i ) },
+                               { "pad", utf8( placer->PadWords( d.m_pad ) ) },
+                               { "at", pointJson( d.m_pos ) },
+                               { "first_beside_spine", d.m_beside },
+                               { "sent_to_end", d.m_toEnd },
+                               { "leaves_along_the_way", bundle->ExitOf( i ) != nullptr } } );
+        }
+
+        out["destinations"] = dests;
+
+        json far = json::array();
+
+        for( const PNS::BRAID_PLACER::NOT_REACHED& n : placer->NotReached() )
+        {
+            far.push_back( { { "net", netName( n.m_net ) },
+                             { "pad", utf8( placer->PadWords( n.m_pad ) ) },
+                             { "off_spine_mm", toMm( n.m_off ) } } );
+        }
+
+        out["not_reached"] = far;
+
+        json exits = json::array();
+
+        for( size_t k = 0; k < bundle->Exits().size(); k++ )
+        {
+            const PNS::BRAID_BUNDLE::EXIT& e = bundle->Exits()[k];
+
+            exits.push_back( { { "number", (int) k + 1 },
+                               { "net", name( e.m_net ) },
+                               { "side", PNS::BRAID_EXITS::SideName( e.m_side ) },
+                               { "s_mm", toMm( e.m_s ) },
+                               { "wants_s_mm", toMm( e.m_pref ) },
+                               { "at", pointJson( bundle->PointAt( e.m_s ) ) },
+                               { "lane", pointJson( e.m_lane ) },
+                               { "pad", pointJson( e.m_pad ) },
+                               { "layer", utf8( placer->LayerName( e.m_layer ) ) },
+                               { "drawn", e.m_drawn },
+                               { "peel", e.m_drawn ? fanHow( e.m_how ) : std::string( "LEFT_OUT" ) } } );
+        }
+
+        out["exits"] = exits;
+
+        json stretches = json::array();
+
+        if( bundle->PeelsOff() && bundle->Plan() && bundle->Plan()->Scheduled() )
+        {
+            for( const PNS::BRAID_EXITS::STRETCH& st : bundle->Plan()->Stretches() )
+            {
+                json from = json::array();
+                json to = json::array();
+
+                for( int net : st.m_from )
+                    from.push_back( name( net ) );
+
+                for( int net : st.m_to )
+                    to.push_back( name( net ) );
+
+                stretches.push_back( { { "s_mm", { toMm( st.m_s0 ), toMm( st.m_s1 ) } },
+                                       { "stage", st.m_stage >= 0 ? st.m_stage + 1 : 0 },
+                                       { "nets", from },
+                                       { "nets_after", to } } );
+            }
+        }
+
+        out["stretches"] = stretches;
+
+        json exitProblems = json::array();
+        const auto words = placer->ExitProblemText();
+
+        for( size_t k = 0; k < bundle->ExitProblems().size(); k++ )
+        {
+            const PNS::BRAID_EXITS::PROBLEM& p = bundle->ExitProblems()[k];
+            json                             outside = json::array();
+
+            for( int net : p.m_outside )
+                outside.push_back( name( net ) );
+
+            exitProblems.push_back( { { "kind", PNS::BRAID_EXITS::ProblemName( p.m_kind ) },
+                                      { "net", p.m_net >= 0 ? name( p.m_net ) : std::string() },
+                                      { "s_mm", toMm( p.m_s ) },
+                                      { "at", pointJson( bundle->PointAt( p.m_s ) ) },
+                                      { "by_mm", toMm( p.m_by ) },
+                                      { "outside", outside },
+                                      { "words", k < words.size() ? utf8( words[k].second )
+                                                                  : std::string() } } );
+        }
+
+        out["exit_problems"] = exitProblems;
 
         std::map<std::string, double> length;
         int                           vias = 0;
@@ -1882,6 +2092,81 @@ BOOST_AUTO_TEST_CASE( Example )
     std::filesystem::path pro = drive.OutBoard();
     pro.replace_extension( ".kicad_pro" );
     BOOST_CHECK( std::filesystem::exists( pro ) );
+}
+
+
+/**
+ * Peel-offs through the driver: band P of the peel test board (a 10-net bus, three nets leaving
+ * on each side), an exit moved, one sent to the end and back, peel-offs off and on, accepted
+ * and saved.  qa/data/pcbnew/braid_peel/drive_peel.json.
+ */
+BOOST_AUTO_TEST_CASE( PeelExample )
+{
+    const std::filesystem::path job =
+            std::filesystem::path( KI_TEST::GetPcbnewTestDataDir() ) / "braid_peel"
+            / "drive_peel.json";
+    const char*                 outEnv = std::getenv( "BRAID_OUT" );
+    const std::filesystem::path out = outEnv && *outEnv
+                                              ? std::filesystem::path( outEnv )
+                                              : std::filesystem::temp_directory_path()
+                                                        / "braid_drive_peel";
+
+    std::filesystem::remove_all( out );
+
+    BRAID_DRIVE drive;
+    BOOST_REQUIRE_MESSAGE( drive.Run( job, out ), drive.Error() );
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+
+    const BUNDLE_RECORD& p = drive.Records().front();
+
+    BOOST_CHECK_MESSAGE( p.accepted, "band P not accepted: " << p.why );
+    BOOST_CHECK( !p.failed );
+
+    auto snap =
+            [&]( const std::string& aName )
+            {
+                std::ifstream in( out / ( aName + ".json" ) );
+                return json::parse( in );
+            };
+
+    // Drawn: six exits, three a side, in order, every net connected, nothing colliding
+    json drawn = snap( "p-drawn" );
+
+    BOOST_REQUIRE_EQUAL( drawn["exits"].size(), 6 );
+    BOOST_CHECK_EQUAL( drawn["exits"][0]["net"].get<std::string>(), "P1" );
+    BOOST_CHECK_EQUAL( drawn["exits"][0]["side"].get<std::string>(), "left" );
+    BOOST_CHECK_EQUAL( drawn["exits"][5]["side"].get<std::string>(), "right" );
+    BOOST_CHECK_EQUAL( drawn["connected"]["nets"].get<int>(), 10 );
+    BOOST_CHECK_EQUAL( drawn["collisions"]["total"].get<int>(), 0 );
+    BOOST_CHECK( drawn["exit_problems"].empty() );
+    BOOST_CHECK_GE( drawn["stretches"].size(), 7 );
+
+    // P1 at 20 mm along
+    json later = snap( "p-later" );
+    BOOST_CHECK_CLOSE( later["exits"][0]["s_mm"].get<double>(), 20.0, 0.1 );
+
+    // P10 to the end: five exits
+    BOOST_CHECK_EQUAL( snap( "p-p10-end" )["exits"].size(), 5 );
+
+    // Off: no exits, every net to its pad nearest the spine's end (J2 only has four)
+    json off = snap( "p-off" );
+    BOOST_CHECK( off["exits"].empty() );
+
+    json final = snap( "p-final" );
+    BOOST_CHECK_EQUAL( final["exits"].size(), 6 );
+    BOOST_CHECK( !final["accept"]["refused"].get<bool>() );
+
+    BOOST_REQUIRE( !drive.OutBoard().empty() );
+    std::unique_ptr<BOARD> saved = KI_TEST::ReadBoardFromFileOrStream( drive.OutBoard().string() );
+    BOOST_REQUIRE( saved );
+
+    int tracks = 0;
+
+    for( PCB_TRACK* track : saved->Tracks() )
+        tracks += track->GetNetname().StartsWith( wxT( "P" ) ) && track->Type() != PCB_VIA_T;
+
+    BOOST_CHECK_EQUAL( tracks, p.tracks );
+    BOOST_TEST_MESSAGE( "peel example saved to " << drive.OutBoard().string() );
 }
 
 

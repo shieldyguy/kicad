@@ -136,6 +136,25 @@ namespace PNS {
  *           the back layer open between them, merge and save two vias; stages go right before
  *           an underpass when they can, so the diving group stays down through it.
  *
+ *   Peel-offs  (PARAMS::m_peel) a net whose end pad lies beside the spine leaves the bundle
+ *           there (BRAID_EXITS on the spine as drawn decides who leaves by which edge; the plan's
+ *           target puts them outermost, stages ordered by who leaves soonest).  The stage windows
+ *           as laid out are handed to BRAID_PLAN::Schedule(); a net that would leave before its
+ *           stage is done has the stages laid out again first fit, then is reported (LATE) and,
+ *           when nets are still outside it there (INSIDE), left out at its exit, its copper
+ *           stopping in its lane.  The remaining nets carry on in their lanes: the body narrows
+ *           from the side the net left, its far edge straight, with no lane moving sideways
+ *           (two lanes a tight pitch apart cannot both slope and keep their spacing; a centred
+ *           re-centring would need the spine itself to bend).  The probes, underpasses and
+ *           spreads follow the narrower body (laid out again until the exits stay put).  Each
+ *           leaving net's peel is a fan of one net (BRAID_FAN) from its lane at its exit,
+ *           leaving along the lane and turning out to its pad on a curve, checked against the
+ *           board, the body, the fans and the peels before it, with the fans' fallbacks and a
+ *           lead turned out of the bundle first when a hop's via needs room; failing all, it is
+ *           left out at its exit (FanGaps(), m_peel).  An exit in an underpass leaves after it
+ *           unless its pad is on the back layer.  With every net riding to the end nothing of
+ *           the above runs: the bundle is the one of before.
+ *
  * Nets sharing a layer never cross: the nets on the front layer through a stage keep their
  * relative order (BRAID_PLAN guarantees it), so do the nets of the diving group, and the lane
  * motion is a convex blend of two such orders.
@@ -312,6 +331,77 @@ public:
 
         /// (milestone 8) The fans' shape: curved by default (BRAID_FAN_PARAMS).
         BRAID_FAN_PARAMS m_fan;
+
+        /// Peel-offs: nets leaving along the way (see PEEL_PARAMS).
+        struct PEEL_PARAMS
+        {
+            /**
+             * Nets may leave the bundle along the spine, each where it passes nearest its end
+             * pad (BRAID_EXITS).  Off (the default), every net rides to the spine's end: the
+             * bundle as it was before peel-offs.  On, with every end pad at the end, the same.
+             */
+            bool m_enabled = false;
+
+            /// What the nets still in the bundle do where one leaves.
+            enum class NARROWING
+            {
+                FAR_EDGE,   ///< Close ranks: carry on as they were (no gap opens: a net leaves
+                            ///< from the edge); the body narrows on the side the net
+                            ///< left from, its far edge straight (the default).  Probes,
+                            ///< underpasses and the fans see the narrower body.
+                FIXED       ///< The prototype's fixed lanes: as FAR_EDGE, but the body is still
+                            ///< probed at its full width after nets leave.
+            };
+
+            NARROWING m_narrowing = NARROWING::FAR_EDGE;
+
+            /// Same-side exits at least this far apart along the spine (IU); 0 (the default)
+            /// is PEEL_PITCHES track pitches.
+            int m_peelLength = 0;
+
+            /// A net leaves at least this far from the body's start, and from its end (IU); 0
+            /// (the default) is the body's runway, its straight stretch at each end, and at the
+            /// end two peel lengths more: one to turn out, one clear of the end's fan.
+            int m_endRoom = 0;
+
+            /**
+             * A pad the spine passes nearest within this of its end (IU) counts as at the end:
+             * 0 (the default) is the end room (m_endRoom's) and two track pitches more, where a
+             * net could not leave by a side before the end anyway.
+             */
+            int m_endZone = 0;
+
+            /**
+             * A pad at the end but off to its side: rides to the end (off, the default: the
+             * end's fan takes pads beside and behind it too), or peels off just before the end
+             * when it lies more to the side than m_aheadRatio times ahead (the prototype's way).
+             */
+            bool   m_peelNearEnd = false;
+            double m_aheadRatio = 0.7;
+
+            /**
+             * A peel with no clean way from its lane tries again from a lead out of the bundle:
+             * a turn outward of each of these angles (degrees) on a radius of this many least
+             * fan radii, so that a hop's via stands clear of the lanes beside it.
+             */
+            std::vector<double> m_leadAngles = { 30.0, 60.0, 90.0 };
+            double              m_leadRadii = 2.0;
+
+            /// The user's nudges of exits along the spine, by bundle net (BRAID_EXITS::NET::m_peel).
+            std::map<int, double> m_nudges;
+
+            /// Nets the user sent to the end: they ride the whole way whatever their pad.
+            std::set<int> m_toEnd;
+
+            /// Times the stages are laid out again (first fit, the earliest they go) when a
+            /// net leaves before its stage is done (LATE) or the last stage runs to the end.
+            int m_retries = 1;
+
+            /// Rounds of stages, exits and probes until the exits stay put, at most.
+            int m_rounds = 3;
+        };
+
+        PEEL_PARAMS m_peel;
     };
 
     /// A stretch of the rounded spine, in arclength (IU).
@@ -380,7 +470,9 @@ public:
         VECTOR2I           m_startPad;
         VECTOR2I           m_endPad;
         VECTOR2I           m_bodyStart;   ///< The net's lane at the bundle start.
-        VECTOR2I           m_bodyEnd;     ///< The net's lane at the bundle end.
+        VECTOR2I           m_bodyEnd;     ///< The net's lane at the bundle end, or at its exit.
+        double             m_bodyEndS = 0.0;   ///< Where its body ends: the length, or its exit.
+        bool               m_bodyEndsDown = false;   ///< Its body ends on the back layer.
         std::vector<SPAN>  m_backSpans;   ///< Where the net runs on the back layer.
         std::vector<PIECE> m_pieces;
         FAN_HOW            m_startFan = FAN_HOW::NONE;   ///< How the start fan reached the pad.
@@ -394,6 +486,26 @@ public:
         bool     m_atEnd;   ///< False at the start pads.
         VECTOR2I m_lane;    ///< Where the net's copper stops: its lane's end.
         VECTOR2I m_pad;
+        bool     m_peel = false;   ///< At the net's exit along the way, not at the spine's end.
+    };
+
+    /**
+     * A net leaving the bundle along the way (peel-offs): its peel from its lane at m_s to its
+     * pad.  END nets have none.
+     */
+    struct EXIT
+    {
+        int                m_net = -1;
+        BRAID_EXITS::SIDE  m_side = BRAID_EXITS::SIDE::END;   ///< LEFT is lane 0's edge.
+        double             m_s = 0.0;       ///< Where it leaves, along the rounded spine.
+        double             m_pref = 0.0;    ///< Where it would like to leave.
+        int                m_rank = 0;      ///< Among its side's exits, 0 leaves first.
+        VECTOR2I           m_lane;          ///< Its lane there: where the peel starts.
+        VECTOR2I           m_pad;
+        int                m_layer = 0;     ///< The layer it leaves on.
+        bool               m_drawn = true;  ///< False: left out at its exit for a problem
+                                            ///< (INSIDE, LATE); its copper stops at m_lane.
+        FAN_HOW            m_how = FAN_HOW::NONE;   ///< How the peel reached its pad.
     };
 
     /// A detour around something blocked on both layers.
@@ -583,6 +695,34 @@ public:
     /// (milestone 8) Nets left out at an end: no clean fan piece reached the pad.
     const std::vector<FAN_GAP>& FanGaps() const { return m_fanGaps; }
 
+    /// Peel-offs: some net leaves along the way (PARAMS::m_peel on, a pad beside the spine).
+    bool PeelsOff() const { return m_peelOn; }
+
+    /// The nets leaving along the way, by where they leave (then side, then rank).
+    const std::vector<EXIT>& Exits() const { return m_exits; }
+
+    /// A net's exit, or null for a net riding to the end.
+    const EXIT* ExitOf( int aNet ) const;
+
+    /**
+     * What the exits cannot have (BRAID_PLAN::Problems(), arclengths along the rounded spine):
+     * INSIDE, LATE, CROWDED, PAST_END.  A net INSIDE or LATE is left out at its exit.
+     */
+    const std::vector<BRAID_EXITS::PROBLEM>& ExitProblems() const { return m_exitProblems; }
+
+    /// Same-side exits at least this far apart (IU).
+    double PeelLength() const { return m_peelLength; }
+
+    /**
+     * The lanes still in the bundle at arclength aS, as their offsets from the spine: the
+     * outermost two (aLo the lane-0 side).  The whole width with no net gone.
+     */
+    void LaneOffsets( double aS, double& aLo, double& aHi ) const;
+
+    /// Where the stage layout was asked to go first fit, for a net leaving before its stage
+    /// was done (PARAMS::m_peel.m_retries).
+    bool StagesRetried() const { return m_stagesFirstFit; }
+
     /// How far the spine was cut back at its start and at its end for the fans (IU).
     double TrimStart() const { return m_trim[0]; }
     double TrimEnd() const { return m_trim[1]; }
@@ -669,11 +809,49 @@ private:
     std::set<int> buildFans( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                              const std::set<int>& aStayDown );
     double fanReach() const;
+    /// aShift: the lanes' middle off the spine, to its left (peel-offs: the narrowed body).
     double trimFor( const std::vector<VECTOR2D>& aSpine, const std::vector<PAD_END>& aPads,
                     const std::vector<int>& aOrder, int aPitch, double aRadius,
-                    bool& aCramped ) const;
+                    bool& aCramped, double aShift = 0.0 ) const;
     std::vector<SPAN> backSpansOf( int aNet ) const;
     bool   overlaps( const std::vector<SPAN>& aSpans, double aA, double aB ) const;
+
+    // Peel-offs
+    /**
+     * The exits along the polyline aPts (IU, start first) for the end pads aEnd, the nets in
+     * aStart lane order; aSides fixes each net's side when given.  BRAID_EXITS works with lane
+     * 0 on its left; the bundle's lane 0 is on the right of the spine, so it is handed the
+     * mirror image (x negated), the same arclengths.
+     */
+    std::unique_ptr<BRAID_EXITS> exitsAlong( const std::vector<VECTOR2D>& aPts,
+                                             const std::vector<PAD_END>& aEnd,
+                                             const std::vector<int>& aStart,
+                                             const std::map<int, BRAID_EXITS::SIDE>* aSides ) const;
+
+    /// The exits on the body as built: scheduled with its stage windows, the stages laid out
+    /// again (and the probes taken again) until they agree.
+    void   schedulePeels( const std::vector<PAD_END>& aEnd, const std::vector<VECTOR2D>& aSpine,
+                          const std::vector<VECTOR2D>& aCuts, const std::vector<VECTOR2D>& aLoops );
+
+    /// Fill m_exits and m_exitProblems from the plan's schedule; true when an exit moved.
+    bool   takeExits( const std::vector<PAD_END>& aEnd );
+
+    /// Where net aNet's body ends: its exit, else the spine's length.
+    double bodyEndOf( int aNet ) const;
+
+    /// Would a lane-width track along aSeg on aLayer come too near a pad of a net leaving along
+    /// the way (but aNet's own)?  The probes do not see them: they are the bundle's own pads.
+    bool   sidePadBlocked( const SEG& aSeg, int aLayer, int aNet ) const;
+
+    /// Is net aNet still in the bundle at aS (for the probes: per m_probeGone)?
+    bool   presentAt( int aNet, double aS ) const;
+
+    /// The lowest and highest lane (fractional, moving lanes too) of the nets present over
+    /// [ aA, aB ] as the probes see them; false when none is.
+    bool   probeLanes( double aA, double aB, double& aLo, double& aHi ) const;
+
+    /// Each leaving net's peel from its exit to its pad, after the fans (BRAID_FAN, one net).
+    void   buildPeels( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd );
     void   addProblem( PROBLEM_KIND aKind, double aS0, double aS1 );
 
     double   laneAt( int aNet, double aS ) const;
@@ -750,6 +928,17 @@ private:
     size_t                                          m_altFanExact[2] = { 0, 0 };
     std::vector<std::pair<int, std::vector<PIECE>>> m_altFanPieces[2];
     std::vector<std::pair<int, FAN_HOW>>            m_altFanHow[2];
+
+    // Peel-offs
+    bool                                 m_peelOn = false;     ///< Some net leaves by a side.
+    std::map<int, BRAID_EXITS::SIDE>     m_sides;              ///< Per net, from the spine drawn.
+    std::vector<PAD_END>                 m_sidePads;           ///< End pads of those leaving.
+    std::vector<EXIT>                    m_exits;
+    std::vector<BRAID_EXITS::PROBLEM>    m_exitProblems;
+    std::map<int, double>                m_probeGone;          ///< Probes see a net up to here.
+    std::map<int, double>                m_pushes;             ///< Exits moved past underpasses.
+    double                               m_peelLength = 0.0;
+    bool                                 m_stagesFirstFit = false;
 };
 
 } // namespace PNS

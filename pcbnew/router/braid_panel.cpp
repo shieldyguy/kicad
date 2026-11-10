@@ -222,6 +222,38 @@ const std::vector<BRAID_PARAM>& BraidParams()
           []( const PLACER& p ) { return toMm( p.FanParams().m_padRun ); },
           nullptr,
           []( PLACER& p, double v ) { return p.SetFanPadRun( fromMm( v ) ); } },
+
+        { "peel_offs", _( "Nets leave along the way" ), wxEmptyString, KIND::CHECK, 0.0, 1.0,
+          1.0, 1.0, _( "on" ), wxEmptyString, wxEmptyString,
+          _( "Each net goes to its first pad beside the spine and peels off there; the rest "
+             "carry on.  Off, every net rides to its pad nearest the spine's end." ),
+          []( const PLACER& p ) { return p.PeelOffs() ? 1.0 : 0.0; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetPeelOffs( v != 0.0 ); } },
+
+        { "narrowing", _( "Where nets leave" ), wxEmptyString, KIND::CHOICE, 0.0, 1.0, 1.0, 0.0,
+          _( "close ranks" ), wxEmptyString, wxEmptyString,
+          _( "Close ranks: the nets still in the bundle carry on, the body narrows and is "
+             "checked as narrower.  Fixed lanes: the body is checked at its full width all the "
+             "way, as the prototype." ),
+          []( const PLACER& p )
+          {
+              return p.Narrowing() == PNS::BRAID_PLACER::NARROWING::FIXED ? 1.0 : 0.0;
+          },
+          nullptr,
+          []( PLACER& p, double v )
+          {
+              return p.SetNarrowing( KiROUND( v ) == 1 ? PNS::BRAID_PLACER::NARROWING::FIXED
+                                                       : PNS::BRAID_PLACER::NARROWING::FAR_EDGE );
+          },
+          { _( "Close ranks" ), _( "Fixed lanes" ) } },
+
+        { "peel_length", _( "Peel length" ), _( "mm" ), KIND::LENGTH, 0.0, 20.0, 0.05, 0.0,
+          _( "three track pitches" ), wxEmptyString, wxEmptyString,
+          _( "How far apart along the spine nets leave on the same side." ),
+          []( const PLACER& p ) { return toMm( p.PeelLength() ); },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetPeelLength( fromMm( v ) ); } },
     };
 
     return params;

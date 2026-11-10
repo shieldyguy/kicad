@@ -225,7 +225,7 @@ void checkBundle( const BUNDLE& aBundle, const std::vector<BUNDLE::PAD_END>& aSt
             BOOST_CHECK_EQUAL( pieces.front().m_layer, FRONT );
 
             if( run.m_endFan == BUNDLE::FAN_HOW::NONE )
-                BOOST_CHECK_EQUAL( pieces.back().m_layer, FRONT );
+                BOOST_CHECK_EQUAL( pieces.back().m_layer, run.m_bodyEndsDown ? BACK : FRONT );
             else
                 BOOST_CHECK( pieces.back().m_layer == FRONT ? endPad->m_onFront : endPad->m_onBack );
 
@@ -289,12 +289,15 @@ void checkBundle( const BUNDLE& aBundle, const std::vector<BUNDLE::PAD_END>& aSt
                 }
             }
 
-            // Two body vias per back-layer stretch, one fewer staying down to the end pad; with
-            // no underpass that is the plan's stage
-            BOOST_CHECK_EQUAL( vianum, 2 * (int) run.m_backSpans.size() - ( down ? 1 : 0 ) );
+            // Two body vias per back-layer stretch, one fewer staying down to the end pad (or
+            // leaving along the way from a back stretch); with no underpass that is the plan's
+            // stage
+            const bool endsDown = down || run.m_bodyEndsDown;
+
+            BOOST_CHECK_EQUAL( vianum, 2 * (int) run.m_backSpans.size() - ( endsDown ? 1 : 0 ) );
 
             if( aBundle.Underpasses().empty() )
-                BOOST_CHECK_EQUAL( vianum, plan.Dives( run.m_net ) ? 2 - ( down ? 1 : 0 ) : 0 );
+                BOOST_CHECK_EQUAL( vianum, plan.Dives( run.m_net ) ? 2 - ( endsDown ? 1 : 0 ) : 0 );
         }
     }
 
@@ -614,7 +617,10 @@ void checkObstacles( const BUNDLE& aBundle, const OBSTACLES& aObstacles )
                 cursor = back.m_s1;
             }
 
-            BOOST_CHECK_MESSAGE( !inside( aBundle.Blocked( FRONT ), cursor, aBundle.Length() ),
+            BOOST_CHECK_MESSAGE( !inside( aBundle.Blocked( FRONT ), cursor,
+                                          std::min( aBundle.Length(), run.m_bodyEndS > 0.0
+                                                                              ? run.m_bodyEndS
+                                                                              : aBundle.Length() ) ),
                                  "front stretch " << cursor << " .. end runs through blocked "
                                                   "front copper" );
 
@@ -2936,6 +2942,435 @@ BOOST_AUTO_TEST_CASE( PitchLaneGapAdjustable )
     BOOST_CHECK( raised.LaneGapRaised() );
     BOOST_CHECK_EQUAL( raised.LaneGap(), params().m_clearance );
     BOOST_CHECK_EQUAL( raised.TightPitch(), narrow.TightPitch() );
+}
+
+
+BOOST_AUTO_TEST_SUITE_END()
+
+
+
+/**
+ * Peel-offs, the builder: nets leaving the bundle along the way, each to its pad beside the
+ * spine (BRAID_BUNDLE::PARAMS::m_peel).  Every case keeps every spacing check of checkBundle()
+ * (the peels are fan pieces, so they are checked with the rest), and a bundle where every net
+ * rides to the end is the bundle of before.
+ */
+BOOST_AUTO_TEST_SUITE( PnsBraidPeelBuilder )
+
+
+namespace
+{
+
+/// params() with peel-offs on.
+BUNDLE::PARAMS peelParams()
+{
+    BUNDLE::PARAMS p = params();
+    p.m_peel.m_enabled = true;
+    return p;
+}
+
+
+/**
+ * Pads for a straight spine along x from 0 to aLength (mm), nets 0 .. aCount - 1 in start lane
+ * order: start pads 3 mm before it, end pads 3 mm past it in the same order, but the nets in
+ * aBeside, whose end pad is a part's pad at ( x, y ) mm instead (y < 0 is lane 0's side).
+ */
+void besidePads( int aCount, double aLength, const std::map<int, VECTOR2D>& aBeside,
+                 std::vector<BUNDLE::PAD_END>& aStarts, std::vector<BUNDLE::PAD_END>& aEnds )
+{
+    std::vector<int> order;
+
+    for( int i = 0; i < aCount; i++ )
+        order.push_back( i );
+
+    padsFor( { VECTOR2I( 0, 0 ), VECTOR2I( mm( aLength ), 0 ) }, order, order, aStarts, aEnds );
+
+    for( BUNDLE::PAD_END& pad : aEnds )
+    {
+        auto it = aBeside.find( pad.m_net );
+
+        if( it == aBeside.end() )
+            continue;
+
+        pad.m_pos = VECTOR2I( mm( it->second.x ), mm( it->second.y ) );
+        pad.m_size = VECTOR2I( mm( 0.8 ), mm( 1.6 ) );
+    }
+
+    // The ends' pads that stay: a row at the end, the nets beside taken out of it
+    std::vector<BUNDLE::PAD_END> atEnd;
+
+    for( const BUNDLE::PAD_END& pad : aEnds )
+    {
+        if( !aBeside.count( pad.m_net ) )
+            atEnd.push_back( pad );
+    }
+
+    for( size_t i = 0; i < atEnd.size(); i++ )
+    {
+        const double centre = ( atEnd.size() - 1 ) / 2.0;
+
+        for( BUNDLE::PAD_END& pad : aEnds )
+        {
+            if( pad.m_net == atEnd[i].m_net )
+                pad.m_pos = VECTOR2I( mm( aLength + 3 ), KiROUND( ( i - centre ) * mm( 1 ) ) );
+        }
+    }
+}
+
+
+std::vector<VECTOR2I> straight( double aLength )
+{
+    return { VECTOR2I( 0, 0 ), VECTOR2I( mm( aLength ), 0 ) };
+}
+
+
+const BUNDLE::EXIT* exitOf( const BUNDLE& aBundle, int aNet )
+{
+    return aBundle.ExitOf( aNet );
+}
+
+} // namespace
+
+
+BOOST_AUTO_TEST_CASE( AllToEndIsToday )
+{
+    // Every case of before, built with peel-offs on: every net rides to the end, the same copper
+    // and the same words, digest for digest
+    std::vector<CASE> cases = {
+        { straightSpine(), { 0, 1, 2, 3 }, { 0, 1, 2, 3 } },
+        { straightSpine(), { 0, 1, 2, 3 }, { 0, 2, 1, 3 } },
+        { straightSpine(), { 0, 1, 2, 3, 4, 5 }, { 5, 4, 3, 2, 1, 0 } },
+        { straightSpine(), { 0, 1, 2, 3, 4 }, { 2, 0, 4, 1, 3 } },
+        { { VECTOR2I( 0, 0 ), VECTOR2I( mm( 30 ), 0 ), VECTOR2I( mm( 30 ), mm( 30 ) ) },
+          { 0, 1, 2, 3 }, { 3, 2, 1, 0 } },
+        { { VECTOR2I( 0, 0 ), VECTOR2I( mm( 20 ), mm( 5 ) ), VECTOR2I( mm( 40 ), mm( -5 ) ),
+            VECTOR2I( mm( 60 ), 0 ) },
+          { 0, 1, 2, 3, 4 }, { 4, 0, 1, 2, 3 } } };
+
+    OBSTACLES obstacles;
+    obstacles.m_tracks.push_back( across( 30, 6, 0.3, FRONT ) );
+    obstacles.m_holes.push_back( { VECTOR2I( mm( 45 ), mm( 0.4 ) ), mm( 1.0 ) } );
+
+    for( size_t k = 0; k < cases.size(); k++ )
+    {
+        BOOST_TEST_CONTEXT( "case " << k )
+        {
+            std::vector<BUNDLE::PAD_END> starts, ends;
+            padsFor( cases[k].m_spine, cases[k].m_start, cases[k].m_target, starts, ends );
+
+            for( bool board : { false, true } )
+            {
+                BUNDLE::PARAMS off = board ? obstacles.Params() : params();
+                BUNDLE::PARAMS on = off;
+                on.m_peel.m_enabled = true;
+
+                BUNDLE before( starts, ends, cases[k].m_spine, off );
+                BUNDLE after( starts, ends, cases[k].m_spine, on );
+
+                BOOST_CHECK( !after.PeelsOff() );
+                BOOST_CHECK( after.Exits().empty() );
+                BOOST_CHECK_EQUAL( BRAID_QA::DigestText( before ), BRAID_QA::DigestText( after ) );
+            }
+        }
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( OneLeavesEarly )
+{
+    // Six nets along 60 mm; net 0, on lane 0's edge, has its pad 5 mm off that side at 20 mm
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    besidePads( 6, 60, { { 0, VECTOR2D( 20, -5 ) } }, starts, ends );
+
+    BUNDLE bundle( starts, ends, straight( 60 ), peelParams() );
+
+    checkBundle( bundle, starts, ends, params() );
+    picture( bundle );
+
+    BOOST_REQUIRE( bundle.PeelsOff() );
+    BOOST_REQUIRE_EQUAL( bundle.Exits().size(), 1 );
+
+    const BUNDLE::EXIT& exit = bundle.Exits().front();
+
+    BOOST_CHECK_EQUAL( exit.m_net, 0 );
+    BOOST_CHECK( exit.m_side == PNS::BRAID_EXITS::SIDE::LEFT );
+    BOOST_CHECK( exit.m_drawn );
+    BOOST_CHECK( exit.m_how != BUNDLE::FAN_HOW::NONE );
+    BOOST_CHECK( bundle.ExitProblems().empty() );
+    BOOST_CHECK_EQUAL( bundle.ViaCount(), 0 );
+
+    // Before its pad (it leaves a little before the spine passes nearest), on the spine
+    const double padS = mm( 20 ) - bundle.TrimStart();
+
+    BOOST_CHECK_LT( exit.m_s, padS );
+    BOOST_CHECK_GT( exit.m_s, padS - mm( 5 ) );
+
+    // The body narrows: past the exit the lanes left are the five of the far side, the far
+    // edge where it was
+    double lo0 = 0.0, hi0 = 0.0, lo1 = 0.0, hi1 = 0.0;
+
+    bundle.LaneOffsets( exit.m_s - mm( 1 ), lo0, hi0 );
+    bundle.LaneOffsets( exit.m_s + mm( 1 ), lo1, hi1 );
+
+    BOOST_CHECK_CLOSE( hi0, hi1, 1e-6 );
+    BOOST_CHECK_CLOSE( lo1 - lo0, bundle.TightPitch(), 1e-6 );
+
+    // The net's body stops at its exit; its peel leaves the lane along it, no kink
+    const BUNDLE::RUN* run = bundle.RunOf( 0 );
+    BOOST_REQUIRE( run );
+    BOOST_CHECK( run->m_bodyEnd == exit.m_lane );
+    BOOST_CHECK_CLOSE( run->m_bodyEndS, exit.m_s, 1e-9 );
+    BOOST_CHECK( run->m_endPad == ends[0].m_pos );
+
+    const BUNDLE::PIECE& peel = run->m_pieces.back();
+
+    BOOST_REQUIRE( peel.m_fan && peel.m_kind == BUNDLE::PIECE_KIND::TRACK );
+    BOOST_REQUIRE_GE( peel.m_line.PointCount(), 2 );
+
+    const VECTOR2D first = VECTOR2D( peel.m_line.CPoint( 1 ) - peel.m_line.CPoint( 0 ) );
+    BOOST_CHECK_LT( std::abs( first.y ) / first.EuclideanNorm(), 0.02 );
+    BOOST_CHECK_GT( first.x, 0.0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( BothSidesOnePlace )
+{
+    // Net 0 (lane 0's edge) and net 5 (the far edge) both have their pads 5 mm off the spine at
+    // 25 mm, either side: they leave at the same place, one each way
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    besidePads( 6, 60, { { 0, VECTOR2D( 25, -5 ) }, { 5, VECTOR2D( 25, 5 ) } }, starts, ends );
+
+    BUNDLE bundle( starts, ends, straight( 60 ), peelParams() );
+
+    checkBundle( bundle, starts, ends, params() );
+    picture( bundle );
+
+    BOOST_REQUIRE_EQUAL( bundle.Exits().size(), 2 );
+
+    const BUNDLE::EXIT* left = exitOf( bundle, 0 );
+    const BUNDLE::EXIT* right = exitOf( bundle, 5 );
+
+    BOOST_REQUIRE( left && right );
+    BOOST_CHECK( left->m_side == PNS::BRAID_EXITS::SIDE::LEFT );
+    BOOST_CHECK( right->m_side == PNS::BRAID_EXITS::SIDE::RIGHT );
+    BOOST_CHECK_CLOSE( left->m_s, right->m_s, 1e-6 );
+    BOOST_CHECK( left->m_how != BUNDLE::FAN_HOW::NONE && right->m_how != BUNDLE::FAN_HOW::NONE );
+    BOOST_CHECK( bundle.ExitProblems().empty() );
+    BOOST_CHECK( bundle.FanGaps().empty() );
+}
+
+
+BOOST_AUTO_TEST_CASE( SameSideInOrder )
+{
+    // Nets 0, 1, 2 to a row of pads 6 mm off lane 0's side, 2.54 mm apart: the outermost leaves
+    // first to the first pad, each the next a peel length or more later, none crossing
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    besidePads( 6, 60,
+                { { 0, VECTOR2D( 25, -6 ) }, { 1, VECTOR2D( 27.54, -6 ) },
+                  { 2, VECTOR2D( 30.08, -6 ) } },
+                starts, ends );
+
+    BUNDLE bundle( starts, ends, straight( 60 ), peelParams() );
+
+    checkBundle( bundle, starts, ends, params() );
+    picture( bundle );
+
+    BOOST_REQUIRE_EQUAL( bundle.Exits().size(), 3 );
+
+    for( int k = 0; k < 3; k++ )
+    {
+        BOOST_CHECK_EQUAL( bundle.Exits()[k].m_net, k );
+        BOOST_CHECK_EQUAL( bundle.Exits()[k].m_rank, k );
+        BOOST_CHECK( bundle.Exits()[k].m_how != BUNDLE::FAN_HOW::NONE );
+
+        if( k > 0 )
+        {
+            BOOST_CHECK_GE( bundle.Exits()[k].m_s - bundle.Exits()[k - 1].m_s,
+                            bundle.PeelLength() - 1e-6 );
+        }
+    }
+
+    BOOST_CHECK( bundle.ExitProblems().empty() );
+}
+
+
+BOOST_AUTO_TEST_CASE( StageBeforeTheExit )
+{
+    // Net 2, in the middle of five, leaves lane 0's side first: it crosses nets 0 and 1 in a
+    // stage that ends before it leaves
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    besidePads( 5, 60, { { 2, VECTOR2D( 30, -6 ) } }, starts, ends );
+
+    BUNDLE bundle( starts, ends, straight( 60 ), peelParams() );
+
+    checkBundle( bundle, starts, ends, params() );
+    picture( bundle );
+
+    BOOST_REQUIRE_EQUAL( bundle.Exits().size(), 1 );
+    BOOST_REQUIRE_EQUAL( bundle.Windows().size(), 1 );
+
+    const BUNDLE::EXIT& exit = bundle.Exits().front();
+
+    BOOST_CHECK_EQUAL( exit.m_net, 2 );
+    BOOST_CHECK( exit.m_drawn );
+    BOOST_CHECK( exit.m_how != BUNDLE::FAN_HOW::NONE );
+    BOOST_CHECK_LT( bundle.Windows().front().m_s1, exit.m_s );
+    BOOST_CHECK_GE( exit.m_s, bundle.Plan()->Need( 2 ) - 1e-6 );
+    BOOST_CHECK( bundle.ExitProblems().empty() );
+
+    // The stage is the plan's: net 2 now outermost on lane 0's side
+    BOOST_CHECK_EQUAL( bundle.Plan()->TargetOrder().front(), 2 );
+}
+
+
+BOOST_AUTO_TEST_CASE( LateRetriedThenReported )
+{
+    // Net 2 leaves lane 0's side near the end of a short spine, after crossing nets 0 and 1;
+    // the exits must stay well clear of the end, so its stage cannot end in time: the stages
+    // are laid out again first fit, then it is reported late and inside, and left out at its
+    // exit, its copper stopping in its lane
+    // B.Cu copper under the bundle most of the way: no stage stands on it
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    besidePads( 5, 30, { { 2, VECTOR2D( 28, -5 ) } }, starts, ends );
+
+    OBSTACLES obstacles;
+    obstacles.m_tracks.push_back( { SEG( VECTOR2I( mm( -1 ), 0 ), VECTOR2I( mm( 20 ), 0 ) ),
+                                    mm( 3 ), BACK } );
+
+    BUNDLE::PARAMS p = obstacles.Params();
+    p.m_peel.m_enabled = true;
+    p.m_peel.m_endRoom = mm( 6 );
+    p.m_peel.m_endZone = mm( 1 );
+
+    BUNDLE bundle( starts, ends, straight( 30 ), p );
+
+    picture( bundle );
+
+    BOOST_REQUIRE( bundle.PeelsOff() );
+    BOOST_REQUIRE_EQUAL( bundle.Exits().size(), 1 );
+    for( const BUNDLE::WINDOW& w : bundle.Windows() )
+        BOOST_TEST_MESSAGE( "window " << w.m_s0 / 1e6 << " .. " << w.m_s1 / 1e6 );
+
+    BOOST_TEST_MESSAGE( "length " << bundle.Length() / 1e6 << " exit at "
+                        << bundle.Exits().front().m_s / 1e6 << " need "
+                        << bundle.Plan()->Need( 2 ) / 1e6 );
+
+    BOOST_CHECK( bundle.StagesRetried() );
+
+    int late = 0;
+    int inside = 0;
+
+    for( const PNS::BRAID_EXITS::PROBLEM& problem : bundle.ExitProblems() )
+    {
+        late += problem.m_kind == PNS::BRAID_EXITS::PROBLEM_KIND::LATE;
+        inside += problem.m_kind == PNS::BRAID_EXITS::PROBLEM_KIND::INSIDE;
+    }
+
+    BOOST_CHECK_EQUAL( late, 1 );
+    BOOST_CHECK_EQUAL( inside, 1 );
+
+    const BUNDLE::EXIT& exit = bundle.Exits().front();
+
+    BOOST_CHECK( !exit.m_drawn );
+    BOOST_CHECK( exit.m_how == BUNDLE::FAN_HOW::NONE );
+
+    // Left out where it would leave: named, its copper ending in its lane there
+    bool gap = false;
+
+    for( const BUNDLE::FAN_GAP& g : bundle.FanGaps() )
+        gap |= g.m_net == 2 && g.m_peel && g.m_lane == exit.m_lane;
+
+    BOOST_CHECK( gap );
+
+    const BUNDLE::RUN* run = bundle.RunOf( 2 );
+    BOOST_REQUIRE( run );
+    BOOST_CHECK( run->m_pieces.back().m_line.CLastPoint() == exit.m_lane );
+
+    // Nothing through the other lanes: every check holds, its one dive via counted
+    int vias = 0;
+
+    for( const BUNDLE::RUN& r : bundle.Runs() )
+    {
+        for( const BUNDLE::PIECE& piece : r.m_pieces )
+            vias += piece.m_kind == BUNDLE::PIECE_KIND::VIA;
+    }
+
+    checkBundle( bundle, starts, ends, params(), vias );
+    checkObstacles( bundle, obstacles );
+}
+
+
+BOOST_AUTO_TEST_CASE( NudgedLaterAndSentToTheEnd )
+{
+    // The user's nudge moves an exit along; sent to the end, the net rides there and fans out
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    besidePads( 4, 60, { { 0, VECTOR2D( 20, -5 ) } }, starts, ends );
+
+    BUNDLE plain( starts, ends, straight( 60 ), peelParams() );
+    BOOST_REQUIRE_EQUAL( plain.Exits().size(), 1 );
+
+    BUNDLE::PARAMS p = peelParams();
+    p.m_peel.m_nudges[0] = mm( 4 );
+
+    BUNDLE nudged( starts, ends, straight( 60 ), p );
+
+    checkBundle( nudged, starts, ends, params() );
+    BOOST_REQUIRE_EQUAL( nudged.Exits().size(), 1 );
+    BOOST_CHECK_CLOSE( nudged.Exits().front().m_s - plain.Exits().front().m_s, mm( 4 ), 1e-6 );
+
+    p.m_peel.m_toEnd.insert( 0 );
+
+    BUNDLE toEnd( starts, ends, straight( 60 ), p );
+
+    BOOST_CHECK( toEnd.Exits().empty() );
+    BOOST_CHECK( !toEnd.PeelsOff() );
+}
+
+
+BOOST_AUTO_TEST_CASE( NarrowerBodyIsProbedNarrower )
+{
+    // A short F.Cu track that only the lane of the net gone would touch: with peel-offs the
+    // body passes it as it is (nothing blocked); probed at full width (fixed lanes) it is in
+    // the way (an underpass)
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    besidePads( 6, 60, { { 0, VECTOR2D( 15, -5 ) } }, starts, ends );
+
+    OBSTACLES obstacles;
+
+    // Lane 0 sits 2.5 pitches to its side of the spine: the track 0.35 mm further out
+    const double pitch = ( params().m_trackWidth + params().m_clearance + 10 ) / 1e6;
+    const double y = -2.5 * pitch - 0.35;
+
+    obstacles.m_tracks.push_back( { SEG( VECTOR2I( mm( 40 ), mm( y ) ), VECTOR2I( mm( 42 ), mm( y ) ) ),
+                                    mm( 0.2 ), FRONT } );
+
+    BUNDLE::PARAMS p = obstacles.Params();
+    p.m_peel.m_enabled = true;
+
+    BUNDLE narrow( starts, ends, straight( 60 ), p );
+
+    checkBundle( narrow, starts, ends, params() );
+    checkObstacles( narrow, obstacles );
+    picture( narrow, &obstacles );
+
+    BOOST_REQUIRE_EQUAL( narrow.Exits().size(), 1 );
+    BOOST_TEST_MESSAGE( "exit at " << narrow.Exits().front().m_s / 1e6 << " trim "
+                        << narrow.TrimStart() / 1e6 );
+
+    for( const BUNDLE::SPAN& span : narrow.Blocked( FRONT ) )
+        BOOST_TEST_MESSAGE( "blocked " << span.m_s0 / 1e6 << " .. " << span.m_s1 / 1e6 );
+
+    BOOST_CHECK( narrow.Deflections().empty() );
+    BOOST_CHECK( narrow.Blocked( FRONT ).empty() );
+
+    p.m_peel.m_narrowing = BUNDLE::PARAMS::PEEL_PARAMS::NARROWING::FIXED;
+
+    BUNDLE fixed( starts, ends, straight( 60 ), p );
+
+    checkBundle( fixed, starts, ends, params(), fixed.ViaCount() );
+    BOOST_CHECK( !fixed.Underpasses().empty() );
+    checkObstacles( fixed, obstacles );
+    BOOST_CHECK( !fixed.Blocked( FRONT ).empty() );
 }
 
 

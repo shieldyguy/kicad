@@ -21,6 +21,7 @@
 #include "braid_overlay.h"
 
 #include <algorithm>
+#include <deque>
 
 #include <board_item.h>
 #include <gal/graphics_abstraction_layer.h>
@@ -90,6 +91,24 @@ void BRAID_OVERLAY::SetMarks( const PNS::BRAID_PLACER& aPlacer )
         m_bands.push_back( std::move( band ) );
         m_rings.push_back( { bundle->PointAt( ( problem.m_s0 + problem.m_s1 ) / 2.0 ),
                              width / 2 } );
+    }
+
+    // Peel-offs: where an exit has a problem (it would leave from inside the bundle, or before
+    // its crossing is done), a band across the bundle there and a ring
+    for( const auto& [at, words] : aPlacer.ExitProblemText() )
+    {
+        const double s0 = std::max( 0.0, at - bundle->Pitch() );
+        const double s1 = std::min( bundle->Length(), at + bundle->Pitch() );
+        const int    width = KiROUND( bundle->WidthAt( at ) );
+        BAND         band;
+
+        band.m_width = width;
+
+        for( int k = 0; k <= 8; k++ )
+            band.m_spine.push_back( bundle->PointAt( s0 + ( s1 - s0 ) * k / 8.0 ) );
+
+        m_bands.push_back( std::move( band ) );
+        m_rings.push_back( { bundle->PointAt( at ), width / 2 } );
     }
 
     // Collisions, once counted, body and fans: a ring around what each hits when it is a via,
@@ -339,6 +358,39 @@ void BRAID_OVERLAY::ViewDraw( int aLayer, VIEW* aView ) const
         gal->DrawCircle( p, viaR );
         gal->SetIsFill( true );
         gal->DrawCircle( p, std::max( viaR / 3, 1.5 * px ) );
+    }
+
+    // Peel handles: a hollow diamond off the bundle's edge where each net leaves by a side,
+    // brighter under the cursor; the one in hand floats under the cursor, filled
+    const double peelR = std::max<double>( m_viaRadius * 1.2, 5 * px );
+
+    auto diamond =
+            [&]( const VECTOR2D& aP, bool aFill )
+            {
+                std::deque<VECTOR2D> pts = { aP + VECTOR2D( peelR, 0 ), aP + VECTOR2D( 0, peelR ),
+                                             aP - VECTOR2D( peelR, 0 ), aP - VECTOR2D( 0, peelR ) };
+                gal->SetIsFill( aFill );
+                gal->DrawPolygon( pts );
+            };
+
+    for( const HANDLE& handle : m_peels )
+    {
+        const COLOR4D color = handle.m_hover ? bright : aux;
+
+        gal->SetStrokeColor( color );
+        gal->SetFillColor( color.WithAlpha( 0.4 ) );
+        gal->SetIsStroke( true );
+        gal->SetLineWidth( ( handle.m_hover ? 3 : 2 ) * px );
+        diamond( VECTOR2D( handle.m_pos ), handle.m_hover );
+    }
+
+    if( m_peelFloating )
+    {
+        gal->SetStrokeColor( bright );
+        gal->SetFillColor( bright.WithAlpha( 0.5 ) );
+        gal->SetIsStroke( true );
+        gal->SetLineWidth( 3 * px );
+        diamond( VECTOR2D( *m_peelFloating ), true );
     }
 
     // The layer pair, a little above and right of the bundle's start, at a fixed screen size

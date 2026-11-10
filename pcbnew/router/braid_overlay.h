@@ -110,6 +110,8 @@ public:
     void SetRegroupTarget( const PNS::BRAID_PLACER& aPlacer );
 
     std::vector<HANDLE>     m_handles;
+    std::vector<HANDLE>     m_peels;        ///< Peel handles: where nets leave by a side.
+    std::optional<VECTOR2I> m_peelFloating; ///< A peel handle in hand, under the cursor.
     std::optional<FLOATING> m_floating;
     std::optional<VECTOR2I> m_addPoint;   ///< Where pressing on the bundle adds a spine point.
     std::vector<BAND>       m_lit;        ///< Lit: what would be grabbed, or the drop target.

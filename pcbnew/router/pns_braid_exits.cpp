@@ -329,6 +329,24 @@ void BRAID_EXITS::preferredExits()
                                  std::max( p.m_exitMin, e.m_close - p.m_lead * bestD ) );
         }
 
+        // The caller's side, when given: END rides to the end; a side forced on a net whose
+        // pad lies ahead of the end peels just before it
+        if( net.m_side && *net.m_side != e.m_side )
+        {
+            if( *net.m_side == SIDE::END )
+            {
+                e.m_pref = m_length;
+            }
+            else if( e.m_side == SIDE::END )
+            {
+                e.m_pref = std::min( m_length - p.m_endMargin,
+                                     std::max( p.m_exitMin,
+                                               m_length - p.m_endLead * len( net.m_dest - end.m_p ) ) );
+            }
+
+            e.m_side = *net.m_side;
+        }
+
         e.m_s = e.m_pref;
         m_pref.push_back( e );
     }

@@ -96,6 +96,20 @@ constexpr int MAX_SETTLE_ROUNDS = 6;
 /// tolerance, on both lanes of a pair.
 constexpr double RAMP_MARGIN = 2.0 * ( SIMPLIFY_TOLERANCE + 1.0 );
 
+/// Peel-offs: same-side exits this many track pitches apart, unless the params say otherwise.
+constexpr double PEEL_PITCHES = 3.0;
+
+/// The spine handed to BRAID_EXITS is sampled every this many track pitches, at fixed
+/// arclengths from its start (an edit near the end moves no sample before it)...
+constexpr double EXIT_SAMPLE_PITCHES = 0.5;
+
+/// ...and at most this many times.
+constexpr int MAX_EXIT_SAMPLES = 8000;
+
+/// An exit inside an underpass, its pad not on the back layer, is pushed past it at most this
+/// many times per schedule.
+constexpr int MAX_EXIT_PUSHES = 3;
+
 
 VECTOR2D unit( const VECTOR2D& aV )
 {
@@ -409,6 +423,8 @@ enum PHASE
     PH_VIA_PROBE,
     PH_FAN_PROBE,
     PH_FAN_WALK,
+    PH_EXITS,           ///< Peel-offs: the exits scheduled, the stages and probes again
+    PH_PEELS,           ///< Peel-offs: each leaving net's peel to its pad
     PH_COUNT
 };
 
@@ -416,7 +432,7 @@ const char* const PHASE_NAMES[PH_COUNT] = {
     "build", "  spread ends build", "  uniform build", "  shape", "  detours", "  geometry",
     "  probe cells", "  underpasses", "  settle", "    settle round geometry", "  windows",
     "  runs", "  fans", "  trim", "  plan", "  buildAt", "track probes", "via probes",
-    "fan probes", "fan walks"
+    "fan probes", "fan walks", "  exits", "  peels"
 };
 
 struct PROFILE
@@ -1302,8 +1318,9 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
                 {
                     int count = aBundle.m_cramped[aEnd] ? 1 : 0;
 
+                    // A peel left out along the way is not the end fan's trouble
                     for( const FAN_GAP& gap : aBundle.m_fanGaps )
-                        count += ( gap.m_atEnd ? 1 : 0 ) == aEnd;
+                        count += !gap.m_peel && ( gap.m_atEnd ? 1 : 0 ) == aEnd;
 
                     return count;
                 };
@@ -1453,6 +1470,56 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
     std::vector<int> startOrder;
     std::vector<int> targetOrder;
 
+    // Peel-offs: which nets leave by a side, worked out on the spine as drawn and kept for the
+    // body (the body's own spine, cut back and rounded, schedules where).  With every net riding
+    // to the end, nothing below changes.
+    std::vector<int>      sideOrder[2];   // LEFT, RIGHT: by rank, first to leave first
+    std::map<int, double> due;
+
+    m_peelOn = false;
+    m_sides.clear();
+
+    if( m_params.m_peel.m_enabled && fitted.size() >= 2 )
+    {
+        const std::vector<int> start = orderAcross( aStart, fitted.front(),
+                                                    unit( fitted[1] - fitted[0] ) );
+
+        std::unique_ptr<BRAID_EXITS> drawn = exitsAlong( spine, aEnd, start, nullptr );
+
+        if( drawn && drawn->IsValid() )
+        {
+            for( const BRAID_EXITS::EXIT& e : drawn->Preferred() )
+            {
+                m_sides[e.m_net] = e.m_side;
+                m_peelOn |= e.m_side != BRAID_EXITS::SIDE::END;
+            }
+
+            sideOrder[0] = drawn->SideOrder( BRAID_EXITS::SIDE::LEFT );
+            sideOrder[1] = drawn->SideOrder( BRAID_EXITS::SIDE::RIGHT );
+            due = drawn->Due();
+        }
+
+        if( !m_peelOn )
+            m_sides.clear();
+    }
+
+    m_sidePads.clear();
+
+    for( const PAD_END& pad : aEnd )
+    {
+        auto it = m_sides.find( pad.m_net );
+
+        if( it != m_sides.end() && it->second != BRAID_EXITS::SIDE::END )
+            m_sidePads.push_back( pad );
+    }
+
+    auto isEnd =
+            [&]( int aNet )
+            {
+                auto it = m_sides.find( aNet );
+                return it == m_sides.end() || it->second == BRAID_EXITS::SIDE::END;
+            };
+
     auto makePlan =
             [&]()
             {
@@ -1461,9 +1528,32 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
                 targetOrder = orderAcross( aEnd, fitted.back(),
                                            unit( fitted.back() - fitted[fitted.size() - 2] ) );
 
-                // Due is uniform for now: stages go in group order
-                m_plan = std::make_unique<BRAID_PLAN>( startOrder, targetOrder,
-                                                       std::map<int, double>(), m_params.m_groups );
+                if( !m_peelOn )
+                {
+                    // Due is uniform: stages go in group order
+                    m_plan = std::make_unique<BRAID_PLAN>( startOrder, targetOrder,
+                                                           std::map<int, double>(),
+                                                           m_params.m_groups );
+                }
+                else
+                {
+                    // The order the bundle must reach: lane 0's edge leavers outermost first,
+                    // the nets riding to the end in their pads' order across it, then the far
+                    // edge's leavers, outermost last.  Stages go by who leaves soonest.
+                    std::vector<int> target = sideOrder[0];
+
+                    for( int net : targetOrder )
+                    {
+                        if( isEnd( net ) )
+                            target.push_back( net );
+                    }
+
+                    target.insert( target.end(), sideOrder[1].rbegin(), sideOrder[1].rend() );
+                    targetOrder = std::move( target );
+
+                    m_plan = std::make_unique<BRAID_PLAN>( startOrder, targetOrder, due,
+                                                           m_params.m_groups );
+                }
 
                 if( !m_plan->IsValid() )
                     m_plan.reset();
@@ -1493,7 +1583,38 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
         const double          total = arclengths( spine ).back();
 
         m_trim[0] = trimFor( spine, aStart, startOrder, fanPitch( 0 ), radius, m_cramped[0] );
-        m_trim[1] = trimFor( reversed, aEnd, endAcross, fanPitch( 1 ), radius, m_cramped[1] );
+
+        if( !m_peelOn )
+        {
+            m_trim[1] = trimFor( reversed, aEnd, endAcross, fanPitch( 1 ), radius, m_cramped[1] );
+        }
+        else
+        {
+            // Only the nets riding to the end fan out there, where they stand in the narrowed
+            // body: the lanes of the nets gone by lane 0's edge are empty on that side
+            std::vector<PAD_END> endPads;
+            std::vector<int>     endNets;
+
+            for( const PAD_END& pad : aEnd )
+            {
+                if( isEnd( pad.m_net ) )
+                    endPads.push_back( pad );
+            }
+
+            for( int net : endAcross )
+            {
+                if( isEnd( net ) )
+                    endNets.push_back( net );
+            }
+
+            const double gone = ( (double) sideOrder[0].size() - (double) sideOrder[1].size() )
+                                / 2.0;
+
+            m_cramped[1] = false;
+            m_trim[1] = endPads.empty() ? 0.0
+                                        : trimFor( reversed, endPads, endNets, fanPitch( 1 ),
+                                                   radius, m_cramped[1], -gone * fanPitch( 1 ) );
+        }
 
         // Never more than most of the spine between them
         const double most = 0.7 * total;
@@ -1576,6 +1697,17 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
 
     m_settled = settle( k, cuts, loops );
 
+    // Peel-offs: the exits scheduled with the stages as laid out; the stages and probes again
+    // until they agree
+    m_exits.clear();
+    m_exitProblems.clear();
+    m_probeGone.clear();
+    m_pushes.clear();
+    m_stagesFirstFit = false;
+
+    if( m_peelOn )
+        schedulePeels( aEnd, k, cuts, loops );
+
     // The stages need more spine than there is: the body runs on straight past its end, as
     // far as they need
     const double before = m_length;
@@ -1620,6 +1752,10 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
         buildFans( aStart, aEnd, stayDown );
     }
 
+    // The nets leaving along the way, each to its pad, clear of all the above
+    if( m_peelOn )
+        buildPeels( aStart, aEnd );
+
     m_valid = true;
 }
 
@@ -1633,7 +1769,7 @@ double BRAID_BUNDLE::fanReach() const
 
 double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::vector<PAD_END>& aPads,
                               const std::vector<int>& aOrder, int aPitch, double aRadius,
-                              bool& aCramped ) const
+                              bool& aCramped, double aShift ) const
 {
     aCramped = false;
 
@@ -1643,7 +1779,7 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
     const std::vector<double> cum = arclengths( aSpine );
     const double              length = cum.back();
     const int                 lanes = (int) aOrder.size();
-    const double              half = ( lanes - 1 ) / 2.0 * aPitch;
+    const double              half = ( lanes - 1 ) / 2.0 * aPitch + std::abs( aShift );
     const double              width = 2.0 * half + aPitch;
     const double              track = m_params.m_trackWidth;
     const double              gap = track + m_params.m_clearance;
@@ -1775,7 +1911,7 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
             if( depth - extent <= 0.0 )
                 ahead = false;
 
-            const double offset = ( laneOf[pad->m_net] - ( lanes - 1 ) / 2.0 ) * aPitch;
+            const double offset = ( laneOf[pad->m_net] - ( lanes - 1 ) / 2.0 ) * aPitch + aShift;
 
             need = std::max( need, std::abs( rel.Dot( across ) - offset ) + escape + extent + gap
                                            + stair - depth );
@@ -1796,7 +1932,7 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
 
                 for( const PAD_END* pad : near )
                 {
-                    lanePad.emplace_back( ( laneOf[pad->m_net] - ( lanes - 1 ) / 2.0 ) * aPitch,
+                    lanePad.emplace_back( ( laneOf[pad->m_net] - ( lanes - 1 ) / 2.0 ) * aPitch + aShift,
                                           ( VECTOR2D( pad->m_pos ) - at ).Dot( across ) );
                 }
 
@@ -1877,6 +2013,10 @@ std::set<int> BRAID_BUNDLE::stayDownNets( const std::vector<PAD_END>& aEnd ) con
 
     for( int net : m_plan->StageNets( last.m_stage ) )
     {
+        // A net leaving along the way has no end pad down there
+        if( ExitOf( net ) )
+            continue;
+
         for( const PAD_END& pad : aEnd )
         {
             if( pad.m_net == net && pad.m_onBack )
@@ -1930,7 +2070,8 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
         {
             const PAD_END* pad = padOf( pads, run.m_net );
 
-            if( !pad )
+            // A net leaving along the way gets its own peel there (buildPeels())
+            if( !pad || ( atEnd && ExitOf( run.m_net ) ) )
                 continue;
 
             BRAID_FAN::NET_END net;
@@ -2958,13 +3099,15 @@ bool BRAID_BUNDLE::blockedBoth( const PATH& aPath, double aS0, double aS1, doubl
             if( !front )
             {
                 m_probes++;
-                front = m_params.m_trackBlocked( seg, m_params.m_frontLayer, -1 );
+                front = m_params.m_trackBlocked( seg, m_params.m_frontLayer, -1 )
+                        || sidePadBlocked( seg, m_params.m_frontLayer, -1 );
             }
 
             if( !back )
             {
                 m_probes++;
-                back = m_params.m_trackBlocked( seg, m_params.m_backLayer, -1 );
+                back = m_params.m_trackBlocked( seg, m_params.m_backLayer, -1 )
+                       || sidePadBlocked( seg, m_params.m_backLayer, -1 );
             }
 
             if( front && back )
@@ -3076,10 +3219,12 @@ bool BRAID_BUNDLE::cellBlocked( double aA, double aB, int aLayer )
     auto probe =
             [&]( double aLane, int aNet )
             {
+                const SEG seg( PointAt( aA, offsetOf( aLane, aA ) ),
+                               PointAt( aB, offsetOf( aLane, aB ) ) );
+
                 m_probes++;
-                return m_params.m_trackBlocked( SEG( PointAt( aA, offsetOf( aLane, aA ) ),
-                                                     PointAt( aB, offsetOf( aLane, aB ) ) ),
-                                                aLayer, aNet );
+                return m_params.m_trackBlocked( seg, aLayer, aNet )
+                       || sidePadBlocked( seg, aLayer, aNet );
             };
 
     // In the runways the lanes hold still and each carries a known net
@@ -3094,6 +3239,10 @@ bool BRAID_BUNDLE::cellBlocked( double aA, double aB, int aLayer )
     {
         for( int lane = 0; lane < m_lanes; lane++ )
         {
+            // A net gone along the way leaves its lane empty (peel-offs)
+            if( !presentAt( ( *riders )[lane], aA ) )
+                continue;
+
             if( probe( lane, ( *riders )[lane] ) )
                 return true;
         }
@@ -3103,17 +3252,91 @@ bool BRAID_BUNDLE::cellBlocked( double aA, double aB, int aLayer )
 
     // In the body any net may ride any lane, and lanes move inside stage windows: every lane
     // and half lane, every copper.  On a ramp no lane moves across, nor on a corner's arc (the
-    // windows stand on straights only): the lanes only.
+    // windows stand on straights only): the lanes only.  Where nets have left (peel-offs), the
+    // lanes of those still in the bundle.
     const double mid = ( aA + aB ) / 2.0;
     const int    every = ( inRamp( mid ) || onArc( m_sp.m_cum, m_sp.m_onArc, mid ) ) ? 2 : 1;
+    int          first = 0;
+    int          last = 2 * ( m_lanes - 1 );
 
-    for( int half = 0; half <= 2 * ( m_lanes - 1 ); half += every )
+    if( !m_probeGone.empty() )
+    {
+        double lo = 0.0;
+        double hi = 0.0;
+
+        if( !probeLanes( aA, aB, lo, hi ) )
+            return false;
+
+        first = std::max( first, (int) std::floor( lo + S_EPSILON ) * 2 );
+        last = std::min( last, (int) std::ceil( 2.0 * hi - S_EPSILON ) );
+
+        if( every == 1 )
+            first = std::max( 0, (int) std::floor( 2.0 * lo + S_EPSILON ) );
+    }
+
+    for( int half = first; half <= last; half += every )
     {
         if( probe( half / 2.0, -1 ) )
             return true;
     }
 
     return false;
+}
+
+
+bool BRAID_BUNDLE::sidePadBlocked( const SEG& aSeg, int aLayer, int aNet ) const
+{
+    // The world's probes let the bundle's own pads through: the body stops short of the end
+    // pads, but a pad beside the spine, where a net leaves along the way, is in the body's way
+    // like any other copper but its own net's
+    const double gap = m_params.m_trackWidth / 2.0 + m_params.m_clearance;
+
+    for( const PAD_END& pad : m_sidePads )
+    {
+        const bool on = aLayer == m_params.m_frontLayer ? pad.m_onFront : pad.m_onBack;
+
+        if( on && pad.m_net != aNet && BRAID_FAN::PadDistance( pad, aSeg ) < gap )
+            return true;
+    }
+
+    return false;
+}
+
+
+bool BRAID_BUNDLE::presentAt( int aNet, double aS ) const
+{
+    auto it = m_probeGone.find( aNet );
+
+    return it == m_probeGone.end() || aS < it->second - S_EPSILON;
+}
+
+
+bool BRAID_BUNDLE::probeLanes( double aA, double aB, double& aLo, double& aHi ) const
+{
+    aLo = 0.0;
+    aHi = m_lanes - 1.0;
+
+    if( m_probeGone.empty() || !m_plan )
+        return m_lanes > 0;
+
+    bool any = false;
+
+    for( int net : m_plan->StartOrder() )
+    {
+        if( !presentAt( net, aA ) )
+            continue;
+
+        for( double s : { aA, aB } )
+        {
+            const double lane = laneAt( net, s );
+
+            aLo = any ? std::min( aLo, lane ) : lane;
+            aHi = any ? std::max( aHi, lane ) : lane;
+            any = true;
+        }
+    }
+
+    return any;
 }
 
 
@@ -3126,8 +3349,22 @@ bool BRAID_BUNDLE::viaSpotOk( double aS, const std::vector<std::pair<double, int
     {
         m_probes++;
 
-        if( m_params.m_viaBlocked( PointAt( aS, offset ), net ) )
+        const VECTOR2I at = PointAt( aS, offset );
+
+        if( m_params.m_viaBlocked( at, net ) )
             return false;
+
+        // The pads of the nets leaving along the way, which the probes are not shown (they
+        // are the bundle's own)
+        for( const PAD_END& pad : m_sidePads )
+        {
+            if( pad.m_net != net
+                && BRAID_FAN::PadDistance( pad, SEG( at, at ) )
+                           < m_params.m_viaDiameter / 2.0 + m_params.m_clearance )
+            {
+                return false;
+            }
+        }
     }
 
     return true;
@@ -3147,6 +3384,29 @@ void BRAID_BUNDLE::findUnderpasses()
     for( int lane = 0; lane < m_lanes; lane++ )
         lanes.emplace_back( spreadOffsetOf( lane ), -1 );
 
+    // Where nets have left (peel-offs), the vias of the lanes still in the bundle
+    auto lanesAt =
+            [&]( double aS ) -> std::vector<std::pair<double, int>>
+            {
+                if( m_probeGone.empty() )
+                    return lanes;
+
+                std::vector<std::pair<double, int>> present;
+                double                              lo = 0.0;
+                double                              hi = 0.0;
+
+                if( !probeLanes( aS, aS, lo, hi ) )
+                    return present;
+
+                for( int lane = 0; lane < m_lanes; lane++ )
+                {
+                    if( lane >= std::floor( lo + S_EPSILON ) && lane <= std::ceil( hi - S_EPSILON ) )
+                        present.emplace_back( spreadOffsetOf( lane ), -1 );
+                }
+
+                return present;
+            };
+
     // Walk from aFrom in aDir to the first spot where every lane's via is clear.  It must not
     // be blocked on either layer, and the run to it is on the back layer, so the walk gives up
     // at back-layer copper.
@@ -3161,7 +3421,7 @@ void BRAID_BUNDLE::findUnderpasses()
                     if( overlaps( m_blockedFront, s, s ) )
                         continue;
 
-                    if( viaSpotOk( s, lanes ) )
+                    if( viaSpotOk( s, lanesAt( s ) ) )
                     {
                         aSpot = s;
                         return true;
@@ -4094,6 +4354,14 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
         samples.push_back( under.m_s1 );
     }
 
+    // Where nets leave along the way: every lane has a vertex there, so a lane ending at its
+    // exit (mid-chord of a curve or a ramp) runs on the same chords as its neighbours
+    for( const EXIT& exit : m_exits )
+    {
+        if( exit.m_s > 0.0 && exit.m_s < m_length )
+            samples.push_back( exit.m_s );
+    }
+
     // Where the lanes spread and close: the chords the ramps were made for
     for( double s : rampSamples() )
     {
@@ -4179,6 +4447,26 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
 
         run.m_backSpans = backSpansOf( net );
 
+        // A net leaving along the way ends there (peel-offs): on the back layer when it leaves
+        // from a back stretch
+        const double endS = bodyEndOf( net );
+
+        if( endS < m_length - S_EPSILON )
+        {
+            std::vector<SPAN> clipped;
+
+            for( SPAN back : run.m_backSpans )
+            {
+                if( back.m_s0 >= endS - S_EPSILON )
+                    continue;
+
+                back.m_s1 = std::min( back.m_s1, endS );
+                clipped.push_back( back );
+            }
+
+            run.m_backSpans = std::move( clipped );
+        }
+
         // A net of the last stage landing on a pad on the other layer stays down to it
         if( aStayDown.count( net ) && !run.m_backSpans.empty() )
             run.m_backSpans.back().m_s1 = m_length;
@@ -4190,11 +4478,13 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
             cursor = back.m_s1;
         }
 
-        if( cursor < m_length - S_EPSILON || run.m_backSpans.empty() )
-            spans.emplace_back( cursor, m_length );
+        if( cursor < endS - S_EPSILON || run.m_backSpans.empty() )
+            spans.emplace_back( cursor, endS );
 
         run.m_bodyStart = lanePoint( 0.0 );
-        run.m_bodyEnd = lanePoint( m_length );
+        run.m_bodyEnd = lanePoint( endS );
+        run.m_bodyEndS = endS;
+        run.m_bodyEndsDown = spans.size() % 2 == 0;
 
         // The body only: the fans join the pads to its ends (buildFans())
         for( size_t i = 0; i < spans.size(); i++ )
@@ -4217,6 +4507,650 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
         }
 
         m_runs.push_back( std::move( run ) );
+    }
+}
+
+
+// ---- Peel-offs ----
+
+
+const BRAID_BUNDLE::EXIT* BRAID_BUNDLE::ExitOf( int aNet ) const
+{
+    for( const EXIT& exit : m_exits )
+    {
+        if( exit.m_net == aNet )
+            return &exit;
+    }
+
+    return nullptr;
+}
+
+
+double BRAID_BUNDLE::bodyEndOf( int aNet ) const
+{
+    const EXIT* exit = ExitOf( aNet );
+
+    return exit ? std::min( exit->m_s, m_length ) : m_length;
+}
+
+
+void BRAID_BUNDLE::LaneOffsets( double aS, double& aLo, double& aHi ) const
+{
+    aLo = 0.0;
+    aHi = 0.0;
+
+    if( !m_plan || m_sp.m_pts.size() < 2 )
+        return;
+
+    bool any = false;
+
+    for( int net : m_plan->StartOrder() )
+    {
+        if( aS > bodyEndOf( net ) + S_EPSILON )
+            continue;
+
+        const double offset = offsetOf( laneAt( net, aS ), aS );
+
+        aLo = any ? std::min( aLo, offset ) : offset;
+        aHi = any ? std::max( aHi, offset ) : offset;
+        any = true;
+    }
+}
+
+
+std::unique_ptr<BRAID_EXITS> BRAID_BUNDLE::exitsAlong( const std::vector<VECTOR2D>& aPts,
+                                                       const std::vector<PAD_END>& aEnd,
+                                                       const std::vector<int>& aStart,
+                                                       const std::map<int, BRAID_EXITS::SIDE>* aSides ) const
+{
+    if( aPts.size() < 2 )
+        return nullptr;
+
+    const PARAMS::PEEL_PARAMS& peel = m_params.m_peel;
+    const double pitch = m_params.m_trackWidth + std::max( m_params.m_laneGap, m_params.m_clearance )
+                         + PITCH_HEADROOM;
+    const double peelLength = peel.m_peelLength > 0 ? peel.m_peelLength : PEEL_PITCHES * pitch;
+
+    // Samples at fixed arclengths from the start, each with its segment's direction, mirrored
+    const std::vector<double> cum = arclengths( aPts );
+    const double              total = cum.back();
+    const double              step = std::max( { 1.0, EXIT_SAMPLE_PITCHES * pitch,
+                                                 total / MAX_EXIT_SAMPLES } );
+
+    BRAID_EXITS::SPINE spine;
+
+    auto sample =
+            [&]( double aS )
+            {
+                VECTOR2D t;
+                VECTOR2D p = pointAlong( aPts, cum, aS, &t );
+
+                spine.m_points.emplace_back( -p.x, p.y );
+                spine.m_tangents.emplace_back( -t.x, t.y );
+                spine.m_arc.push_back( aS );
+            };
+
+    for( double s = 0.0; s < total - step / 4.0; s += step )
+        sample( s );
+
+    sample( total );
+
+    // The lengths behind the placement, from the bundle's: a net leaves clear of the body's
+    // runways at both ends, and a stage that moves it ends a via's reach before it leaves
+    BRAID_EXITS::PARAMS params = BRAID_EXITS::PARAMS::ForPitch( pitch, peelLength );
+    const double room = peel.m_endRoom > 0 ? (double) peel.m_endRoom
+                                           : std::max( m_runway, 2.0 * pitch );
+
+    params.m_exitMin = std::max( params.m_exitMin, room );
+    params.m_endMargin = std::max( params.m_endMargin,
+                                   peel.m_endRoom > 0 ? room : room + 2.0 * peelLength );
+    params.m_exitMargin = std::max( params.m_exitMargin, m_viaReach );
+    params.m_aheadRatio = peel.m_peelNearEnd ? peel.m_aheadRatio
+                                             : -std::numeric_limits<double>::max();
+    params.m_endZone = peel.m_endZone > 0 ? (double) peel.m_endZone
+                                          : std::max( params.m_endZone,
+                                                      params.m_endMargin + 2.0 * pitch );
+
+    std::vector<BRAID_EXITS::NET> nets;
+
+    for( int net : aStart )
+    {
+        const PAD_END* pad = nullptr;
+
+        for( const PAD_END& end : aEnd )
+        {
+            if( end.m_net == net )
+                pad = &end;
+        }
+
+        if( !pad )
+            return nullptr;
+
+        BRAID_EXITS::NET n;
+        n.m_net = net;
+        n.m_dest = VECTOR2D( -(double) pad->m_pos.x, (double) pad->m_pos.y );
+        n.m_eitherLayer = pad->m_onFront && pad->m_onBack;
+
+        if( auto it = peel.m_nudges.find( net ); it != peel.m_nudges.end() )
+            n.m_peel += it->second;
+
+        if( auto it = m_pushes.find( net ); it != m_pushes.end() )
+            n.m_peel += it->second;
+
+        if( peel.m_toEnd.count( net ) )
+        {
+            n.m_side = BRAID_EXITS::SIDE::END;
+        }
+        else if( aSides )
+        {
+            if( auto it = aSides->find( net ); it != aSides->end() )
+                n.m_side = it->second;
+        }
+
+        nets.push_back( n );
+    }
+
+    return std::make_unique<BRAID_EXITS>( spine, nets, params );
+}
+
+
+void BRAID_BUNDLE::schedulePeels( const std::vector<PAD_END>& aEnd,
+                                  const std::vector<VECTOR2D>& aSpine,
+                                  const std::vector<VECTOR2D>& aCuts,
+                                  const std::vector<VECTOR2D>& aLoops )
+{
+    PHASE_TIMER timer( PH_EXITS );
+
+    const PARAMS::PEEL_PARAMS& peel = m_params.m_peel;
+
+    m_peelLength = peel.m_peelLength > 0 ? (double) peel.m_peelLength : PEEL_PITCHES * m_tight;
+
+    // One schedule of the stages as they stand: the exits placed with them, those that land in
+    // an underpass with a pad on the front layer pushed past it (the net surfaces with the
+    // others and leaves on the front layer: no via of its own)
+    auto schedule =
+            [&]()
+            {
+                m_pushes.clear();
+
+                for( int push = 0; push <= MAX_EXIT_PUSHES; push++ )
+                {
+                    std::unique_ptr<BRAID_EXITS> exits = exitsAlong( m_sp.m_pts, aEnd,
+                                                                     m_plan->StartOrder(), &m_sides );
+
+                    if( !exits || !exits->IsValid() )
+                        return false;
+
+                    std::vector<BRAID_PLAN::STAGE_WINDOW> windows;
+
+                    for( const WINDOW& w : m_windows )
+                        windows.push_back( { w.m_s0, w.m_s1 } );
+
+                    if( !m_plan->Schedule( *exits, windows ) )
+                        return false;
+
+                    bool moved = false;
+
+                    for( const BRAID_EXITS::EXIT& e : m_plan->Exits() )
+                    {
+                        if( e.m_side == BRAID_EXITS::SIDE::END || push == MAX_EXIT_PUSHES )
+                            continue;
+
+                        bool back = false;
+
+                        for( const PAD_END& pad : aEnd )
+                            back |= pad.m_net == e.m_net && pad.m_onBack;
+
+                        for( const SPAN& under : m_underpasses )
+                        {
+                            if( !back && e.m_s > under.m_s0 - m_viaReach && e.m_s < under.m_s1 + m_viaReach )
+                            {
+                                m_pushes[e.m_net] += under.m_s1 + exits->Params().m_exitMargin - e.m_s;
+                                moved = true;
+                            }
+                        }
+                    }
+
+                    if( !moved )
+                        break;
+                }
+
+                return true;
+            };
+
+    auto late =
+            [&]()
+            {
+                for( const BRAID_EXITS::PROBLEM& p : m_plan->Problems() )
+                {
+                    if( p.m_kind == BRAID_EXITS::PROBLEM_KIND::LATE
+                        || p.m_kind == BRAID_EXITS::PROBLEM_KIND::PAST_END )
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            };
+
+    // Where each net leaves, as the probes should see it
+    auto goneNow =
+            [&]()
+            {
+                std::map<int, double> gone;
+
+                if( peel.m_narrowing == PARAMS::PEEL_PARAMS::NARROWING::FIXED )
+                    return gone;
+
+                for( const BRAID_EXITS::EXIT& e : m_plan->Exits() )
+                {
+                    if( e.m_side != BRAID_EXITS::SIDE::END )
+                        gone[e.m_net] = e.m_s;
+                }
+
+                return gone;
+            };
+
+    auto same =
+            []( const std::map<int, double>& aA, const std::map<int, double>& aB, double aTolerance )
+            {
+                if( aA.size() != aB.size() )
+                    return false;
+
+                for( const auto& [net, s] : aA )
+                {
+                    auto it = aB.find( net );
+
+                    if( it == aB.end() || std::abs( it->second - s ) > aTolerance )
+                        return false;
+                }
+
+                return true;
+            };
+
+    int  retries = std::max( 0, peel.m_retries );
+    bool settled = false;
+
+    for( int round = 0; round < std::max( 1, peel.m_rounds ) + retries; round++ )
+    {
+        if( !schedule() )
+        {
+            m_peelOn = false;
+            m_probeGone.clear();
+            return;
+        }
+
+        // A net leaving before its stage is done, or a stage at the very end: the stages again,
+        // first fit, as early as they go
+        if( late() && retries > 0 && !m_windows.empty() && !m_stagesFirstFit )
+        {
+            retries--;
+            m_stagesFirstFit = true;
+            m_settled = settle( aSpine, aCuts, aLoops );
+            continue;
+        }
+
+        std::map<int, double> gone = goneNow();
+
+        if( same( gone, m_probeGone, m_step ) )
+        {
+            settled = true;
+            break;
+        }
+
+        // Probed narrower, nothing can be found blocked that was not: with nothing blocked
+        // past the first exit the full width's probes are the narrower body's
+        if( m_probeGone.empty() )
+        {
+            double first = std::numeric_limits<double>::max();
+
+            for( const auto& [net, at] : gone )
+                first = std::min( first, at );
+
+            bool after = false;
+
+            for( const std::vector<SPAN>* spans : { &m_blockedFront, &m_blockedBack } )
+            {
+                for( const SPAN& span : *spans )
+                    after |= span.m_s1 > first;
+            }
+
+            if( !after )
+            {
+                settled = true;
+                break;
+            }
+        }
+
+        // The narrower body probed again: underpasses, stages and spreads follow it, the
+        // spreads laid out afresh (what the full width spread for may be gone)
+        m_probeGone = std::move( gone );
+
+        if( !m_uniform )
+        {
+            m_spreads.clear();
+            m_spreadBlocked.clear();
+        }
+
+        geometry( aSpine );
+        flagCuts( aCuts, aLoops );
+        m_settled = settle( aSpine, aCuts, aLoops );
+    }
+
+    // Exits and probes that would not agree: the body probed at its full width, which is never
+    // less than it needs
+    if( !settled )
+    {
+        if( !m_probeGone.empty() )
+        {
+            m_probeGone.clear();
+            geometry( aSpine );
+            flagCuts( aCuts, aLoops );
+            m_settled = settle( aSpine, aCuts, aLoops );
+        }
+
+        if( !schedule() )
+        {
+            m_peelOn = false;
+            return;
+        }
+    }
+
+    takeExits( aEnd );
+}
+
+
+bool BRAID_BUNDLE::takeExits( const std::vector<PAD_END>& aEnd )
+{
+    std::vector<EXIT> before = std::move( m_exits );
+
+    m_exits.clear();
+    m_exitProblems = m_plan->Problems();
+
+    // A net leaving from inside the bundle, or before its stage is done, would take its peel
+    // through the lanes outside it: it is left out at its exit, its copper stopping there
+    std::set<int> leftOut;
+
+    for( const BRAID_EXITS::PROBLEM& p : m_exitProblems )
+    {
+        if( p.m_kind == BRAID_EXITS::PROBLEM_KIND::INSIDE
+            || p.m_kind == BRAID_EXITS::PROBLEM_KIND::LATE )
+        {
+            leftOut.insert( p.m_net );
+        }
+    }
+
+    for( const BRAID_EXITS::EXIT& e : m_plan->Exits() )
+    {
+        if( e.m_side == BRAID_EXITS::SIDE::END )
+            continue;
+
+        EXIT exit;
+        exit.m_net = e.m_net;
+        exit.m_side = e.m_side;
+        exit.m_s = std::min( e.m_s, m_length );
+
+        // On a curve, at the chord's vertex before: a lane ending between two of a curve's
+        // chords would end off its neighbours' chords (on the inside of the turn, behind them)
+        if( onArc( m_sp.m_cum, m_sp.m_onArc, exit.m_s ) )
+            exit.m_s = m_sp.m_cum[segmentAt( m_sp.m_cum, exit.m_s )];
+        exit.m_pref = e.m_pref;
+        exit.m_rank = e.m_rank;
+        exit.m_drawn = !leftOut.count( e.m_net );
+
+        for( const PAD_END& pad : aEnd )
+        {
+            if( pad.m_net == e.m_net )
+                exit.m_pad = pad.m_pos;
+        }
+
+        m_exits.push_back( exit );
+    }
+
+    std::stable_sort( m_exits.begin(), m_exits.end(),
+                      []( const EXIT& aA, const EXIT& aB )
+                      {
+                          return std::tie( aA.m_s, aA.m_side, aA.m_rank )
+                                 < std::tie( aB.m_s, aB.m_side, aB.m_rank );
+                      } );
+
+    if( before.size() != m_exits.size() )
+        return true;
+
+    for( size_t i = 0; i < before.size(); i++ )
+    {
+        if( before[i].m_net != m_exits[i].m_net
+            || std::abs( before[i].m_s - m_exits[i].m_s ) > S_EPSILON )
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+
+void BRAID_BUNDLE::buildPeels( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd )
+{
+    PHASE_TIMER timer( PH_PEELS );
+
+    if( m_sp.m_tangent.empty() )
+        return;
+
+    const int    front = m_params.m_frontLayer;
+    const int    back = m_params.m_backLayer;
+    const double margin = Width() + 6.0 * ( m_params.m_trackWidth + m_params.m_clearance )
+                          + m_params.m_viaDiameter;
+
+    // Each in turn, by where it leaves: the copper of every peel before it is in the runs
+    for( EXIT& exit : m_exits )
+    {
+        RUN* run = nullptr;
+
+        for( RUN& r : m_runs )
+        {
+            if( r.m_net == exit.m_net )
+                run = &r;
+        }
+
+        const PAD_END* pad = nullptr;
+
+        for( const PAD_END& end : aEnd )
+        {
+            if( end.m_net == exit.m_net )
+                pad = &end;
+        }
+
+        if( !run || !pad )
+            continue;
+
+        exit.m_lane = run->m_bodyEnd;
+        exit.m_layer = run->m_bodyEndsDown ? back : front;
+        exit.m_how = FAN_HOW::NONE;
+        run->m_endFan = FAN_HOW::NONE;
+
+        if( !exit.m_drawn )
+        {
+            m_fanGaps.push_back( { exit.m_net, true, exit.m_lane, pad->m_pos, true } );
+            continue;
+        }
+
+        // The peel leaves its lane along it, the spine's way there, and turns out to its pad
+        const int      seg = segmentAt( m_sp.m_cum, exit.m_s );
+        const VECTOR2D way = m_sp.m_tangent[seg];
+        const VECTOR2D outward = m_sp.m_normal[seg]
+                                 * ( exit.m_side == BRAID_EXITS::SIDE::LEFT ? -1.0 : 1.0 );
+        BOX2I          region( exit.m_lane );
+
+        region.Merge( pad->m_pos );
+        region.Inflate( KiROUND( margin ) );
+
+        // A fan of one net from aFrom, leaving along aOut, seeing everything of the other nets
+        // near it: bodies, fans and the peels before it
+        // The fans from a lead do not walk: one walk a peel, from its lane, is the budget
+        PARAMS noWalk = m_params;
+        noWalk.m_fan.m_walk = false;
+
+        auto fanFrom =
+                [&]( const VECTOR2D& aFrom, const VECTOR2D& aOut, bool aWalk )
+                {
+                    auto fan = std::make_unique<BRAID_FAN>( aWalk ? m_params : noWalk, aFrom, aOut );
+
+                    fan->SetReach( 2.0 * fanReach() );
+                    fan->SetRegion( region );
+
+                    for( const std::vector<PAD_END>* list : { &aStart, &aEnd } )
+                    {
+                        for( const PAD_END& p : *list )
+                            fan->AddPad( p );
+                    }
+
+                    for( const RUN& other : m_runs )
+                    {
+                        for( const PIECE& piece : other.m_pieces )
+                        {
+                            // The net's own vias too: a hop's via keeps its hole off theirs
+                            if( piece.m_kind == PIECE_KIND::VIA )
+                            {
+                                if( region.Contains( piece.m_pos ) )
+                                    fan->AddCopper( { other.m_net, -1, SEG( piece.m_pos, piece.m_pos ) } );
+
+                                continue;
+                            }
+
+                            if( other.m_net == exit.m_net )
+                                continue;
+
+                            for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
+                            {
+                                SEG s = piece.m_line.CSegment( k );
+
+                                if( clipTo( s, region ) )
+                                    fan->AddCopper( { other.m_net, piece.m_layer, s } );
+                            }
+                        }
+                    }
+
+                    return fan;
+                };
+
+        BRAID_FAN::NET_END net;
+        net.m_net = exit.m_net;
+        net.m_lane = exit.m_lane;
+        net.m_layer = exit.m_layer;
+        net.m_pad = *pad;
+
+        std::unique_ptr<BRAID_FAN>     fan = fanFrom( VECTOR2D( exit.m_lane ), way, true );
+        std::vector<BRAID_FAN::RESULT> results = fan->Build( { net } );
+
+        m_fanProbes += fan->Probes();
+        m_probes += fan->Probes();
+
+        // No clean way from the lane itself (a hop's via has no room beside the lanes): from a
+        // lead turning out of the bundle first, smooth from the lane, then the fan from there
+        const double radius = std::max( 1.0, m_params.m_peel.m_leadRadii )
+                              * BRAID_FAN::MinRadius( m_params );
+
+        // One lead, the gentlest that comes clean, and only to a pad within a fan's reach: a
+        // pad further off is a long way across the board, as for the fans
+        bool led = false;
+        const bool near = ( VECTOR2D( pad->m_pos ) - VECTOR2D( exit.m_lane ) ).EuclideanNorm()
+                          <= 2.0 * fanReach();
+
+        for( double degrees : m_params.m_peel.m_leadAngles )
+        {
+            if( led || !near || ( !results.empty() && results[0].m_how != FAN_HOW::NONE ) )
+                break;
+
+            const double theta = std::clamp( degrees, 1.0, 120.0 ) * M_PI / 180.0;
+            const int    steps = std::max( 1, (int) std::ceil( theta / m_params.m_fan.ChordAngle( radius )
+                                                               - 1e-6 ) );
+            const VECTOR2D centre = VECTOR2D( exit.m_lane ) + outward * radius;
+
+            std::vector<VECTOR2I> pts = { exit.m_lane };
+
+            for( int k = 1; k <= steps; k++ )
+            {
+                const double phi = theta * k / steps;
+
+                pts.push_back( toGrid( centre - outward * ( radius * std::cos( phi ) )
+                                       + way * ( radius * std::sin( phi ) ) ) );
+            }
+
+            PIECE lead;
+            lead.m_kind = PIECE_KIND::TRACK;
+            lead.m_layer = exit.m_layer;
+            lead.m_fan = true;
+            lead.m_line = chainOf( simplify( pts ) );
+
+            if( lead.m_line.PointCount() < 2 || !fan->Clear( { lead }, exit.m_net ) )
+                continue;
+
+            led = true;
+
+            const VECTOR2D             end( lead.m_line.CLastPoint() );
+            const VECTOR2D             out = way * std::cos( theta ) + outward * std::sin( theta );
+            std::unique_ptr<BRAID_FAN> after = fanFrom( end, out, false );
+            BRAID_FAN::NET_END         from = net;
+
+            from.m_lane = lead.m_line.CLastPoint();
+
+            std::vector<BRAID_FAN::RESULT> fromLead = after->Build( { from } );
+
+            m_fanProbes += after->Probes();
+            m_probes += after->Probes();
+
+            if( fromLead.empty() || fromLead[0].m_how == FAN_HOW::NONE || fromLead[0].m_pieces.empty() )
+                continue;
+
+            // The lead and the fan's first track are one track when on one layer
+            std::vector<PIECE> pieces = fromLead[0].m_pieces;
+
+            if( pieces.front().m_kind == PIECE_KIND::TRACK && pieces.front().m_layer == lead.m_layer )
+            {
+                SHAPE_LINE_CHAIN joined = lead.m_line;
+
+                for( int k = 1; k < pieces.front().m_line.PointCount(); k++ )
+                    joined.Append( pieces.front().m_line.CPoint( k ) );
+
+                std::vector<VECTOR2I> all;
+
+                for( int k = 0; k < joined.PointCount(); k++ )
+                    all.push_back( joined.CPoint( k ) );
+
+                pieces.front().m_line = chainOf( simplify( all ) );
+            }
+            else
+            {
+                pieces.insert( pieces.begin(), lead );
+            }
+
+            fromLead[0].m_pieces = std::move( pieces );
+            fromLead[0].m_how = fromLead[0].m_how == FAN_HOW::STRAIGHT ? FAN_HOW::SHAPED
+                                                                       : fromLead[0].m_how;
+            results = std::move( fromLead );
+        }
+
+        if( results.empty() || results[0].m_how == FAN_HOW::NONE )
+        {
+            m_fanGaps.push_back( { exit.m_net, true, exit.m_lane, pad->m_pos, true } );
+            continue;
+        }
+
+        FAN_HOW how = results[0].m_how;
+        bool    via = false;
+
+        for( const PIECE& piece : results[0].m_pieces )
+            via |= piece.m_kind == PIECE_KIND::VIA;
+
+        // Leaving on the back layer and staying there to a pad on it: down the whole way
+        if( exit.m_layer == back && !via && how != FAN_HOW::HOP )
+            how = FAN_HOW::DOWN;
+
+        exit.m_how = how;
+        run->m_endFan = how;
+        run->m_pieces.insert( run->m_pieces.end(), results[0].m_pieces.begin(),
+                              results[0].m_pieces.end() );
     }
 }
 

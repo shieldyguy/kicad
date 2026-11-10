@@ -396,38 +396,108 @@ std::vector<VECTOR2I> BRAID_PLACER::spinePoints( bool aWithHead ) const
 }
 
 
+bool BRAID_PLACER::notDestination( const ITEM* aStart, const ITEM* aPad,
+                                   const std::set<const ITEM*>& aConnected ) const
+{
+    if( aPad == aStart || !aPad->Parent() || aPad->Parent()->Type() != PCB_PAD_T )
+        return true;
+
+    // A twin of the start pad on its own part (a castellated header's two pads of one net)
+    // connects nothing new; nor does a pad the start pad's copper already reaches
+    if( aStart && aStart->Parent() && aStart->Parent()->Type() == PCB_PAD_T )
+    {
+        const FOOTPRINT* own = static_cast<const PAD*>( aStart->Parent() )->GetParentFootprint();
+
+        if( own && static_cast<const PAD*>( aPad->Parent() )->GetParentFootprint() == own )
+            return true;
+    }
+
+    return aConnected.count( aPad ) > 0;
+}
+
+
+std::set<const ITEM*> BRAID_PLACER::connectedPads( const ITEM* aStart ) const
+{
+    std::set<const ITEM*> pads;
+
+    if( !aStart || !m_world || aStart->AnchorCount() < 1 )
+        return pads;
+
+    const JOINT* joint = m_world->FindJoint( aStart->Anchor( 0 ), aStart );
+
+    if( !joint )
+        return pads;
+
+    // Along the copper of the start pad's net that touches it, through the joints
+    TOPOLOGY topology( m_world );
+
+    for( const JOINT* j : topology.ConnectedJoints( joint ) )
+    {
+        for( const ITEM* item : j->LinkList() )
+        {
+            if( item->OfKind( ITEM::SOLID_T ) && item != aStart )
+                pads.insert( item );
+        }
+    }
+
+    return pads;
+}
+
+
 bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear,
                                int aLayer, VECTOR2I& aPos, ITEM** aItem, int aOther ) const
+{
+    // Of the pads its copper does not join to the start pad yet; a net already routed (every
+    // other pad joined) takes them all, the status says so
+    const std::set<const ITEM*> connected = connectedPads( aExcept );
+
+    return findEndPadOf( aNet, aExcept, aNear, aLayer, aPos, aItem, aOther, connected )
+           || ( !connected.empty()
+                && findEndPadOf( aNet, aExcept, aNear, aLayer, aPos, aItem, aOther, {} ) );
+}
+
+
+bool BRAID_PLACER::findEndPadOf( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear,
+                                 int aLayer, VECTOR2I& aPos, ITEM** aItem, int aOther,
+                                 const std::set<const ITEM*>& aConnected ) const
 {
     std::set<ITEM*> items;
     m_world->AllItemsInNet( aNet, items, ITEM::SOLID_T );
 
+    const std::set<const ITEM*>& connected = aConnected;
+
     bool   found = false;
+    bool   reach = false;
     int    rank = 0;
     double best = 0.0;
 
     for( ITEM* item : items )
     {
-        if( item == aExcept || !item->Parent() || item->Parent()->Type() != PCB_PAD_T )
+        if( notDestination( aExcept, item, connected ) )
             continue;
 
-        // A pad on the layer beats any pad off it, however near; one on the other layer (a
-        // via away) beats one on neither
-        const int r = item->Layers().Overlaps( aLayer )                    ? 2
-                      : ( aOther >= 0 && item->Layers().Overlaps( aOther ) ) ? 1
-                                                                            : 0;
+        // Nearness first: a pad on the other layer only is reached by a via (the fans' hop); a
+        // pad on neither layer only when there is no other.  The layer breaks a tie.
+        const int  r = item->Layers().Overlaps( aLayer )                    ? 2
+                       : ( aOther >= 0 && item->Layers().Overlaps( aOther ) ) ? 1
+                                                                             : 0;
+        const bool reachable = r > 0;
 
-        if( found && r < rank )
+        if( found && reach && !reachable )
             continue;
 
         VECTOR2I pos = static_cast<SOLID*>( item )->Pos();
         double   dist = ( pos - aNear ).EuclideanNorm();
 
-        // The items come ordered by address: a tie goes by position, the same every time
-        if( !found || r > rank || dist < best
-            || ( dist == best && std::tie( pos.x, pos.y ) < std::tie( aPos.x, aPos.y ) ) )
+        // The items come ordered by address: a tie goes by layer, then position, the same
+        // every time
+        if( !found || ( reachable && !reach ) || dist < best
+            || ( dist == best && ( r > rank
+                                   || ( r == rank
+                                        && std::tie( pos.x, pos.y ) < std::tie( aPos.x, aPos.y ) ) ) ) )
         {
             found = true;
+            reach = reachable;
             rank = r;
             best = dist;
             aPos = pos;
@@ -438,6 +508,118 @@ bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTO
     }
 
     return found;
+}
+
+
+bool BRAID_PLACER::findDestination( NET_HANDLE aNet, const ITEM* aExcept,
+                                    const std::vector<VECTOR2I>& aSpine, const LAYERS& aLayers,
+                                    VECTOR2I& aPos, ITEM** aItem, bool& aBeside ) const
+{
+    aBeside = false;
+
+    auto today =
+            [&]()
+            {
+                return findEndPad( aNet, aExcept, aSpine.back(), aLayers.m_front, aPos, aItem,
+                                   aLayers.m_other );
+            };
+
+    if( !m_peelOffs || m_peelToEnd.count( aNet ) || aSpine.size() < 2 )
+        return today();
+
+    std::set<ITEM*> items;
+    m_world->AllItemsInNet( aNet, items, ITEM::SOLID_T );
+
+    // Of the pads its copper does not join to the start pad yet; a net already routed takes
+    // them all (as findEndPad())
+    std::set<const ITEM*> connected = connectedPads( aExcept );
+    bool                  unjoined = false;
+
+    for( ITEM* item : items )
+        unjoined |= !notDestination( aExcept, item, connected );
+
+    if( !unjoined )
+        connected.clear();
+
+    // Each pad's nearest point on the spine as drawn: how far along, how far off.  A pad behind
+    // the spine's start (another pad at the source part) is no destination.
+    const VECTOR2D first = VECTOR2D( aSpine[1] - aSpine[0] );
+    const VECTOR2D way = first / std::max( 1.0, first.EuclideanNorm() );
+
+    bool   found = false;
+    int    rank = 0;
+    double bestS = 0.0;
+    double bestD = 0.0;
+
+    for( ITEM* item : items )
+    {
+        if( notDestination( aExcept, item, connected ) )
+            continue;
+
+        bool skip = false;
+
+        for( const BUNDLE_PAD& own : m_bundlePads )
+            skip |= own.m_item == item;
+
+        const VECTOR2I pos = static_cast<SOLID*>( item )->Pos();
+
+        if( skip || VECTOR2D( pos - aSpine[0] ).Dot( way ) < 0.0 )
+            continue;
+
+        double s = 0.0;
+        double along = 0.0;
+        double d = std::numeric_limits<double>::max();
+
+        for( size_t i = 0; i + 1 < aSpine.size(); i++ )
+        {
+            const SEG      seg( aSpine[i], aSpine[i + 1] );
+            const VECTOR2I foot = seg.NearestPoint( pos );
+            const double   dist = ( pos - foot ).EuclideanNorm();
+
+            if( dist < d )
+            {
+                d = dist;
+                s = along + ( foot - aSpine[i] ).EuclideanNorm();
+            }
+
+            along += seg.Length();
+        }
+
+        if( d > m_destReach )
+            continue;
+
+        // The first along the spine; a pad on neither layer only when there is no other, the
+        // layer a tie-break (a pad on the other layer only is reached by the fans' hop)
+        const int r = item->Layers().Overlaps( aLayers.m_front )                     ? 2
+                      : item->Layers().Overlaps( aLayers.m_other )                   ? 1
+                                                                                     : 0;
+
+        if( found && rank > 0 && r == 0 )
+            continue;
+
+        if( !found || ( rank == 0 && r > 0 ) || s < bestS - 1.0
+            || ( std::abs( s - bestS ) <= 1.0
+                 && ( d < bestD
+                      || ( d == bestD && ( r > rank
+                                           || ( r == rank && std::tie( pos.x, pos.y )
+                                                                     < std::tie( aPos.x, aPos.y ) ) ) ) ) ) )
+        {
+            found = true;
+            rank = r;
+            bestS = s;
+            bestD = d;
+            aPos = pos;
+
+            if( aItem )
+                *aItem = item;
+        }
+    }
+
+    if( !found )
+        return today();
+
+    aBeside = true;
+    return true;
 }
 
 
@@ -1124,18 +1306,25 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         return lines;
     }
 
+    // First, so it cannot be missed: how many of the nets asked for this bundle connects
+    lines.emplace_back( _( "Connected" ),
+                        wxString::Format( _( "%d of %d nets connected" ), ConnectedNets(),
+                                          (int) m_bundlePads.size() ) );
+
     if( IsEditing() )
     {
 #ifdef __WXMAC__
         lines.emplace_back( _( "Editing" ),
                             _( "drag points (drag the bundle to add one), drag crossings, drag a "
-                               "dive via onto another crossing; double-click a point to remove "
+                               "dive via onto another crossing, drag a diamond along the spine to move where a "
+                               "net leaves (to the end to keep it in); double-click a point to remove "
                                "it; +/- or a layer key picks the other layer; Cmd+Z undo, "
                                "Shift+Cmd+Z redo; Enter accepts, Esc cancels" ) );
 #else
         lines.emplace_back( _( "Editing" ),
                             _( "drag points (drag the bundle to add one), drag crossings, drag a "
-                               "dive via onto another crossing; double-click a point to remove "
+                               "dive via onto another crossing, drag a diamond along the spine to move where a "
+                               "net leaves (to the end to keep it in); double-click a point to remove "
                                "it; +/- or a layer key picks the other layer; Ctrl+Z undo, "
                                "Ctrl+Y redo; Enter accepts, Esc cancels" ) );
 #endif
@@ -1236,6 +1425,13 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
     lines.emplace_back( _( "Plan" ), plan );
 
+    // Where every net goes, and what the spine does not reach
+    lines.emplace_back( _( "Destinations" ), DestinationText() );
+
+    // Peel-offs: who leaves where, to which pad
+    if( m_bundle->PeelsOff() )
+        lines.emplace_back( _( "Exits" ), ExitText() );
+
     // Cheaper ways in, only when there is one
     for( std::pair<wxString, wxString>& hint : HintText() )
         lines.push_back( std::move( hint ) );
@@ -1315,6 +1511,10 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         problems += ( problems.IsEmpty() ? wxString() : wxString( wxT( ", " ) ) ) + phrase;
     }
 
+    // The exits' problems, each in a sentence of its own
+    for( const auto& [at, text] : ExitProblemText() )
+        problems += ( problems.IsEmpty() ? wxString() : wxString( wxT( "; " ) ) ) + text;
+
     lines.emplace_back( _( "Problems" ), problems.IsEmpty() ? _( "none" ) : problems );
 
     // The fans: how they reached the pads, and who was left out (the user decides)
@@ -1376,14 +1576,15 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
         if( gaps.size() == 1 )
         {
-            lines.emplace_back( _( "Left out" ), _( "1 net stops at its lane's end (marked); "
+            lines.emplace_back( _( "Left out" ), _( "1 net stops where its copper ends (marked); "
                                                     "accepting leaves it as ratsnest" ) );
         }
         else if( !gaps.empty() )
         {
             lines.emplace_back( _( "Left out" ),
-                                wxString::Format( _( "%d nets stop at their lane's end (marked); "
-                                                     "accepting leaves them as ratsnest" ),
+                                wxString::Format( _( "%d nets stop where their copper ends "
+                                                     "(marked); accepting leaves them as "
+                                                     "ratsnest" ),
                                                   (int) gaps.size() ) );
         }
     }
@@ -1728,6 +1929,8 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
     std::shared_ptr<BRAID_BUNDLE> last = std::move( m_bundle );
     std::vector<LINE>             lastLines = std::move( m_bundleLines );
     std::vector<NET_HANDLE>       lastNets = std::move( m_bundleNets );
+    std::vector<DESTINATION>      lastDests = std::move( m_dests );
+    std::vector<NOT_REACHED>      lastNotReached = std::move( m_notReached );
     const LAYERS                  lastLayers = m_bundleLayers;
 
     m_regroupHandlesValid = false;
@@ -1751,6 +1954,8 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
         m_bundle = std::move( last );
         m_bundleLines = std::move( lastLines );
         m_bundleNets = std::move( lastNets );
+        m_dests = std::move( lastDests );
+        m_notReached = std::move( lastNotReached );
         m_bundleLayers = lastLayers;
         m_bundleStale = true;
         markBlocked();
@@ -1827,6 +2032,13 @@ wxString BRAID_PLACER::CommitRefusal() const
         }
     }
 
+    // A few nets left out are the user's to finish; a bundle that connects none is nothing
+    if( ConnectedNets() == 0 )
+    {
+        return _( "Not accepted: no net would be connected (every net is left out or its "
+                  "destination not reached); move the spine to the pads" );
+    }
+
     // Everything drawn: the body and the fans.  Nets the fans left out are not drawn.
     const int all = Collisions();
 
@@ -1894,6 +2106,19 @@ std::vector<wxString> BRAID_PLACER::FanGapText() const
         if( name.IsEmpty() )
             name = wxString::Format( wxT( "#%d" ), gap.m_net );
 
+        if( gap.m_peel )
+        {
+            const BRAID_BUNDLE::EXIT* exit = m_bundle->ExitOf( gap.m_net );
+
+            out.push_back( wxString::Format( exit && !exit->m_drawn
+                                                     ? _( "%s: left out where it would leave (see "
+                                                          "Problems)" )
+                                                     : _( "%s: no clear path to its pad from its "
+                                                          "exit" ),
+                                             name ) );
+            continue;
+        }
+
         out.push_back( wxString::Format( gap.m_atEnd ? _( "%s: no clear path to its pad at the end" )
                                                      : _( "%s: no clear path to its pad at the start" ),
                                          name ) );
@@ -1931,16 +2156,60 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     std::vector<BRAID_BUNDLE::PAD_END> ends;
     std::set<const ITEM*>              ownPads;
 
-    for( const BUNDLE_PAD& pad : m_bundlePads )
-    {
-        VECTOR2I endPos;
-        ITEM*    endItem = nullptr;
+    m_dests.clear();
+    m_notReached.clear();
 
-        if( !findEndPad( pad.m_net, pad.m_item, spine.back(), layers.m_front, endPos, &endItem,
-                         layers.m_other ) )
+    // Each net's destination, and how far it lies from the spine as drawn: with peel-offs, a
+    // net whose destination the spine passes nowhere near is not reached, said in words, not
+    // drawn across the board (unless no net is reached yet: the spine is still being drawn)
+    struct FOUND
+    {
+        VECTOR2I m_pos;
+        ITEM*    m_item = nullptr;
+        bool     m_beside = false;
+        double   m_off = 0.0;
+        bool     m_ok = false;
+    };
+
+    std::vector<FOUND> found( m_bundlePads.size() );
+    bool               anyReached = false;
+
+    for( size_t i = 0; i < m_bundlePads.size(); i++ )
+    {
+        FOUND& f = found[i];
+
+        f.m_ok = findDestination( m_bundlePads[i].m_net, m_bundlePads[i].m_item, spine, layers,
+                                  f.m_pos, &f.m_item, f.m_beside );
+
+        if( !f.m_ok )
+            continue;
+
+        f.m_off = std::numeric_limits<double>::max();
+
+        for( size_t k = 0; k + 1 < spine.size(); k++ )
+            f.m_off = std::min( f.m_off, (double) SEG( spine[k], spine[k + 1] ).Distance( f.m_pos ) );
+
+        anyReached |= f.m_off <= m_destReach;
+    }
+
+    for( size_t i = 0; i < m_bundlePads.size(); i++ )
+    {
+        const BUNDLE_PAD& pad = m_bundlePads[i];
+        VECTOR2I          endPos = found[i].m_pos;
+        ITEM*             endItem = found[i].m_item;
+        bool              beside = found[i].m_beside;
+
+        if( !found[i].m_ok )
+            continue;
+
+        if( m_peelOffs && anyReached && found[i].m_off > m_destReach )
         {
+            m_notReached.push_back( { pad.m_net, endItem, found[i].m_off } );
             continue;
         }
+
+        m_dests.push_back( { endItem, endPos, beside, m_peelToEnd.count( pad.m_net ) > 0,
+                             connectedPads( pad.m_item ).count( endItem ) > 0 } );
 
         if( !endItem->Layers().Overlaps( layers.m_front ) )
         {
@@ -1998,6 +2267,20 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     params.m_minCornerRadius = m_minBendRadius;
     params.m_crossingSlope = m_crossingSlope;
     params.m_crossingLead = m_crossingLead;
+
+    // Peel-offs, the user's exits by bundle net index
+    params.m_peel.m_enabled = m_peelOffs;
+    params.m_peel.m_narrowing = m_narrowing;
+    params.m_peel.m_peelLength = m_peelLength;
+
+    for( int i = 0; i < (int) m_bundleNets.size(); i++ )
+    {
+        if( auto it = m_peelNudges.find( m_bundleNets[i] ); it != m_peelNudges.end() )
+            params.m_peel.m_nudges[i] = it->second;
+
+        if( m_peelToEnd.count( m_bundleNets[i] ) )
+            params.m_peel.m_toEnd.insert( i );
+    }
 
     // The probes ask the live world, with the rule resolver's clearances.  A probe carrying a
     // bundle net lets that net's own copper through; without one (-1) every copper counts,
@@ -2201,6 +2484,33 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
 
     for( const wxString& gap : FanGapText() )
         BRAID_TRACE( wxT( "  left out: %s" ), gap );
+
+    // Peel-offs: each net's destination, each exit, each problem
+    if( m_bundle->PeelsOff() )
+    {
+        for( int i = 0; i < (int) m_dests.size(); i++ )
+        {
+            if( m_dests[i].m_beside && !m_bundle->ExitOf( i ) )
+                continue;
+
+            if( m_dests[i].m_beside )
+                BRAID_TRACE( wxT( "  destination %s: %s, the first pad beside the spine" ),
+                             NetName( i ), padText( m_dests[i].m_pad ) );
+        }
+
+        for( const BRAID_BUNDLE::EXIT& e : m_bundle->Exits() )
+        {
+            BRAID_TRACE( wxT( "  exit %s: %s at %.2f mm (wants %.2f), rank %d, on layer %d, %s" ),
+                         NetName( e.m_net ), BRAID_EXITS::SideName( e.m_side ), e.m_s / 1e6,
+                         e.m_pref / 1e6, e.m_rank, e.m_layer,
+                         !e.m_drawn                            ? wxT( "left out at its exit" )
+                         : e.m_how == BRAID_BUNDLE::FAN_HOW::NONE ? wxT( "no clear peel" )
+                                                                  : wxT( "peeled" ) );
+        }
+
+        for( const auto& [at, text] : ExitProblemText() )
+            BRAID_TRACE( wxT( "  exit problem at %.2f mm: %s" ), at / 1e6, text );
+    }
 
     const PNS_LAYER_RANGE viaLayers = layers.m_viaLayers;
 
@@ -3024,6 +3334,12 @@ BRAID_PLACER::EDIT_STATE BRAID_PLACER::editState() const
     state.m_minBendRadius = m_minBendRadius;
     state.m_crossingSlope = m_crossingSlopeAsked;
     state.m_crossingLead = m_crossingLead;
+    state.m_peelOffs = m_peelOffs;
+    state.m_narrowing = m_narrowing;
+    state.m_peelLength = m_peelLength;
+    state.m_destReach = m_destReach;
+    state.m_peelNudges = m_peelNudges;
+    state.m_peelToEnd = m_peelToEnd;
     state.m_shown = copyShown();
     return state;
 }
@@ -3048,7 +3364,10 @@ bool BRAID_PLACER::sameEdit( const EDIT_STATE& aState ) const
            && aState.m_rampSlope == m_rampSlopeAsked && aState.m_uniform == m_uniformPitch
            && sameFan( aState.m_fan, m_fanParams ) && aState.m_minBendRadius == m_minBendRadius
            && aState.m_crossingSlope == m_crossingSlopeAsked
-           && aState.m_crossingLead == m_crossingLead;
+           && aState.m_crossingLead == m_crossingLead && aState.m_peelOffs == m_peelOffs
+           && aState.m_narrowing == m_narrowing && aState.m_peelLength == m_peelLength
+           && aState.m_destReach == m_destReach && aState.m_peelNudges == m_peelNudges
+           && aState.m_peelToEnd == m_peelToEnd;
 }
 
 
@@ -3069,6 +3388,12 @@ void BRAID_PLACER::restoreEdit( const EDIT_STATE& aState )
     m_minBendRadius = aState.m_minBendRadius;
     m_crossingSlopeAsked = aState.m_crossingSlope;
     m_crossingLead = aState.m_crossingLead;
+    m_peelOffs = aState.m_peelOffs;
+    m_narrowing = aState.m_narrowing;
+    m_peelLength = aState.m_peelLength;
+    m_destReach = aState.m_destReach;
+    m_peelNudges = aState.m_peelNudges;
+    m_peelToEnd = aState.m_peelToEnd;
     applySizes();
 
     // The very bundle it showed: no rebuild, so the same detours and the same vias
@@ -3176,8 +3501,12 @@ BRAID_PLACER::SHOWN BRAID_PLACER::takeShown()
     shown.m_stale = m_bundleStale;
     shown.m_bundleMs = m_bundleMs;
     shown.m_collisionMs = m_collisionMs;
+    shown.m_dests = std::move( m_dests );
+    shown.m_notReached = std::move( m_notReached );
 
     m_bundle.reset();
+    m_dests.clear();
+    m_notReached.clear();
     m_bundleNets.clear();
     m_bundleLines.clear();
     m_marks.clear();
@@ -3202,6 +3531,8 @@ BRAID_PLACER::SHOWN BRAID_PLACER::copyShown() const
     shown.m_stale = m_bundleStale;
     shown.m_bundleMs = m_bundleMs;
     shown.m_collisionMs = m_collisionMs;
+    shown.m_dests = m_dests;
+    shown.m_notReached = m_notReached;
     return shown;
 }
 
@@ -3220,6 +3551,8 @@ void BRAID_PLACER::putShown( SHOWN aShown )
     m_bundleStale = aShown.m_stale;
     m_bundleMs = aShown.m_bundleMs;
     m_collisionMs = aShown.m_collisionMs;
+    m_dests = std::move( aShown.m_dests );
+    m_notReached = std::move( aShown.m_notReached );
 }
 
 
@@ -3807,6 +4140,538 @@ bool BRAID_PLACER::commitSpine( bool aWithHead )
     m_branch = nullptr;
     m_idle = true;
     return true;
+}
+
+
+// ---- Peel-offs ----
+
+
+void BRAID_PLACER::peelChanged( const wxString& aWhat )
+{
+    BRAID_TRACE( wxT( "peel-offs: %s; %s, %s, peel length %d, reach %d" ), aWhat,
+                 m_peelOffs ? wxT( "on" ) : wxT( "off" ),
+                 m_narrowing == NARROWING::FIXED ? wxT( "fixed lanes" ) : wxT( "close ranks" ),
+                 m_peelLength, m_destReach );
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+}
+
+
+bool BRAID_PLACER::SetPeelOffs( bool aOn )
+{
+    if( aOn == m_peelOffs )
+        return false;
+
+    m_peelOffs = aOn;
+    peelChanged( aOn ? wxT( "nets leave along the way" ) : wxT( "every net to the end" ) );
+    return true;
+}
+
+
+bool BRAID_PLACER::SetNarrowing( NARROWING aNarrowing )
+{
+    if( aNarrowing == m_narrowing )
+        return false;
+
+    m_narrowing = aNarrowing;
+    peelChanged( wxT( "narrowing" ) );
+    return true;
+}
+
+
+bool BRAID_PLACER::SetPeelLength( int aLength )
+{
+    aLength = std::max( aLength, 0 );
+
+    if( aLength == m_peelLength )
+        return false;
+
+    m_peelLength = aLength;
+    peelChanged( wxT( "peel length" ) );
+    return true;
+}
+
+
+int BRAID_PLACER::PeelLength() const
+{
+    if( m_bundle && m_bundle->PeelsOff() )
+        return KiROUND( m_bundle->PeelLength() );
+
+    if( m_peelLength > 0 )
+        return m_peelLength;
+
+    // As the bundle's: three track pitches
+    return 3 * ( m_width + std::max( m_laneGap, m_clearance ) );
+}
+
+
+bool BRAID_PLACER::SetDestinationReach( int aReach )
+{
+    aReach = std::max( aReach, 0 );
+
+    if( aReach == m_destReach )
+        return false;
+
+    m_destReach = aReach;
+    peelChanged( wxT( "destination reach" ) );
+    return true;
+}
+
+
+wxString BRAID_PLACER::NetName( int aIndex ) const
+{
+    wxString name;
+
+    if( aIndex >= 0 && aIndex < (int) m_bundleNets.size() )
+    {
+        NET_HANDLE net = m_bundleNets[aIndex];
+
+        name = Router()->GetInterface()->GetNetName( net );
+
+        // A board's net handles are its nets
+        if( name.IsEmpty() && net )
+            name = static_cast<NETINFO_ITEM*>( net )->GetNetname();
+    }
+
+    if( name.IsEmpty() )
+        name = wxString::Format( wxT( "#%d" ), aIndex );
+
+    return name;
+}
+
+
+bool BRAID_PLACER::SetExit( NET_HANDLE aNet, EXIT_AT aAt, double aS )
+{
+    int index = -1;
+
+    for( int i = 0; i < (int) m_bundleNets.size(); i++ )
+    {
+        if( m_bundleNets[i] == aNet )
+            index = i;
+    }
+
+    if( index < 0 || !m_bundle || m_idle )
+        return false;
+
+    const std::map<NET_HANDLE, double> nudges = m_peelNudges;
+    const std::set<NET_HANDLE>         toEnd = m_peelToEnd;
+
+    switch( aAt )
+    {
+    case EXIT_AT::AUTO:
+        m_peelNudges.erase( aNet );
+        m_peelToEnd.erase( aNet );
+        break;
+
+    case EXIT_AT::END:
+        m_peelNudges.erase( aNet );
+        m_peelToEnd.insert( aNet );
+        break;
+
+    case EXIT_AT::ALONG:
+    {
+        // Its exit moves by as much as asked; a nudge is counted from where it would go, so
+        // the nudge grows by the move, and the bundle is built again until it lands (the order
+        // of its side's exits, its runway and the spine's ends may hold it back)
+        if( m_peelToEnd.count( aNet ) )
+        {
+            m_peelToEnd.erase( aNet );
+            rebuildBranch();
+        }
+
+        for( int round = 0; round < 3 && m_bundle; round++ )
+        {
+            const BRAID_BUNDLE::EXIT* exit = m_bundle->ExitOf( index );
+
+            if( !exit )
+                break;
+
+            if( std::abs( exit->m_s - aS ) < 1.0 )
+                break;
+
+            m_peelNudges[aNet] += aS - exit->m_s;
+            rebuildBranch();
+        }
+
+        if( !m_bundle || !m_bundle->ExitOf( index ) )
+        {
+            m_peelNudges = nudges;
+            m_peelToEnd = toEnd;
+            rebuildBranch();
+            return false;
+        }
+
+        break;
+    }
+    }
+
+    if( nudges == m_peelNudges && toEnd == m_peelToEnd )
+        return false;
+
+    peelChanged( wxString::Format( wxT( "exit of %s" ), NetName( index ) ) );
+    return true;
+}
+
+
+std::vector<std::pair<double, wxString>> BRAID_PLACER::ExitProblemText() const
+{
+    std::vector<std::pair<double, wxString>> out;
+
+    if( !m_bundle )
+        return out;
+
+    auto names =
+            [&]( const std::vector<int>& aNets )
+            {
+                wxString text;
+
+                for( size_t i = 0; i < aNets.size(); i++ )
+                {
+                    if( i > 0 )
+                        text += i + 1 == aNets.size() ? _( " and " ) : wxString( wxT( ", " ) );
+
+                    text += NetName( aNets[i] );
+                }
+
+                return text;
+            };
+
+    for( const BRAID_EXITS::PROBLEM& p : m_bundle->ExitProblems() )
+    {
+        const wxString net = NetName( p.m_net );
+        const wxString by = wxString::FromCDouble( p.m_by / 1e6, 2 );
+
+        switch( p.m_kind )
+        {
+        case BRAID_EXITS::PROBLEM_KIND::INSIDE:
+            out.emplace_back( p.m_s,
+                              wxString::Format( p.m_outside.size() == 1
+                                                        ? _( "%s would have to leave from inside "
+                                                             "the bundle: %s is outside it at that "
+                                                             "point; move its exit later or regroup" )
+                                                        : _( "%s would have to leave from inside "
+                                                             "the bundle: %s are outside it at "
+                                                             "that point; move its exit later or "
+                                                             "regroup" ),
+                                                net, names( p.m_outside ) ) );
+            break;
+
+        case BRAID_EXITS::PROBLEM_KIND::LATE:
+            out.emplace_back( p.m_s,
+                              wxString::Format( _( "%s would leave before its crossing is done "
+                                                   "(%s mm short): there is no room after it; "
+                                                   "lengthen the spine or regroup" ),
+                                                net, by ) );
+            break;
+
+        case BRAID_EXITS::PROBLEM_KIND::CROWDED:
+            out.emplace_back( p.m_s,
+                              wxString::Format( _( "%s leaves too close after the net before it "
+                                                   "on its side (%s mm short of the peel length): "
+                                                   "the spine's end leaves no room; move an exit "
+                                                   "earlier" ),
+                                                net, by ) );
+            break;
+
+        case BRAID_EXITS::PROBLEM_KIND::PAST_END:
+            out.emplace_back( p.m_s,
+                              wxString::Format( _( "the last crossing ends too near the spine's "
+                                                   "end (%s mm): lengthen the spine" ),
+                                                by ) );
+            break;
+        }
+    }
+
+    return out;
+}
+
+
+wxString BRAID_PLACER::ExitText() const
+{
+    if( !m_bundle || !m_bundle->PeelsOff() )
+        return wxEmptyString;
+
+    wxString text;
+    int      left = 0;
+    int      right = 0;
+
+    for( const BRAID_BUNDLE::EXIT& exit : m_bundle->Exits() )
+    {
+        ( exit.m_side == BRAID_EXITS::SIDE::LEFT ? left : right )++;
+
+        if( !text.IsEmpty() )
+            text += wxT( ", " );
+
+        text += wxString::Format( _( "%s %s at %s mm" ), NetName( exit.m_net ),
+                                  exit.m_side == BRAID_EXITS::SIDE::LEFT ? _( "left" ) : _( "right" ),
+                                  wxString::FromCDouble( exit.m_s / 1e6, 1 ) );
+
+        if( exit.m_net >= 0 && exit.m_net < (int) m_dests.size() && m_dests[exit.m_net].m_pad )
+            text += wxT( " " ) + wxString::Format( _( "to %s" ), padText( m_dests[exit.m_net].m_pad ) );
+    }
+
+    const int ends = (int) m_bundle->Runs().size() - left - right;
+
+    return wxString::Format( _( "%d leave left, %d right, %d ride to the end: " ), left, right,
+                             ends )
+           + text;
+}
+
+
+std::vector<BRAID_PLACER::PEEL_HANDLE> BRAID_PLACER::PeelHandles() const
+{
+    std::vector<PEEL_HANDLE> out;
+
+    if( !IsEditing() || !m_bundle || m_bundleStale || !m_bundle->PeelsOff() )
+        return out;
+
+    const BRAID_BUNDLE& bundle = *m_bundle;
+
+    for( const BRAID_BUNDLE::EXIT& exit : bundle.Exits() )
+    {
+        if( exit.m_net < 0 || exit.m_net >= (int) m_bundleNets.size() )
+            continue;
+
+        PEEL_HANDLE handle;
+        handle.m_net = m_bundleNets[exit.m_net];
+        handle.m_index = exit.m_net;
+        handle.m_s = exit.m_s;
+        handle.m_side = exit.m_side;
+
+        // Not past the exits of its side before and after it, a peel length clear of them
+        handle.m_lo = 0.0;
+        handle.m_hi = bundle.Length();
+
+        for( const BRAID_BUNDLE::EXIT& other : bundle.Exits() )
+        {
+            if( other.m_net == exit.m_net || other.m_side != exit.m_side )
+                continue;
+
+            if( other.m_rank < exit.m_rank )
+                handle.m_lo = std::max( handle.m_lo, other.m_s + bundle.PeelLength() );
+            else
+                handle.m_hi = std::min( handle.m_hi, other.m_s - bundle.PeelLength() );
+        }
+
+        // Just off the bundle's edge on its side, at its exit
+        double lo = 0.0;
+        double hi = 0.0;
+
+        bundle.LaneOffsets( std::max( 0.0, exit.m_s - 1.0 ), lo, hi );
+
+        const double edge = exit.m_side == BRAID_EXITS::SIDE::LEFT ? lo - bundle.TightPitch()
+                                                                   : hi + bundle.TightPitch();
+
+        handle.m_pos = bundle.PointAt( exit.m_s, edge );
+
+        // Somewhere to go: along its stretch, or to the end (always)
+        out.push_back( handle );
+    }
+
+    return out;
+}
+
+
+bool BRAID_PLACER::BeginPeelDrag( NET_HANDLE aNet )
+{
+    if( !IsEditing() || !m_bundle || IsPeelDragging() || IsRegrouping() )
+        return false;
+
+    for( const PEEL_HANDLE& handle : PeelHandles() )
+    {
+        if( handle.m_net != aNet )
+            continue;
+
+        m_peelDragNet = aNet;
+        m_peelDragBase = m_bundle;
+        m_peelDragHandle = handle;
+        m_peelDragNudgesBefore = m_peelNudges;
+        m_peelDragToEndBefore = m_peelToEnd;
+        m_peelDragShown.clear();
+        m_peelDragEnd = false;
+        m_peelDragS = handle.m_s;
+
+        // Where it would go unnudged: what a nudge is counted from
+        double nudge = 0.0;
+
+        if( auto it = m_peelNudges.find( aNet ); it != m_peelNudges.end() )
+            nudge = it->second;
+
+        m_peelDragWanted = handle.m_s - nudge;
+
+        // The bundle on show is the spot it is at
+        const double step = std::max( 1.0, PEEL_SNAP_PITCHES * m_bundle->TightPitch() );
+
+        m_peelDragSpot = std::llround( handle.m_s / step );
+        m_peelDragShown[m_peelDragSpot] = copyShown();
+
+        BRAID_TRACE( wxT( "peel drag %s: exit at %.2f mm, may go %.2f .. %.2f mm or to the end" ),
+                     NetName( handle.m_index ), handle.m_s / 1e6, handle.m_lo / 1e6,
+                     handle.m_hi / 1e6 );
+        return true;
+    }
+
+    return false;
+}
+
+
+bool BRAID_PLACER::DragPeelTo( const VECTOR2I& aP )
+{
+    if( !IsPeelDragging() || !m_peelDragBase )
+        return false;
+
+    const BRAID_BUNDLE& base = *m_peelDragBase;
+    const double        step = std::max( 1.0, PEEL_SNAP_PITCHES * base.TightPitch() );
+    const double        s = base.ArclengthAt( aP );
+    const PEEL_HANDLE&  h = m_peelDragHandle;
+
+    // At the spine's end (or beyond it): the end.  Else the legal spot nearest, never past
+    // its side's exits before and after it
+    const bool toEnd = s >= base.Length() - step / 2.0;
+
+    const double    along = std::clamp( s, h.m_lo, h.m_hi );
+    const long long spot = toEnd ? -1 : std::llround( along / step );
+
+    if( spot == m_peelDragSpot )
+        return false;
+
+    m_peelDragSpot = spot;
+    m_peelDragEnd = toEnd;
+    m_peelDragS = toEnd ? base.Length() : spot * step;
+
+    m_peelNudges = m_peelDragNudgesBefore;
+    m_peelToEnd = m_peelDragToEndBefore;
+
+    if( toEnd )
+    {
+        m_peelNudges.erase( m_peelDragNet );
+        m_peelToEnd.insert( m_peelDragNet );
+    }
+    else
+    {
+        m_peelNudges[m_peelDragNet] = m_peelDragS - m_peelDragWanted;
+    }
+
+    if( auto it = m_peelDragShown.find( spot ); it != m_peelDragShown.end() )
+    {
+        putShown( it->second );
+        m_dests = it->second.m_dests;
+    }
+    else
+    {
+        rebuildBranch();
+        m_peelDragShown[spot] = copyShown();
+    }
+
+    BRAID_TRACE( wxT( "peel drag %s: %s" ), NetName( h.m_index ),
+                 toEnd ? wxString( wxT( "to the end" ) )
+                       : wxString::Format( wxT( "at %.2f mm" ), m_peelDragS / 1e6 ) );
+    return true;
+}
+
+
+int BRAID_PLACER::ConnectedNets() const
+{
+    if( !m_bundle )
+        return 0;
+
+    int count = 0;
+
+    for( const BRAID_BUNDLE::RUN& run : m_bundle->Runs() )
+    {
+        count += run.m_startFan != BRAID_BUNDLE::FAN_HOW::NONE
+                 && run.m_endFan != BRAID_BUNDLE::FAN_HOW::NONE;
+    }
+
+    return count;
+}
+
+
+wxString BRAID_PLACER::DestinationText() const
+{
+    // A pad by its part and number: "U1 pad 3"
+    auto where =
+            []( const ITEM* aPad )
+            {
+                if( !aPad || !aPad->Parent() || aPad->Parent()->Type() != PCB_PAD_T )
+                    return wxString( _( "a pad" ) );
+
+                const PAD*       pad = static_cast<const PAD*>( aPad->Parent() );
+                const FOOTPRINT* part = pad->GetParentFootprint();
+
+                return wxString::Format( _( "%s pad %s" ),
+                                         part ? part->GetReference() : wxString( wxT( "?" ) ),
+                                         pad->GetNumber() );
+            };
+
+    wxString text;
+
+    auto add =
+            [&]( const wxString& aPhrase )
+            {
+                text += ( text.IsEmpty() ? wxString() : wxString( wxT( ", " ) ) ) + aPhrase;
+            };
+
+    for( int i = 0; i < (int) m_dests.size(); i++ )
+    {
+        const BRAID_BUNDLE::EXIT* exit = m_bundle ? m_bundle->ExitOf( i ) : nullptr;
+
+        add( wxString::Format( _( "%s to %s%s" ), NetName( i ), where( m_dests[i].m_pad ),
+                               exit                  ? wxString( _( " (along the way)" ) )
+                               : m_dests[i].m_toEnd  ? wxString( _( " (sent to the end)" ) )
+                               : m_dests[i].m_joined ? wxString( _( " (already joined by "
+                                                                    "copper)" ) )
+                                                     : wxString() ) );
+    }
+
+    for( const NOT_REACHED& far : m_notReached )
+    {
+        wxString name = Router()->GetInterface()->GetNetName( far.m_net );
+
+        if( name.IsEmpty() && far.m_net )
+            name = static_cast<NETINFO_ITEM*>( far.m_net )->GetNetname();
+
+        add( wxString::Format( _( "%s ends at %s, %s mm from the spine: not reached" ), name,
+                               where( far.m_pad ), wxString::FromCDouble( far.m_off / 1e6, 1 ) ) );
+    }
+
+    return text;
+}
+
+
+void BRAID_PLACER::EndPeelDrag( bool aKeep )
+{
+    if( !IsPeelDragging() )
+        return;
+
+    if( !aKeep )
+    {
+        m_peelNudges = m_peelDragNudgesBefore;
+        m_peelToEnd = m_peelDragToEndBefore;
+
+        auto it = m_peelDragShown.end();
+
+        for( auto i = m_peelDragShown.begin(); i != m_peelDragShown.end(); ++i )
+        {
+            if( i->second.m_bundle == m_peelDragBase )
+                it = i;
+        }
+
+        if( it != m_peelDragShown.end() )
+            putShown( it->second );
+        else
+            rebuildBranch();
+    }
+
+    BRAID_TRACE( wxT( "peel drag %s: %s" ), NetName( m_peelDragHandle.m_index ),
+                 aKeep ? wxT( "kept" ) : wxT( "put back" ) );
+
+    m_peelDragNet = nullptr;
+    m_peelDragBase.reset();
+    m_peelDragShown.clear();
 }
 
 }

@@ -1,0 +1,29 @@
+// BraidDrive peel-offs example (qa/tests/pcbnew/BRAID_DRIVE.md): band P of the peel test board,
+// a 10-net bus from J1: P1-P3 leave on the left to U1, P8-P10 on the right to U2, P4-P7 ride on
+// to J2.  J1's pads run from (52, 52) down at 2.54 mm, their middle y = 63.43; the spine runs
+// from 3 mm right of J1 to 3 mm left of J2.  Coordinates are absolute KiCad millimetres.
+{
+  "board": "braid_peel.kicad_pcb",
+  "out_board": "braid_peel_bus.kicad_pcb",
+  "bundles": [
+    { "name": "P",
+      "pads": ["J1"],
+      "steps": [
+        {"spine": [[55, 63.43], [189, 63.43]]},
+        {"snapshot": "p-drawn"},
+        // P1 a little later along the spine: P2 and P3 keep their order behind it
+        {"exit": {"net": "P1", "at": 20}},
+        {"snapshot": "p-later"},
+        // P10 sent to the end: it rides on with P4-P7 and fans out at J2... and back
+        {"exit": {"net": "P10", "at": "end"}},
+        {"snapshot": "p-p10-end"},
+        {"undo": 2},
+        // Every net to the end, as before peel-offs: then back
+        {"peel_offs": false},
+        {"snapshot": "p-off"},
+        {"undo": 1},
+        {"snapshot": "p-final"},
+        {"accept": true}
+      ] }
+  ]
+}
