@@ -90,6 +90,7 @@ using namespace std::placeholders;
 #include "router_status_view_item.h"
 #include "braid_overlay.h"
 #include "braid_panel.h"
+#include <scoped_set_reset.h>
 #include "braid_settings.h"
 #include "braid_trace.h"   // BRAID_TRACE=1 (stderr) or a file: every drag, step, accept,
                            // refusal, layer change and early return of the braid's editing
@@ -2091,7 +2092,15 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
     // iteration and its cost dominates at interactive frame rates.
     UI_UPDATE_INTERVAL_GUARD uiGuard( 200 );
 
-    while( TOOL_EVENT* evt = Wait() )
+    // Waiting here, the loop takes the braid panel's changes at once (BRAID_PANEL_LINK)
+    auto waitForEvent =
+            [&]() -> TOOL_EVENT*
+            {
+                SCOPED_SET_RESET<bool> waiting( m_braidWaiting, true );
+                return Wait();
+            };
+
+    while( TOOL_EVENT* evt = waitForEvent() )
     {
         // Snapping uses ViewGetLOD(), which uses the layerVisibilityCache.  Catch any visibility
         // changes while routing.
@@ -2131,17 +2140,12 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
                                 || ( evt->Category() == TC_COMMAND
                                      && !evt->IsAction( &ACTIONS::refreshPreview ) );
 
-        if( m_braidPanelStep && boardEvent )
+        if( m_braidApply.StepOpen() && boardEvent )
         {
-            if( PNS::BRAID_PLACER* placer = braidBundle() )
-            {
-                bool step = placer->EndEditStep();
+            bool step = m_braidApply.EndStep( braidBundle() );
 
-                BRAID_TRACE( wxT( "panel run ended by a board event: edit step %s" ),
-                             step ? wxT( "recorded" ) : wxT( "not recorded (nothing changed)" ) );
-            }
-
-            m_braidPanelStep = false;
+            BRAID_TRACE( wxT( "panel run ended by a board event: edit step %s" ),
+                         step ? wxT( "recorded" ) : wxT( "not recorded (nothing changed)" ) );
         }
 
         // A braid bundle being edited takes its own clicks, drags and keys
@@ -2380,7 +2384,7 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
     m_braidRegroupNet = nullptr;
     m_braidLayerDrag = false;
     m_braidAddAt.reset();
-    m_braidPanelStep = false;
+    m_braidApply.Forget();
     updateBraidHandles();
 
     finishInteractive();
@@ -4126,17 +4130,18 @@ void ROUTER_TOOL::showBraidPanel( bool aShow )
         if( m_braidPanel )
             m_braidPanel->Disappear();
 
-        m_braidPanelStep = false;
+        m_braidApply.Forget();
         return;
     }
 
     if( !m_braidPanel )
     {
-        // Changes go through the tool's event loop, where the placer may be changed
+        // Changes go through the tool's event loop, where the placer may be changed: at once
+        // (a posted action would wait for the next canvas event), then the canvas repainted
         m_braidPanel = new BRAID_PANEL( frame(),
                                         [this]( const BRAID_PANEL_CHANGE& aChange )
                                         {
-                                            m_toolMgr->PostAction( ACT_BraidPanelChange, aChange );
+                                            braidPanelLink().Deliver( aChange );
                                         } );
 
         // Where the user left it, and whether they closed it, kept with KiCad's own settings
@@ -4174,6 +4179,29 @@ void ROUTER_TOOL::showBraidPanel( bool aShow )
     }
 
     m_braidPanel->Appear();
+}
+
+
+BRAID_PANEL_LINK ROUTER_TOOL::braidPanelLink()
+{
+    BRAID_PANEL_LINK link;
+
+    link.m_toolWaiting = [this]() { return m_braidWaiting; };
+    link.m_runNow = [this]( const BRAID_PANEL_CHANGE& aChange )
+                    {
+                        m_toolMgr->RunAction( ACT_BraidPanelChange, aChange );
+                    };
+    link.m_post = [this]( const BRAID_PANEL_CHANGE& aChange )
+                  {
+                      m_toolMgr->PostAction( ACT_BraidPanelChange, aChange );
+                  };
+    link.m_refresh = [this]()
+                     {
+                         if( frame() && frame()->GetCanvas() )
+                             frame()->GetCanvas()->Refresh();
+                     };
+
+    return link;
 }
 
 
@@ -4245,8 +4273,6 @@ void ROUTER_TOOL::syncBraidPanel()
 
 void ROUTER_TOOL::handleBraidPanel( const BRAID_PANEL_CHANGE& aChange )
 {
-    using PHASE = BRAID_PANEL_CHANGE::PHASE;
-
     const std::vector<BRAID_PARAM>& params = BraidParams();
     PNS::BRAID_PLACER*              placer = braidBundle();
 
@@ -4261,13 +4287,12 @@ void ROUTER_TOOL::handleBraidPanel( const BRAID_PANEL_CHANGE& aChange )
         return;
     }
 
-    const BRAID_PARAM& param = params[aChange.m_param];
-    const wxString     key = wxString::FromUTF8( param.m_key );
+    const wxString key = wxString::FromUTF8( params[aChange.m_param].m_key );
 
     if( !placer )
     {
         BRAID_TRACE( wxT( "panel: %s %s ignored (no bundle in hand)" ), phase, key );
-        m_braidPanelStep = false;
+        m_braidApply.Forget();
         syncBraidPanel();
         return;
     }
@@ -4281,60 +4306,14 @@ void ROUTER_TOOL::handleBraidPanel( const BRAID_PANEL_CHANGE& aChange )
         return;
     }
 
-    bool changed = false;
+    const BRAID_PANEL_APPLY::OUTCOME outcome = m_braidApply.Apply( *placer, aChange );
 
-    switch( aChange.m_phase )
-    {
-    case PHASE::BEGIN:
-        // A run of changes (a slider drag, typing) is one edit step while editing
-        m_braidPanelStep = placer->IsEditing() && placer->BeginEditStep();
-
-        BRAID_TRACE( wxT( "panel: %s run begins%s" ), key,
-                     m_braidPanelStep ? wxT( ", one edit step" ) : wxT( "" ) );
-        return;
-
-    case PHASE::SET:
-        changed = param.m_set( *placer, aChange.m_value );
-        break;
-
-    case PHASE::RESET:
-        changed = param.m_set( *placer, param.m_default );
-        break;
-
-    case PHASE::END:
-        if( m_braidPanelStep )
-        {
-            bool step = placer->EndEditStep();
-
-            BRAID_TRACE( wxT( "panel: %s run ends: edit step %s; %d to undo, %d to redo" ), key,
-                         step ? wxT( "recorded" ) : wxT( "not recorded (nothing changed)" ),
-                         placer->UndoSteps(), placer->RedoSteps() );
-        }
-        else
-        {
-            BRAID_TRACE( wxT( "panel: %s run ends" ), key );
-        }
-
-        m_braidPanelStep = false;
+    if( outcome.m_count )
         m_braidCount = true;
-        break;
-    }
-
-    if( aChange.m_phase == PHASE::SET || aChange.m_phase == PHASE::RESET )
-    {
-        BRAID_TRACE( wxT( "panel: %s %s %.4f: %s; now %.4f %s" ), phase, key,
-                     aChange.m_phase == PHASE::RESET ? param.m_default : aChange.m_value,
-                     changed ? wxT( "changed" ) : wxT( "no change" ),
-                     param.m_get ? param.m_get( *placer ) : 0.0, param.m_unit );
-
-        // A change on its own is done: count its collisions.  In a run, at its end.
-        if( !m_braidPanelStep )
-            m_braidCount = true;
-    }
 
     // Redraw: the placer rebuilt the bundle.  Not by updateEndItem(), which would move the head
     // (and, mid-edit, pin a vertex where a drag began).
-    if( changed || aChange.m_phase == PHASE::END )
+    if( outcome.m_redraw )
     {
         m_router->Move( m_endSnapPoint, nullptr );
         updateBraidHandles();

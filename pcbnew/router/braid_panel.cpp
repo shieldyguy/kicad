@@ -33,6 +33,7 @@
 #include <wx/spinctrl.h>
 #include <wx/stattext.h>
 #include <wx/textentry.h>
+#include <wx/utils.h>
 
 #include <base_units.h>
 #include <class_draw_panel_gal.h>
@@ -411,6 +412,97 @@ const std::vector<BRAID_PARAM>& BraidParams()
 }
 
 
+BRAID_PANEL_APPLY::OUTCOME BRAID_PANEL_APPLY::Apply( PNS::BRAID_PLACER&        aPlacer,
+                                                     const BRAID_PANEL_CHANGE& aChange )
+{
+    using PHASE = BRAID_PANEL_CHANGE::PHASE;
+
+    const BRAID_PARAM& param = BraidParams()[aChange.m_param];
+    const wxString     key = wxString::FromUTF8( param.m_key );
+    OUTCOME            outcome;
+
+    switch( aChange.m_phase )
+    {
+    case PHASE::BEGIN:
+        // A run of changes (a slider drag, typing) is one edit step while editing
+        if( m_step )
+            aPlacer.EndEditStep();
+
+        m_step = aPlacer.IsEditing() && aPlacer.BeginEditStep();
+
+        BRAID_TRACE( wxT( "panel: %s run begins%s" ), key,
+                     m_step ? wxT( ", one edit step" ) : wxT( "" ) );
+        return outcome;
+
+    case PHASE::SET:
+        outcome.m_changed = param.m_set( aPlacer, aChange.m_value );
+        break;
+
+    case PHASE::RESET:
+        outcome.m_changed = param.m_set( aPlacer, param.m_default );
+        break;
+
+    case PHASE::END:
+        if( m_step )
+        {
+            bool step = aPlacer.EndEditStep();
+
+            BRAID_TRACE( wxT( "panel: %s run ends: edit step %s; %d to undo, %d to redo" ), key,
+                         step ? wxT( "recorded" ) : wxT( "not recorded (nothing changed)" ),
+                         aPlacer.UndoSteps(), aPlacer.RedoSteps() );
+        }
+        else
+        {
+            BRAID_TRACE( wxT( "panel: %s run ends" ), key );
+        }
+
+        m_step = false;
+        outcome.m_count = true;
+        outcome.m_redraw = true;
+        return outcome;
+    }
+
+    BRAID_TRACE( wxT( "panel: %s %s %.4f: %s; now %.4f %s" ),
+                 aChange.m_phase == PHASE::RESET ? wxT( "reset" ) : wxT( "set" ), key,
+                 aChange.m_phase == PHASE::RESET ? param.m_default : aChange.m_value,
+                 outcome.m_changed ? wxT( "changed" ) : wxT( "no change" ),
+                 param.m_get ? param.m_get( aPlacer ) : 0.0, param.m_unit );
+
+    // A change on its own is done: count its collisions.  In a run, at its end.
+    outcome.m_count = !m_step;
+    outcome.m_redraw = outcome.m_changed;
+    return outcome;
+}
+
+
+bool BRAID_PANEL_APPLY::EndStep( PNS::BRAID_PLACER* aPlacer )
+{
+    if( !m_step )
+        return false;
+
+    m_step = false;
+    return aPlacer && aPlacer->EndEditStep();
+}
+
+
+void BRAID_PANEL_LINK::Deliver( const BRAID_PANEL_CHANGE& aChange ) const
+{
+    if( m_toolWaiting && m_toolWaiting() )
+    {
+        if( m_runNow )
+            m_runNow( aChange );
+    }
+    else if( m_post )
+    {
+        m_post( aChange );
+    }
+
+    // Repainted now, the canvas untouched
+    if( m_refresh )
+        m_refresh();
+}
+
+
 BRAID_PANEL::BRAID_PANEL( EDA_DRAW_FRAME* aFrame, HANDLER aHandler ) :
         wxFrame( aFrame, wxID_ANY, _( "Braid" ), wxDefaultPosition, wxDefaultSize,
                  wxCAPTION | wxCLOSE_BOX | wxFRAME_TOOL_WINDOW | wxFRAME_FLOAT_ON_PARENT
@@ -513,6 +605,7 @@ void BRAID_PANEL::build()
                                 {
                                     aEvent.Skip();
                                     endRun();
+                                    giveBackFocus();
                                 } );
 
             box->Add( new wxStaticText( panel, wxID_ANY, param.m_lowWord ), 0,
@@ -926,12 +1019,18 @@ void BRAID_PANEL::endRun()
     const int param = m_runParam;
     m_runParam = -1;
     send( param, BRAID_PANEL_CHANGE::PHASE::END );
-    giveBackFocus();
 }
 
 
 void BRAID_PANEL::onRunTimer( wxTimerEvent& aEvent )
 {
+    // A slider held still mid-drag is the same drag: one edit step
+    if( m_runParam >= 0 && m_rows[m_runParam].m_slider && wxGetMouseState().LeftIsDown() )
+    {
+        m_runTimer.StartOnce( RUN_QUIET_MS );
+        return;
+    }
+
     endRun();
 }
 

@@ -108,6 +108,57 @@ struct BRAID_PANEL_CHANGE
 
 
 /**
+ * What the router tool does with a panel change, apart from the tool (so it is tested without a
+ * frame): the parameter set on the bundle, which rebuilds it, and a run of changes (a slider
+ * drag, typing) kept as one edit step.
+ */
+class BRAID_PANEL_APPLY
+{
+public:
+    struct OUTCOME
+    {
+        bool m_changed = false;   ///< The bundle changed (it was rebuilt).
+        bool m_redraw = false;    ///< The preview must be redrawn.
+        bool m_count = false;     ///< A change is complete: count its collisions.
+    };
+
+    /// Apply aChange to aPlacer (a valid parameter; the caller checks).
+    OUTCOME Apply( PNS::BRAID_PLACER& aPlacer, const BRAID_PANEL_CHANGE& aChange );
+
+    /// A run's edit step is open.
+    bool StepOpen() const { return m_step; }
+
+    /// Something else happened on the board: the run's step ends here.  True when recorded.
+    bool EndStep( PNS::BRAID_PLACER* aPlacer );
+
+    /// The bundle is gone: no step open.
+    void Forget() { m_step = false; }
+
+private:
+    bool m_step = false;
+};
+
+
+/**
+ * How a panel change reaches the bundle.  The router tool changes the placer in its own event
+ * loop only; a tool event posted with PostAction() waits in the tool manager's queue until the
+ * next event is dispatched (a mouse move over the canvas), so the bundle did not follow the
+ * panel until the board was touched.  The change is run at once instead: dispatched to the tool
+ * waiting for events (which resumes it, in its coroutine, with the change), then the canvas is
+ * repainted.  A change sent from inside the tool itself (a run ended as the panel is hidden) is
+ * queued, and taken when the tool next waits.
+ */
+struct BRAID_PANEL_LINK
+{
+    std::function<bool()>                           m_toolWaiting;   ///< The tool waits.
+    std::function<void( const BRAID_PANEL_CHANGE& )> m_runNow;        ///< Dispatch it now.
+    std::function<void( const BRAID_PANEL_CHANGE& )> m_post;          ///< Queue it.
+    std::function<void()>                           m_refresh;       ///< Repaint the canvas.
+
+    void Deliver( const BRAID_PANEL_CHANGE& aChange ) const;
+};
+
+/**
  * The braid router's settings panel: a small floating tool window over the board while Route
  * Braid is active with a bundle.  Its controls change the live bundle as they move, through the
  * router tool (each change is posted to it as a BRAID_PANEL_CHANGE and applied in the tool's

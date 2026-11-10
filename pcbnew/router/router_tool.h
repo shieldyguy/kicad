@@ -206,6 +206,9 @@ private:
      */
     void showBraidPanel( bool aShow );
 
+    /// How the braid panel's changes reach the routing loop: at once while it waits.
+    BRAID_PANEL_LINK braidPanelLink();
+
     /// The braid panel is wanted (KiCad's settings: the user has not closed it).
     bool braidPanelWanted() const;
 
@@ -308,7 +311,8 @@ private:
     // The braid panel and the project's braid settings it keeps
     wxWeakRef<BRAID_PANEL>          m_braidPanel;
     std::unique_ptr<BRAID_SETTINGS> m_braidSettings;
-    bool                            m_braidPanelStep = false;  // A panel run's edit step is open
+    BRAID_PANEL_APPLY               m_braidApply;              // Panel changes, and a run's step
+    bool                            m_braidWaiting = false;    // The routing loop waits for events
 
     // A staggered via stack queued mid-route, committed after the PNS world is torn down.
     bool         m_pendingViaStack = false;
