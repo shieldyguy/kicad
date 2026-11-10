@@ -1916,6 +1916,33 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
     lines.emplace_back( _( "Problems" ), problems.IsEmpty() ? _( "none" ) : problems );
 
+    // (hero finding 1) The stage nudges: where each landed, and what stopped one short
+    if( !m_bundle->NudgeNotes().empty() )
+    {
+        wxString nudges;
+
+        for( const BRAID_BUNDLE::NUDGE_NOTE& note : m_bundle->NudgeNotes() )
+        {
+            wxString text;
+
+            if( note.m_stop == BRAID_BUNDLE::NUDGE_STOP::NONE )
+                text = wxString::Format( _( "stage %d moved %.1f mm as asked" ), note.m_stage + 1,
+                                         note.m_got / 1e6 );
+            else
+                text = wxString::Format( _( "stage %d moved %.1f mm (%.1f asked); in the way: %s" ),
+                                         note.m_stage + 1, note.m_got / 1e6, note.m_asked / 1e6,
+                                         wxString::FromUTF8( BRAID_BUNDLE::NudgeStopWords(
+                                                 note.m_stop ) ) );
+
+            if( note.m_squeezed )
+                text += wxT( " " ) + _( "(it stands on what is blocked)" );
+
+            nudges += ( nudges.IsEmpty() ? wxString() : wxString( wxT( "; " ) ) ) + text;
+        }
+
+        lines.emplace_back( _( "Nudges" ), nudges );
+    }
+
     // The fans: how they reached the pads, and who was left out (the user decides)
     {
         wxString fans;
@@ -2062,6 +2089,25 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
                             wxString::Format( _( "refused: the bundle runs on %s and %s only" ),
                                               LayerName( m_bundleLayers.m_front ),
                                               LayerName( m_bundleLayers.m_other ) ) );
+    }
+
+    // (hero finding 7) What accept commits: the nets that connect, the rest stay ratsnest
+    if( const std::vector<NET_HANDLE> left = UncommittedNets(); !left.empty() )
+    {
+        wxString names;
+
+        for( NET_HANDLE net : left )
+        {
+            wxString name = Router()->GetInterface()->GetNetName( net );
+            names += ( names.IsEmpty() ? wxString() : wxString( wxT( ", " ) ) )
+                     + ( name.IsEmpty() ? wxString( wxT( "?" ) ) : name );
+        }
+
+        lines.emplace_back( _( "Commit" ),
+                            wxString::Format( _( "accept commits the %d nets that connect; left "
+                                                 "out, not committed (they stay ratsnest): %s" ),
+                                              (int) m_bundle->Runs().size() - (int) left.size(),
+                                              names ) );
     }
 
     if( m_bundleStale )
@@ -2589,7 +2635,8 @@ wxString BRAID_PLACER::DirectWhyText() const
         return _( "not pad to pad: the rows are too close" );
 
     case KIND::NO_BETTER:
-        return wxString::Format( _( "not pad to pad: it connects %d nets, no more than the body" ),
+        return wxString::Format( _( "not pad to pad: it connects %d nets, no more than the body, which needs "
+                                    "no vias" ),
                                  why.m_count );
 
     case KIND::BLOCKED:
@@ -3789,6 +3836,13 @@ bool BRAID_PLACER::commitBundle( bool aWithHead )
     for( const BRAID_BUNDLE::RUN& run : m_bundle->Runs() )
     {
         NET_HANDLE net = m_bundleNets[run.m_net];
+
+        // (hero finding 7) A net left out is not committed: no dead-end stub, it stays ratsnest
+        if( !m_commitLeftOut && !RunConnects( run ) )
+        {
+            BRAID_TRACE( wxT( "commit: net #%d left out, not committed" ), run.m_net );
+            continue;
+        }
 
         for( const BRAID_BUNDLE::PIECE& piece : run.m_pieces )
         {
@@ -5374,6 +5428,44 @@ int BRAID_PLACER::ConnectedNets() const
     }
 
     return count;
+}
+
+
+bool BRAID_PLACER::RunConnects( const BRAID_BUNDLE::RUN& aRun ) const
+{
+    if( !m_bundle || aRun.m_startFan == BRAID_BUNDLE::FAN_HOW::NONE
+        || aRun.m_endFan == BRAID_BUNDLE::FAN_HOW::NONE )
+    {
+        return false;
+    }
+
+    for( const BRAID_BUNDLE::FAN_GAP& gap : m_bundle->FanGaps() )
+    {
+        if( gap.m_net == aRun.m_net )
+            return false;
+    }
+
+    if( const BRAID_BUNDLE::EXIT* exit = m_bundle->ExitOf( aRun.m_net ) )
+        return exit->m_drawn && exit->m_how != BRAID_BUNDLE::FAN_HOW::NONE;
+
+    return true;
+}
+
+
+std::vector<NET_HANDLE> BRAID_PLACER::UncommittedNets() const
+{
+    std::vector<NET_HANDLE> nets;
+
+    if( !m_bundle || m_commitLeftOut )
+        return nets;
+
+    for( const BRAID_BUNDLE::RUN& run : m_bundle->Runs() )
+    {
+        if( !RunConnects( run ) && run.m_net >= 0 && run.m_net < (int) m_bundleNets.size() )
+            nets.push_back( m_bundleNets[run.m_net] );
+    }
+
+    return nets;
 }
 
 

@@ -188,6 +188,20 @@ const std::vector<BRAID_PARAM>& BraidParams()
           nullptr,
           []( PLACER& p, double v ) { return p.SetUniformPitch( v != 0.0 ); } },
 
+        { "commit_left_out", _( "Commit nets left out" ), wxEmptyString, KIND::CHECK, 0.0, 1.0,
+          1.0, 0.0, _( "off" ), wxEmptyString, wxEmptyString,
+          _( "Accept commits the nets a fan or a peel left out too, their copper stopping where "
+             "it stops; off, only the nets that connect are committed and the rest stay "
+             "ratsnest." ),
+          []( const PLACER& p ) { return p.CommitLeftOut() ? 1.0 : 0.0; },
+          nullptr,
+          []( PLACER& p, double v )
+          {
+              const bool was = p.CommitLeftOut();
+              p.SetCommitLeftOut( v != 0.0 );
+              return was != ( v != 0.0 );
+          } },
+
         { "through_vias_only", _( "Through vias only" ), wxEmptyString, KIND::CHECK, 0.0, 1.0,
           1.0, -1.0, _( "as the board (on when it has no blind or buried via)" ), wxEmptyString,
           wxEmptyString,

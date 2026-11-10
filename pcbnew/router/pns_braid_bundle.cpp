@@ -100,6 +100,21 @@ constexpr double RAMP_MARGIN = 2.0 * ( SIMPLIFY_TOLERANCE + 1.0 );
 /// Peel-offs: same-side exits this many track pitches apart, unless the params say otherwise.
 constexpr double PEEL_PITCHES = 3.0;
 
+/// (hero finding 8) A corner's arc is at least this many bundle widths long where the straights
+/// either side have the room (roundPath()): no gentle bend shows as a corner.
+constexpr double GENTLE_ARC_WIDTHS = 1.0;
+
+/// (hero finding 4) A corner counts for at least this share of its arclength in a ramp's
+/// length (rampU()); a tighter one is crossed by a ramp that much longer.
+constexpr double MIN_RAMP_WEIGHT = 0.05;
+
+/// (hero finding 4) ... and at most this share of 1 - H / R: the lanes' arcs are fitted to their
+/// chords within the chord error, and a ramp over a corner keeps a margin for that.
+constexpr double CORNER_RAMP_SHARE = 0.3;
+
+/// (hero finding 4) A moving lane on a corner is fitted to this fraction of the chord error.
+constexpr int CORNER_FIT_SHARE = 64;
+
 /// The spine handed to BRAID_EXITS is sampled every this many track pitches, at fixed
 /// arclengths from its start (an edit near the end moves no sample before it)...
 constexpr double EXIT_SAMPLE_PITCHES = 0.5;
@@ -865,7 +880,17 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
     if( pieces.size() != nets.size() )
         return;
 
-    if( (int) pieces.size() <= bodyConnected )
+    // (hero finding 8) A tie goes pad to pad when the body needs vias for it: no vias at all
+    int bodyVias = 0;
+
+    for( const RUN& run : m_runs )
+    {
+        for( const PIECE& piece : run.m_pieces )
+            bodyVias += piece.m_kind == PIECE_KIND::VIA ? 1 : 0;
+    }
+
+    if( (int) pieces.size() < bodyConnected
+        || ( (int) pieces.size() == bodyConnected && bodyVias == 0 ) )
     {
         refuse( DIRECT_REFUSAL::NO_BETTER );
         m_directWhy.m_count = (int) pieces.size();
@@ -1790,6 +1815,59 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
         }
     }
 
+    // (hero finding 9) An end fan leaving a net out where two of that end's pads stand one
+    // behind the other: the order that puts the nearer one's net on the pads' side is built too,
+    // and kept when it connects more and has no more of the body's own problems
+    if( m_valid && m_alongPairs && !m_params.m_alongTies && !m_params.m_problemsOnly )
+    {
+        bool endGap = false;
+
+        for( const FAN_GAP& gap : m_fanGaps )
+            endGap |= !gap.m_peel;
+
+        if( endGap )
+        {
+            PARAMS params = m_params;
+            params.m_alongTies = true;
+
+            BRAID_BUNDLE along( aStart, aEnd, aSpine, params );
+
+            auto connected =
+                    []( const BRAID_BUNDLE& aBundle )
+                    {
+                        std::set<int> out;
+
+                        for( const FAN_GAP& gap : aBundle.m_fanGaps )
+                            out.insert( gap.m_net );
+
+                        return (int) aBundle.m_runs.size() - (int) out.size();
+                    };
+
+            auto bodyProblems =
+                    []( const BRAID_BUNDLE& aBundle )
+                    {
+                        return std::count_if( aBundle.m_problems.begin(), aBundle.m_problems.end(),
+                                              []( const PROBLEM& aProblem )
+                                              {
+                                                  return aProblem.m_kind != PROBLEM_KIND::FAN_ROOM;
+                                              } );
+                    };
+
+            if( along.IsValid() && connected( along ) > connected( *this )
+                && bodyProblems( along ) <= bodyProblems( *this ) )
+            {
+                const int probes = m_probes;
+
+                *this = std::move( along );
+                m_params.m_alongTies = false;
+                m_probes += probes;
+                return;
+            }
+
+            m_probes += along.ProbeCount();
+        }
+    }
+
     if( m_uniform || !m_valid || ( m_settled && ( m_fits || !m_params.m_uniformIfItFits ) ) )
         return;
 
@@ -1932,7 +2010,7 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
     // The order across: tied pads as their nets go in aOther (none crossing), else nearest the
     // body first, the front layer first, then by net: nothing the spine's direction decides
     auto orderOf =
-            []( std::vector<ACROSS_KEY> aKeys, const std::vector<int>& aOther )
+            [&]( std::vector<ACROSS_KEY> aKeys, const std::vector<int>& aOther )
             {
                 std::map<int, int> rank;
 
@@ -1952,24 +2030,68 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
                     groupOf[key.m_net] = key.m_group;
                 }
 
+                // (hero finding 9) Two pads tied across but one behind the other along the
+                // spine (two pads of a row the spine ends beside, H1.4 and H1.6) are not side by
+                // side: the fan to the further one passes the nearer one, so the nearer one's net
+                // takes the lane on the pads' side, whatever the other end's order.  Per such
+                // group, the side the pads lie on (-1: lane 0's).
+                std::map<int, double> alongSide;
+
+                {
+                    std::map<int, std::vector<const ACROSS_KEY*>> groups;
+
+                    for( const ACROSS_KEY& key : aKeys )
+                        groups[key.m_group].push_back( &key );
+
+                    for( const auto& [g, keys] : groups )
+                    {
+                        if( keys.size() != 2 )
+                            continue;
+
+                        const double along = std::abs( keys[0]->m_away - keys[1]->m_away );
+                        const double across = std::abs( keys[0]->m_across - keys[1]->m_across );
+                        const double side = keys[0]->m_across + keys[1]->m_across;
+
+                        if( along > std::max( across, 2.0 * tieAcross ) && std::abs( side ) > tieAcross )
+                        {
+                            m_alongPairs = true;
+
+                            if( m_params.m_alongTies )
+                                alongSide[g] = side < 0.0 ? -1.0 : 1.0;
+                        }
+                    }
+                }
+
                 auto rankOf =
                         [&]( int aNet )
                         {
                             auto it = rank.find( aNet );
 
-                            if( it == rank.end() || groupSize[groupOf[aNet]] > 2 )
+                            if( it == rank.end() || groupSize[groupOf[aNet]] > 2
+                                || alongSide.count( groupOf[aNet] ) )
+                            {
                                 return std::numeric_limits<int>::max();
+                            }
 
                             return it->second;
+                        };
+
+                // Along such a pair the nearer first on lane 0's side, last on the other
+                auto awayOf =
+                        [&]( const ACROSS_KEY& aKey )
+                        {
+                            auto it = alongSide.find( aKey.m_group );
+                            return it != alongSide.end() && it->second > 0.0 ? -aKey.m_away
+                                                                              : aKey.m_away;
                         };
 
                 std::stable_sort( aKeys.begin(), aKeys.end(),
                                   [&]( const ACROSS_KEY& aA, const ACROSS_KEY& aB )
                                   {
                                       return std::make_tuple( aA.m_group, rankOf( aA.m_net ),
-                                                              aA.m_away, aA.m_back, aA.m_net )
+                                                              awayOf( aA ), aA.m_back, aA.m_net )
                                              < std::make_tuple( aB.m_group, rankOf( aB.m_net ),
-                                                                aB.m_away, aB.m_back, aB.m_net );
+                                                                awayOf( aB ), aB.m_back, aB.m_net );
                                   } );
 
                 std::vector<int> order;
@@ -2463,8 +2585,20 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
     int        deltaSegment = -1;
     double     deltaDepth = std::numeric_limits<double>::max();
 
+    // (hero finding 2) How far the room may take the cut: from the first spot with every pad
+    // ahead, as far as the fan there lacks and a bundle width more (on a straight the depth
+    // grows as fast as the cut).  Not on until the fan has its room wherever that is: through
+    // bends the depth grows slower than the cut, and a fan that took the whole S-bend near the
+    // end as straight tracks is worse than a cramped one (which the bundle then reports, and
+    // build() weighs against no room at all, PARAMS::m_fanRoomFallback)
+    double aheadAt = -1.0;
+    double bound = std::numeric_limits<double>::max();
+
     for( double t : cuts )
     {
+        if( t > bound + S_EPSILON )
+            break;
+
         if( inCorner( t ) )
             continue;
 
@@ -2596,6 +2730,24 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
 
         if( ahead && ( need <= 0.0 || deltaFits ) )
             return t;
+
+        if( ahead && aheadAt < 0.0 )
+        {
+            aheadAt = t;
+
+            double lacks = std::max( 0.0, need );
+
+            // (the delta's depth, when the delta could do: pads on the front layer only)
+            bool viaPads = false;
+
+            for( const PAD_END* pad : near )
+                viaPads |= !pad->m_onFront && m_params.m_fan.m_viaFan;
+
+            if( curved && !viaPads && deltaDepth < std::numeric_limits<double>::max() )
+                lacks = std::min( lacks, std::max( 0.0, deltaDepth ) );
+
+            bound = t + lacks + width;
+        }
 
         if( ahead && need < bestNeed )
         {
@@ -3069,6 +3221,48 @@ void BRAID_BUNDLE::geometry( const std::vector<VECTOR2D>& aSpine )
         }
     }
 
+    // (hero finding 4) The ramps' measure of length: a corner counts for as much of its
+    // arclength as its inside lane at the widest keeps of the radius
+    m_sp.m_us.clear();
+    m_sp.m_ucum.clear();
+    m_rampBarriers.clear();
+
+    if( m_params.m_fan.m_arcs && !m_uniform && m_pitch != m_tight && m_length > 0.0 )
+    {
+        // Per segment its weight: 1 on a straight, on a corner the share its inside lane at the
+        // widest keeps of the radius
+        std::vector<double> segW( m_sp.m_onArc.size(), 1.0 );
+
+        for( size_t j = 0; j < m_sp.m_onArc.size(); j++ )
+        {
+            if( !m_sp.m_onArc[j] )
+                continue;
+
+            const PATH::ARC* arc = m_sp.ArcAt( ( m_sp.m_cum[j] + m_sp.m_cum[j + 1] ) / 2.0 );
+
+            // A corner left as chords (sharpened) has miters, not one radius: no ramp crosses it
+            if( !arc )
+            {
+                m_rampBarriers.push_back( { m_sp.m_cum[j], m_sp.m_cum[j + 1] } );
+                segW[j] = MIN_RAMP_WEIGHT;
+                continue;
+            }
+
+            const double keep = 1.0 - HalfWidth() / std::max( 1.0, arc->m_radius );
+
+            segW[j] = std::clamp( CORNER_RAMP_SHARE * keep * keep, MIN_RAMP_WEIGHT, 1.0 );
+        }
+
+        m_sp.m_us = m_sp.m_cum;
+        m_sp.m_ucum = { 0.0 };
+
+        for( size_t j = 0; j < segW.size(); j++ )
+        {
+            m_sp.m_ucum.push_back( m_sp.m_ucum.back()
+                                   + segW[j] * ( m_sp.m_cum[j + 1] - m_sp.m_cum[j] ) );
+        }
+    }
+
     // The fit leaves room for every corner; this is only ever rounding's slack
     for( const auto& [a, b] : sharpened )
         addProblem( PROBLEM_KIND::CORNER, m_sp.m_cum[a], m_sp.m_cum[b] );
@@ -3153,6 +3347,36 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
     for( size_t i = 1; i < last; i++ )
         tangents[i] = tangentOf( turnAt( aSpine, i ), m_radius );
 
+    // (hero finding 8) A gentle bend rounded at the bundle's least radius is a corner to the
+    // eye: its arc a fraction of a millimetre.  A corner whose arc would be shorter than
+    // GENTLE_ARC_WIDTHS bundle widths takes a radius that makes it that long, as far as half
+    // the straight left on each side of it allows (the other half is its neighbour's), never
+    // less than the least radius.  Not with stages: their windows stand on the straights, and
+    // a bundle with stages is rounded for its spread width, its radius larger already; nor with
+    // nets leaving along the way, whose peels turn out of the lanes there.
+    std::vector<double> gentle( aSpine.size(), 0.0 );
+    const bool          gentleOn = m_plan && m_plan->StageCount() == 0 && !m_peelOn;
+
+    for( size_t i = 1; i < last; i++ )
+    {
+        const double theta = turnAt( aSpine, i );
+
+        if( theta < 1e-3 || theta > M_PI - 1e-3 )
+            continue;
+
+        const double slackIn = ( aSpine[i] - aSpine[i - 1] ).EuclideanNorm() - tangents[i - 1]
+                               - tangents[i];
+        const double slackOut = ( aSpine[i + 1] - aSpine[i] ).EuclideanNorm() - tangents[i]
+                                - tangents[i + 1];
+        const double room = tangents[i] + 0.5 * std::max( 0.0, std::min( slackIn, slackOut ) );
+        const double want = GENTLE_ARC_WIDTHS * Width() / theta;
+
+        // (a turn whose arc at the least radius is long enough already keeps it: the straights
+        // between are what the stages stand on)
+        if( gentleOn && want > m_radius && m_radius * theta < GENTLE_ARC_WIDTHS * Width() )
+            gentle[i] = std::min( tangentOf( theta, want ), room );
+    }
+
     for( size_t i = 1; i < last; i++ )
     {
         VECTOR2D tin = unit( aSpine[i] - aSpine[i - 1] );
@@ -3184,6 +3408,11 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
             tangent = avail;
             radius = tangent / std::tan( theta / 2.0 );
             sharpened = true;
+        }
+        else if( gentle[i] > tangent + 1.0 )
+        {
+            tangent = gentle[i];
+            radius = tangent / std::tan( theta / 2.0 );
         }
 
         VECTOR2D a = aSpine[i] - tin * tangent;
@@ -3466,6 +3695,7 @@ void BRAID_BUNDLE::spreadUnsettled( const std::vector<VECTOR2D>& aSpine,
     {
         const std::vector<WINDOW> windows = m_windows;
         const std::vector<WINDOW> base = m_baseWindows;
+        const std::vector<NUDGE_NOTE> notes = m_nudgeNotes;
         const double              overrun = m_overrun;
         std::vector<PROBLEM>      overruns;
 
@@ -3481,6 +3711,7 @@ void BRAID_BUNDLE::spreadUnsettled( const std::vector<VECTOR2D>& aSpine,
         layoutWindows();
         m_windows = windows;
         m_baseWindows = base;
+        m_nudgeNotes = notes;
         m_overrun = overrun;
 
         for( const PROBLEM& problem : overruns )
@@ -3583,7 +3814,8 @@ bool BRAID_BUNDLE::detourAll( std::vector<VECTOR2D>& aSpine )
 }
 
 
-bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, double& aLo )
+bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, double& aLo,
+                            bool aCombined )
 {
     // Detours are for the bundle where no via is near: its width and pitch there.  Corners are
     // rounded for the widest bundle wherever they are.
@@ -3614,9 +3846,13 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
     {
         for( int side = 0; side < 2; side++ )
         {
+            // (hero finding 3) Around both: the front layer open too over the widened obstacle
             if( smallest[side] < 0.0
                 && !blockedBoth( m_sp, aSpan.m_s0 - pitch, aSpan.m_s1 + pitch,
-                                 side == 0 ? d : -d ) )
+                                 side == 0 ? d : -d )
+                && ( !aCombined
+                     || frontBlocked( m_sp, aSpan.m_s0 - pitch, aSpan.m_s1 + pitch, nullptr,
+                                      side == 0 ? d : -d ) <= 0.0 ) )
             {
                 smallest[side] = d;
             }
@@ -3802,6 +4038,12 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
                 return pts;
             };
 
+    // (hero finding 3) The front layer blocked near the obstacle on the spine as it is, besides
+    // the obstacle (found once, when a detour is first checked), and the least worse detour
+    std::optional<double> before;
+    double                worseCost = std::numeric_limits<double>::max();
+    std::vector<double>   worseHits;
+
     for( const SHIFT_TRY& candidate : candidates )
     {
         const double shift = candidate.m_shift;
@@ -3885,6 +4127,38 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
                     if( blockedBoth( trial, lo, hi, 0.0 ) )
                         continue;
 
+                    // (hero finding 3) ... and when it runs into nothing on the front layer that
+                    // the spine did not (another hole, a part): else an underpass, two vias a
+                    // net, is the price.  The least such is kept for a combined try.
+                    if( !before )
+                    {
+                        const double s0 = m_sp.ArclengthAt( from ) - 2.0 * radius;
+                        const double s1 = m_sp.ArclengthAt( to ) + 2.0 * radius;
+
+                        before = std::max( 0.0, frontBlocked( m_sp, s0, s1 )
+                                                        - ( aSpan.m_s1 - aSpan.m_s0 ) );
+                    }
+
+                    std::vector<SPAN> hits;
+                    const double      cost = frontBlocked( trial, lo, hi, &hits );
+
+                    if( cost > *before + 2.0 * m_step )
+                    {
+                        if( cost < worseCost )
+                        {
+                            worseCost = cost;
+                            worseHits.clear();
+
+                            for( const SPAN& hit : hits )
+                            {
+                                worseHits.push_back( m_sp.ArclengthAt( trial.PointAt( hit.m_s0, 0.0 ) ) );
+                                worseHits.push_back( m_sp.ArclengthAt( trial.PointAt( hit.m_s1, 0.0 ) ) );
+                            }
+                        }
+
+                        continue;
+                    }
+
                     aSpine = std::move( pts );
                     m_sp = std::move( trial );
                     m_length = m_sp.Length();
@@ -3895,6 +4169,27 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
                 }
             }
         }
+    }
+
+    // (hero finding 3) Every detour ran into something on the front layer the spine did not:
+    // once, one detour around both, the obstacle widened over what the least worse one hit
+    // (only what lies near it on the spine).  Else the spot stays blocked (reported), not a
+    // detour into worse trouble.
+    if( !aCombined && !worseHits.empty() )
+    {
+        SPAN wide = aSpan;
+
+        for( double s : worseHits )
+        {
+            if( std::abs( s - ( aSpan.m_s0 + aSpan.m_s1 ) / 2.0 ) < DetourReach() )
+            {
+                wide.m_s0 = std::min( wide.m_s0, s );
+                wide.m_s1 = std::max( wide.m_s1, s );
+            }
+        }
+
+        if( wide.m_s0 < aSpan.m_s0 - S_EPSILON || wide.m_s1 > aSpan.m_s1 + S_EPSILON )
+            return deflect( aSpine, wide, aLo, true );
     }
 
     return false;
@@ -3974,6 +4269,76 @@ bool BRAID_BUNDLE::blockedBoth( const PATH& aPath, double aS0, double aS1, doubl
     }
 
     return false;
+}
+
+
+double BRAID_BUNDLE::frontBlocked( const PATH& aPath, double aS0, double aS1,
+                                   std::vector<SPAN>* aSpans, double aShift )
+{
+    const double coarse = std::max( m_step, PROBE_CELL_PITCHES * m_pitch );
+
+    aS0 = std::max( 0.0, aS0 );
+    aS1 = std::min( aPath.Length(), aS1 );
+
+    if( !m_params.m_trackBlocked || aS1 <= aS0 )
+        return 0.0;
+
+    std::vector<double> cuts = { aS0, aS1 };
+    std::vector<double> line;
+
+    for( size_t j = 0; j + 1 < aPath.m_cum.size(); j++ )
+    {
+        if( aPath.m_cum[j + 1] <= aS0 || aPath.m_cum[j] >= aS1 )
+            continue;
+
+        if( aPath.m_cum[j] > aS0 )
+            cuts.push_back( aPath.m_cum[j] );
+
+        line.clear();
+        lineBounds( aPath.m_pts[j], aPath.m_tangent[j], aPath.m_cum[j + 1] - aPath.m_cum[j],
+                    coarse, line );
+
+        for( double d : line )
+        {
+            if( aPath.m_cum[j] + d > aS0 && aPath.m_cum[j] + d < aS1 )
+                cuts.push_back( aPath.m_cum[j] + d );
+        }
+    }
+
+    std::sort( cuts.begin(), cuts.end() );
+
+    double total = 0.0;
+
+    for( size_t c = 0; c + 1 < cuts.size(); c++ )
+    {
+        if( cuts[c + 1] - cuts[c] < S_EPSILON )
+            continue;
+
+        const int every =
+                onArc( aPath.m_cum, aPath.m_onArc, ( cuts[c] + cuts[c + 1] ) / 2.0 ) ? 2 : 1;
+
+        for( int half = 0; half <= 2 * ( m_lanes - 1 ); half += every )
+        {
+            const SEG seg( toGrid( aPath.PointAt( cuts[c], offsetOf( half / 2.0, cuts[c] ) + aShift ) ),
+                           toGrid( aPath.PointAt( cuts[c + 1],
+                                                  offsetOf( half / 2.0, cuts[c + 1] ) + aShift ) ) );
+
+            m_probes++;
+
+            if( m_params.m_trackBlocked( seg, m_params.m_frontLayer, -1 )
+                || sidePadBlocked( seg, m_params.m_frontLayer, -1 ) )
+            {
+                total += cuts[c + 1] - cuts[c];
+
+                if( aSpans )
+                    aSpans->push_back( { cuts[c], cuts[c + 1] } );
+
+                break;
+            }
+        }
+    }
+
+    return total;
 }
 
 
@@ -4358,6 +4723,7 @@ void BRAID_BUNDLE::layoutWindows()
 
     m_windows.clear();
     m_baseWindows.clear();
+    m_nudgeNotes.clear();
     m_overrun = 0.0;
 
     const int stages = m_plan->StageCount();
@@ -4410,6 +4776,11 @@ void BRAID_BUNDLE::layoutWindows()
         return;
     }
 
+    bool nudged = false;
+
+    for( double nudge : m_params.m_stageNudges )
+        nudged |= nudge != 0.0;
+
     // Not clear of the obstacles: on the straights regardless of what is blocked there, each
     // window standing on something reported.  The lanes keep their spacing; what they run
     // through is reported, and the placer will not commit it.
@@ -4424,6 +4795,14 @@ void BRAID_BUNDLE::layoutWindows()
     {
         bool reported = false;
 
+        // (hero finding 1) Windows on what is blocked still take their nudges, as far as the
+        // straights allow: a clear spot near the one asked for when there is one, else the
+        // spot itself regardless; the windows not clear are reported below
+        m_baseWindows = m_windows;
+
+        if( nudged && !nudgeWindows( true ) )
+            m_windows = m_baseWindows;
+
         for( const WINDOW& w : m_windows )
         {
             if( windowFrom( w.m_stage, w.m_s0, w.m_s1 - w.m_s0 ) != w.m_s0 )
@@ -4436,8 +4815,6 @@ void BRAID_BUNDLE::layoutWindows()
         if( !reported )
             addProblem( PROBLEM_KIND::SQUEEZED, begin, std::max( begin, end ) );
 
-        // Windows on what is blocked promise nothing; they take no nudges
-        m_baseWindows = m_windows;
         return;
     }
 
@@ -4486,10 +4863,23 @@ void BRAID_BUNDLE::layoutWindows()
     }
 
     m_baseWindows = m_windows;
+
+    // Squeezed back to back over the whole body: nothing to nudge
+    for( int k = 0; nudged && k < stages; k++ )
+    {
+        const double nudge = k < (int) m_params.m_stageNudges.size() ? m_params.m_stageNudges[k]
+                                                                      : 0.0;
+
+        if( nudge != 0.0 )
+        {
+            m_nudgeNotes.push_back( { k, nudge, 0.0, NUDGE_STOP::NO_ROOM,
+                                      m_windows[k].m_s0 + nudge, true } );
+        }
+    }
 }
 
 
-bool BRAID_BUNDLE::nudgeWindows()
+bool BRAID_BUNDLE::nudgeWindows( bool aLoose )
 {
     const std::vector<WINDOW>& base = m_baseWindows;
     const int                  stages = (int) base.size();
@@ -4538,8 +4928,27 @@ bool BRAID_BUNDLE::nudgeWindows()
     for( int k = stages - 1; k >= 0; k-- )
         after[k] = after[k + 1] + ( base[k].m_s1 - base[k].m_s0 ) + gap;
 
-    std::vector<WINDOW> placed;
-    double              cursor = windowsBegin();
+    std::vector<WINDOW>     placed;
+    std::vector<NUDGE_NOTE> notes;
+    double                  cursor = windowsBegin();
+
+    // Every stage nudged gets a note: where it landed, and what stopped it short
+    auto dropped =
+            [&]()
+            {
+                m_nudgeNotes.clear();
+
+                for( int k = 0; k < stages; k++ )
+                {
+                    if( nudgeOf( k ) != 0.0 )
+                    {
+                        m_nudgeNotes.push_back( { k, nudgeOf( k ), 0.0, NUDGE_STOP::NO_ROOM,
+                                                  base[k].m_s0 + nudgeOf( k ), false } );
+                    }
+                }
+
+                return false;
+            };
 
     for( int k = 0; k < stages; k++ )
     {
@@ -4556,27 +4965,117 @@ bool BRAID_BUNDLE::nudgeWindows()
             stop = std::min( hi, base[k + 1].m_s0 + nudgeOf( k + 1 ) - gap - length );
 
         double at = -1.0;
+        bool   squeezed = false;
 
-        if( stop >= lo )
-            at = nearest( k, target, length, lo, stop );
+        // Loose (the windows on what is blocked already): a clear spot only near the one asked
+        // for, then the spot itself on a straight regardless
+        const double reach = aLoose ? std::max( std::abs( nudgeOf( k ) ), length )
+                                    : std::numeric_limits<double>::infinity();
+        const double nearLo = std::max( lo, target - reach );
+
+        if( stop >= nearLo )
+            at = nearest( k, target, length, nearLo, std::min( stop, target + reach ) );
 
         if( at < 0.0 && hi > stop && hi >= lo )
-            at = nearest( k, target, length, std::max( lo, stop ), hi );
+        {
+            const double from = std::max( lo, stop );
+
+            if( std::min( hi, target + reach ) >= from )
+                at = nearest( k, target, length, from, std::min( hi, target + reach ) );
+        }
+
+        if( at < 0.0 && aLoose )
+        {
+            m_ignoreObstacles = true;
+
+            if( stop >= lo )
+                at = nearest( k, target, length, lo, stop );
+
+            if( at < 0.0 && hi > stop && hi >= lo )
+                at = nearest( k, target, length, std::max( lo, stop ), hi );
+
+            m_ignoreObstacles = false;
+            squeezed = at >= 0.0;
+        }
 
         if( at < 0.0 )
-            return false;
+            return dropped();
 
         placed.push_back( { k, at, at + length } );
         cursor = at + length + gap;
+
+        if( nudgeOf( k ) == 0.0 )
+            continue;
+
+        NUDGE_NOTE note{ k, nudgeOf( k ), at - base[k].m_s0, NUDGE_STOP::NONE, target, squeezed };
+
+        if( std::abs( at - target ) > m_step )
+        {
+            // What is at the spot asked for: the body's ends, a neighbour, else the first rule
+            // the window breaks there
+            // (past them, what is at the last spot inside, when it lands further off)
+            const double inside = std::clamp( target, lo, std::max( lo, hi ) );
+
+            if( target > stop + S_EPSILON && at <= stop + S_EPSILON && target <= hi + S_EPSILON )
+                note.m_stop = NUDGE_STOP::NEIGHBOUR;
+            else if( std::abs( at - inside ) > 2.0 * m_step )
+                windowFrom( k, inside, length, &note.m_stop );
+
+            if( note.m_stop == NUDGE_STOP::NONE )
+            {
+                if( target < lo - S_EPSILON )
+                    note.m_stop = k == 0 ? NUDGE_STOP::BODY_START : NUDGE_STOP::NEIGHBOUR;
+                else if( target > hi + S_EPSILON )
+                    note.m_stop = k + 1 == stages ? NUDGE_STOP::BODY_END : NUDGE_STOP::NEIGHBOUR;
+                else if( target > stop + S_EPSILON && at <= stop + S_EPSILON )
+                    note.m_stop = NUDGE_STOP::NEIGHBOUR;
+            }
+
+            if( note.m_stop == NUDGE_STOP::NONE )
+                note.m_stop = NUDGE_STOP::NEIGHBOUR;
+        }
+
+        notes.push_back( note );
     }
 
     m_windows = std::move( placed );
+    m_nudgeNotes = std::move( notes );
     return true;
 }
 
 
-double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
+const char* BRAID_BUNDLE::NudgeStopWords( NUDGE_STOP aStop )
 {
+    switch( aStop )
+    {
+    case NUDGE_STOP::NONE:       return "";
+    case NUDGE_STOP::BODY_START: return "the body's start (the stages keep a runway and their "
+                                        "spread's ramp from it)";
+    case NUDGE_STOP::BODY_END:   return "the body's end (the stages keep a runway and their "
+                                        "spread's ramp from it)";
+    case NUDGE_STOP::NEIGHBOUR:  return "a neighbouring stage (stages keep their order and a gap)";
+    case NUDGE_STOP::CORNER:     return "a bend in the spine (a stage stands on one straight)";
+    case NUDGE_STOP::BLOCKED:    return "copper in the way there";
+    case NUDGE_STOP::UNDERPASS:  return "an underpass there";
+    case NUDGE_STOP::SPREAD:     return "no room there for the lanes to spread for its vias";
+    case NUDGE_STOP::VIA_SPOT:   return "no clear spot for its vias there";
+    case NUDGE_STOP::NO_ROOM:    return "no legal spot for every stage at once, so the nudges "
+                                        "were dropped";
+    }
+
+    return "";
+}
+
+
+double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength, NUDGE_STOP* aWhy ) const
+{
+    auto why =
+            [&]( NUDGE_STOP aStop )
+            {
+                if( aWhy && *aWhy == NUDGE_STOP::NONE )
+                    *aWhy = aStop;
+            };
+
     const double never = std::numeric_limits<double>::max();
     const double s1 = aS0 + aLength;
     const double gap = m_pitch;
@@ -4595,6 +5094,8 @@ double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
 
     if( !onStraight )
     {
+        why( NUDGE_STOP::CORNER );
+
         for( const SPAN& straight : m_straights )
         {
             if( straight.m_s0 > aS0 + S_EPSILON )
@@ -4613,14 +5114,20 @@ double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
         for( const SPAN& span : *spans )
         {
             if( !m_ignoreObstacles && span.m_s0 <= s1 && span.m_s1 >= aS0 )
+            {
                 past = std::max( past, span.m_s1 + m_step );
+                why( NUDGE_STOP::BLOCKED );
+            }
         }
     }
 
     for( const SPAN& under : m_underpasses )
     {
         if( under.m_s0 - gap < s1 && under.m_s1 + gap > aS0 )
+        {
             past = std::max( past, under.m_s1 + gap );
+            why( NUDGE_STOP::UNDERPASS );
+        }
     }
 
     // Its spread opens and closes on straights inside the body, and, ramps and all, keeps clear
@@ -4628,20 +5135,29 @@ double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
     if( !m_ignoreObstacles && !m_uniform && m_pitch != m_tight )
     {
         const double slack = m_viaReach + 2.0 * m_step;
-        const double in = rampBefore( aS0 - slack ) - m_ramp;
-        const double out = rampAfter( s1 + slack ) + m_ramp;
+        const double in = rampIn( rampBefore( aS0 - slack ) );
+        const double out = rampOut( rampAfter( s1 + slack ) );
 
         if( !std::isfinite( out ) && !m_params.m_spreadEnds[1] )
+        {
+            why( NUDGE_STOP::SPREAD );
             return never;
+        }
 
         if( !std::isfinite( in ) && !m_params.m_spreadEnds[0] )
+        {
             past = std::max( past, aS0 + m_step );
+            why( NUDGE_STOP::SPREAD );
+        }
 
         for( const SPAN& span : m_spreadBlocked )
         {
             // Past it; or, when only a ramp pushed back past a corner reaches it, a step on
             if( span.m_s0 < out && span.m_s1 > in )
+            {
                 past = std::max( { past, span.m_s1 + m_viaReach + m_ramp, aS0 + m_step } );
+                why( NUDGE_STOP::SPREAD );
+            }
         }
     }
 
@@ -4659,7 +5175,10 @@ double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
     }
 
     if( !m_ignoreObstacles && ( !viaSpotOk( aS0, before ) || !viaSpotOk( s1, after ) ) )
+    {
+        why( NUDGE_STOP::VIA_SPOT );
         return aS0 + m_step;
+    }
 
     return aS0;
 }
@@ -4837,11 +5356,20 @@ double BRAID_BUNDLE::pitchAt( double aS ) const
         if( aS >= z.m_s0 && aS <= z.m_s1 )
             return m_pitch;
 
+        // (hero finding 4) Along the ramps' measure: on a straight the arclength itself
         if( aS > z.m_in && aS < z.m_s0 )
-            return m_tight + delta * smoothstep( ( aS - z.m_in ) / ( z.m_s0 - z.m_in ) );
+        {
+            const double u = rampU( aS );
+            const double u0 = rampU( z.m_in );
+            return m_tight + delta * smoothstep( ( u - u0 ) / ( rampU( z.m_s0 ) - u0 ) );
+        }
 
         if( aS > z.m_s1 && aS < z.m_out )
-            return m_tight + delta * smoothstep( ( z.m_out - aS ) / ( z.m_out - z.m_s1 ) );
+        {
+            const double u = rampU( aS );
+            const double u1 = rampU( z.m_out );
+            return m_tight + delta * smoothstep( ( u1 - u ) / ( u1 - rampU( z.m_s1 ) ) );
+        }
     }
 
     return m_tight;
@@ -4875,10 +5403,16 @@ std::vector<double> BRAID_BUNDLE::rampSamples() const
         for( double u : grid )
         {
             if( std::isfinite( z.m_in ) )
-                out.push_back( z.m_in + u * ( z.m_s0 - z.m_in ) );
+            {
+                const double a = rampU( z.m_in );
+                out.push_back( rampS( a + u * ( rampU( z.m_s0 ) - a ) ) );
+            }
 
             if( std::isfinite( z.m_out ) )
-                out.push_back( z.m_out - u * ( z.m_out - z.m_s1 ) );
+            {
+                const double b = rampU( z.m_out );
+                out.push_back( rampS( b - u * ( b - rampU( z.m_s1 ) ) ) );
+            }
         }
     }
 
@@ -4930,6 +5464,25 @@ double BRAID_BUNDLE::rampBefore( double aS ) const
             best = std::max( best, t );
     }
 
+    // (hero finding 4) With arcs a ramp may cross corners (rampU()): where no straight before aS
+    // has room for it at all (a curling spine: the spread ran from the body's start), it ends
+    // near aS when the spine before has room
+    if( m_sp.m_ucum.empty() || std::isfinite( best ) )
+        return best;
+
+    // ... its tight end on a straight (the lanes a track pitch apart there have nanometres to
+    // spare, which a corner's arcs take), so as late as that allows within a ramp of aS
+    for( double t = std::min( aS, m_length ); t >= aS - m_ramp && t > best; t -= m_step )
+    {
+        const double in = rampIn( t );
+
+        if( rampU( t ) - m_ramp >= -S_EPSILON && in >= -S_EPSILON && !onArcAt( in )
+            && !overlaps( m_rampBarriers, in, t ) )
+        {
+            return t;
+        }
+    }
+
     return best;
 }
 
@@ -4949,7 +5502,92 @@ double BRAID_BUNDLE::rampAfter( double aS ) const
             best = std::min( best, t );
     }
 
+    // (hero finding 4) As rampBefore(): across corners where no straight after aS has room
+    if( m_sp.m_ucum.empty() || std::isfinite( best ) )
+        return best;
+
+    for( double t = std::max( aS, 0.0 ); t <= aS + m_ramp && t < best; t += m_step )
+    {
+        const double out = rampOut( t );
+
+        if( rampU( m_length ) - rampU( t ) - m_ramp >= -S_EPSILON && out <= m_length + S_EPSILON
+            && !onArcAt( out ) && !overlaps( m_rampBarriers, t, out ) )
+        {
+            return t;
+        }
+    }
+
     return best;
+}
+
+
+double BRAID_BUNDLE::rampU( double aS ) const
+{
+    const std::vector<double>& u = m_sp.m_ucum;
+    const std::vector<double>& s = m_sp.m_us;
+
+    if( u.empty() || u.size() != s.size() || !std::isfinite( aS ) )
+        return aS;
+
+    if( aS <= 0.0 )
+        return aS;
+
+    if( aS >= s.back() )
+        return u.back() + ( aS - s.back() );
+
+    const size_t j = std::upper_bound( s.begin(), s.end(), aS ) - s.begin() - 1;
+    const double ds = s[j + 1] - s[j];
+
+    return ds > 0.0 ? u[j] + ( u[j + 1] - u[j] ) * ( aS - s[j] ) / ds : u[j];
+}
+
+
+double BRAID_BUNDLE::rampS( double aU ) const
+{
+    const std::vector<double>& u = m_sp.m_ucum;
+    const std::vector<double>& s = m_sp.m_us;
+
+    if( u.empty() || u.size() != s.size() || !std::isfinite( aU ) )
+        return aU;
+
+    if( aU <= 0.0 )
+        return aU;
+
+    if( aU >= u.back() )
+        return s.back() + ( aU - u.back() );
+
+    const size_t j = std::upper_bound( u.begin(), u.end(), aU ) - u.begin() - 1;
+    const double du = u[j + 1] - u[j];
+
+    return du > 0.0 ? s[j] + ( s[j + 1] - s[j] ) * ( aU - u[j] ) / du : s[j];
+}
+
+
+bool BRAID_BUNDLE::onArcAt( double aS ) const
+{
+    return onArc( m_sp.m_cum, m_sp.m_onArc, aS );
+}
+
+
+double BRAID_BUNDLE::rampIn( double aS ) const
+{
+    if( !std::isfinite( aS ) )
+        return aS;
+
+    const double in = rampS( rampU( aS ) - m_ramp );
+
+    return in;
+}
+
+
+double BRAID_BUNDLE::rampOut( double aS ) const
+{
+    if( !std::isfinite( aS ) )
+        return aS;
+
+    const double out = rampS( rampU( aS ) + m_ramp );
+
+    return out;
 }
 
 
@@ -5003,7 +5641,7 @@ std::vector<BRAID_BUNDLE::SPREAD> BRAID_BUNDLE::spreadsFor( std::vector<SPAN> aF
         {
             const double s0 = rampBefore( flat.m_s0 );
             const double s1 = rampAfter( flat.m_s1 );
-            const SPREAD z = { s0 - m_ramp, s0, s1, s1 + m_ramp };
+            const SPREAD z = { rampIn( s0 ), s0, s1, rampOut( s1 ) };
 
             if( !out.empty() && z.m_in < out.back().m_out + S_EPSILON )
             {
@@ -5594,8 +6232,22 @@ SHAPE_LINE_CHAIN BRAID_BUNDLE::laneArcs( int aNet, double aS0, double aS1,
 
         if( const SPAN* span = movingAt( mid ) )
         {
-            BRAID_ARCS::AppendCurve( chain, lane, a, b, end, m_params.m_fan.m_chordError, aNodes,
-                                     span->m_s0, span->m_s1 );
+            // (hero finding 4) A ramp over a corner: neighbouring lanes there are not scaled
+            // copies of one another, so their fits' errors do not agree; the whole motion
+            // fitted that much closer
+            bool crossing = false;
+
+            for( size_t j = 0; j < m_sp.m_onArc.size() && j + 1 < m_sp.m_cum.size(); j++ )
+            {
+                crossing |= m_sp.m_onArc[j] && m_sp.m_cum[j] < span->m_s1
+                            && m_sp.m_cum[j + 1] > span->m_s0;
+            }
+
+            const int error = crossing ? std::max( 1, m_params.m_fan.m_chordError / CORNER_FIT_SHARE )
+                                       : m_params.m_fan.m_chordError;
+
+            BRAID_ARCS::AppendCurve( chain, lane, a, b, end, error, aNodes, span->m_s0,
+                                     span->m_s1 );
         }
         else if( arc )
         {

@@ -103,6 +103,7 @@
  *           {"via_diameter": mm}, {"via_drill": mm},   // 0: the rules'; raised to the minimums
  *           {"ramp_slope": x},                  // rise over run where lanes spread; 1 is 45 deg
  *           {"uniform_pitch": true},            // one pitch throughout
+ *           {"commit_left_out": true},          // accept commits nets left out too (stubs)
  *           {"min_bend_radius": mm},            // 0: the bundle's own; less is raised to it
  *           {"crossing_slope": x},              // 0.15 .. 0.9 (the shortest crossing)
  *           {"crossing_lead": mm},              // straight lead at a stage's vias; 0: none
@@ -251,6 +252,15 @@ std::string utf8( const wxString& aText )
 double toMm( double aIU )
 {
     return std::round( aIU ) / 1e6;
+}
+
+
+/// Millimetres in words, to a tenth of a mm
+std::string mmText( double aMm )
+{
+    char buf[32];
+    std::snprintf( buf, sizeof( buf ), "%.1f", aMm );
+    return buf;
 }
 
 
@@ -700,8 +710,8 @@ private:
             m_pads = aBundle.at( "pads" );
             m_items = findPads( m_pads, why );
 
-            if( m_items.size() < 2 && why.empty() )
-                why = "fewer than two pads found";
+            if( m_items.empty() && why.empty() )
+                why = "no pads found";
 
             m_front = F_Cu;
 
@@ -778,7 +788,9 @@ private:
                                     << step.dump() << ": "
                                     << ( !ok                          ? "FAILED: " + stepWhy
                                          : result.contains( "skipped" ) ? std::string( "skipped (accepted)" )
-                                                                        : std::string( "ok" ) ) );
+                                         : result.contains( "warning" )
+                                                 ? "ok, but " + result["warning"].get<std::string>()
+                                                 : std::string( "ok" ) ) );
 
                 if( !ok )
                 {
@@ -840,10 +852,10 @@ private:
         // delete) synced the world again, which freed the items found at the bundle's start
         m_items = findPads( m_pads, aWhy );
 
-        if( m_items.size() < 2 )
+        if( m_items.empty() )
         {
             if( aWhy.empty() )
-                aWhy = "fewer than two pads found";
+                aWhy = "no pads found";
 
             return false;
         }
@@ -886,7 +898,7 @@ private:
 
         if( !m_placer->IsBundle() )
         {
-            aWhy = "fewer than two of the pads have a net of their own";
+            aWhy = "none of the pads has a net of its own";
             return false;
         }
 
@@ -1087,6 +1099,30 @@ private:
             }
 
             aResult["nudged_mm"] = toMm( m_placer->Bundle()->StageNudge( stage - 1 ) );
+            aResult["asked_mm"] = mm;
+
+            // (hero finding 1) A nudge that lands short says what stopped it
+            for( const PNS::BRAID_BUNDLE::NUDGE_NOTE& note : m_placer->Bundle()->NudgeNotes() )
+            {
+                if( note.m_stage != stage - 1 )
+                    continue;
+
+                if( note.m_stop != PNS::BRAID_BUNDLE::NUDGE_STOP::NONE )
+                {
+                    aResult["stopped_by"] = PNS::BRAID_BUNDLE::NudgeStopWords( note.m_stop );
+                    aResult["warning"] = "stage " + std::to_string( stage ) + " moved "
+                                         + mmText( toMm( note.m_got ) ) + " mm (" + mmText( mm )
+                                         + " asked); in the way: "
+                                         + aResult["stopped_by"].get<std::string>();
+                }
+
+                aResult["squeezed"] = note.m_squeezed;
+            }
+
+            if( mm != 0.0 && !aResult.contains( "warning" ) && !aResult.contains( "squeezed" ) )
+                aResult["warning"] = "stage " + std::to_string( stage ) + " did not move: the "
+                                     "bundle has no stage windows to nudge as laid out";
+
             return true;
         }
 
@@ -1139,6 +1175,16 @@ private:
             if( !m_placer->SetUniformPitch( arg.get<bool>() ) )
                 aResult["note"] = "no change";
 
+            return true;
+        }
+
+        // (hero finding 7) Accept commits the nets left out too, as dead-end stubs
+        if( op == "commit_left_out" )
+        {
+            if( m_placer->CommitLeftOut() == arg.get<bool>() )
+                aResult["note"] = "no change";
+
+            m_placer->SetCommitLeftOut( arg.get<bool>() );
             return true;
         }
 
@@ -1433,6 +1479,91 @@ private:
             else
                 aResult["at"] = "end";
 
+            // (hero finding 12) An exit that lands far from where it was asked says so, and why
+            if( at.is_number() && bundle )
+            {
+                const double asked = at.get<double>();
+
+                if( !exit )
+                {
+                    aResult["warning"] = "the exit asked at " + mmText( asked )
+                                         + " mm is not taken: the net rides to the end";
+                }
+                else if( std::abs( toMm( exit->m_s ) - asked ) > 0.5 )
+                {
+                    std::vector<std::string> why;
+                    const double             s = pcbIUScale.mmToIU( asked );
+                    const double             peel = bundle->PeelLength();
+
+                    // The nets outside it on its side leave first, a peel length apart
+                    std::string outside;
+
+                    for( const PNS::BRAID_BUNDLE::EXIT& e : bundle->Exits() )
+                    {
+                        if( e.m_side == exit->m_side && e.m_rank < exit->m_rank
+                            && e.m_s + peel > s )
+                        {
+                            outside += ( outside.empty() ? "" : ", " )
+                                       + netName( m_placer->BundleNets()[e.m_net] ) + " at "
+                                       + mmText( toMm( e.m_s ) ) + " mm";
+                        }
+                    }
+
+                    if( !outside.empty() )
+                    {
+                        why.push_back( "the nets outside it on its side leave first, a peel length ("
+                                       + mmText( toMm( peel ) ) + " mm) apart: " + outside );
+                    }
+
+                    // On the inside of a turn there: it is held in by the lanes outside it
+                    if( s > 0.0 && s < bundle->Length() )
+                    {
+                        const double   d = std::min( 2.0 * peel, bundle->Length() / 4.0 );
+                        const VECTOR2D a( bundle->PointAt( std::max( 0.0, s - d ) ) );
+                        const VECTOR2D b( bundle->PointAt( s ) );
+                        const VECTOR2D c( bundle->PointAt( std::min( bundle->Length(), s + d ) ) );
+                        const VECTOR2D bend = ( c - b ).Resize( 1.0 ) - ( b - a ).Resize( 1.0 );
+                        const VECTOR2D lane = VECTOR2D( bundle->LanePoint( index, s ) ) - b;
+
+                        if( bend.EuclideanNorm() > 0.2 && lane.Dot( bend ) > 0.0 )
+                            why.push_back( "the net is on the inside of the turn there" );
+                    }
+
+                    // Its stage: it crosses before it leaves
+                    for( const PNS::BRAID_BUNDLE::WINDOW& w : bundle->Windows() )
+                    {
+                        if( bundle->Plan() && w.m_s1 > s && w.m_stage < bundle->Plan()->StageCount() )
+                        {
+                            for( int n : bundle->Plan()->StageNets( w.m_stage ) )
+                            {
+                                if( n == index )
+                                {
+                                    why.push_back( "it crosses in stage " + std::to_string( w.m_stage + 1 )
+                                                   + ", which ends at " + mmText( toMm( w.m_s1 ) )
+                                                   + " mm" );
+                                }
+                            }
+                        }
+                    }
+
+                    if( s < bundle->Runway() + peel )
+                        why.push_back( "the body keeps a runway at its start" );
+
+                    if( why.empty() )
+                        why.push_back( "its side's order, its crossing and the spine's ends allow no nearer spot" );
+
+                    std::string words;
+
+                    for( const std::string& w : why )
+                        words += ( words.empty() ? "" : "; " ) + w;
+
+                    aResult["exit_why"] = words;
+                    aResult["warning"] = netName( net ) + "'s exit landed at "
+                                         + mmText( toMm( exit->m_s ) ) + " mm (" + mmText( asked )
+                                         + " asked): " + words;
+                }
+            }
+
             return true;
         }
 
@@ -1584,6 +1715,27 @@ private:
         aRecord.hasLabel = true;
 
         const int commits = m_iface.m_commits;
+
+        // (hero finding 7) What accept commits: the nets that connect; the rest stay ratsnest
+        json committed = json::array();
+        json leftOut = json::array();
+
+        for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+        {
+            const std::string net =
+                    run.m_net >= 0 && run.m_net < (int) m_placer->BundleNets().size()
+                            ? utf8( m_iface.GetNetName( m_placer->BundleNets()[run.m_net] ) )
+                            : std::to_string( run.m_net );
+
+            if( m_placer->CommitLeftOut() || m_placer->RunConnects( run ) )
+                committed.push_back( net );
+            else
+                leftOut.push_back( net );
+        }
+
+        aResult["committed_nets"] = committed;
+        aResult["left_out_nets"] = leftOut;
+        aResult["commit_left_out"] = m_placer->CommitLeftOut();
 
         m_iface.m_made.clear();
 
@@ -2479,6 +2631,9 @@ private:
         out["track_mm_per_layer"] = length;
         out["via_count"] = vias;
 
+        // How far the body was cut back from the spine's ends for the fans
+        out["trim_mm"] = { toMm( bundle->TrimStart() ), toMm( bundle->TrimEnd() ) };
+
         out["width_mm"] = { { "plain", toMm( bundle->TightWidth() ) },
                             { "at_vias", toMm( bundle->Width() ) },
                             { "pitch_plain", toMm( bundle->TightPitch() ) },
@@ -2488,6 +2643,17 @@ private:
                             { "uniform_pitch", bundle->UniformPitch() },
                             { "uniform_fallback", bundle->UniformFallback() },
                             { "spreads", (int) bundle->Spreads().size() } };
+
+        // Where the lanes stand spread: per spread its ramp in, flat, ramp out (s_mm)
+        json spreads = json::array();
+
+        for( const PNS::BRAID_BUNDLE::SPREAD& z : bundle->Spreads() )
+        {
+            auto mm = []( double aS ) { return std::isfinite( aS ) ? json( toMm( aS ) ) : json(); };
+            spreads.push_back( { mm( z.m_in ), mm( z.m_s0 ), mm( z.m_s1 ), mm( z.m_out ) } );
+        }
+
+        out["width_mm"]["spreads_mm"] = spreads;
 
         out["sizes"] = { { "track_width_mm", toMm( placer->TrackWidth() ) },
                          { "mixed_widths", placer->MixedWidths() },
@@ -2507,6 +2673,16 @@ private:
         out["shape"] = { { "min_bend_radius_mm", toMm( placer->MinBendRadiusAsked() ) },
                          { "own_bend_radius_mm", toMm( placer->OwnBendRadius() ) },
                          { "corner_radius_mm", bundle->CornerRadius() / 1e6 },
+                         { "corner_arcs", [&]()
+                                          {
+                                              json arcs = json::array();
+
+                                              for( const auto& [r, turn] : bundle->CornerArcs() )
+                                                  arcs.push_back( { { "radius_mm", toMm( r ) },
+                                                                    { "turn_deg", turn * 180.0 / M_PI } } );
+
+                                              return arcs;
+                                          }() },
                          { "crossing_slope", placer->CrossingSlope() },
                          { "crossing_lead_mm", toMm( placer->CrossingLead() ) },
                          { "fan", { { "style", sharp ? "45" : "curved" },
@@ -2586,6 +2762,19 @@ private:
                                 { "s_mm", { toMm( w.m_s0 ), toMm( w.m_s1 ) } },
                                 { "nets", stageNets },
                                 { "nudge_mm", toMm( bundle->StageNudge( w.m_stage ) ) } } );
+
+            for( const PNS::BRAID_BUNDLE::NUDGE_NOTE& note : bundle->NudgeNotes() )
+            {
+                if( note.m_stage != w.m_stage )
+                    continue;
+
+                stages.back()["nudge_asked_mm"] = toMm( note.m_asked );
+                stages.back()["nudge_squeezed"] = note.m_squeezed;
+
+                if( note.m_stop != PNS::BRAID_BUNDLE::NUDGE_STOP::NONE )
+                    stages.back()["nudge_stopped_by"] =
+                            PNS::BRAID_BUNDLE::NudgeStopWords( note.m_stop );
+            }
         }
 
         out["stages"] = stages;
@@ -3388,7 +3577,13 @@ BOOST_AUTO_TEST_CASE( TrialNudgeKeepsTight )
                         << ", " << viaFan["collisions"]["total"].dump() << " collisions" );
     BOOST_CHECK_EQUAL( selfCollisions( viaFan ), 0 );
 
+    // Fallen back to one pitch, or spreads kept unsettled: the status says which.  (Hero
+    // finding 4: with ramps over corners the spreads may settle, and there is nothing to say.)
     bool saidWhich = false;
+    bool unsettledVia = false;
+
+    for( const json& p : viaFan["problems"] )
+        unsettledVia |= p["kind"].get<std::string>() == "UNSETTLED";
 
     for( const json& line : viaFan["status"] )
     {
@@ -3398,7 +3593,8 @@ BOOST_AUTO_TEST_CASE( TrialNudgeKeepsTight )
                      != std::string::npos;
     }
 
-    BOOST_CHECK( saidWhich );
+    if( viaFan["width_mm"]["uniform_fallback"].get<bool>() || unsettledVia )
+        BOOST_CHECK( saidWhich );
 
     for( const json& p : nudged["problems"] )
         unsettled += p["kind"].get<std::string>() == "UNSETTLED" ? 1 : 0;
@@ -3410,7 +3606,7 @@ BOOST_AUTO_TEST_CASE( TrialNudgeKeepsTight )
     BOOST_CHECK( !nudged["width_mm"]["uniform_pitch"].get<bool>() );
     BOOST_CHECK_CLOSE( nudged["width_mm"]["plain"].get<double>(),
                        plain["width_mm"]["plain"].get<double>(), 1e-6 );
-    BOOST_CHECK_EQUAL( unsettled, 1 );
+    BOOST_CHECK_LE( unsettled, 1 );
     BOOST_CHECK_EQUAL( selfCollisions( nudged ), 0 );
     BOOST_CHECK_LT( nudged["collisions"]["total"].get<int>(), 30 );
 
@@ -3419,7 +3615,7 @@ BOOST_AUTO_TEST_CASE( TrialNudgeKeepsTight )
     for( const json& line : nudged["status"] )
         said |= line["text"].get<std::string>().find( "did not spread" ) != std::string::npos;
 
-    BOOST_CHECK( said );
+    BOOST_CHECK( said || unsettled == 0 );
 }
 
 
@@ -3486,6 +3682,299 @@ BOOST_AUTO_TEST_CASE( TrialThroughViasOnly )
 
 
 /**
+ * Hero finding 2 (run r7): with the first two spine vertices moved a little, the body was cut
+ * back 32 mm from the spine's start for the fan's room, and the start fan took the whole S-bend
+ * as straight tracks.  The cut back for room is now bounded by what the fan lacks where every
+ * pad first comes ahead (and a bundle width): the S-bend stays body.
+ */
+BOOST_AUTO_TEST_CASE( HeroFanRoomBounded )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_fanroom" );
+    const json                  snap = loadJson( out / "f-1.json" );
+
+    BOOST_TEST_MESSAGE( "cut back " << snap["trim_mm"].dump() << ", connected "
+                        << snap["connected"].dump() );
+    BOOST_CHECK_LT( snap["trim_mm"][0].get<double>(), 12.0 );
+    BOOST_CHECK_GT( snap["connected"]["nets"].get<int>(), 0 );
+}
+
+
+/**
+ * Hero finding 7: accept with nets left out committed their copper as dead-end stubs (11 on one
+ * real job).  Accept now commits only the nets that connect and names the rest (they stay
+ * ratsnest); the setting commit_left_out (off by default) commits them too, as before.
+ */
+BOOST_AUTO_TEST_CASE( HeroAcceptCommitsConnected )
+{
+    auto acceptOf =
+            []( const BUNDLE_RECORD& aRecord )
+            {
+                for( const json& step : aRecord.steps )
+                {
+                    if( step["step"].contains( "accept" ) )
+                        return step;
+                }
+
+                return json();
+            };
+
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_leftout" );
+    const json                  snap = loadJson( out / "v-1.json" );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+    const json accept = acceptOf( drive.Records()[0] );
+
+    BOOST_TEST_MESSAGE( "accept: committed " << accept["committed_nets"].dump() << ", left out "
+                        << accept["left_out_nets"].dump() << ", " << accept["tracks"].dump()
+                        << " tracks" );
+    BOOST_REQUIRE( accept["ok"].get<bool>() );
+    BOOST_CHECK( !accept["commit_left_out"].get<bool>() );
+    BOOST_CHECK_EQUAL( (int) accept["committed_nets"].size(),
+                       snap["connected"]["nets"].get<int>() );
+    BOOST_CHECK_EQUAL( accept["committed_nets"].size() + accept["left_out_nets"].size(),
+                       snap["nets"].size() );
+
+    // ... and the status says what accept will commit
+    bool said = accept["left_out_nets"].empty();
+
+    for( const json& l : snap["status"] )
+        said |= l["label"].get<std::string>() == "Commit";
+
+    BOOST_CHECK( said );
+
+    // The setting on: every net committed, stubs and all
+    BRAID_DRIVE                 stubs;
+    const std::filesystem::path out2 = runTrial( stubs, "hero_leftout_stubs" );
+    const json                  all = acceptOf( stubs.Records()[0] );
+
+    BOOST_TEST_MESSAGE( "commit_left_out: " << all["tracks"].dump() << " tracks" );
+    BOOST_CHECK( all["commit_left_out"].get<bool>() );
+    BOOST_CHECK( all["left_out_nets"].empty() );
+    BOOST_CHECK_EQUAL( all["committed_nets"].size(), snap["nets"].size() );
+
+    if( !accept["left_out_nets"].empty() )
+        BOOST_CHECK_GT( all["tracks"].get<int>(), accept["tracks"].get<int>() );
+}
+
+
+/**
+ * Hero finding 8 (run r2): facing rows lost a tie to the body ("it connects 5 nets, no more
+ * than the body") though the body used vias for it.  A tie now goes pad to pad when the body
+ * needs vias: no vias at all.
+ */
+BOOST_AUTO_TEST_CASE( HeroFacingRowsWinTies )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_tie" );
+    const json                  snap = loadJson( out / "t-1.json" );
+
+    BOOST_TEST_MESSAGE( "tie: " << snap["counts"].dump() << ", connected "
+                        << snap["connected"].dump() );
+    BOOST_CHECK_EQUAL( snap["counts"]["vias"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( snap["connected"]["nets"].get<int>(), 5 );
+
+    bool direct = false;
+
+    for( const json& l : snap["status"] )
+        direct |= l["text"].get<std::string>().find( "facing rows: no body" ) != std::string::npos;
+
+    BOOST_CHECK( direct );
+}
+
+
+/**
+ * Hero finding 3 (run r5): a hole a little too close to the spine got a 6.8 mm detour that ran
+ * the bundle into the next hole and a part: an underpass more, 42 vias.  A detour is now checked
+ * for the front layer blocked where the spine was not; such a detour is not taken (a combined
+ * one around both is tried), and the spot is reported blocked instead.
+ */
+BOOST_AUTO_TEST_CASE( HeroDetourNoWorse )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_detour" );
+    const json                  snap = loadJson( out / "d-1.json" );
+
+    BOOST_TEST_MESSAGE( "detour: " << snap["counts"].dump() << ", detours "
+                        << snap["detours"].dump() );
+    BOOST_CHECK_LE( snap["counts"]["vias"].get<int>(), 30 );
+    BOOST_CHECK_LE( snap["counts"]["underpasses"].get<int>(), 1 );
+
+    for( const json& d : snap["detours"] )
+        BOOST_CHECK_LT( std::abs( d["shift_mm"].get<double>() ), 3.0 );
+}
+
+
+/**
+ * Hero finding 4 (runs r9 to r12, final braid A): on a curling spine the lanes held the via
+ * pitch from the body's start to 41 mm ("the lanes did not spread at 1 via spot", the stages
+ * squeezed): a spread opened and closed only on a straight long enough for its whole ramp, and
+ * the S-bends have none.  With arcs a ramp now crosses corners, measured so that the inside lane
+ * is no steeper than on a straight: the lanes stay tight to the stages.
+ */
+BOOST_AUTO_TEST_CASE( HeroCurlStaysTight )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_curl" );
+    const json                  snap = loadJson( out / "c-1.json" );
+
+    BOOST_TEST_MESSAGE( "curl: " << snap["width_mm"].dump() << ", problems "
+                        << snap["problems"].size() << ", stages " << snap["stages"].dump() );
+
+    for( const json& p : snap["problems"] )
+    {
+        BOOST_CHECK_NE( p["kind"].get<std::string>(), "UNSETTLED" );
+        BOOST_CHECK_NE( p["kind"].get<std::string>(), "SQUEEZED" );
+    }
+
+    BOOST_CHECK( !snap["width_mm"]["uniform_pitch"].get<bool>() );
+    BOOST_REQUIRE( !snap["width_mm"]["spreads_mm"].empty() );
+
+    // Tight from the start into the curls (before: spread from the body's start), spread only
+    // round the vias
+    const json& first = snap["width_mm"]["spreads_mm"][0];
+    BOOST_REQUIRE( !first[0].is_null() );
+    BOOST_CHECK_GT( first[0].get<double>(), 5.0 );
+    BOOST_CHECK_EQUAL( selfCollisions( snap ), 0 );
+    BOOST_CHECK_EQUAL( snap["collisions"]["total"].get<int>(), 0 );
+}
+
+
+/**
+ * Hero finding 8 (runs r14 to r16): a gentle bend of a narrow bundle was rounded at its own
+ * radius, 1.8 mm: an arc of half a millimetre, a corner to the eye, until min_bend_radius was
+ * raised.  A corner whose arc would be shorter than a bundle width now takes a larger radius
+ * where the straights either side have the room.
+ */
+BOOST_AUTO_TEST_CASE( HeroGentleBendsCurve )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_gentle" );
+    const json                  snap = loadJson( out / "g-1.json" );
+
+    BOOST_TEST_MESSAGE( "gentle: " << snap["shape"]["corner_arcs"].dump() << ", own "
+                        << snap["shape"]["corner_radius_mm"].dump() );
+    BOOST_REQUIRE( !snap["shape"]["corner_arcs"].empty() );
+
+    // Rounded well beyond the bundle's own radius, its arc near a bundle width long
+    const double own = snap["shape"]["corner_radius_mm"].get<double>();
+    const double width = snap["width_mm"]["plain"].get<double>();
+
+    for( const json& arc : snap["shape"]["corner_arcs"] )
+    {
+        const double length = arc["radius_mm"].get<double>() * arc["turn_deg"].get<double>()
+                              * M_PI / 180.0;
+        BOOST_CHECK_GT( arc["radius_mm"].get<double>(), 1.5 * own );
+        BOOST_CHECK_GT( length, 0.4 * width );
+    }
+
+    BOOST_CHECK_EQUAL( snap["collisions"]["total"].get<int>(), 0 );
+
+    // ... but not where nets leave along the way: the hero bus's peels turn out of the lanes on
+    // its gentle bends, and with them rounded wider four of them found no way to their pads
+    BRAID_DRIVE                 bus;
+    const std::filesystem::path out2 = runTrial( bus, "hero_peel" );
+    const json                  peel = loadJson( out2 / "q-1.json" );
+
+    BOOST_TEST_MESSAGE( "bus: " << peel["connected"].dump() );
+    BOOST_CHECK_EQUAL( peel["connected"]["nets"].get<int>(), 10 );
+}
+
+
+/**
+ * Hero finding 10: "fewer than two pads found" refused a single net, half the signal nets of a
+ * real board.  One pad is now a braid of one: its spine, curved ends, layer change and accept.
+ */
+BOOST_AUTO_TEST_CASE( HeroBraidOfOne )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_one" );
+    const json                  snap = loadJson( out / "o-1.json" );
+    const json                  changed = loadJson( out / "o-2.json" );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+    BOOST_TEST_MESSAGE( "one: " << snap["connected"].dump() << ", " << snap["counts"].dump()
+                        << "; layer change " << changed["counts"].dump() );
+    BOOST_CHECK_EQUAL( snap["nets"].size(), 1 );
+    BOOST_CHECK_EQUAL( snap["connected"]["nets"].get<int>(), 1 );
+    BOOST_CHECK_EQUAL( snap["collisions"]["total"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( changed["counts"]["vias"].get<int>(), 1 );
+    BOOST_CHECK( drive.Records()[0].accepted );
+}
+
+
+/**
+ * Hero finding 12 (dock runs/06, l4x): an exit asked at 4.5 mm landed at 28.9 mm, and the step
+ * said ok and nothing more.  An exit landing far from the spot asked for now says where it
+ * went and why (the nets outside it leave first, the inside of a turn, its stage, the runway).
+ */
+BOOST_AUTO_TEST_CASE( HeroExitSaysWhy )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_exit" );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+    const json& step = drive.Records()[0].steps[2];
+
+    BOOST_TEST_MESSAGE( "exit: " << step.dump() );
+    BOOST_REQUIRE( step["ok"].get<bool>() );
+
+    if( step.contains( "s_mm" ) && std::abs( step["s_mm"].get<double>() - 1.0 ) > 0.5 )
+    {
+        BOOST_CHECK( step.contains( "warning" ) );
+        BOOST_CHECK( !step.value( "exit_why", "" ).empty() );
+    }
+}
+
+
+/**
+ * Hero finding 1 (run r11): a stage nudge that could not move reported ok, nudged 0.0 mm, no
+ * word why: the stages stood squeezed on what is blocked, and squeezed windows took no nudges.
+ * Now they go as far as the straights allow, and a nudge landing short of the spot asked for
+ * says what is in the way, in the step's result, the snapshot's stages and the status.
+ */
+BOOST_AUTO_TEST_CASE( HeroNudgeSays )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_nudge" );
+    const json                  snap = loadJson( out / "n-1.json" );
+    const json                  far = loadJson( out / "n-2.json" );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+    const BUNDLE_RECORD& rec = drive.Records()[0];
+
+    // Stage 1 asked 6 mm with stage 2 not yet nudged: it stops at stage 2, and says so
+    const json& first = rec.steps[1];
+    BOOST_TEST_MESSAGE( "nudge 1: " << first.dump() );
+    BOOST_CHECK( first["ok"].get<bool>() );
+    BOOST_CHECK( first.contains( "warning" ) );
+    BOOST_CHECK( !first.value( "stopped_by", "" ).empty() );
+
+    // Both nudged: both moved, stage 1 as asked
+    BOOST_REQUIRE_EQUAL( snap["stages"].size(), 2 );
+    BOOST_TEST_MESSAGE( "stages: " << snap["stages"].dump() );
+    BOOST_CHECK_CLOSE( snap["stages"][0]["nudge_mm"].get<double>(), 6.0, 2.0 );
+    BOOST_CHECK_GT( snap["stages"][1]["nudge_mm"].get<double>(), 5.0 );
+
+    bool line = false;
+
+    for( const json& l : snap["status"] )
+        line |= l["label"].get<std::string>() == "Nudges";
+
+    BOOST_CHECK( line );
+
+    // Far past the end: it goes as far as it can, and says the body's end stopped it
+    const json& past = rec.steps[4];
+    BOOST_TEST_MESSAGE( "nudge to 200: " << past.dump() );
+    BOOST_CHECK( past.contains( "warning" ) );
+    BOOST_CHECK_GT( far["stages"][1]["nudge_mm"].get<double>(),
+                    snap["stages"][1]["nudge_mm"].get<double>() );
+    BOOST_CHECK( far["stages"][1].contains( "nudge_stopped_by" ) );
+}
+
+
+/**
  * Trial finding 16: rebuilds of a blocked bundle were slow.  Profiled on the interf board (8
  * nets blocked between DIP and PGA pins, three vertex moves): a third of each rebuild was the
  * one pitch alternative built in full, fans and all, to be judged on its problems and dropped.
@@ -3534,7 +4023,10 @@ BOOST_AUTO_TEST_CASE( TrialUniformAlternativeIsCheap )
     BOOST_TEST_MESSAGE( "builds " << buildAt << ", of them one pitch alternatives " << uniform
                         << ", fans built " << fans );
     BOOST_CHECK_GT( uniform, 0 );
-    BOOST_CHECK_LE( fans + uniform, buildAt );
+    // Each full build makes its fans at most twice (again for nets that surface after all); a
+    // one pitch alternative judged on its problems makes none (hero finding 4: more of this
+    // job's builds now settle and resurface, so the count is per full build)
+    BOOST_CHECK_LE( fans, 2 * ( buildAt - uniform ) );
 }
 
 

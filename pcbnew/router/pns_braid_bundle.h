@@ -357,6 +357,15 @@ public:
         double m_tieAcross = 1.0;
 
         /**
+         * (hero finding 9) Two pads tied across but one behind the other along the spine's end
+         * and to one side of it (two pads of a row the spine ends beside): the nearer pad's net
+         * takes the lane on the pads' side, whatever the other end's order, so that the fan to
+         * the further pad does not pass over the nearer one.  Off by default (the other end's
+         * order, no crossing); build() tries it when an end fan leaves a net out.
+         */
+        bool m_alongTies = false;
+
+        /**
          * (trial finding 16) Build only as far as the problems, no runs or fans: what the one
          * pitch alternative is judged on.  Off by default; such a bundle is valid but has no
          * copper.
@@ -764,6 +773,36 @@ public:
     /// How far stage aStage's window ended up from its base window (IU); 0 for no such stage.
     double StageNudge( int aStage ) const;
 
+    /// (hero finding 1) What stopped a stage nudge short of the spot asked for.
+    enum class NUDGE_STOP
+    {
+        NONE,         ///< It landed where asked (within a step).
+        BODY_START,   ///< The spot is before the room the stages keep from the body's start.
+        BODY_END,     ///< ... past the room they keep from its end.
+        NEIGHBOUR,    ///< A neighbouring stage is there, or the stages after it need the room.
+        CORNER,       ///< The spine bends there: a stage stands on one straight.
+        BLOCKED,      ///< Copper there, on one layer or the other, across the lanes.
+        UNDERPASS,    ///< An underpass and its vias are there.
+        SPREAD,       ///< The lanes' spread for its vias has no straight to open or close on.
+        VIA_SPOT,     ///< Its vias have no clear spot there.
+        NO_ROOM       ///< No legal spot for every stage at once: the nudges were dropped.
+    };
+
+    static const char* NudgeStopWords( NUDGE_STOP aStop );
+
+    /// Per stage nudged (PARAMS::m_stageNudges not zero): asked, got, and what stopped it.
+    struct NUDGE_NOTE
+    {
+        int        m_stage = 0;
+        double     m_asked = 0.0;   ///< IU, from the base window.
+        double     m_got = 0.0;     ///< IU, from the base window.
+        NUDGE_STOP m_stop = NUDGE_STOP::NONE;
+        double     m_at = 0.0;      ///< Where the spot asked for begins, along the spine.
+        bool       m_squeezed = false;   ///< It stands on what is blocked (SQUEEZED).
+    };
+
+    const std::vector<NUDGE_NOTE>& NudgeNotes() const { return m_nudgeNotes; }
+
     /**
      * The arclength of the rounded spine's point nearest aP, and with aDistance, how far aP
      * is from it.  For handles: a cursor along the spine becomes a place on it.
@@ -775,6 +814,18 @@ public:
 
     /// Radius the spine's corners are rounded to.
     double CornerRadius() const { return m_radius; }
+
+    /// (hero finding 8) Each corner kept as an arc (BRAID_FAN_PARAMS::m_arcs): its radius and
+    /// turn (radians), in order.  A gentle bend's radius may be larger than CornerRadius().
+    std::vector<std::pair<double, double>> CornerArcs() const
+    {
+        std::vector<std::pair<double, double>> out;
+
+        for( const PATH::ARC& arc : m_sp.m_arcs )
+            out.emplace_back( arc.m_radius, std::abs( arc.m_sweep ) );
+
+        return out;
+    }
 
     /// The point at arclength aS, aOffset to the left of the rounded spine.
     VECTOR2I PointAt( double aS, double aOffset = 0.0 ) const;
@@ -855,7 +906,8 @@ public:
         TOO_CLOSE,   ///< The rows are closer than a track's room.
         BLOCKED,     ///< m_net's curve is blocked: by other copper at m_seg on m_layer (m_other)
                      ///< or, m_other false, by the pads or its neighbour's curve.
-        NO_BETTER    ///< m_count nets pad to pad, no more than the body connects.
+        NO_BETTER    ///< m_count nets pad to pad, no more than the body connects (a tie
+                     ///< goes pad to pad when the body uses vias).
     };
 
     struct DIRECT_WHY
@@ -937,6 +989,11 @@ private:
         std::vector<bool>     m_onArc;
         std::vector<ARC>      m_arcs;    ///< In arclength order; empty without arcs.
 
+        /// (hero finding 4) The ramps' measure of length (rampU()) at arclengths m_us (the
+        /// vertices): arclength on the straights, less on the corners.  Empty: the arclength.
+        std::vector<double>   m_us;
+        std::vector<double>   m_ucum;
+
         /// The corner arc aS lies on (its ends included), or null.
         const ARC* ArcAt( double aS ) const;
 
@@ -961,6 +1018,30 @@ private:
     double rampEndRoom() const;
     double rampBefore( double aS ) const;
     double rampAfter( double aS ) const;
+
+    /**
+     * (hero finding 4) A ramp's measure of length along the spine at arclength aS: on a
+     * straight the arclength, on a corner of radius R the arclength times 1 - H / R (H the
+     * bundle's half width spread), so a ramp over a corner keeps every lane, the inside one
+     * too, no steeper along its own length than on a straight (spacing kept by construction).
+     * Ramps cross corners only with arcs (BRAID_FAN_PARAMS::m_arcs), else they stay on one
+     * straight as before.
+     */
+    double rampU( double aS ) const;
+
+    /// The arclength where rampU() is aU.
+    double rampS( double aU ) const;
+
+    /// Where a ramp ending at aS starts (aS itself when not finite), and where one starting
+    /// at aS ends.
+    double rampIn( double aS ) const;
+    double rampOut( double aS ) const;
+
+    /// Is arclength aS on a corner of the rounded spine?
+    bool   onArcAt( double aS ) const;
+
+    /// (hero finding 4) Corners left as chords: no ramp crosses them.
+    std::vector<SPAN> m_rampBarriers;
     std::vector<double> rampSamples() const;
     bool   inRamp( double aS ) const;
     double windowsBegin() const;
@@ -971,8 +1052,19 @@ private:
     void   cutLoops( std::vector<VECTOR2D>& aSpine, std::vector<VECTOR2D>& aCuts,
                      std::vector<VECTOR2D>& aLoops ) const;
     bool   detourAll( std::vector<VECTOR2D>& aSpine );
-    bool   deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, double& aLo );
+    /// aCombined: a second try, the obstacle widened over what the first try's best detour
+    /// ran into (no further tries).
+    bool   deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, double& aLo,
+                    bool aCombined = false );
     bool   blockedBoth( const PATH& aPath, double aS0, double aS1, double aShift );
+
+    /**
+     * (hero finding 3) How much of aPath from aS0 to aS1 the bundle (every lane and half lane,
+     * every copper) finds blocked on the front layer: what an underpass would have to pass.
+     * aSpans, when given, gets the blocked cells.
+     */
+    double frontBlocked( const PATH& aPath, double aS0, double aS1,
+                         std::vector<SPAN>* aSpans = nullptr, double aShift = 0.0 );
     void   flagCuts( const std::vector<VECTOR2D>& aCuts, const std::vector<VECTOR2D>& aLoops );
     int    countProblems( PROBLEM_KIND aKind ) const;
     void   spreadUnsettled( const std::vector<VECTOR2D>& aSpine, const std::vector<VECTOR2D>& aCuts,
@@ -982,10 +1074,15 @@ private:
     void   findUnderpasses();
     void   layoutWindows();
     bool   placeWindows( const std::vector<double>& aMotion, bool aBeforeUnderpasses );
-    bool   nudgeWindows();
+    /// aLoose: the windows stand on what is blocked already (SQUEEZED): a stage with no clear
+    /// spot near the one asked for takes the nearest spot on a straight regardless.
+    bool   nudgeWindows( bool aLoose = false );
     void   lineBounds( const VECTOR2D& aA, const VECTOR2D& aT, double aLength, double aCoarse,
                        std::vector<double>& aOut ) const;
-    double windowFrom( int aStage, double aS0, double aLength ) const;
+
+    /// The first legal window start at or after aS0; aWhy, when given, says what made it later.
+    double windowFrom( int aStage, double aS0, double aLength,
+                       NUDGE_STOP* aWhy = nullptr ) const;
     bool   viaSpotOk( double aS, const std::vector<std::pair<double, int>>& aLanes ) const;
     void   buildRuns( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                       const std::set<int>& aStayDown );
@@ -1085,6 +1182,8 @@ private:
     PARAMS                      m_params;
     bool                        m_valid;
     bool                        m_fits;
+    bool                        m_alongPairs = false;   ///< (hero finding 9) PARAMS::m_alongTies
+                                                        ///< would change an end's order.
     std::unique_ptr<BRAID_PLAN> m_plan;
     int                         m_lanes;
     int                         m_pitch;    ///< Spread (widest) pitch; the corners' too.
@@ -1120,6 +1219,7 @@ private:
 
     std::vector<WINDOW>         m_windows;
     std::vector<WINDOW>         m_baseWindows;
+    std::vector<NUDGE_NOTE>     m_nudgeNotes;
     std::vector<RUN>            m_runs;
 
     /// Arcs: per net, its body's track pieces (the stretches between vias) as laneArcs(), in
