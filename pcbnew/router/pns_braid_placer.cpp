@@ -1933,7 +1933,7 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
                                                      "ratsnest" ),
                                                   ends ) + tried );
         }
-        else if( nets == ends )
+        else if( nets == ends && nets > 0 )
         {
             lines.emplace_back( _( "Left out" ),
                                 wxString::Format( _( "%d nets stop where their copper ends "
