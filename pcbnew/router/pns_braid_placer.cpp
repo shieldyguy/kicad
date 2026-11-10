@@ -38,6 +38,7 @@
 
 #include "braid_trace.h"
 
+#include "pns_hole.h"
 #include "pns_optimizer.h"
 #include "pns_router.h"
 #include "pns_segment.h"
@@ -49,6 +50,37 @@ namespace PNS {
 
 /// Past this many cached probe answers the cache starts over, to bound its memory.
 static constexpr size_t MAX_CACHED_PROBES = 200000;
+
+
+/**
+ * False when no clearance up to aReach can make aCandidate collide with aProbe: every shape a
+ * collision test looks at (each item's own and its hole's) further apart than that.  The node
+ * finds candidates by their bounding boxes inflated by its worst-case clearance; a long
+ * diagonal probe's box holds many it could never touch, and each costs a clearance worked out
+ * from the rules.  Skipping them changes no answer.
+ */
+static bool mayCollide( const ITEM* aCandidate, const ITEM* aProbe, int aReach )
+{
+    const SHAPE* probe[2] = { aProbe->Shape( -1 ), aProbe->Hole() ? aProbe->Hole()->Shape( -1 )
+                                                                   : nullptr };
+    const SHAPE* cand[2] = { aCandidate->Shape( -1 ), aCandidate->Hole()
+                                                              ? aCandidate->Hole()->Shape( -1 )
+                                                              : nullptr };
+
+    if( !probe[0] || !cand[0] )
+        return true;
+
+    for( const SHAPE* p : probe )
+    {
+        for( const SHAPE* c : cand )
+        {
+            if( p && c && p->Collide( c, aReach ) )
+                return true;
+        }
+    }
+
+    return false;
+}
 
 
 BRAID_PLACER::BRAID_PLACER( ROUTER* aRouter ) :
@@ -77,6 +109,7 @@ BRAID_PLACER::BRAID_PLACER( ROUTER* aRouter ) :
         m_cacheHits( 0 ),
         m_cacheMisses( 0 ),
         m_probeCaching( true ),
+        m_shortCuts( true ),
         m_uniformPitch( false ),
         m_laneGap( 0 )
 {
@@ -1216,12 +1249,19 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     // reaches them, so they never block it or push it aside.
     COLLISION_SEARCH_OPTIONS opts;
     opts.m_limitCount = 1;
+
+    // No clearance is larger than the world's worst case, which its index searches by (and a
+    // little over, for the rounding in the collision test)
+    const int  reach = m_world->GetMaxClearance() + 2;
+    const bool shortCuts = m_shortCuts;
+
     opts.m_filter =
-            [ownPads]( const ITEM* aCandidate, const ITEM* aProbe )
+            [ownPads, reach, shortCuts]( const ITEM* aCandidate, const ITEM* aProbe )
             {
                 const ITEM* owner = aCandidate->OfKind( ITEM::HOLE_T ) ? aCandidate->ParentPadVia()
                                                                          : aCandidate;
-                return !ownPads.count( owner );
+                return !ownPads.count( owner )
+                       && ( !shortCuts || mayCollide( aCandidate, aProbe, reach ) );
             };
 
     NODE*                   world = m_world;
@@ -1293,6 +1333,15 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     COLLISION_SEARCH_OPTIONS fanOpts;
     fanOpts.m_limitCount = 1;
 
+    if( shortCuts )
+    {
+        fanOpts.m_filter =
+                [reach]( const ITEM* aCandidate, const ITEM* aProbe )
+                {
+                    return mayCollide( aCandidate, aProbe, reach );
+                };
+    }
+
     constexpr int FAN_KEY = 1 << 20;
 
     params.m_fanTrackBlocked =
@@ -1328,7 +1377,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
                 return walkFan( aPath, aLayer, aNet, aOthers, layers );
             };
 
-    params.m_previous = aPrevious;
+    params.m_previous = m_shortCuts ? aPrevious : nullptr;
     params.m_stageNudges = m_stageNudges;
     params.m_detourHints = m_detourHints;
 
@@ -1570,6 +1619,19 @@ void BRAID_PLACER::countCollisions() const
 
     std::set<const ITEM*> fanPieces;
 
+    // Candidates too far off for any clearance are passed over: the same obstacles, found sooner
+    COLLISION_SEARCH_OPTIONS opts;
+    const int                reach = scratch->GetMaxClearance() + 2;
+
+    if( m_shortCuts )
+    {
+        opts.m_filter =
+                [reach]( const ITEM* aCandidate, const ITEM* aItem )
+                {
+                    return mayCollide( aCandidate, aItem, reach );
+                };
+    }
+
     for( const auto& [item, body] : added )
     {
         if( !body )
@@ -1580,7 +1642,7 @@ void BRAID_PLACER::countCollisions() const
     {
         NODE::OBSTACLES obstacles;
 
-        if( scratch->QueryColliding( item, obstacles ) == 0 )
+        if( scratch->QueryColliding( item, obstacles, opts ) == 0 )
             continue;
 
         // A body piece is blamed as a body collision only for what it hits besides the fan

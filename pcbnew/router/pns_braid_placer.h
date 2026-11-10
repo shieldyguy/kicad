@@ -284,6 +284,14 @@ public:
     void SetProbeCaching( bool aEnable ) { m_probeCaching = aEnable; m_probeCache.clear(); }
 
     /**
+     * The short cuts that change no answer (the default): probes and the collision count pass
+     * over what lies too far off for any clearance, and fans are taken from the bundle before
+     * (BRAID_BUNDLE::PARAMS::m_previous).  Off, every candidate is asked and every fan built:
+     * for comparisons.  Takes effect at the next rebuild.
+     */
+    void SetShortCuts( bool aEnable ) { m_shortCuts = aEnable; m_probeCache.clear(); }
+
+    /**
      * Build bundles at one pitch throughout (BRAID_BUNDLE::PARAMS::m_uniformPitch), as before
      * the pitch followed the vias: for comparisons.  Off by default.  Rebuilds; no edit step.
      */
@@ -694,6 +702,7 @@ private:
     int                                                 m_cacheHits;
     int                                                 m_cacheMisses;
     bool                                                m_probeCaching;
+    bool                                                m_shortCuts;
     bool                                                m_uniformPitch;
     int                                                 m_laneGap;
 };
