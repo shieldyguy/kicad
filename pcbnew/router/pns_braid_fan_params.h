@@ -20,6 +20,7 @@
 #ifndef __PNS_BRAID_FAN_PARAMS_H
 #define __PNS_BRAID_FAN_PARAMS_H
 
+#include <algorithm>
 #include <cmath>
 
 namespace PNS {
@@ -48,9 +49,38 @@ struct BRAID_FAN_PARAMS
     /// The steepest a curved fan track runs across the bundle's direction (radians).
     double m_maxAngle = M_PI / 3.0;
 
-    /// Curves are drawn as straight chords turning at most this much each (radians): the
-    /// body's corners are.
+    /**
+     * Curves are drawn as straight chords: the body's corners, its ramps (where the lanes spread
+     * and close), its stage motion and its detours as well as the fans.  Each chord strays at
+     * most this far from the true curve (IU: 3 micrometres by default), so a curve is as smooth
+     * at a large radius as at a small one...
+     */
+    int m_chordError = 3000;
+
+    /// ...with no chord on a round curve shorter than this (IU: 25 micrometres), so a tight
+    /// bend does not take hundreds of vertices...
+    int m_minChord = 25000;
+
+    /// ...nor any chord turning more than this (radians).
     double m_arcStep = M_PI / 18.0;
+
+    /**
+     * How far each chord along a circle of radius aRadius turns: as far as the chord error
+     * allows, not less than the shortest chord needs, never more than m_arcStep.
+     */
+    double ChordAngle( double aRadius ) const
+    {
+        if( !( aRadius > 0.0 ) )
+            return m_arcStep;
+
+        const double error = std::max( 1.0, (double) m_chordError );
+        const double byError = error >= aRadius ? M_PI : 2.0 * std::acos( 1.0 - error / aRadius );
+        const double byFloor = m_minChord >= 2.0 * aRadius
+                                       ? M_PI
+                                       : 2.0 * std::asin( std::max( 0, m_minChord ) / ( 2.0 * aRadius ) );
+
+        return std::min( m_arcStep, std::max( byError, byFloor ) );
+    }
 
     /**
      * A curve's handles, each this fraction of the straight distance between its ends: 1/3

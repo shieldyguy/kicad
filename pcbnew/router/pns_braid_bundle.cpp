@@ -77,6 +77,9 @@ constexpr int MAX_CHECKS_PER_SHIFT = 2;
 /// Loops cut from a spine coming back on itself, at most, before it goes straight.
 constexpr int MAX_LOOP_CUTS = 8;
 
+/// A stage window's lane motion is drawn in at most this many chords.
+constexpr int MAX_WINDOW_STEPS = 64;
+
 /// How much shorter than its corners need a segment may be (IU): rounding's slack.
 constexpr double FIT_SLACK = 0.5;
 
@@ -193,26 +196,74 @@ SHAPE_LINE_CHAIN chainOf( const std::vector<VECTOR2I>& aPts )
 /**
  * Where a spread's ramp is sampled, from 0 at its tight end to 1 at its spread end: the copper
  * and the probes are chords between these.  Fine near the tight end, where the lanes have next
- * to no room to slope (the track pitch is the spacing and a rounding margin), coarser after.
+ * to no room to slope (the track pitch is the spacing and a rounding margin): doubling from
+ * 1/256 to a half.  Elsewhere as fine as the chord error asks for the outermost lane, which moves
+ * aShift sideways along the ramp: a smoothstep's chord from u to u + du strays from it by at
+ * most aShift * 6 |1 - 2u| du^2 / 8, whatever the ramp's length.
  */
-const std::vector<double>& rampGrid()
+std::vector<double> rampGrid( double aShift, int aChordError )
 {
-    static const std::vector<double> grid =
-            []()
+    static std::mutex                                       lock;
+    static std::map<std::pair<long long, int>, std::vector<double>> memo;
+    const std::pair<long long, int> key( std::llround( aShift ), aChordError );
+
+    {
+        std::lock_guard<std::mutex> guard( lock );
+
+        if( auto it = memo.find( key ); it != memo.end() )
+            return it->second;
+    }
+
+    std::vector<double> u = { 0.0 };
+
+    for( double v = 1.0 / 256.0; v < 0.5; v *= 2.0 )
+        u.push_back( v );
+
+    for( int k = 2; k <= 4; k++ )
+        u.push_back( k / 4.0 );
+
+    const double shift = std::max( 0.0, (double) key.first );
+    const double error = std::max( 1, aChordError );
+
+    // Between those, each step as long as the error allows, the curvature taken at its worst
+    // over the step
+    if( shift > error )
+    {
+        double at = 0.0;
+
+        while( at < 1.0 )
+        {
+            double du = 0.25;
+
+            for( int k = 0; k < 8; k++ )
             {
-                // Doubling from 1/256 to a half, then quarters: few chords, so little copper
-                std::vector<double> u = { 0.0 };
+                const double worst = std::max( std::abs( 1.0 - 2.0 * at ),
+                                               std::abs( 1.0 - 2.0 * std::min( 1.0, at + du ) ) );
+                const double fits = std::sqrt( 8.0 * error / ( 6.0 * shift * std::max( worst, 1e-3 ) ) );
 
-                for( double v = 1.0 / 256.0; v < 0.5; v *= 2.0 )
-                    u.push_back( v );
+                if( fits >= du )
+                    break;
 
-                for( int k = 2; k <= 4; k++ )
-                    u.push_back( k / 4.0 );
+                du = fits;
+            }
 
-                return u;
-            }();
+            at = std::min( 1.0, at + du );
+            u.push_back( at );
+        }
+    }
 
-    return grid;
+    std::sort( u.begin(), u.end() );
+    u.erase( std::unique( u.begin(), u.end(),
+                          []( double aA, double aB ) { return aB - aA < 1e-9; } ),
+             u.end() );
+
+    std::lock_guard<std::mutex> guard( lock );
+
+    if( memo.size() > 256 )
+        memo.clear();
+
+    memo.emplace( key, u );
+    return u;
 }
 
 
@@ -244,7 +295,8 @@ double segmentDistance( const VECTOR2D& aA0, const VECTOR2D& aA1, const VECTOR2D
  * outermost one, its inner lane sloping toward where its outer one was.  Worked out once per
  * size.
  */
-double rampLength( int aTight, int aSpread, int aSpacing, int aLanes, double aMaxSlope )
+double rampLength( int aTight, int aSpread, int aSpacing, int aLanes, double aMaxSlope,
+                   int aChordError )
 {
     if( aSpread <= aTight || aLanes < 2 )
         return 0.0;
@@ -252,9 +304,9 @@ double rampLength( int aTight, int aSpread, int aSpacing, int aLanes, double aMa
     aMaxSlope = std::max( aMaxSlope, 1e-3 );
 
     static std::mutex                                               lock;
-    static std::map<std::tuple<int, int, int, int, double>, double> memo;
-    const std::tuple<int, int, int, int, double>                    key( aTight, aSpread, aSpacing,
-                                                                         aLanes, aMaxSlope );
+    static std::map<std::tuple<int, int, int, int, double, int>, double> memo;
+    const std::tuple<int, int, int, int, double, int> key( aTight, aSpread, aSpacing, aLanes,
+                                                           aMaxSlope, aChordError );
 
     {
         std::lock_guard<std::mutex> guard( lock );
@@ -263,9 +315,10 @@ double rampLength( int aTight, int aSpread, int aSpacing, int aLanes, double aMa
             return it->second;
     }
 
-    const double outer = ( aLanes - 1 ) / 2.0;
-    const double delta = aSpread - aTight;
-    const double need = aSpacing + RAMP_MARGIN;
+    const double              outer = ( aLanes - 1 ) / 2.0;
+    const double              delta = aSpread - aTight;
+    const double              need = aSpacing + RAMP_MARGIN;
+    const std::vector<double> grid = rampGrid( outer * delta, aChordError );
 
     // Lane aC across a ramp of length aT on a straight, with a stretch held at each end
     auto lane =
@@ -273,7 +326,7 @@ double rampLength( int aTight, int aSpread, int aSpacing, int aLanes, double aMa
             {
                 std::vector<VECTOR2D> pts = { VECTOR2D( -aT, aC * aTight ) };
 
-                for( double u : rampGrid() )
+                for( double u : grid )
                     pts.emplace_back( u * aT, aC * ( aTight + delta * smoothstep( u ) ) );
 
                 pts.emplace_back( 2.0 * aT, aC * aSpread );
@@ -1483,7 +1536,7 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
                 setPitch( aPitch );
                 m_tight = m_uniform ? aPitch : trackPitch;
                 m_ramp = rampLength( m_tight, m_pitch, width + clearance, m_lanes,
-                                     m_params.m_rampSlope );
+                                     m_params.m_rampSlope, m_params.m_fan.m_chordError );
                 m_spreads.clear();
                 m_spreadBlocked.clear();
                 cuts.clear();
@@ -1929,6 +1982,8 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
         key.Add( shape.m_minRadius );
         key.Add( KiROUND( shape.m_maxAngle * 1e6 ) );
         key.Add( KiROUND( shape.m_arcStep * 1e6 ) );
+        key.Add( shape.m_chordError );
+        key.Add( shape.m_minChord );
         key.Add( KiROUND( shape.m_handle * 1e6 ) );
         key.Add( KiROUND( shape.m_deltaStagger * 1e6 ) );
         key.Add( KiROUND( shape.m_cornerRadii * 1e6 ) );
@@ -2246,7 +2301,10 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
         VECTOR2D centre = a + leftNormal( tin ) * ( side * radius );
         // A turn a whole number of steps (a detour's ramp) must not get a chord more or less
         // for the noise in where it was computed
-        int      steps = std::max( 1, (int) std::ceil( theta / ARC_STEP - 1e-6 ) );
+        // Chords as fine as the chord error asks for the outermost lane, on the outside of
+        // the turn
+        const double step = m_params.m_fan.ChordAngle( radius + HalfWidth() );
+        int          steps = std::max( 1, (int) std::ceil( theta / step - 1e-6 ) );
 
         append( a, false );
         int first = (int) aPath.m_pts.size() - 1;
@@ -3648,9 +3706,15 @@ std::vector<double> BRAID_BUNDLE::rampSamples() const
 {
     std::vector<double> out;
 
+    if( m_spreads.empty() )
+        return out;
+
+    const std::vector<double> grid = rampGrid( ( m_lanes - 1 ) / 2.0 * ( m_pitch - m_tight ),
+                                               m_params.m_fan.m_chordError );
+
     for( const SPREAD& z : m_spreads )
     {
-        for( double u : rampGrid() )
+        for( double u : grid )
         {
             if( std::isfinite( z.m_in ) )
                 out.push_back( z.m_in + u * ( z.m_s0 - z.m_in ) );
@@ -4018,7 +4082,14 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
     {
         double m0 = w.m_s0 + m_lead;
         double m1 = w.m_s1 - m_lead;
-        int    steps = std::clamp( (int) std::ceil( ( m1 - m0 ) / ( m_pitch / 2.0 ) ), 8, 64 );
+        // As fine as the chord error asks for a lane crossing the whole bundle: a smoothstep
+        // over n steps strays at most shift * 6 / ( 8 n^2 ) from its chords
+        const double shift = ( m_lanes - 1 ) * (double) m_pitch;
+        const int    byError = (int) std::ceil(
+                std::sqrt( 0.75 * shift / std::max( 1, m_params.m_fan.m_chordError ) ) );
+        int          steps = std::clamp( std::max( (int) std::ceil( ( m1 - m0 ) / ( m_pitch / 2.0 ) ),
+                                                   byError ),
+                                         8, MAX_WINDOW_STEPS );
 
         samples.push_back( w.m_s0 );
         samples.push_back( w.m_s1 );

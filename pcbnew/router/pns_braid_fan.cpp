@@ -380,45 +380,67 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
                 return aLanes[aK] + ( aPads[aK] - aLanes[aK] ) * smoothstep( u );
             };
 
-    // Where the chords go: a vertex wherever the centre or any net's way has turned the arc step
-    // since the last one, and one a sample in from each end, so each net leaves its lane and
-    // meets its pad's run straight on (tangent to both)
-    auto direction =
-            [&]( size_t aK, int aJ ) -> VECTOR2D
+    // Where the chords go: a vertex wherever a chord from the last one on would stray from the
+    // centre or any net's way by more than the chord error (aFan.m_chordError, checked at its
+    // quarter points), or turn more than the arc step, unless the chord would be shorter than
+    // the shortest (aFan.m_minChord); and one a sample in from each end, so each net leaves
+    // its lane and meets its pad's run straight on (tangent to both)
+    std::vector<std::vector<VECTOR2D>> way( count + 1, std::vector<VECTOR2D>( DENSE + 1 ) );
+
+    for( size_t k = 0; k <= count; k++ )
+    {
+        for( int j = 0; j <= DENSE; j++ )
+            way[k][j] = k < count ? centre[j] + normal[j] * offset( k, j ) : centre[j];
+    }
+
+    auto strays =
+            [&]( int aFrom, int aTo )
             {
-                const VECTOR2D p0 = centre[aJ] + normal[aJ] * offset( aK, aJ );
-                const VECTOR2D p1 = centre[aJ + 1] + normal[aJ + 1] * offset( aK, aJ + 1 );
-                return unitOf( p1 - p0 );
+                for( size_t k = 0; k <= count; k++ )
+                {
+                    const VECTOR2D& a = way[k][aFrom];
+                    const VECTOR2D  d = way[k][aTo] - a;
+                    const double    len = d.EuclideanNorm();
+
+                    if( len < 1e-9 )
+                        continue;
+
+                    if( angleOf( way[k][aFrom + 1] - a, way[k][aTo] - way[k][aTo - 1] )
+                        > aFan.m_arcStep )
+                    {
+                        return true;
+                    }
+
+                    for( int q = 1; q < 4; q++ )
+                    {
+                        const int m = aFrom + ( aTo - aFrom ) * q / 4;
+
+                        if( m <= aFrom || m >= aTo )
+                            continue;
+
+                        if( std::abs( crossOf( d, way[k][m] - a ) ) / len > aFan.m_chordError )
+                            return true;
+                    }
+                }
+
+                return false;
             };
 
-    // (How far each has turned, every way it turned counted: a chord over a bend's steepest
-    // point turns there and back)
-    std::vector<int>      picked = { 0, 1 };
-    std::vector<VECTOR2D> last( count + 1 );
-    std::vector<double>   turned( count + 1, 0.0 );
+    auto shortChord =
+            [&]( int aFrom, int aTo )
+            {
+                return ( centre[aTo] - centre[aFrom] ).EuclideanNorm() < aFan.m_minChord;
+            };
 
-    for( size_t k = 0; k < count; k++ )
-        last[k] = direction( k, 1 );
-
-    last[count] = unitOf( centre[2] - centre[1] );
+    std::vector<int> picked = { 0, 1 };
+    int              anchor = 1;
 
     for( int j = 2; j < DENSE - 1; j++ )
     {
-        bool full = false;
-
-        for( size_t k = 0; k <= count; k++ )
-        {
-            const VECTOR2D d = k < count ? direction( k, j ) : unitOf( centre[j + 1] - centre[j] );
-
-            turned[k] += angleOf( last[k], d );
-            last[k] = d;
-            full = full || turned[k] >= aFan.m_arcStep;
-        }
-
-        if( full )
+        if( strays( anchor, j + 1 ) && !shortChord( anchor, j ) )
         {
             picked.push_back( j );
-            std::fill( turned.begin(), turned.end(), 0.0 );
+            anchor = j;
         }
     }
 
@@ -656,6 +678,7 @@ double BRAID_FAN::DeltaDepth( const BRAID_BUNDLE::PARAMS& aParams,
                                    aParams.m_fan.m_minRadius, aParams.m_fan.m_spacingMargin,
                                    KiROUND( aParams.m_fan.m_maxAngle * 1e6 ),
                                    KiROUND( aParams.m_fan.m_arcStep * 1e6 ),
+                                   aParams.m_fan.m_chordError, aParams.m_fan.m_minChord,
                                    KiROUND( aParams.m_fan.m_handle * 1e6 ),
                                    KiROUND( aParams.m_fan.m_deltaStagger * 1e6 ) };
 
@@ -869,7 +892,8 @@ std::optional<std::vector<VECTOR2D>> BRAID_FAN::rounded( const std::vector<VECTO
         const VECTOR2D a = p[i] - tin * ( radius * half );
         const VECTOR2D b = p[i] + tout * ( radius * half );
         const VECTOR2D centre = a + leftOf( tin ) * ( side * radius );
-        const int      steps = std::max( 1, (int) std::ceil( theta / m_fan.m_arcStep - 1e-6 ) );
+        const int      steps = std::max( 1, (int) std::ceil( theta / m_fan.ChordAngle( radius )
+                                                             - 1e-6 ) );
 
         out.push_back( a );
 

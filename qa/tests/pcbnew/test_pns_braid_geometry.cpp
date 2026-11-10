@@ -822,17 +822,26 @@ std::string spineText( const std::vector<VECTOR2I>& aSpine )
  */
 std::string fanStyleAsked( PNS::BRAID_PLACER* aPlacer )
 {
-    const char* asked = std::getenv( "BRAID_QA_FAN_STYLE" );
+    const char*           asked = std::getenv( "BRAID_QA_FAN_STYLE" );
+    PNS::BRAID_FAN_PARAMS fan;
+    std::string           name = "curved";
 
     if( asked && std::string( asked ) == "staircase" )
     {
-        PNS::BRAID_FAN_PARAMS fan;
         fan.m_style = PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE;
-        aPlacer->SetFanParams( fan );
-        return "staircase";
+        name = "staircase";
     }
 
-    return "curved";
+    // BRAID_QA_CHORD_ERROR=IU: curves drawn to another chord error (a huge one: by the arc step
+    // alone, as before the chord error)
+    if( const char* error = std::getenv( "BRAID_QA_CHORD_ERROR" ) )
+    {
+        fan.m_chordError = std::atoi( error );
+        name += ", chord error " + std::string( error );
+    }
+
+    aPlacer->SetFanParams( fan );
+    return name;
 }
 
 
@@ -879,6 +888,9 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
         int    kindFlagged[6] = { 0 };
         int    uniform = 0;
         int    spread = 0;
+        long   bodyVertices = 0;
+        long   fanVertices = 0;
+        int    built = 0;
         double worstMs = 0.0;
         double totalMs = 0.0;
 
@@ -943,6 +955,18 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
 
             if( placer->Bundle() )
             {
+                built++;
+
+                // Vertices drawn: what the chord tessellation costs in copper
+                for( const PNS::BRAID_BUNDLE::RUN& run : placer->Bundle()->Runs() )
+                {
+                    for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+                    {
+                        if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
+                            ( piece.m_fan ? fanVertices : bodyVertices ) += piece.m_line.PointCount();
+                    }
+                }
+
                 netEnds += 2 * (int) placer->Bundle()->Runs().size();
                 fanHops += placer->Bundle()->FanHops();
 
@@ -1049,12 +1073,28 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
             const double ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
 
             PNS::BRAID_BUNDLE::SetProfiling( false );
-            BOOST_TEST_MESSAGE( "  the slowest spine again: " << ms << " ms\n"
+            BOOST_TEST_MESSAGE( "  the slowest spine again: " << ms << " ms, spine "
+                                << spineText( worstSpine ) << "\n"
                                 << PNS::BRAID_BUNDLE::ProfileText() );
+
+            // BRAID_QA_REPEAT=n: that spine n times more, from the straight one each time (to
+            // look at it with a sampling profiler)
+            if( const char* repeat = std::getenv( "BRAID_QA_REPEAT" ) )
+            {
+                for( int k = 0; k < std::atoi( repeat ); k++ )
+                {
+                    BOOST_REQUIRE( placer->SetSpine( { aF.m_spineStart, aF.m_spineEnd } ) );
+                    BOOST_REQUIRE( placer->SetSpine( worstSpine ) );
+                }
+            }
         }
 
         BOOST_TEST_MESSAGE( "  " << spread << " spread round their vias, " << uniform
                             << " at one pitch throughout" );
+
+        BOOST_TEST_MESSAGE( "  vertices per bundle: " << ( built ? bodyVertices / built : 0 )
+                            << " in the body, " << ( built ? fanVertices / built : 0 )
+                            << " in the fans" );
 
         BOOST_TEST_MESSAGE( "  " << padHits << " ran the body over a bundle net's own pad; "
                             << leftOutSpines << " left nets out (" << leftOutNets << " of "
