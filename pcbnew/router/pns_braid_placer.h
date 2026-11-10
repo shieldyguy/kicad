@@ -191,6 +191,12 @@ public:
     std::optional<int> ChosenOtherLayer() const { return m_otherChosen; }
 
     /**
+     * Forget the other layer chosen: back to the layer pair's (or the fallback) and rebuild;
+     * one edit step while editing.  False when none was chosen.
+     */
+    bool ResetOtherLayer();
+
+    /**
      * The copper gap between neighbouring lanes where no via is near (BRAID_BUNDLE::PARAMS::
      * m_laneGap): 0 is the clearance, less is raised to it (the status says so).  Rebuilds; one
      * edit step while editing.  False for no change.
@@ -199,6 +205,68 @@ public:
 
     /// The lane gap asked for (0: the clearance).  The bundle's LaneGap() is the one used.
     int LaneGap() const { return m_laneGap; }
+
+    /// The clearance the bundle keeps (the rules'): the least lane gap there is.
+    int Clearance() const { return m_clearance; }
+
+    /**
+     * The width of every bundle track (IU).  0 (the default) is the width the sizes give (the
+     * net class's, as UpdateSizes() hands it); less than the rules allow (MinTrackWidth()) is
+     * raised to that, and the status says so.  Rebuilds; one edit step while editing.  False
+     * for no change.
+     */
+    bool SetTrackWidth( int aWidth );
+
+    /// The track width asked for (0: the sizes').  TrackWidth() is the one used.
+    int TrackWidthAsked() const { return m_widthAsked; }
+
+    /// The track width in use: as asked, raised to the rules' minimum, or the sizes'.
+    int TrackWidth() const { return m_width; }
+
+    /// The track width the sizes give (the net class's): what 0 asks for.
+    int SizesTrackWidth() const { return m_sizesWidth; }
+
+    /// The narrowest track the rules allow for every bundle net (board minimum, custom rules).
+    int MinTrackWidth() const { return m_minWidth; }
+
+    /**
+     * The bundle's via diameter and drill (IU), each 0 (the default) for the sizes' (the
+     * rules').  Each is raised to the rules' minimum, and the diameter to the drill plus the
+     * board's least annular ring both sides; the status says so.  Rebuilds; one edit step while
+     * editing.  False for no change.  The via pitch the lanes spread to follows the diameter.
+     */
+    bool SetViaDiameter( int aDiameter );
+    bool SetViaDrill( int aDrill );
+
+    int ViaDiameterAsked() const { return m_viaDiameterAsked; }
+    int ViaDrillAsked() const { return m_viaDrillAsked; }
+
+    /// The via diameter and drill in use.
+    int ViaDiameter() const { return m_viaDiameter; }
+    int ViaDrill() const { return m_viaDrill; }
+
+    /// What 0 asks for: the sizes' via.
+    int SizesViaDiameter() const { return m_sizesViaDiameter; }
+    int SizesViaDrill() const { return m_sizesViaDrill; }
+
+    /// The smallest via the rules allow for every bundle net.
+    int MinViaDiameter() const { return m_minViaDiameter; }
+    int MinViaDrill() const { return m_minViaDrill; }
+
+    /// The steepest and gentlest ramp slope SetRampSlope() takes; beyond is clamped.
+    static constexpr double MIN_RAMP_SLOPE = 0.05;
+    static constexpr double MAX_RAMP_SLOPE = 1.0;
+
+    /**
+     * How sharply the lanes spread at vias and close again: the steepest the outermost lane
+     * runs (BRAID_BUNDLE::PARAMS::m_rampSlope, rise over run; 1, the default, is 45 degrees).
+     * Clamped to MIN_RAMP_SLOPE .. MAX_RAMP_SLOPE (the status says so).  The spacing may still
+     * ask for a gentler ramp.  Rebuilds; one edit step while editing.  False for no change.
+     */
+    bool SetRampSlope( double aSlope );
+
+    /// The ramp slope in use (clamped).
+    double RampSlope() const { return m_rampSlope; }
 
     /// A PNS layer's name, "F.Cu", "In2.Cu".
     wxString LayerName( int aLayer ) const;
@@ -285,9 +353,12 @@ public:
 
     /**
      * Build bundles at one pitch throughout (BRAID_BUNDLE::PARAMS::m_uniformPitch), as before
-     * the pitch followed the vias: for comparisons.  Off by default.  Rebuilds; no edit step.
+     * the pitch followed the vias.  Off by default.  Rebuilds; one edit step while editing.
+     * False for no change.
      */
-    void SetUniformPitch( bool aUniform );
+    bool SetUniformPitch( bool aUniform );
+
+    bool UniformPitch() const { return m_uniformPitch; }
 
     /// Probe answers given by the cache and asked of the world, since the placement began.
     int ProbeCacheHits() const { return m_cacheHits; }
@@ -550,6 +621,11 @@ private:
         std::optional<std::vector<std::vector<NET_HANDLE>>> m_groups;
         std::optional<int>                                  m_other;
         int                                                 m_laneGap = 0;
+        int                                                 m_width = 0;     ///< Asked for.
+        int                                                 m_viaDiameter = 0;
+        int                                                 m_viaDrill = 0;
+        double                                              m_rampSlope = 1.0;
+        bool                                                m_uniform = false;
         SHOWN                                               m_shown;
     };
 
@@ -617,6 +693,15 @@ private:
 
     /// Put the whole bundle into a fresh branch and commit it to the board.
     bool commitBundle( bool aWithHead );
+
+    /**
+     * Work out the rules' minimums for the bundle nets and the sizes in use (m_width,
+     * m_viaDiameter, m_viaDrill) from the sizes and what is asked for.  No rebuild.
+     */
+    void applySizes();
+
+    /// The sizes in words, with what was raised to the rules: for the status.
+    wxString sizesText() const;
 
     /// Fill m_collisions from the current bundle.
     void countCollisions() const;
@@ -696,6 +781,21 @@ private:
     bool                                                m_probeCaching;
     bool                                                m_uniformPitch;
     int                                                 m_laneGap;
+
+    // Sizes: what the sizes give, what is asked for (0: the sizes'), the rules' minimums for
+    // the bundle nets.  m_width, m_viaDiameter and m_viaDrill are the ones in use.
+    int                                                 m_sizesWidth = 0;
+    int                                                 m_sizesViaDiameter = 0;
+    int                                                 m_sizesViaDrill = 0;
+    int                                                 m_widthAsked = 0;
+    int                                                 m_viaDiameterAsked = 0;
+    int                                                 m_viaDrillAsked = 0;
+    int                                                 m_minWidth = 0;
+    int                                                 m_minViaDiameter = 0;
+    int                                                 m_minViaDrill = 0;
+    int                                                 m_minAnnular = 0;
+    double                                              m_rampSlope = 1.0;
+    double                                              m_rampSlopeAsked = 1.0;
 };
 
 }

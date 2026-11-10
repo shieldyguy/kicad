@@ -62,6 +62,10 @@ Each step is an object with one key.
 | `{"regroup": {"net": "A3", "to": "stage 2"}}` | Regroup a net: `"stage N"` (join that stage, or stay in it if it is the net's own), `"alone"` (dive alone, a new stage), `"front"` (stay on the front layer), `"current"`. Works for any bundle net, a front-layer one too. |
 | `{"regroup": {"net": "A3", "option": 2}}` | The same, by an option index from a snapshot's `regroup_handles`. |
 | `{"lane_gap": mm}` | The copper gap between lanes where no via is near; 0 is the clearance, less is raised to it. |
+| `{"track_width": mm}` | Every bundle track's width; 0 is the net class's, less than the rules' minimum is raised to it. The step's result says the width used (`used_mm`). |
+| `{"via_diameter": mm}`, `{"via_drill": mm}` | The bundle's vias; 0 is the rules' via. Raised to the rules' minimums, the diameter to the drill plus the board's least annular ring both sides. The lanes spread to the via pitch at the vias, so the diameter moves the spread width. |
+| `{"ramp_slope": x}` | How steeply the lanes spread at vias and close again: the outermost lane's rise over run, 1 (the default) is 45 degrees; taken between 0.05 and 1. Gentler is a longer ramp. |
+| `{"uniform_pitch": true}` | One pitch throughout (the via pitch the whole way, no spreads). |
 | `{"other_layer": "B.Cu"}` | The bundle's other layer (vias span the pair; blind or buried when the board allows). |
 | `{"undo": n}`, `{"redo": n}` | Step back or forward through the edits made while editing. |
 | `{"accept": true}` | Commit. Refused bundles record why and stop. Accepted copper goes into the board as real tracks and vias, and the router's world is synced again, so later bundles see it as obstacles. |
@@ -109,6 +113,7 @@ JSON fields (all positions `[x, y]` in board mm, `s_mm` arclength along the bund
 | `runs` | per net: its pads, how each fan reached its pad (STRAIGHT, SHAPED, HOP, DOWN, WALKED, NONE), whether it dives |
 | `track_mm_per_layer`, `via_count` | copper totals |
 | `width_mm` | `plain` (bundle width on tight stretches), `at_vias` (spread), the two pitches, `lane_gap`, `lane_gap_raised`, `uniform_pitch`, `spreads` |
+| `sizes` | `track_width_mm` and `track_width_min_mm` (the rules'), `via_diameter_mm`, `via_drill_mm`, `via_min_mm` (diameter, drill), `ramp_slope`, `ramp_mm` (a spread's ramp length) |
 | `plan` | the plan text ("F.Cu A1 A2; B.Cu (A3 A6) (A8)"), hand-made groups in use or dropped |
 | `stages` | per stage: number, window `from`/`to`, `s_mm`, nets diving, `nudge_mm` |
 | `spine` | the drawn vertices with their indices; `length_mm` the bundle's |

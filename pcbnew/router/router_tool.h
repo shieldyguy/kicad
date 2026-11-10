@@ -28,7 +28,12 @@
 
 #include <optional>
 
+#include <wx/weakref.h>
+
+#include "braid_panel.h"
+
 class BRAID_OVERLAY;
+class BRAID_SETTINGS;
 class EDIT_POINTS;
 class FOOTPRINT;
 class PCB_SELECTION_TOOL;
@@ -187,6 +192,22 @@ private:
      */
     bool braidLayerCommand( const TOOL_EVENT& aEvent, bool aForceVia );
 
+    /**
+     * The braid panel (BRAID_PANEL): shown with the bundle's values while a bundle is drawn or
+     * edited, its controls disabled between bundles, hidden when the tool ends (aShow false).
+     */
+    void showBraidPanel( bool aShow );
+
+    /// Bring the braid panel up to date with the bundle in hand (or none) and take the values
+    /// into the project's braid settings.
+    void syncBraidPanel();
+
+    /// A braid panel control moved: change the bundle in hand, one edit step per change.
+    void handleBraidPanel( const BRAID_PANEL_CHANGE& aChange );
+
+    /// The project's braid settings (BRAID_SETTINGS), attached to the project file in use.
+    BRAID_SETTINGS* braidSettings();
+
     /// Handles, keys and clicks while a braid bundle is edited (Route Braid after drawing).
     BRAID_EDIT handleBraidEdit( TOOL_EVENT& aEvent );
 
@@ -255,6 +276,11 @@ private:
     PNS::NET_HANDLE                m_braidRegroupNet = nullptr; // Net whose via is dragged
     std::unique_ptr<BRAID_OVERLAY> m_braidOverlay;    // Via handles, lit targets, marks
     int                            m_braidMarks = 0;  // Marks last drawn, for the trace
+
+    // The braid panel and the project's braid settings it keeps
+    wxWeakRef<BRAID_PANEL>          m_braidPanel;
+    std::unique_ptr<BRAID_SETTINGS> m_braidSettings;
+    bool                            m_braidPanelStep = false;  // A panel run's edit step is open
 
     // A staggered via stack queued mid-route, committed after the PNS world is torn down.
     bool         m_pendingViaStack = false;

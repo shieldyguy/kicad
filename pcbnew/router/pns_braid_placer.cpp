@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <map>
@@ -28,6 +29,8 @@
 
 #include <wx/translation.h>
 
+#include <board.h>
+#include <board_design_settings.h>
 #include <board_item.h>
 #include <footprint.h>
 #include <geometry/shape_line_chain.h>
@@ -88,12 +91,15 @@ BRAID_PLACER::~BRAID_PLACER() = default;
 
 void BRAID_PLACER::UpdateSizes( const SIZES_SETTINGS& aSizes )
 {
-    m_width = aSizes.TrackWidth();
+    m_sizesWidth = aSizes.TrackWidth();
     m_clearance = std::max( aSizes.Clearance(), aSizes.MinClearance() );
-    m_viaDiameter = aSizes.ViaDiameter();
-    m_viaDrill = aSizes.ViaDrill();
+    m_sizesViaDiameter = aSizes.ViaDiameter();
+    m_sizesViaDrill = aSizes.ViaDrill();
     m_viaType = aSizes.ViaType();
     m_pairSizes = aSizes;
+
+    // The sizes in use: the ones given, unless the bundle asks for others
+    applySizes();
 
     if( !m_idle )
         rebuildBranch();
@@ -333,6 +339,9 @@ void BRAID_PLACER::SetBundlePads( const std::vector<ITEM*>& aPads )
         m_bundle.reset();
         m_bundleLines.clear();
     }
+
+    // The rules' minimums are the bundle nets'
+    applySizes();
 
     if( !m_idle )
         rebuildBranch();
@@ -599,15 +608,237 @@ bool BRAID_PLACER::SetOtherLayer( int aLayer )
 }
 
 
-void BRAID_PLACER::SetUniformPitch( bool aUniform )
+bool BRAID_PLACER::ResetOtherLayer()
+{
+    if( m_idle || !m_otherChosen )
+        return false;
+
+    m_otherChosen.reset();
+
+    BRAID_TRACE( wxT( "other layer: back to the layer pair's" ) );
+
+    rebuildBranch();
+    editDone();
+    return true;
+}
+
+
+bool BRAID_PLACER::SetUniformPitch( bool aUniform )
 {
     if( aUniform == m_uniformPitch )
-        return;
+        return false;
 
     m_uniformPitch = aUniform;
 
+    BRAID_TRACE( wxT( "one pitch throughout: %s" ), aUniform ? wxT( "on" ) : wxT( "off" ) );
+
     if( !m_idle )
         rebuildBranch();
+
+    editDone();
+    return true;
+}
+
+
+void BRAID_PLACER::applySizes()
+{
+    // The rules' minimums, the largest over the bundle nets: the board's (which the board setup
+    // constraints carry) and any custom rule's
+    m_minWidth = m_pairSizes.BoardMinTrackWidth();
+    m_minViaDiameter = 0;
+    m_minViaDrill = 0;
+    m_minAnnular = 0;
+
+    const BOARD* board = nullptr;
+
+    for( const BUNDLE_PAD& pad : m_bundlePads )
+    {
+        if( pad.m_item->Parent() && ( board = pad.m_item->Parent()->GetBoard() ) )
+            break;
+    }
+
+    if( board )
+    {
+        const BOARD_DESIGN_SETTINGS& bds = board->GetDesignSettings();
+
+        m_minWidth = std::max( m_minWidth, bds.m_TrackMinWidth );
+        m_minViaDiameter = bds.m_ViasMinSize;
+        m_minViaDrill = bds.m_MinThroughDrill;
+        m_minAnnular = bds.m_ViasMinAnnularWidth;
+    }
+
+    if( RULE_RESOLVER* resolver = Router() ? Router()->GetRuleResolver() : nullptr )
+    {
+        std::vector<NET_HANDLE> nets;
+
+        for( const BUNDLE_PAD& pad : m_bundlePads )
+            nets.push_back( pad.m_net );
+
+        if( nets.empty() && m_net )
+            nets.push_back( m_net );
+
+        for( NET_HANDLE net : nets )
+        {
+            CONSTRAINT constraint;
+            SEGMENT    track;
+            VIA        via;
+
+            track.SetNet( net );
+            track.SetLayer( m_layer );
+            via.SetNet( net );
+
+            auto floorOf =
+                    [&]( CONSTRAINT_TYPE aType, const ITEM* aItem, int& aFloor )
+                    {
+                        if( resolver->QueryConstraint( aType, aItem, nullptr, m_layer, &constraint )
+                            && constraint.m_Value.HasMin() )
+                        {
+                            aFloor = std::max( aFloor, constraint.m_Value.Min() );
+                        }
+                    };
+
+            floorOf( CONSTRAINT_TYPE::CT_WIDTH, &track, m_minWidth );
+            floorOf( CONSTRAINT_TYPE::CT_VIA_DIAMETER, &via, m_minViaDiameter );
+            floorOf( CONSTRAINT_TYPE::CT_VIA_HOLE, &via, m_minViaDrill );
+        }
+    }
+
+    // As asked, raised to the rules; else the sizes'
+    m_width = m_widthAsked > 0 ? std::max( m_widthAsked, m_minWidth ) : m_sizesWidth;
+    m_viaDrill = m_viaDrillAsked > 0 ? std::max( m_viaDrillAsked, m_minViaDrill )
+                                     : m_sizesViaDrill;
+    m_viaDiameter = m_viaDiameterAsked > 0 ? std::max( m_viaDiameterAsked, m_minViaDiameter )
+                                           : m_sizesViaDiameter;
+
+    // A via asked for keeps the least annular ring around its drill
+    if( m_viaDiameterAsked > 0 || m_viaDrillAsked > 0 )
+        m_viaDiameter = std::max( m_viaDiameter, m_viaDrill + 2 * m_minAnnular );
+
+    m_rampSlope = std::clamp( m_rampSlopeAsked, MIN_RAMP_SLOPE, MAX_RAMP_SLOPE );
+}
+
+
+wxString BRAID_PLACER::sizesText() const
+{
+    auto mm =
+            []( int aIU )
+            {
+                return wxString::FromCDouble( aIU / 1e6, 3 );
+            };
+
+    wxString text = wxString::Format( _( "tracks %s mm" ), mm( m_width ) );
+
+    if( m_widthAsked > 0 && m_width != m_widthAsked )
+        text += wxT( " " ) + wxString::Format( _( "(%s mm asked: the rules' minimum is %s mm)" ),
+                                               mm( m_widthAsked ), mm( m_minWidth ) );
+    else if( m_widthAsked == 0 )
+        text += wxT( " " ) + _( "(the net class's)" );
+
+    text += wxT( "; " ) + wxString::Format( _( "vias %s / %s mm" ), mm( m_viaDiameter ),
+                                            mm( m_viaDrill ) );
+
+    if( m_viaDrillAsked > 0 && m_viaDrill != m_viaDrillAsked )
+        text += wxT( " " ) + wxString::Format( _( "(drill %s mm asked: the rules' minimum is "
+                                                  "%s mm)" ),
+                                               mm( m_viaDrillAsked ), mm( m_minViaDrill ) );
+
+    if( m_viaDiameterAsked > 0 && m_viaDiameter != m_viaDiameterAsked )
+        text += wxT( " " ) + wxString::Format( _( "(size %s mm asked: the rules' minimum is %s "
+                                                  "mm, the drill plus a %s mm ring)" ),
+                                               mm( m_viaDiameterAsked ),
+                                               mm( m_minViaDiameter ), mm( m_minAnnular ) );
+
+    if( m_rampSlope != 1.0 || m_rampSlopeAsked != m_rampSlope )
+    {
+        text += wxT( "; " ) + wxString::Format( _( "spreads at %.0f degrees" ),
+                                                std::atan( m_rampSlope ) * 180.0 / M_PI );
+
+        if( m_rampSlopeAsked != m_rampSlope )
+            text += wxT( " " ) + _( "(clamped)" );
+    }
+
+    return text;
+}
+
+
+bool BRAID_PLACER::SetTrackWidth( int aWidth )
+{
+    aWidth = std::max( aWidth, 0 );
+
+    if( aWidth == m_widthAsked )
+        return false;
+
+    m_widthAsked = aWidth;
+    applySizes();
+
+    BRAID_TRACE( wxT( "track width: %d asked, %d used (rules' minimum %d, sizes' %d)" ), aWidth,
+                 m_width, m_minWidth, m_sizesWidth );
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+    return true;
+}
+
+
+bool BRAID_PLACER::SetViaDiameter( int aDiameter )
+{
+    aDiameter = std::max( aDiameter, 0 );
+
+    if( aDiameter == m_viaDiameterAsked )
+        return false;
+
+    m_viaDiameterAsked = aDiameter;
+    applySizes();
+
+    BRAID_TRACE( wxT( "via diameter: %d asked, %d used (rules' minimum %d, ring %d, sizes' %d)" ),
+                 aDiameter, m_viaDiameter, m_minViaDiameter, m_minAnnular, m_sizesViaDiameter );
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+    return true;
+}
+
+
+bool BRAID_PLACER::SetViaDrill( int aDrill )
+{
+    aDrill = std::max( aDrill, 0 );
+
+    if( aDrill == m_viaDrillAsked )
+        return false;
+
+    m_viaDrillAsked = aDrill;
+    applySizes();
+
+    BRAID_TRACE( wxT( "via drill: %d asked, %d used (rules' minimum %d, sizes' %d); diameter %d" ),
+                 aDrill, m_viaDrill, m_minViaDrill, m_sizesViaDrill, m_viaDiameter );
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+    return true;
+}
+
+
+bool BRAID_PLACER::SetRampSlope( double aSlope )
+{
+    if( !( aSlope > 0.0 ) || aSlope == m_rampSlopeAsked )
+        return false;
+
+    m_rampSlopeAsked = aSlope;
+    applySizes();
+
+    BRAID_TRACE( wxT( "ramp slope: %.3f asked, %.3f used" ), aSlope, m_rampSlope );
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+    return true;
 }
 
 
@@ -738,6 +969,7 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
                                                    wxString::FromCDouble( m_bundle->Pitch() / 1e6, 3 ) );
 
     lines.emplace_back( _( "Spacing" ), spacing );
+    lines.emplace_back( _( "Sizes" ), sizesText() );
 
     wxString layers = LayerPairText();
 
@@ -1209,6 +1441,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     params.m_backLayer = layers.m_other;
     params.m_uniformPitch = m_uniformPitch;
     params.m_laneGap = m_laneGap;
+    params.m_rampSlope = m_rampSlope;
 
     // The probes ask the live world, with the rule resolver's clearances.  A probe carrying a
     // bundle net lets that net's own copper through; without one (-1) every copper counts,
@@ -1875,6 +2108,11 @@ BRAID_PLACER::EDIT_STATE BRAID_PLACER::editState() const
     state.m_groups = m_groups;
     state.m_other = m_otherChosen;
     state.m_laneGap = m_laneGap;
+    state.m_width = m_widthAsked;
+    state.m_viaDiameter = m_viaDiameterAsked;
+    state.m_viaDrill = m_viaDrillAsked;
+    state.m_rampSlope = m_rampSlopeAsked;
+    state.m_uniform = m_uniformPitch;
     state.m_shown = copyShown();
     return state;
 }
@@ -1894,7 +2132,9 @@ bool BRAID_PLACER::sameEdit( const EDIT_STATE& aState ) const
 
     return aState.m_spine == m_spine && trimmed( aState.m_nudges ) == trimmed( m_stageNudges )
            && aState.m_groups == m_groups && aState.m_other == m_otherChosen
-           && aState.m_laneGap == m_laneGap;
+           && aState.m_laneGap == m_laneGap && aState.m_width == m_widthAsked
+           && aState.m_viaDiameter == m_viaDiameterAsked && aState.m_viaDrill == m_viaDrillAsked
+           && aState.m_rampSlope == m_rampSlopeAsked && aState.m_uniform == m_uniformPitch;
 }
 
 
@@ -1906,6 +2146,12 @@ void BRAID_PLACER::restoreEdit( const EDIT_STATE& aState )
     m_groups = aState.m_groups;
     m_otherChosen = aState.m_other;
     m_laneGap = aState.m_laneGap;
+    m_widthAsked = aState.m_width;
+    m_viaDiameterAsked = aState.m_viaDiameter;
+    m_viaDrillAsked = aState.m_viaDrill;
+    m_rampSlopeAsked = aState.m_rampSlope;
+    m_uniformPitch = aState.m_uniform;
+    applySizes();
 
     // The very bundle it showed: no rebuild, so the same detours and the same vias
     putShown( aState.m_shown );

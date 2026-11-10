@@ -88,6 +88,8 @@ using namespace std::placeholders;
 #include "router_tool.h"
 #include "router_status_view_item.h"
 #include "braid_overlay.h"
+#include "braid_panel.h"
+#include "braid_settings.h"
 #include "braid_trace.h"   // BRAID_TRACE=1 (stderr) or a file: every drag, step, accept,
                            // refusal, layer change and early return of the braid's editing
 #include "pns_block_dragger.h"
@@ -287,6 +289,12 @@ static const TOOL_ACTION ACT_CustomTrackWidth( TOOL_ACTION_ARGS()
         .FriendlyName( _( "Custom Track/Via Size..." ) )
         .Tooltip( _( "Shows a dialog for changing the track width and via size." ) )
         .Icon( BITMAPS::width_track ) );
+
+/// A braid panel control moved (BRAID_PANEL_CHANGE): posted by the panel, taken by the routing
+/// loop, where the placer may be changed.
+static const TOOL_ACTION ACT_BraidPanelChange( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.InteractiveRouter.BraidPanelChange" )
+        .Scope( AS_CONTEXT ) );
 
 static const TOOL_ACTION ACT_SwitchPosture( TOOL_ACTION_ARGS()
         .Name( "pcbnew.InteractiveRouter.SwitchPosture" )
@@ -1832,12 +1840,25 @@ bool ROUTER_TOOL::prepareInteractive( VECTOR2D aStartPosition )
                 }
             }
 
+            // Every new bundle starts from the project's braid settings
+            if( BRAID_SETTINGS* settings = braidSettings() )
+            {
+                settings->ApplyTo( *placer );
+
+                BRAID_TRACE( wxT( "settings from the project: lane gap %.3f, track %.3f, via "
+                                  "%.3f / %.3f mm (0: the rules'), ramp slope %.3f, one pitch %d" ),
+                             settings->m_laneGap, settings->m_trackWidth, settings->m_viaDiameter,
+                             settings->m_viaDrill, settings->m_rampSlope,
+                             settings->m_uniformPitch ? 1 : 0 );
+            }
+
             placer->SetBundlePads( pads );
 
             if( placer->IsBundle() )
             {
                 std::vector<PNS::NET_HANDLE> nets = placer->CurrentNets();
                 highlightNets( true, std::set<PNS::NET_HANDLE>( nets.begin(), nets.end() ) );
+                showBraidPanel( true );
             }
         }
     }
@@ -1952,6 +1973,33 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
         }
 
         handleCommonEvents( *evt );
+
+        // The braid panel: a control moved
+        if( evt->IsAction( &ACT_BraidPanelChange ) )
+        {
+            handleBraidPanel( evt->Parameter<BRAID_PANEL_CHANGE>() );
+            continue;
+        }
+
+        // Anything done on the board (a press, a key, a command) ends the panel's run of changes
+        // (its edit step) first
+        const bool boardEvent = ( evt->Category() == TC_MOUSE && !evt->IsMotion() )
+                                || evt->Category() == TC_KEYBOARD
+                                || ( evt->Category() == TC_COMMAND
+                                     && !evt->IsAction( &ACTIONS::refreshPreview ) );
+
+        if( m_braidPanelStep && boardEvent )
+        {
+            if( PNS::BRAID_PLACER* placer = braidBundle() )
+            {
+                bool step = placer->EndEditStep();
+
+                BRAID_TRACE( wxT( "panel run ended by a board event: edit step %s" ),
+                             step ? wxT( "recorded" ) : wxT( "not recorded (nothing changed)" ) );
+            }
+
+            m_braidPanelStep = false;
+        }
 
         // A braid bundle being edited takes its own clicks, drags and keys
         if( braidEditing() )
@@ -2187,9 +2235,13 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
     m_braidTouched = -1;
     m_braidRegroupNet = nullptr;
     m_braidAddAt.reset();
+    m_braidPanelStep = false;
     updateBraidHandles();
 
     finishInteractive();
+
+    // No bundle in hand: the panel stays up while the tool runs, its controls disabled
+    syncBraidPanel();
 
     // The PNS world is now torn down, so it is safe to add a queued staggered stack to the board.
     if( m_pendingViaStack )
@@ -2684,6 +2736,9 @@ int ROUTER_TOOL::MainLoop( const TOOL_EVENT& aEvent )
     // Store routing settings till the next invocation
     m_savedSizes = m_router->Sizes();
     m_router->ClearViewDecorations();
+
+    // The tool ends: so does the braid panel
+    showBraidPanel( false );
 
     return 0;
 }
@@ -3814,7 +3869,189 @@ void ROUTER_TOOL::updateBraidStatus()
     {
         m_braidStatus = status;
         UpdateMessagePanel();
+
+        // The status follows every value the braid panel shows (an undo, a layer key): the
+        // panel follows the status
+        syncBraidPanel();
     }
+}
+
+
+BRAID_SETTINGS* ROUTER_TOOL::braidSettings()
+{
+    JSON_SETTINGS* file = &frame()->Prj().GetProjectFile();
+
+    // Attached to the project file in use; a project file that went released it
+    if( !m_braidSettings || m_braidSettings->GetParent() != file )
+    {
+        m_braidSettings = std::make_unique<BRAID_SETTINGS>( file );
+        BRAID_TRACE( wxT( "braid settings attached to the project file %s" ),
+                     frame()->Prj().GetProjectFullName() );
+    }
+
+    return m_braidSettings.get();
+}
+
+
+void ROUTER_TOOL::showBraidPanel( bool aShow )
+{
+    if( !aShow )
+    {
+        if( m_braidPanel )
+            m_braidPanel->Disappear();
+
+        m_braidPanelStep = false;
+        return;
+    }
+
+    if( !m_braidPanel )
+    {
+        // Changes go through the tool's event loop, where the placer may be changed
+        m_braidPanel = new BRAID_PANEL( frame(),
+                                        [this]( const BRAID_PANEL_CHANGE& aChange )
+                                        {
+                                            m_toolMgr->PostAction( ACT_BraidPanelChange, aChange );
+                                        } );
+    }
+
+    syncBraidPanel();
+    m_braidPanel->Appear();
+}
+
+
+void ROUTER_TOOL::syncBraidPanel()
+{
+    if( !m_braidPanel )
+        return;
+
+    PNS::BRAID_PLACER*      placer = braidBundle();
+    BRAID_PANEL::LAYER_LIST layers;
+
+    if( placer )
+    {
+        // The other layer may be any copper layer but the front one
+        for( PCB_LAYER_ID layer : board()->GetEnabledLayers().CuStack() )
+        {
+            const int pns = m_iface->GetPNSLayerFromBoardLayer( layer );
+
+            if( pns != placer->BundleLayers().m_front )
+                layers.emplace_back( pns, board()->GetLayerName( layer ) );
+        }
+
+        // What the bundle asks for is the project's from now on
+        if( BRAID_SETTINGS* settings = braidSettings(); settings && settings->TakeFrom( *placer ) )
+        {
+            BRAID_TRACE( wxT( "settings kept for the project: lane gap %.3f, track %.3f, via "
+                              "%.3f / %.3f mm, ramp slope %.3f, one pitch %d" ),
+                         settings->m_laneGap, settings->m_trackWidth, settings->m_viaDiameter,
+                         settings->m_viaDrill, settings->m_rampSlope,
+                         settings->m_uniformPitch ? 1 : 0 );
+        }
+    }
+
+    m_braidPanel->Sync( placer, layers );
+}
+
+
+void ROUTER_TOOL::handleBraidPanel( const BRAID_PANEL_CHANGE& aChange )
+{
+    using PHASE = BRAID_PANEL_CHANGE::PHASE;
+
+    const std::vector<BRAID_PARAM>& params = BraidParams();
+    PNS::BRAID_PLACER*              placer = braidBundle();
+
+    static const wxChar* phases[] = { wxT( "set" ), wxT( "reset" ), wxT( "begin" ), wxT( "end" ) };
+    const wxString       phase = phases[(int) aChange.m_phase];
+
+    if( aChange.m_param < 0 || aChange.m_param >= (int) params.size()
+        || !params[aChange.m_param].m_set )
+    {
+        BRAID_TRACE( wxT( "panel: %s of parameter %d ignored (no such parameter)" ), phase,
+                     aChange.m_param );
+        return;
+    }
+
+    const BRAID_PARAM& param = params[aChange.m_param];
+    const wxString     key = wxString::FromUTF8( param.m_key );
+
+    if( !placer )
+    {
+        BRAID_TRACE( wxT( "panel: %s %s ignored (no bundle in hand)" ), phase, key );
+        m_braidPanelStep = false;
+        syncBraidPanel();
+        return;
+    }
+
+    // A drag on the board under way owns the edit step: the panel waits for it
+    if( m_braidDrag >= 0 )
+    {
+        BRAID_TRACE( wxT( "panel: %s %s ignored (a drag on the board is under way)" ), phase,
+                     key );
+        syncBraidPanel();
+        return;
+    }
+
+    bool changed = false;
+
+    switch( aChange.m_phase )
+    {
+    case PHASE::BEGIN:
+        // A run of changes (a slider drag, typing) is one edit step while editing
+        m_braidPanelStep = placer->IsEditing() && placer->BeginEditStep();
+
+        BRAID_TRACE( wxT( "panel: %s run begins%s" ), key,
+                     m_braidPanelStep ? wxT( ", one edit step" ) : wxT( "" ) );
+        return;
+
+    case PHASE::SET:
+        changed = param.m_set( *placer, aChange.m_value );
+        break;
+
+    case PHASE::RESET:
+        changed = param.m_set( *placer, param.m_default );
+        break;
+
+    case PHASE::END:
+        if( m_braidPanelStep )
+        {
+            bool step = placer->EndEditStep();
+
+            BRAID_TRACE( wxT( "panel: %s run ends: edit step %s; %d to undo, %d to redo" ), key,
+                         step ? wxT( "recorded" ) : wxT( "not recorded (nothing changed)" ),
+                         placer->UndoSteps(), placer->RedoSteps() );
+        }
+        else
+        {
+            BRAID_TRACE( wxT( "panel: %s run ends" ), key );
+        }
+
+        m_braidPanelStep = false;
+        m_braidCount = true;
+        break;
+    }
+
+    if( aChange.m_phase == PHASE::SET || aChange.m_phase == PHASE::RESET )
+    {
+        BRAID_TRACE( wxT( "panel: %s %s %.4f: %s; now %.4f %s" ), phase, key,
+                     aChange.m_phase == PHASE::RESET ? param.m_default : aChange.m_value,
+                     changed ? wxT( "changed" ) : wxT( "no change" ),
+                     param.m_get ? param.m_get( *placer ) : 0.0, param.m_unit );
+
+        // A change on its own is done: count its collisions.  In a run, at its end.
+        if( !m_braidPanelStep )
+            m_braidCount = true;
+    }
+
+    // Redraw: the placer rebuilt the bundle.  Not by updateEndItem(), which would move the head
+    // (and, mid-edit, pin a vertex where a drag began).
+    if( changed || aChange.m_phase == PHASE::END )
+    {
+        m_router->Move( m_endSnapPoint, nullptr );
+        updateBraidHandles();
+    }
+
+    updateBraidStatus();
+    syncBraidPanel();
 }
 
 
@@ -3979,7 +4216,7 @@ int ROUTER_TOOL::braidHandleAt( const VECTOR2I& aPos ) const
 
     // Then a dive via: within its drawn ring, or a handle's size when that is more
     const double viaReach = std::max( (double) size / 2.0,
-                                      std::max( m_router->Sizes().ViaDiameter() / 2.0 * 1.4,
+                                      std::max( placer->ViaDiameter() / 2.0 * 1.4,
                                                 getView()->ToWorld( 5.0 ) ) );
     int          via = -1;
     double       viaDist = 0.0;

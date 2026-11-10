@@ -1,0 +1,686 @@
+/*
+ * This program source code file is part of KiCad, a free EDA CAD application.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 2
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include "braid_panel.h"
+
+#include <algorithm>
+#include <cmath>
+
+#include <wx/button.h>
+#include <wx/checkbox.h>
+#include <wx/choice.h>
+#include <wx/panel.h>
+#include <wx/settings.h>
+#include <wx/sizer.h>
+#include <wx/slider.h>
+#include <wx/spinctrl.h>
+#include <wx/stattext.h>
+#include <wx/textentry.h>
+
+#include <base_units.h>
+#include <class_draw_panel_gal.h>
+#include <eda_draw_frame.h>
+
+#include "braid_trace.h"
+#include "pns_braid_placer.h"
+
+
+/// Milliseconds of quiet that end a run of changes (a slider drag, typing, stepping a number).
+static constexpr int RUN_QUIET_MS = 600;
+
+
+static double toMm( int aIU )
+{
+    return pcbIUScale.IUTomm( aIU );
+}
+
+
+static int fromMm( double aMm )
+{
+    return pcbIUScale.mmToIU( aMm );
+}
+
+
+static double slopeToDegrees( double aSlope )
+{
+    return std::atan( aSlope ) * 180.0 / M_PI;
+}
+
+
+static double degreesToSlope( double aDegrees )
+{
+    return std::tan( aDegrees * M_PI / 180.0 );
+}
+
+
+const std::vector<BRAID_PARAM>& BraidParams()
+{
+    using KIND = BRAID_PARAM::KIND;
+    using PLACER = PNS::BRAID_PLACER;
+
+    static const std::vector<BRAID_PARAM> params =
+    {
+        { "lane_gap", _( "Gap between tracks" ), _( "mm" ), KIND::LENGTH, 0.0, 5.0, 0.005, 0.0,
+          _( "the clearance" ), wxEmptyString, wxEmptyString,
+          _( "The copper gap between neighbouring tracks where no via is near; never below the "
+             "clearance." ),
+          []( const PLACER& p )
+          {
+              const int asked = p.LaneGap();
+              return toMm( asked > 0 ? std::max( asked, p.Clearance() ) : p.Clearance() );
+          },
+          []( const PLACER& p ) { return toMm( p.Clearance() ); },
+          []( PLACER& p, double v ) { return p.SetLaneGap( fromMm( v ) ); } },
+
+        { "track_width", _( "Track width" ), _( "mm" ), KIND::LENGTH, 0.0, 5.0, 0.005, 0.0,
+          _( "the net class's" ), wxEmptyString, wxEmptyString,
+          _( "Every track of the bundle; never below the rules' minimum." ),
+          []( const PLACER& p ) { return toMm( p.TrackWidth() ); },
+          []( const PLACER& p ) { return toMm( p.MinTrackWidth() ); },
+          []( PLACER& p, double v ) { return p.SetTrackWidth( fromMm( v ) ); } },
+
+        { "via_diameter", _( "Via size" ), _( "mm" ), KIND::LENGTH, 0.0, 5.0, 0.005, 0.0,
+          _( "the rules'" ), wxEmptyString, wxEmptyString,
+          _( "Every via of the bundle; the lanes spread to this at the vias.  Never below the "
+             "rules' minimum, nor less than the drill and the least annular ring." ),
+          []( const PLACER& p ) { return toMm( p.ViaDiameter() ); },
+          []( const PLACER& p ) { return toMm( p.MinViaDiameter() ); },
+          []( PLACER& p, double v ) { return p.SetViaDiameter( fromMm( v ) ); } },
+
+        { "via_drill", _( "Via drill" ), _( "mm" ), KIND::LENGTH, 0.0, 5.0, 0.005, 0.0,
+          _( "the rules'" ), wxEmptyString, wxEmptyString,
+          _( "The drill of every via of the bundle; never below the rules' minimum." ),
+          []( const PLACER& p ) { return toMm( p.ViaDrill() ); },
+          []( const PLACER& p ) { return toMm( p.MinViaDrill() ); },
+          []( PLACER& p, double v ) { return p.SetViaDrill( fromMm( v ) ); } },
+
+        { "ramp_slope", _( "Spread at vias" ), _( "deg" ), KIND::SLIDER,
+          std::ceil( slopeToDegrees( PLACER::MIN_RAMP_SLOPE ) ),
+          slopeToDegrees( PLACER::MAX_RAMP_SLOPE ), 1.0, 45.0, _( "45 degrees" ),
+          _( "gentle" ), _( "sharp" ),
+          _( "How steeply the lanes spread apart for the vias and close again: gentle is a long "
+             "ramp, sharp is 45 degrees.  The spacing may ask for gentler still." ),
+          []( const PLACER& p ) { return slopeToDegrees( p.RampSlope() ); },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetRampSlope( degreesToSlope( v ) ); } },
+
+        { "bend_radius", _( "Least bend radius" ), _( "mm" ), KIND::DISABLED, 0.0, 0.0, 0.0, 0.0,
+          wxEmptyString, wxEmptyString, wxEmptyString,
+          _( "Not adjustable yet: the bundle rounds its corners to half its width plus a pitch, "
+             "the least that keeps the inner lane clear." ),
+          []( const PLACER& p ) { return p.Bundle() ? toMm( KiROUND( p.Bundle()->CornerRadius() ) )
+                                                    : 0.0; },
+          nullptr, nullptr },
+
+        { "other_layer", _( "Other layer" ), wxEmptyString, KIND::LAYER, 0.0, 0.0, 0.0, -1.0,
+          _( "the layer pair's" ), wxEmptyString, wxEmptyString,
+          _( "The layer the bundle's crossing nets dive to; the vias span the pair." ),
+          []( const PLACER& p ) { return (double) p.BundleLayers().m_other; },
+          nullptr,
+          []( PLACER& p, double v )
+          {
+              return v < 0.0 ? p.ResetOtherLayer() : p.SetOtherLayer( KiROUND( v ) );
+          } },
+
+        { "uniform_pitch", _( "One pitch throughout" ), wxEmptyString, KIND::CHECK, 0.0, 1.0,
+          1.0, 0.0, _( "off" ), wxEmptyString, wxEmptyString,
+          _( "Keep the lanes at the via pitch the whole way instead of spreading only at the "
+             "vias." ),
+          []( const PLACER& p ) { return p.UniformPitch() ? 1.0 : 0.0; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetUniformPitch( v != 0.0 ); } },
+
+        // FAN STYLE: the fan's shape (curved / 45 degrees) is a parameter another change adds to
+        // BRAID_BUNDLE.  Wire it here after that merge: a KIND::CHECK or a two-way choice, with
+        // its getter and setter on the placer.
+        { "fan_style", _( "Fan style" ), wxEmptyString, KIND::DISABLED, 0.0, 0.0, 0.0, 0.0,
+          wxEmptyString, wxEmptyString, wxEmptyString,
+          _( "Curved or 45 degrees: coming." ),
+          nullptr, nullptr, nullptr },
+    };
+
+    return params;
+}
+
+
+BRAID_PANEL::BRAID_PANEL( EDA_DRAW_FRAME* aFrame, HANDLER aHandler ) :
+        wxFrame( aFrame, wxID_ANY, _( "Braid" ), wxDefaultPosition, wxDefaultSize,
+                 wxCAPTION | wxCLOSE_BOX | wxFRAME_TOOL_WINDOW | wxFRAME_FLOAT_ON_PARENT
+                         | wxFRAME_NO_TASKBAR ),
+        m_frame( aFrame ),
+        m_handler( std::move( aHandler ) ),
+        m_viaType( nullptr ),
+        m_runTimer( this ),
+        m_runParam( -1 ),
+        m_syncing( false )
+{
+    build();
+
+    Bind( wxEVT_CHAR_HOOK, &BRAID_PANEL::onCharHook, this );
+    Bind( wxEVT_CLOSE_WINDOW, &BRAID_PANEL::onClose, this );
+    Bind( wxEVT_TIMER, &BRAID_PANEL::onRunTimer, this, m_runTimer.GetId() );
+}
+
+
+BRAID_PANEL::~BRAID_PANEL()
+{
+    m_runTimer.Stop();
+}
+
+
+void BRAID_PANEL::build()
+{
+    using KIND = BRAID_PARAM::KIND;
+
+    const std::vector<BRAID_PARAM>& params = BraidParams();
+
+    wxPanel*         panel = new wxPanel( this );
+    wxBoxSizer*      top = new wxBoxSizer( wxVERTICAL );
+    wxFlexGridSizer* grid = new wxFlexGridSizer( 5, FromDIP( 2 ), FromDIP( 6 ) );
+    wxString         notes;
+
+    grid->AddGrowableCol( 1 );
+
+    m_rows.resize( params.size() );
+    m_shown.assign( params.size(), std::nan( "" ) );
+
+    for( int i = 0; i < (int) params.size(); i++ )
+    {
+        const BRAID_PARAM& param = params[i];
+        ROW&               row = m_rows[i];
+        wxStaticText*      name = new wxStaticText( panel, wxID_ANY, param.m_name );
+        wxWindow*          control = nullptr;
+
+        grid->Add( name, 0, wxALIGN_CENTER_VERTICAL );
+
+        switch( param.m_kind )
+        {
+        case KIND::LENGTH:
+            row.m_spin = new wxSpinCtrlDouble( panel, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                               wxSize( FromDIP( 90 ), -1 ),
+                                               wxSP_ARROW_KEYS | wxTE_PROCESS_ENTER,
+                                               param.m_min, param.m_max, param.m_min,
+                                               param.m_step );
+            row.m_spin->SetDigits( 3 );
+            row.m_spin->Bind( wxEVT_SPINCTRLDOUBLE,
+                              [this, i]( wxSpinDoubleEvent& aEvent )
+                              {
+                                  if( !m_syncing )
+                                      sendInRun( i, aEvent.GetValue() );
+                              } );
+            row.m_spin->Bind( wxEVT_TEXT_ENTER,
+                              [this, i]( wxCommandEvent& )
+                              {
+                                  if( m_syncing )
+                                      return;
+
+                                  // Typed and entered: the value now, the run over, the keys back
+                                  sendInRun( i, m_rows[i].m_spin->GetValue() );
+                                  endRun();
+                                  giveBackFocus( true );
+                              } );
+            control = row.m_spin;
+            break;
+
+        case KIND::SLIDER:
+        {
+            wxBoxSizer* box = new wxBoxSizer( wxHORIZONTAL );
+
+            row.m_slider = new wxSlider( panel, wxID_ANY, KiROUND( param.m_default ),
+                                         KiROUND( param.m_min ), KiROUND( param.m_max ),
+                                         wxDefaultPosition, wxSize( FromDIP( 110 ), -1 ) );
+            row.m_slider->Bind( wxEVT_SLIDER,
+                                [this, i]( wxCommandEvent& aEvent )
+                                {
+                                    if( !m_syncing )
+                                        sendInRun( i, aEvent.GetInt() );
+                                } );
+
+            // The drag let go: the run is over (the quiet timer ends it where this is not sent)
+            row.m_slider->Bind( wxEVT_SCROLL_THUMBRELEASE,
+                                [this]( wxScrollEvent& aEvent )
+                                {
+                                    aEvent.Skip();
+                                    endRun();
+                                } );
+
+            box->Add( new wxStaticText( panel, wxID_ANY, param.m_lowWord ), 0,
+                      wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP( 2 ) );
+            box->Add( row.m_slider, 1, wxALIGN_CENTER_VERTICAL );
+            box->Add( new wxStaticText( panel, wxID_ANY, param.m_highWord ), 0,
+                      wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP( 2 ) );
+            grid->Add( box, 0, wxEXPAND | wxALIGN_CENTER_VERTICAL );
+            row.m_slider->SetToolTip( param.m_note );
+            break;
+        }
+
+        case KIND::CHECK:
+            row.m_check = new wxCheckBox( panel, wxID_ANY, wxEmptyString );
+            row.m_check->Bind( wxEVT_CHECKBOX,
+                               [this, i]( wxCommandEvent& aEvent )
+                               {
+                                   if( m_syncing )
+                                       return;
+
+                                   endRun();
+                                   send( i, BRAID_PANEL_CHANGE::PHASE::SET,
+                                         aEvent.IsChecked() ? 1.0 : 0.0 );
+                                   giveBackFocus();
+                               } );
+            control = row.m_check;
+            break;
+
+        case KIND::LAYER:
+            row.m_choice = new wxChoice( panel, wxID_ANY );
+            row.m_choice->Bind( wxEVT_CHOICE,
+                                [this, i]( wxCommandEvent& aEvent )
+                                {
+                                    const int sel = aEvent.GetSelection();
+
+                                    if( m_syncing || sel < 0
+                                        || sel >= (int) m_rows[i].m_layers.size() )
+                                    {
+                                        return;
+                                    }
+
+                                    endRun();
+                                    send( i, BRAID_PANEL_CHANGE::PHASE::SET,
+                                          m_rows[i].m_layers[sel] );
+                                    giveBackFocus();
+                                } );
+            control = row.m_choice;
+            break;
+
+        case KIND::DISABLED:
+            // Shown greyed, with why in the notes below
+            control = new wxStaticText( panel, wxID_ANY, _( "(not yet)" ) );
+            control->Enable( false );
+            notes += ( notes.IsEmpty() ? wxString() : wxString( wxT( "\n" ) ) ) + param.m_name
+                     + wxT( ": " ) + param.m_note;
+            break;
+        }
+
+        if( control )
+        {
+            grid->Add( control, 0, wxEXPAND | wxALIGN_CENTER_VERTICAL );
+
+            if( param.m_kind != KIND::DISABLED )
+                control->SetToolTip( param.m_note );
+        }
+
+        // The value with its unit where the control does not show it; the unit alone else
+        row.m_value = new wxStaticText( panel, wxID_ANY, param.m_unit );
+        grid->Add( row.m_value, 0, wxALIGN_CENTER_VERTICAL );
+
+        row.m_floor = new wxStaticText( panel, wxID_ANY, wxEmptyString );
+        row.m_floor->SetForegroundColour( wxSystemSettings::GetColour( wxSYS_COLOUR_GRAYTEXT ) );
+        grid->Add( row.m_floor, 0, wxALIGN_CENTER_VERTICAL );
+
+        if( param.m_kind != KIND::DISABLED )
+        {
+            row.m_reset = new wxButton( panel, wxID_ANY, _( "Reset" ), wxDefaultPosition,
+                                        wxDefaultSize, wxBU_EXACTFIT );
+            row.m_reset->SetToolTip( wxString::Format( _( "Back to %s" ), param.m_defaultText ) );
+            row.m_reset->Bind( wxEVT_BUTTON,
+                               [this, i]( wxCommandEvent& )
+                               {
+                                   endRun();
+                                   send( i, BRAID_PANEL_CHANGE::PHASE::RESET );
+                                   giveBackFocus();
+                               } );
+            grid->Add( row.m_reset, 0, wxALIGN_CENTER_VERTICAL );
+        }
+        else
+        {
+            grid->AddSpacer( 0 );
+        }
+
+        // The via type the other layer gives, as words, under the layer choice
+        if( param.m_kind == KIND::LAYER )
+        {
+            m_viaType = new wxStaticText( panel, wxID_ANY, wxEmptyString );
+            m_viaType->SetForegroundColour(
+                    wxSystemSettings::GetColour( wxSYS_COLOUR_GRAYTEXT ) );
+            grid->AddSpacer( 0 );
+            grid->Add( m_viaType, 0, wxALIGN_CENTER_VERTICAL );
+
+            for( int k = 0; k < 3; k++ )
+                grid->AddSpacer( 0 );
+        }
+    }
+
+    top->Add( grid, 0, wxEXPAND | wxALL, FromDIP( 8 ) );
+
+    if( !notes.IsEmpty() )
+    {
+        wxStaticText* text = new wxStaticText( panel, wxID_ANY, notes );
+        text->SetForegroundColour( wxSystemSettings::GetColour( wxSYS_COLOUR_GRAYTEXT ) );
+        text->Wrap( FromDIP( 360 ) );
+        top->Add( text, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP( 8 ) );
+    }
+
+    panel->SetSizer( top );
+
+    wxBoxSizer* frameSizer = new wxBoxSizer( wxVERTICAL );
+    frameSizer->Add( panel, 1, wxEXPAND );
+    SetSizerAndFit( frameSizer );
+}
+
+
+void BRAID_PANEL::Appear()
+{
+    if( IsShown() )
+        return;
+
+    if( !m_position )
+    {
+        wxWindow* canvas = m_frame->GetCanvas();
+        m_position = canvas->GetScreenPosition() + wxPoint( FromDIP( 16 ), FromDIP( 16 ) );
+    }
+
+    SetPosition( *m_position );
+
+    BRAID_TRACE( wxT( "panel shown at (%d, %d)" ), m_position->x, m_position->y );
+
+#if defined( __WXOSX__ ) || defined( __WXMSW__ )
+    // Shown, never made the key window: the canvas keeps the keyboard
+    ShowWithoutActivating();
+#else
+    Show( true );
+#endif
+
+    giveBackFocus( true );
+}
+
+
+void BRAID_PANEL::Disappear()
+{
+    endRun();
+
+    if( !IsShown() )
+        return;
+
+    m_position = GetPosition();
+    Show( false );
+
+    BRAID_TRACE( wxT( "panel hidden; position (%d, %d) kept" ), m_position->x, m_position->y );
+}
+
+
+void BRAID_PANEL::Sync( const PNS::BRAID_PLACER* aPlacer, const LAYER_LIST& aLayers )
+{
+    using KIND = BRAID_PARAM::KIND;
+
+    const std::vector<BRAID_PARAM>& params = BraidParams();
+
+    m_syncing = true;
+
+    auto mmText =
+            []( double aMm )
+            {
+                return wxString::FromCDouble( aMm, 3 );
+            };
+
+    for( int i = 0; i < (int) params.size(); i++ )
+    {
+        const BRAID_PARAM& param = params[i];
+        ROW&               row = m_rows[i];
+        const bool         enable = aPlacer && param.m_kind != KIND::DISABLED;
+
+        for( wxWindow* w : std::initializer_list<wxWindow*>{ row.m_spin, row.m_slider, row.m_check,
+                                                             row.m_choice, row.m_reset } )
+        {
+            if( w && w->IsEnabled() != enable )
+                w->Enable( enable );
+        }
+
+        if( !aPlacer || !param.m_get )
+            continue;
+
+        const double value = param.m_get( *aPlacer );
+        const double floor = param.m_floor ? param.m_floor( *aPlacer ) : param.m_min;
+
+        switch( param.m_kind )
+        {
+        case KIND::LENGTH:
+        {
+            const double low = std::max( param.m_min, floor );
+
+            if( row.m_spin->GetMin() != low )
+                row.m_spin->SetRange( low, std::max( low, param.m_max ) );
+
+            // Never overwrite a number being typed
+            const bool typing = wxWindow::FindFocus()
+                                && ( wxWindow::FindFocus() == row.m_spin
+                                     || wxWindow::FindFocus()->GetParent() == row.m_spin );
+
+            if( !typing && value != m_shown[i] )
+                row.m_spin->SetValue( value );
+
+            row.m_floor->SetLabel( param.m_floor ? wxString::Format( _( "min %s" ),
+                                                                     mmText( floor ) )
+                                                 : wxString() );
+            break;
+        }
+
+        case KIND::SLIDER:
+            if( value != m_shown[i] && m_runParam != i )
+                row.m_slider->SetValue( KiROUND( value ) );
+
+            row.m_value->SetLabel( wxString::Format( wxT( "%.0f %s" ), value, param.m_unit ) );
+            break;
+
+        case KIND::CHECK:
+            row.m_check->SetValue( value != 0.0 );
+            break;
+
+        case KIND::LAYER:
+        {
+            std::vector<int> layers;
+
+            for( const auto& [layer, layerName] : aLayers )
+                layers.push_back( layer );
+
+            if( layers != row.m_layers )
+            {
+                row.m_layers = layers;
+                row.m_choice->Clear();
+
+                for( const auto& [layer, layerName] : aLayers )
+                    row.m_choice->Append( layerName );
+            }
+
+            auto it = std::find( row.m_layers.begin(), row.m_layers.end(), KiROUND( value ) );
+            row.m_choice->SetSelection( it == row.m_layers.end()
+                                                ? wxNOT_FOUND
+                                                : (int) ( it - row.m_layers.begin() ) );
+
+            if( m_viaType )
+            {
+                const PNS::BRAID_PLACER::LAYERS& l = aPlacer->BundleLayers();
+                wxString                         text;
+
+                switch( l.m_viaType )
+                {
+                case VIATYPE::BLIND:
+                    text = wxString::Format( _( "blind vias %s-%s" ),
+                                             aPlacer->LayerName( l.m_viaLayers.Start() ),
+                                             aPlacer->LayerName( l.m_viaLayers.End() ) );
+                    break;
+
+                case VIATYPE::BURIED:
+                    text = wxString::Format( _( "buried vias %s-%s" ),
+                                             aPlacer->LayerName( l.m_viaLayers.Start() ),
+                                             aPlacer->LayerName( l.m_viaLayers.End() ) );
+                    break;
+
+                default:
+                    text = l.m_blindRefused ? _( "through vias (the rules forbid blind and "
+                                                 "buried)" )
+                                            : _( "through vias" );
+                    break;
+                }
+
+                m_viaType->SetLabel( text );
+            }
+
+            break;
+        }
+
+        case KIND::DISABLED:
+            if( value > 0.0 )
+                row.m_value->SetLabel( mmText( value ) + wxT( " " ) + param.m_unit );
+
+            break;
+        }
+
+        m_shown[i] = value;
+    }
+
+    m_syncing = false;
+
+    // Labels may have grown
+    if( wxSizer* sizer = GetSizer() )
+    {
+        wxSize size = sizer->GetMinSize();
+
+        size.IncTo( GetClientSize() );
+        sizer->Layout();
+        SetClientSize( size );
+    }
+}
+
+
+void BRAID_PANEL::send( int aParam, BRAID_PANEL_CHANGE::PHASE aPhase, double aValue )
+{
+    BRAID_PANEL_CHANGE change;
+    change.m_param = aParam;
+    change.m_phase = aPhase;
+    change.m_value = aValue;
+
+    if( m_handler )
+        m_handler( change );
+}
+
+
+void BRAID_PANEL::sendInRun( int aParam, double aValue )
+{
+    if( m_runParam != aParam )
+    {
+        endRun();
+        m_runParam = aParam;
+        send( aParam, BRAID_PANEL_CHANGE::PHASE::BEGIN );
+    }
+
+    send( aParam, BRAID_PANEL_CHANGE::PHASE::SET, aValue );
+    m_runTimer.StartOnce( RUN_QUIET_MS );
+}
+
+
+void BRAID_PANEL::endRun()
+{
+    if( m_runParam < 0 )
+        return;
+
+    m_runTimer.Stop();
+
+    const int param = m_runParam;
+    m_runParam = -1;
+    send( param, BRAID_PANEL_CHANGE::PHASE::END );
+    giveBackFocus();
+}
+
+
+void BRAID_PANEL::onRunTimer( wxTimerEvent& aEvent )
+{
+    endRun();
+}
+
+
+void BRAID_PANEL::giveBackFocus( bool aEvenFromText )
+{
+    wxWindow* focus = wxWindow::FindFocus();
+
+    // Typing a number: leave the keys with it until Enter or Esc
+    if( !aEvenFromText && focus
+        && ( dynamic_cast<wxTextEntry*>( focus ) || dynamic_cast<wxSpinCtrlDouble*>( focus )
+             || ( focus->GetParent()
+                  && dynamic_cast<wxSpinCtrlDouble*>( focus->GetParent() ) ) ) )
+    {
+        return;
+    }
+
+    if( m_frame && m_frame->GetCanvas() )
+    {
+        // The board's window has the keyboard again (the panel floats over it regardless)
+        if( IsActive() )
+            m_frame->Raise();
+
+        m_frame->GetCanvas()->SetFocus();
+    }
+}
+
+
+void BRAID_PANEL::onCharHook( wxKeyEvent& aEvent )
+{
+    wxWindow* focus = wxWindow::FindFocus();
+    const bool typing = focus
+                        && ( dynamic_cast<wxTextEntry*>( focus )
+                             || dynamic_cast<wxSpinCtrlDouble*>( focus )
+                             || ( focus->GetParent()
+                                  && dynamic_cast<wxSpinCtrlDouble*>( focus->GetParent() ) ) );
+
+    if( typing )
+    {
+        // Esc leaves the number as it is and gives the keys back; everything else is typing
+        if( aEvent.GetKeyCode() == WXK_ESCAPE )
+        {
+            endRun();
+            giveBackFocus( true );
+            return;
+        }
+
+        aEvent.Skip();
+        return;
+    }
+
+    // Any other key is the board's: hotkeys keep working while the panel has the focus.  As
+    // the router's status popups do it (key events from a floating window do not reach the
+    // canvas on their own on macOS).
+    BRAID_TRACE( wxT( "panel: key %d passed to the canvas" ), aEvent.GetKeyCode() );
+
+    aEvent.SetEventType( wxEVT_CHAR );
+    m_frame->GetCanvas()->OnEvent( aEvent );
+    giveBackFocus( true );
+}
+
+
+void BRAID_PANEL::onClose( wxCloseEvent& aEvent )
+{
+    // Closing hides it until Route Braid starts again; it is the router tool's to destroy
+    if( aEvent.CanVeto() )
+    {
+        aEvent.Veto();
+        Disappear();
+        giveBackFocus( true );
+        return;
+    }
+
+    aEvent.Skip();
+}

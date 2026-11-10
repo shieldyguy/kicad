@@ -94,6 +94,10 @@
  *           {"regroup": {"net": "A5", "to": "stage 2" | "alone" | "front" | "current"}},
  *           {"regroup": {"net": "A5", "option": 2}},   // an option index from a snapshot
  *           {"lane_gap": mm},                   // 0: the clearance
+ *           {"track_width": mm},                // 0: the net class's; raised to the rules' min
+ *           {"via_diameter": mm}, {"via_drill": mm},   // 0: the rules'; raised to the minimums
+ *           {"ramp_slope": x},                  // rise over run where lanes spread; 1 is 45 deg
+ *           {"uniform_pitch": true},            // one pitch throughout
  *           {"other_layer": "B.Cu"},
  *           {"undo": 1}, {"redo": 1},
  *           {"accept": true}
@@ -833,6 +837,47 @@ private:
             return true;
         }
 
+        // The sizes: each one edit step, raised to the rules' minimum (the result says what
+        // is used)
+        if( op == "track_width" || op == "via_diameter" || op == "via_drill" )
+        {
+            const int asked = pcbIUScale.mmToIU( arg.get<double>() );
+            bool      changed = op == "track_width"    ? m_placer->SetTrackWidth( asked )
+                                : op == "via_diameter" ? m_placer->SetViaDiameter( asked )
+                                                       : m_placer->SetViaDrill( asked );
+
+            if( !changed )
+                aResult["note"] = "no change";
+
+            aResult["used_mm"] = toMm( op == "track_width"    ? m_placer->TrackWidth()
+                                       : op == "via_diameter" ? m_placer->ViaDiameter()
+                                                              : m_placer->ViaDrill() );
+            return true;
+        }
+
+        if( op == "ramp_slope" )
+        {
+            if( !arg.is_number() || arg.get<double>() <= 0.0 )
+            {
+                aWhy = "a ramp slope is a positive number (rise over run; 1 is 45 degrees)";
+                return false;
+            }
+
+            if( !m_placer->SetRampSlope( arg.get<double>() ) )
+                aResult["note"] = "no change";
+
+            aResult["used"] = m_placer->RampSlope();
+            return true;
+        }
+
+        if( op == "uniform_pitch" )
+        {
+            if( !m_placer->SetUniformPitch( arg.get<bool>() ) )
+                aResult["note"] = "no change";
+
+            return true;
+        }
+
         if( op == "other_layer" )
         {
             PCB_LAYER_ID layer = layerByName( arg.get<std::string>() );
@@ -1200,6 +1245,15 @@ private:
                             { "uniform_pitch", bundle->UniformPitch() },
                             { "spreads", (int) bundle->Spreads().size() } };
 
+        out["sizes"] = { { "track_width_mm", toMm( placer->TrackWidth() ) },
+                         { "track_width_min_mm", toMm( placer->MinTrackWidth() ) },
+                         { "via_diameter_mm", toMm( placer->ViaDiameter() ) },
+                         { "via_drill_mm", toMm( placer->ViaDrill() ) },
+                         { "via_min_mm", { toMm( placer->MinViaDiameter() ),
+                                           toMm( placer->MinViaDrill() ) } },
+                         { "ramp_slope", placer->RampSlope() },
+                         { "ramp_mm", bundle->RampLength() / 1e6 } };
+
         out["plan"] = { { "text", utf8( placer->PlanText() ) },
                         { "hand_made_groups", placer->UsesHandMadeGroups() },
                         { "hand_made_dropped", placer->HandMadeGroupsDropped() } };
@@ -1337,7 +1391,6 @@ private:
         PNS::BRAID_PLACER*       placer = m_placer;
         const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
         const auto&              layers = placer->BundleLayers();
-        const PNS::SIZES_SETTINGS& sizes = m_router.Sizes();
         BRAID_QA::SVG            svg( m_name + ": " + aName );
         BOX2I                    area( bundle->RoundedSpine().front() );
 
@@ -1367,8 +1420,8 @@ private:
         // The spine as drawn
         svg.Polyline( placer->Spine(), pcbIUScale.mmToIU( 0.04 ), "#7f7f7f", 0.6 );
 
-        BRAID_QA::DrawBundle( svg, *bundle, layers.m_front, layers.m_other, sizes.TrackWidth(),
-                              sizes.ViaDiameter(), sizes.ViaDrill(), 0,
+        BRAID_QA::DrawBundle( svg, *bundle, layers.m_front, layers.m_other, placer->TrackWidth(),
+                              placer->ViaDiameter(), placer->ViaDrill(), 0,
                               m_iface.GetBoardLayerFromPNSLayer( layers.m_front ),
                               m_iface.GetBoardLayerFromPNSLayer( layers.m_other ),
                               utf8( placer->LayerPairText() ) );
@@ -1397,9 +1450,9 @@ private:
         // Regroup handles: a ring on each dive via, the net named
         for( const PNS::BRAID_PLACER::REGROUP_HANDLE& h : aHandles )
         {
-            svg.Circle( h.m_pos, sizes.ViaDiameter() * 2, "none", 1.0, "#17becf",
+            svg.Circle( h.m_pos, placer->ViaDiameter() * 2, "none", 1.0, "#17becf",
                         pcbIUScale.mmToIU( 0.08 ) );
-            svg.Text( h.m_pos + VECTOR2I( 0, -sizes.ViaDiameter() * 3 / 2 ), netName( h.m_net ),
+            svg.Text( h.m_pos + VECTOR2I( 0, -placer->ViaDiameter() * 3 / 2 ), netName( h.m_net ),
                       label * 2 / 3, "#0e7c86", false );
         }
 
@@ -1714,6 +1767,83 @@ BOOST_AUTO_TEST_CASE( Example )
     std::filesystem::path pro = drive.OutBoard();
     pro.replace_extension( ".kicad_pro" );
     BOOST_CHECK( std::filesystem::exists( pro ) );
+}
+
+
+/**
+ * The size steps of the braid panel's parameters: band A of the 2-layer test board, a wider
+ * track, a gentler ramp and a larger via, each one edit step (three undone together), the
+ * snapshot reporting the sizes used.
+ */
+BOOST_AUTO_TEST_CASE( SizeSteps )
+{
+    const std::filesystem::path out =
+            std::filesystem::temp_directory_path() / "braid_drive_size_steps";
+    const std::filesystem::path board =
+            std::filesystem::path( KI_TEST::GetPcbnewTestDataDir() ) / "braid_test"
+            / "braid_test.kicad_pcb";
+
+    std::filesystem::remove_all( out );
+    std::filesystem::create_directories( out );
+
+    const json spine = json::array( { json::array( { 55, 60.89 } ),
+                                      json::array( { 145, 60.89 } ) } );
+    const json steps = json::array( { { { "spine", spine } },
+                                      { { "snapshot", "a-plain" } },
+                                      { { "track_width", 0.25 } },
+                                      { { "ramp_slope", 0.4 } },
+                                      { { "via_diameter", 0.8 } },
+                                      { { "snapshot", "a-sized" } },
+                                      { { "track_width", 0.25 } },
+                                      { { "undo", 3 } },
+                                      { { "snapshot", "a-undone" } } } );
+    const json bundle = { { "name", "A" }, { "pads", json::array( { "J1" } ) },
+                          { "steps", steps } };
+    const json job = { { "board", board.string() }, { "bundles", json::array( { bundle } ) } };
+
+    const std::filesystem::path jobFile = out / "size_steps.json";
+
+    {
+        std::ofstream file( jobFile );
+        file << job.dump( 2 );
+    }
+
+    BRAID_DRIVE drive;
+    BOOST_REQUIRE_MESSAGE( drive.Run( jobFile, out ), drive.Error() );
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+
+    const BUNDLE_RECORD& a = drive.Records().front();
+    BOOST_CHECK_MESSAGE( !a.failed, "a step failed: " << a.why );
+
+    // The second track_width asked for nothing new
+    BOOST_CHECK_EQUAL( a.steps[6]["note"].get<std::string>(), "no change" );
+    BOOST_CHECK_CLOSE( a.steps[2]["used_mm"].get<double>(), 0.25, 1e-6 );
+
+    auto load =
+            [&]( const char* aName )
+            {
+                std::ifstream in( out / aName );
+                return json::parse( in );
+            };
+
+    json plain = load( "a-plain.json" );
+    json sized = load( "a-sized.json" );
+    json undone = load( "a-undone.json" );
+
+    BOOST_CHECK_CLOSE( sized["sizes"]["track_width_mm"].get<double>(), 0.25, 1e-6 );
+    BOOST_CHECK_CLOSE( sized["sizes"]["via_diameter_mm"].get<double>(), 0.8, 1e-6 );
+    BOOST_CHECK_CLOSE( sized["sizes"]["ramp_slope"].get<double>(), 0.4, 1e-6 );
+    BOOST_CHECK_GT( sized["width_mm"]["plain"].get<double>(),
+                    plain["width_mm"]["plain"].get<double>() );
+    BOOST_CHECK_GT( sized["width_mm"]["pitch_at_vias"].get<double>(),
+                    plain["width_mm"]["pitch_at_vias"].get<double>() );
+
+    // Three steps undone: as drawn
+    BOOST_CHECK_CLOSE( undone["sizes"]["track_width_mm"].get<double>(),
+                       plain["sizes"]["track_width_mm"].get<double>(), 1e-6 );
+    BOOST_CHECK_CLOSE( undone["width_mm"]["plain"].get<double>(),
+                       plain["width_mm"]["plain"].get<double>(), 1e-6 );
+    BOOST_CHECK_CLOSE( undone["sizes"]["ramp_slope"].get<double>(), 1.0, 1e-6 );
 }
 
 

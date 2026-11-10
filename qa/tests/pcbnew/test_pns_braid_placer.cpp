@@ -20,13 +20,20 @@
 #include <qa_utils/wx_utils/unit_test_utils.h>
 
 #include <board.h>
+#include <board_design_settings.h>
 #include <footprint.h>
 #include <netinfo.h>
 #include <pad.h>
 #include <pcb_track.h>
 #include <pcbnew_utils/board_test_utils.h>
+#include <project.h>
+#include <project/project_file.h>
 #include <settings/settings_manager.h>
 
+#include <wx/ffile.h>
+#include <wx/filename.h>
+
+#include <router/braid_settings.h>
 #include <router/pns_braid_placer.h>
 #include <router/pns_itemset.h>
 #include <router/pns_kicad_iface.h>
@@ -44,6 +51,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <vector>
 
 
@@ -1814,6 +1822,394 @@ BOOST_AUTO_TEST_CASE( BandBLaneGapIsOneEditStep )
 
     m_router.StopRouting();
     BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
+/**
+ * The bundle's own spacing at the sizes it uses: neighbouring tracks of other nets on a layer at
+ * least a track width plus the clearance apart (centre to centre), vias a via's and a track's half
+ * width plus the clearance from other nets' tracks.  Returns the violations; aWhy says the first.
+ */
+static int braidSpacingViolations( const PNS::BRAID_PLACER* aPlacer, std::string& aWhy )
+{
+    const PNS::BRAID_BUNDLE* bundle = aPlacer->Bundle();
+
+    if( !bundle )
+        return 0;
+
+    // A nanometre or two of rounding to the grid is no violation
+    const int slack = 2;
+    const int trackGap = aPlacer->TrackWidth() + aPlacer->Clearance() - slack;
+    const int viaTrackGap = aPlacer->ViaDiameter() / 2 + aPlacer->TrackWidth() / 2
+                            + aPlacer->Clearance() - slack;
+
+    struct LAID
+    {
+        int m_net;
+        int m_layer;
+        SEG m_seg;
+    };
+
+    std::vector<LAID>                     segs;
+    std::vector<std::pair<int, VECTOR2I>> vias;
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+    {
+        for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA )
+                vias.emplace_back( run.m_net, piece.m_pos );
+            else
+                for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
+                    segs.push_back( { run.m_net, piece.m_layer, piece.m_line.CSegment( k ) } );
+        }
+    }
+
+    int                count = 0;
+    std::ostringstream why;
+
+    for( size_t i = 0; i < segs.size(); i++ )
+    {
+        for( size_t j = i + 1; j < segs.size(); j++ )
+        {
+            if( segs[i].m_net == segs[j].m_net || segs[i].m_layer != segs[j].m_layer )
+                continue;
+
+            if( int d = segs[i].m_seg.Distance( segs[j].m_seg ); d < trackGap && count++ == 0 )
+                why << "nets " << segs[i].m_net << "/" << segs[j].m_net << " " << d << " apart";
+        }
+    }
+
+    for( const auto& [net, pos] : vias )
+    {
+        for( const LAID& seg : segs )
+        {
+            if( seg.m_net != net && seg.m_seg.Distance( pos ) < viaTrackGap && count++ == 0 )
+                why << "via of net " << net << " at " << pos << " near net " << seg.m_net;
+        }
+    }
+
+    aWhy = why.str();
+    return count;
+}
+
+
+/// A status line with label aLabel says aText.
+static bool braidStatusSays( const PNS::BRAID_PLACER* aPlacer, const wxString& aLabel,
+                             const wxString& aText )
+{
+    for( const auto& [label, text] : aPlacer->Status( false ) )
+    {
+        if( label == aLabel && text.Contains( aText ) )
+            return true;
+    }
+
+    return false;
+}
+
+
+/**
+ * The track width, set while editing: a wider track gives a wider bundle on the plain stretches,
+ * its own spacing kept; one edit step, undone and redone as one; never below the rules' minimum
+ * (the board's, raised here), the status saying so.
+ */
+BOOST_AUTO_TEST_CASE( BandBTrackWidthIsOneEditStep )
+{
+    setUp();
+
+    // A board minimum to clamp at (the net class's rule carries the board's minimum as it was
+    // when the rules were compiled, so the floor is the larger of the two)
+    m_board->GetDesignSettings().m_TrackMinWidth = pcbIUScale.mmToIU( 0.12 );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_REQUIRE( placer->Bundle() );
+
+    const int    width = placer->TrackWidth();
+    const double tightWidth = placer->Bundle()->TightWidth();
+    const int    tight = placer->Bundle()->TightPitch();
+    const int    steps = placer->UndoSteps();
+    const int    wider = width + pcbIUScale.mmToIU( 0.1 );
+    std::string  why;
+
+    BOOST_CHECK_EQUAL( placer->TrackWidthAsked(), 0 );
+    BOOST_CHECK_EQUAL( width, m_router.Sizes().TrackWidth() );
+    BOOST_CHECK_GE( placer->MinTrackWidth(), pcbIUScale.mmToIU( 0.12 ) );
+
+    BOOST_REQUIRE( placer->SetTrackWidth( wider ) );
+    BOOST_CHECK( !placer->SetTrackWidth( wider ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_EQUAL( placer->TrackWidth(), wider );
+    BOOST_CHECK_EQUAL( placer->Bundle()->TightPitch(), tight + ( wider - width ) );
+    BOOST_CHECK_GT( placer->Bundle()->TightWidth(), tightWidth );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+    BOOST_CHECK_MESSAGE( braidSpacingViolations( placer, why ) == 0, why );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Sizes" ), wxT( "tracks 0." ) ) );
+
+    BOOST_TEST_MESSAGE( "track width " << width << " -> " << wider << ": tight width "
+                        << tightWidth << " -> " << placer->Bundle()->TightWidth() );
+
+    // The tracks committed would be as wide: the preview's lines are
+    for( const PNS::ITEM* item : placer->Traces().CItems() )
+    {
+        if( const PNS::LINE* line = dynamic_cast<const PNS::LINE*>( item ) )
+            BOOST_CHECK_EQUAL( line->Width(), wider );
+    }
+
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK_EQUAL( placer->TrackWidthAsked(), 0 );
+    BOOST_CHECK_EQUAL( placer->TrackWidth(), width );
+    BOOST_CHECK_EQUAL( placer->Bundle()->TightPitch(), tight );
+
+    BOOST_REQUIRE( placer->RedoEdit() );
+    BOOST_CHECK_EQUAL( placer->TrackWidth(), wider );
+    BOOST_CHECK_EQUAL( placer->Bundle()->TightPitch(), tight + ( wider - width ) );
+
+    // Below the rules' minimum: raised to it, and the status says so
+    BOOST_REQUIRE( placer->SetTrackWidth( pcbIUScale.mmToIU( 0.05 ) ) );
+    BOOST_CHECK_EQUAL( placer->TrackWidth(), placer->MinTrackWidth() );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Sizes" ), wxT( "0.050 mm asked: the rules' "
+                                                               "minimum is" ) ) );
+    BOOST_CHECK_MESSAGE( braidSpacingViolations( placer, why ) == 0, why );
+
+    // Back to the net class's
+    BOOST_REQUIRE( placer->SetTrackWidth( 0 ) );
+    BOOST_CHECK_EQUAL( placer->TrackWidth(), width );
+
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
+/**
+ * The via size and drill: a larger via spreads the lanes further at the vias (the spread pitch
+ * follows the diameter) and leaves the plain stretches alone; one edit step each; the drill is
+ * never below the rules' minimum, nor the diameter below the drill and the least annular ring.
+ */
+BOOST_AUTO_TEST_CASE( BandBViaSizeMovesSpreadPitch )
+{
+    setUp();
+
+    BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
+    bds.m_ViasMinSize = pcbIUScale.mmToIU( 0.45 );
+    bds.m_MinThroughDrill = pcbIUScale.mmToIU( 0.25 );
+    bds.m_ViasMinAnnularWidth = pcbIUScale.mmToIU( 0.1 );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_REQUIRE_GT( placer->Bundle()->ViaCount(), 0 );
+    BOOST_REQUIRE( !placer->Bundle()->Spreads().empty() );
+
+    const int   diameter = placer->ViaDiameter();
+    const int   drill = placer->ViaDrill();
+    const int   pitch = placer->Bundle()->Pitch();
+    const int   tight = placer->Bundle()->TightPitch();
+    const int   steps = placer->UndoSteps();
+    const int   larger = diameter + pcbIUScale.mmToIU( 0.2 );
+    std::string why;
+
+    BOOST_CHECK_EQUAL( diameter, m_router.Sizes().ViaDiameter() );
+    BOOST_CHECK_GE( placer->MinViaDiameter(), pcbIUScale.mmToIU( 0.45 ) );
+    BOOST_CHECK_GE( placer->MinViaDrill(), pcbIUScale.mmToIU( 0.25 ) );
+
+    BOOST_REQUIRE( placer->SetViaDiameter( larger ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_EQUAL( placer->ViaDiameter(), larger );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+    BOOST_CHECK_EQUAL( placer->Bundle()->TightPitch(), tight );
+    BOOST_CHECK_GE( placer->Bundle()->Pitch(), pitch + pcbIUScale.mmToIU( 0.2 ) - 2 );
+    BOOST_CHECK_MESSAGE( braidSpacingViolations( placer, why ) == 0, why );
+
+    BOOST_TEST_MESSAGE( "via " << diameter << " -> " << larger << ": spread pitch " << pitch
+                        << " -> " << placer->Bundle()->Pitch() );
+
+    for( const PNS::ITEM* item : placer->Traces().CItems() )
+    {
+        const PNS::LINE* line = dynamic_cast<const PNS::LINE*>( item );
+
+        if( line && line->EndsWithVia() )
+            BOOST_CHECK_EQUAL( line->Via().Diameter( line->Via().Layers().Start() ), larger );
+    }
+
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK_EQUAL( placer->ViaDiameter(), diameter );
+    BOOST_CHECK_EQUAL( placer->Bundle()->Pitch(), pitch );
+
+    BOOST_REQUIRE( placer->RedoEdit() );
+    BOOST_CHECK_EQUAL( placer->ViaDiameter(), larger );
+
+    // The drill: one step, clamped at the rules' minimum
+    BOOST_REQUIRE( placer->SetViaDrill( drill + pcbIUScale.mmToIU( 0.05 ) ) );
+    BOOST_CHECK_EQUAL( placer->ViaDrill(), drill + pcbIUScale.mmToIU( 0.05 ) );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 2 );
+
+    BOOST_REQUIRE( placer->SetViaDrill( pcbIUScale.mmToIU( 0.1 ) ) );
+    BOOST_CHECK_EQUAL( placer->ViaDrill(), placer->MinViaDrill() );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Sizes" ), wxT( "drill 0.100 mm asked" ) ) );
+
+    // The diameter: never below the rules' minimum, nor the drill and its ring
+    BOOST_REQUIRE( placer->SetViaDiameter( pcbIUScale.mmToIU( 0.3 ) ) );
+    BOOST_CHECK_EQUAL( placer->ViaDiameter(),
+                       std::max( placer->MinViaDiameter(),
+                                 placer->ViaDrill() + pcbIUScale.mmToIU( 0.2 ) ) );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Sizes" ), wxT( "size 0.300 mm asked" ) ) );
+
+    BOOST_REQUIRE( placer->SetViaDrill( pcbIUScale.mmToIU( 0.4 ) ) );
+    BOOST_CHECK_EQUAL( placer->ViaDiameter(),
+                       std::max( placer->MinViaDiameter(), pcbIUScale.mmToIU( 0.6 ) ) );
+    BOOST_CHECK_MESSAGE( braidSpacingViolations( placer, why ) == 0, why );
+
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
+/**
+ * The ramp slope: gentler spreads take longer ramps; one edit step; clamped to what the placer
+ * takes, the status saying so.  One pitch throughout: one edit step too, no spreads.
+ */
+BOOST_AUTO_TEST_CASE( BandBRampSlopeChangesRampLength )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_REQUIRE( !placer->Bundle()->Spreads().empty() );
+
+    const double ramp = placer->Bundle()->RampLength();
+    const int    steps = placer->UndoSteps();
+    std::string  why;
+
+    BOOST_CHECK_EQUAL( placer->RampSlope(), 1.0 );
+    BOOST_REQUIRE_GT( ramp, 0.0 );
+
+    BOOST_REQUIRE( placer->SetRampSlope( 0.25 ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_EQUAL( placer->RampSlope(), 0.25 );
+    BOOST_CHECK_GT( placer->Bundle()->RampLength(), ramp );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+    BOOST_CHECK_MESSAGE( braidSpacingViolations( placer, why ) == 0, why );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Sizes" ), wxT( "spreads at 14 degrees" ) ) );
+
+    BOOST_TEST_MESSAGE( "ramp slope 1 -> 0.25: ramp " << ramp << " -> "
+                        << placer->Bundle()->RampLength() );
+
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK_EQUAL( placer->RampSlope(), 1.0 );
+    BOOST_CHECK_EQUAL( placer->Bundle()->RampLength(), ramp );
+
+    // Steeper than the placer takes: clamped, and said
+    BOOST_REQUIRE( placer->SetRampSlope( 5.0 ) );
+    BOOST_CHECK_EQUAL( placer->RampSlope(), PNS::BRAID_PLACER::MAX_RAMP_SLOPE );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Sizes" ), wxT( "(clamped)" ) ) );
+
+    // One pitch throughout: one step, no spreads
+    const int before = placer->UndoSteps();
+
+    BOOST_REQUIRE( placer->SetUniformPitch( true ) );
+    BOOST_CHECK( !placer->SetUniformPitch( true ) );
+    BOOST_CHECK( placer->Bundle()->UniformPitch() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), before + 1 );
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK( !placer->UniformPitch() );
+    BOOST_CHECK( !placer->Bundle()->UniformPitch() );
+
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
+/**
+ * The braid settings round-trip through the project file: set, saved with the project, loaded
+ * again into a fresh project; and a new bundle starts from them (ApplyTo()), the values it is
+ * asked for read back (TakeFrom()).
+ */
+BOOST_AUTO_TEST_CASE( BraidSettingsRoundTripThroughProject )
+{
+    wxFileName dir( wxFileName::CreateTempFileName( wxT( "braid_settings" ) ) );
+    wxRemoveFile( dir.GetFullPath() );
+    dir.AssignDir( dir.GetFullPath() );
+    BOOST_REQUIRE( wxFileName::Mkdir( dir.GetPath(), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) );
+
+    wxFileName pro( dir.GetPath(), wxT( "braid_settings.kicad_pro" ) );
+
+    // A project file as a new project has it
+    {
+        wxFFile file( pro.GetFullPath(), wxT( "w" ) );
+        BOOST_REQUIRE( file.IsOpened() );
+        file.Write( wxT( "{ \"meta\": { \"filename\": \"braid_settings.kicad_pro\", "
+                         "\"version\": 1 } }\n" ) );
+    }
+
+    {
+        SETTINGS_MANAGER manager;
+        BOOST_REQUIRE( manager.LoadProject( pro.GetFullPath() ) );
+
+        BRAID_SETTINGS settings( &manager.Prj().GetProjectFile() );
+        BOOST_CHECK_EQUAL( settings.m_laneGap, 0.0 );
+        BOOST_CHECK_EQUAL( settings.m_rampSlope, 1.0 );
+
+        settings.m_laneGap = 0.3;
+        settings.m_trackWidth = 0.18;
+        settings.m_viaDiameter = 0.55;
+        settings.m_viaDrill = 0.28;
+        settings.m_rampSlope = 0.4;
+        settings.m_uniformPitch = true;
+
+        BOOST_REQUIRE( manager.SaveProject() );
+        BOOST_REQUIRE( manager.UnloadProject( &manager.Prj(), false ) );
+    }
+
+    BOOST_REQUIRE( pro.FileExists() );
+
+    {
+        SETTINGS_MANAGER manager;
+        BOOST_REQUIRE( manager.LoadProject( pro.GetFullPath() ) );
+
+        BRAID_SETTINGS settings( &manager.Prj().GetProjectFile() );
+        BOOST_CHECK_CLOSE( settings.m_laneGap, 0.3, 1e-9 );
+        BOOST_CHECK_CLOSE( settings.m_trackWidth, 0.18, 1e-9 );
+        BOOST_CHECK_CLOSE( settings.m_viaDiameter, 0.55, 1e-9 );
+        BOOST_CHECK_CLOSE( settings.m_viaDrill, 0.28, 1e-9 );
+        BOOST_CHECK_CLOSE( settings.m_rampSlope, 0.4, 1e-9 );
+        BOOST_CHECK( settings.m_uniformPitch );
+
+        BOOST_REQUIRE( manager.UnloadProject( &manager.Prj(), false ) );
+    }
+
+    wxFileName::Rmdir( dir.GetPath(), wxPATH_RMDIR_RECURSIVE );
+
+    // A new bundle starts from them
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+    BRAID_SETTINGS     settings( nullptr );
+
+    settings.m_laneGap = 0.3;
+    settings.m_trackWidth = 0.25;
+    settings.m_rampSlope = 0.4;
+    settings.ApplyTo( *placer );
+
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_EQUAL( placer->LaneGap(), pcbIUScale.mmToIU( 0.3 ) );
+    BOOST_CHECK_EQUAL( placer->TrackWidth(), pcbIUScale.mmToIU( 0.25 ) );
+    BOOST_CHECK_EQUAL( placer->Bundle()->LaneGap(), pcbIUScale.mmToIU( 0.3 ) );
+    BOOST_CHECK_EQUAL( placer->RampSlope(), 0.4 );
+
+    BRAID_SETTINGS back( nullptr );
+    BOOST_CHECK( back.TakeFrom( *placer ) );
+    BOOST_CHECK( back == settings );
+    BOOST_CHECK( !back.TakeFrom( *placer ) );
+
+    m_router.StopRouting();
 }
 
 

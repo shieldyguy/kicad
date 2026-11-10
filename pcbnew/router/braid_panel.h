@@ -1,0 +1,176 @@
+/*
+ * This program source code file is part of KiCad, a free EDA CAD application.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 2
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#ifndef BRAID_PANEL_H
+#define BRAID_PANEL_H
+
+#include <functional>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include <wx/frame.h>
+#include <wx/timer.h>
+
+class EDA_DRAW_FRAME;
+class wxButton;
+class wxCheckBox;
+class wxChoice;
+class wxSlider;
+class wxSpinCtrlDouble;
+class wxSpinDoubleEvent;
+class wxStaticText;
+
+namespace PNS
+{
+class BRAID_PLACER;
+}
+
+/**
+ * One parameter of the braid panel: how it is shown and how it reaches the placer.  Values are
+ * in the units shown (mm, degrees, 0/1, a PNS layer).  The panel is built from BraidParams(), so
+ * a parameter is a few lines there.
+ */
+struct BRAID_PARAM
+{
+    enum class KIND
+    {
+        LENGTH,     ///< A number in mm, typed or stepped.
+        SLIDER,     ///< A number on a slider between two words.
+        CHECK,      ///< On or off.
+        LAYER,      ///< A copper layer of the board but the bundle's front layer.
+        DISABLED    ///< Shown, not yet adjustable: m_note says why.
+    };
+
+    const char* m_key;      ///< Stable name: the change event's, the trace's.
+    wxString    m_name;     ///< What the user reads.
+    wxString    m_unit;     ///< "mm", "deg"; empty for none.
+    KIND        m_kind;
+    double      m_min;      ///< The control's range (the rules' floor may raise m_min).
+    double      m_max;
+    double      m_step;
+    double      m_default;  ///< What reset sends: for lengths 0 is "from the rules".
+    wxString    m_defaultText;  ///< The default in words, for the reset button's tooltip.
+    wxString    m_lowWord;  ///< SLIDER: the m_min end, "gentle".
+    wxString    m_highWord; ///< SLIDER: the m_max end, "sharp".
+    wxString    m_note;     ///< DISABLED: why; else a tooltip.
+
+    /// The value in use.
+    std::function<double( const PNS::BRAID_PLACER& )>  m_get;
+
+    /// The rules' floor (shown beside the control and the least it takes); null for none.
+    std::function<double( const PNS::BRAID_PLACER& )>  m_floor;
+
+    /// Ask for aValue (m_default resets); true when it changed something.
+    std::function<bool( PNS::BRAID_PLACER&, double )>  m_set;
+};
+
+/// The braid panel's parameters, in the order shown.
+const std::vector<BRAID_PARAM>& BraidParams();
+
+/// A control of the braid panel moved: what it asks of the bundle.
+struct BRAID_PANEL_CHANGE
+{
+    enum class PHASE
+    {
+        SET,    ///< Ask for m_value: one edit step unless between BEGIN and END.
+        RESET,  ///< Back to the parameter's default: one edit step.
+        BEGIN,  ///< A run of SETs starts (a slider drag, typing): one edit step until END.
+        END     ///< The run is over.
+    };
+
+    int    m_param = -1;   ///< Index into BraidParams().
+    PHASE  m_phase = PHASE::SET;
+    double m_value = 0.0;
+};
+
+
+/**
+ * The braid router's settings panel: a small floating tool window over the board while Route
+ * Braid is active with a bundle.  Its controls change the live bundle as they move, through the
+ * router tool (each change is posted to it as a BRAID_PANEL_CHANGE and applied in the tool's
+ * event loop, where the placer is safe to change).
+ *
+ * It never keeps the keyboard from the canvas: it is shown without being activated, focus goes
+ * back to the canvas after every completed change, and keys pressed while it has the focus (but
+ * for typing into a number) are passed on to the canvas, as the router's status popups do.
+ */
+class BRAID_PANEL : public wxFrame
+{
+public:
+    using HANDLER = std::function<void( const BRAID_PANEL_CHANGE& )>;
+
+    BRAID_PANEL( EDA_DRAW_FRAME* aFrame, HANDLER aHandler );
+    ~BRAID_PANEL() override;
+
+    /// Show the panel where it was last (first time: the canvas's top left), not activated.
+    void Appear();
+
+    /// Hide it, keeping its position for the next Appear().
+    void Disappear();
+
+    /// The layers the LAYER control offers: PNS layer and name, the front layer left out.
+    using LAYER_LIST = std::vector<std::pair<int, wxString>>;
+
+    /**
+     * Show what aPlacer has: every value, the rules' floors, the via type.  Null disables the
+     * controls (no bundle in hand).  Cheap when nothing changed.
+     */
+    void Sync( const PNS::BRAID_PLACER* aPlacer, const LAYER_LIST& aLayers );
+
+private:
+    struct ROW
+    {
+        wxSpinCtrlDouble* m_spin = nullptr;
+        wxSlider*         m_slider = nullptr;
+        wxCheckBox*       m_check = nullptr;
+        wxChoice*         m_choice = nullptr;
+        wxStaticText*     m_value = nullptr;   ///< The value with its unit, where the control
+                                               ///< does not show it.
+        wxStaticText*     m_floor = nullptr;
+        wxButton*         m_reset = nullptr;
+        std::vector<int>  m_layers;            ///< LAYER: the choice's PNS layers.
+    };
+
+    void build();
+    void send( int aParam, BRAID_PANEL_CHANGE::PHASE aPhase, double aValue = 0.0 );
+
+    /// A value from a control that may come in runs (a drag, typing): one edit step per run.
+    void sendInRun( int aParam, double aValue );
+    void endRun();
+
+    /// Give the keyboard back to the canvas (unless the user is typing into a number).
+    void giveBackFocus( bool aEvenFromText = false );
+
+    void onCharHook( wxKeyEvent& aEvent );
+    void onClose( wxCloseEvent& aEvent );
+    void onRunTimer( wxTimerEvent& aEvent );
+
+    EDA_DRAW_FRAME*         m_frame;
+    HANDLER                 m_handler;
+    std::vector<ROW>        m_rows;
+    wxStaticText*           m_viaType;
+    wxTimer                 m_runTimer;
+    int                     m_runParam;      ///< The parameter of the run open, or -1.
+    bool                    m_syncing;       ///< Setting controls from the placer: no events.
+    std::vector<double>     m_shown;         ///< The values last synced, per parameter.
+    std::optional<wxPoint>  m_position;      ///< Where the user left it.
+};
+
+#endif // BRAID_PANEL_H
