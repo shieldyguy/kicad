@@ -4465,4 +4465,83 @@ BOOST_AUTO_TEST_CASE( LayerChangeOnTheBoard )
 }
 
 
+/**
+ * A layer change while editing is one edit step: undo takes it away (the very bundle shown
+ * before it comes back, no rebuild), redo brings it again, a move is another step, and taking it
+ * away is a step too.  Inside an open step (a drag of its pill) every move is one step together,
+ * and cancelling the step puts the change back where it was.
+ */
+BOOST_AUTO_TEST_CASE( LayerChangeIsOneEditStep )
+{
+    setUp( wxT( "braid_trial/pads_board" ) );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_REQUIRE( placer->Bundle() );
+
+    const PNS::BRAID_BUNDLE* plain = placer->Bundle();
+    const int                vias = plain->ViaCount();
+    const int                steps = placer->UndoSteps();
+
+    BOOST_REQUIRE( placer->SetLayerChange( pcbIUScale.mmToIU( 20 ) ) );
+    BOOST_REQUIRE( placer->Bundle() && placer->Bundle()->LayerChange() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+
+    const PNS::BRAID_BUNDLE* changed = placer->Bundle();
+    const double             at = *changed->LayerChange();
+
+    // Undone: no change, the bundle shown before
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK( !placer->LayerChangeAsked() );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK( !placer->Bundle()->LayerChange() );
+    BOOST_CHECK_EQUAL( placer->Bundle(), plain );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), vias );
+
+    // Redone: the change again, the very bundle
+    BOOST_REQUIRE( placer->RedoEdit() );
+    BOOST_REQUIRE( placer->LayerChangeAsked() );
+    BOOST_CHECK_EQUAL( placer->Bundle(), changed );
+    BOOST_CHECK_CLOSE( *placer->Bundle()->LayerChange(), at, 1e-6 );
+
+    // A drag of its pill: every frame inside one step; cancelled, back where it was
+    BOOST_REQUIRE( placer->BeginEditStep() );
+
+    for( int mm = 21; mm <= 25; mm++ )
+        BOOST_CHECK( placer->SetLayerChange( pcbIUScale.mmToIU( mm ) ) );
+
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+    placer->CancelEditStep();
+    BOOST_REQUIRE( placer->LayerChangeAsked() );
+    BOOST_CHECK_CLOSE( *placer->LayerChangeAsked(), pcbIUScale.mmToIU( 20 ), 1e-6 );
+
+    // Dragged and let go: one step for the whole drag
+    BOOST_REQUIRE( placer->BeginEditStep() );
+
+    for( int mm = 21; mm <= 25; mm++ )
+        placer->SetLayerChange( pcbIUScale.mmToIU( mm ) );
+
+    BOOST_CHECK( placer->EndEditStep() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 2 );
+
+    // Taken away (a double-click on the pill): a step; undone, back at 25 mm
+    BOOST_REQUIRE( placer->SetLayerChange( std::nullopt ) );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 3 );
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_REQUIRE( placer->LayerChangeAsked() );
+    BOOST_CHECK_CLOSE( *placer->LayerChangeAsked(), pcbIUScale.mmToIU( 25 ), 1e-6 );
+
+    // Two more undos: back to 20 mm, then to none
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK_CLOSE( *placer->LayerChangeAsked(), pcbIUScale.mmToIU( 20 ), 1e-6 );
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK( !placer->LayerChangeAsked() );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

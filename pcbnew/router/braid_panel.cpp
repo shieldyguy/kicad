@@ -162,6 +162,24 @@ const std::vector<BRAID_PARAM>& BraidParams()
               return v < 0.0 ? p.ResetOtherLayer() : p.SetOtherLayer( KiROUND( v ) );
           } },
 
+        { "layer_change", _( "Change layer" ), wxEmptyString, KIND::CHECK, 0.0, 1.0, 1.0, 0.0,
+          _( "off" ), wxEmptyString, wxEmptyString,
+          _( "The whole bundle changes to the other layer along the way, every net by a via in "
+             "one row.  On puts the change half way; drag its pill along the spine, or press V "
+             "over the bundle to put it there; double-click the pill to take it away." ),
+          []( const PLACER& p ) { return p.LayerChangeAsked() ? 1.0 : 0.0; },
+          nullptr,
+          []( PLACER& p, double v )
+          {
+              if( v == 0.0 )
+                  return p.SetLayerChange( std::nullopt );
+
+              if( p.LayerChangeAsked() || !p.Bundle() )
+                  return false;
+
+              return p.SetLayerChange( p.Bundle()->Length() / 2.0 );
+          } },
+
         { "uniform_pitch", _( "One pitch throughout" ), wxEmptyString, KIND::CHECK, 0.0, 1.0,
           1.0, 0.0, _( "off" ), wxEmptyString, wxEmptyString,
           _( "Keep the lanes at the via pitch the whole way instead of spreading only at the "

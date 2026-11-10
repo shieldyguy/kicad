@@ -1612,14 +1612,18 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
                             _( "drag points (drag the bundle to add one), drag crossings, drag a "
                                "dive via onto another crossing, drag a diamond along the spine to move where a "
                                "net leaves (to the end to keep it in); double-click a point to remove "
-                               "it; +/- or a layer key picks the other layer; Cmd+Z undo, "
+                               "it; V on the bundle changes layer there (drag its pill, "
+                               "double-click it away); +/- or a layer key picks the other "
+                               "layer; Cmd+Z undo, "
                                "Shift+Cmd+Z redo; Enter accepts, Esc cancels" ) );
 #else
         lines.emplace_back( _( "Editing" ),
                             _( "drag points (drag the bundle to add one), drag crossings, drag a "
                                "dive via onto another crossing, drag a diamond along the spine to move where a "
                                "net leaves (to the end to keep it in); double-click a point to remove "
-                               "it; +/- or a layer key picks the other layer; Ctrl+Z undo, "
+                               "it; V on the bundle changes layer there (drag its pill, "
+                               "double-click it away); +/- or a layer key picks the other "
+                               "layer; Ctrl+Z undo, "
                                "Ctrl+Y redo; Enter accepts, Esc cancels" ) );
 #endif
     }
@@ -3747,6 +3751,7 @@ BRAID_PLACER::EDIT_STATE BRAID_PLACER::editState() const
     state.m_peelNudges = m_peelNudges;
     state.m_peelToEnd = m_peelToEnd;
     state.m_throughOnly = m_throughOnlyAsked;
+    state.m_layerChange = m_layerChange;
     state.m_shown = copyShown();
     return state;
 }
@@ -3775,7 +3780,8 @@ bool BRAID_PLACER::sameEdit( const EDIT_STATE& aState ) const
            && aState.m_narrowing == m_narrowing && aState.m_peelLength == m_peelLength
            && aState.m_destReach == m_destReach && aState.m_peelNudges == m_peelNudges
            && aState.m_peelToEnd == m_peelToEnd
-           && aState.m_throughOnly == m_throughOnlyAsked;
+           && aState.m_throughOnly == m_throughOnlyAsked
+           && aState.m_layerChange == m_layerChange;
 }
 
 
@@ -3803,6 +3809,7 @@ void BRAID_PLACER::restoreEdit( const EDIT_STATE& aState )
     m_peelNudges = aState.m_peelNudges;
     m_peelToEnd = aState.m_peelToEnd;
     m_throughOnlyAsked = aState.m_throughOnly;
+    m_layerChange = aState.m_layerChange;
     applySizes();
 
     // The very bundle it showed: no rebuild, so the same detours and the same vias

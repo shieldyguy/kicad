@@ -717,8 +717,10 @@ public:
     /**
      * One layer change of the whole bundle: at aAt (IU along the bundle's rounded spine) every
      * net vias to the other layer and carries on there to its pads; unset, none.  One edit step
-     * while editing; false for no change.  (The GUI has no handle for it yet: the driver's
-     * "layer_change" step sets it.)
+     * while editing (in the edit history: undo and redo take it back and bring it again); false
+     * for no change.  The GUI's handle is a pill on the spine there (dragged along it,
+     * double-clicked away); V over the bundle puts one at the cursor, and the panel's "Change
+     * layer" puts one half way.  The driver's "layer_change" step sets it.
      */
     bool SetLayerChange( std::optional<double> aAt );
 
@@ -949,6 +951,7 @@ private:
         std::map<NET_HANDLE, double>                        m_peelNudges;
         std::set<NET_HANDLE>                                m_peelToEnd;
         std::optional<bool>                                 m_throughOnly;
+        std::optional<double>                               m_layerChange;
         SHOWN                                               m_shown;
     };
 
