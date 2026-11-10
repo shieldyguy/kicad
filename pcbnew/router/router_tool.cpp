@@ -2895,12 +2895,28 @@ int ROUTER_TOOL::MainLoop( const TOOL_EVENT& aEvent )
 
 int ROUTER_TOOL::EditBraid( const TOOL_EVENT& aEvent )
 {
-    PCB_BRAID* braid = dynamic_cast<PCB_BRAID*>( aEvent.Parameter<PCB_GENERATOR*>() );
+    PCB_BRAID*      braid = dynamic_cast<PCB_BRAID*>( aEvent.Parameter<PCB_GENERATOR*>() );
+    PCB_EDIT_FRAME* frame = getEditFrame<PCB_EDIT_FRAME>();
 
-    if( !braid || m_inRouterTool || braid->Spine().size() < 2 )
+    if( !braid )
         return 0;
 
-    PCB_EDIT_FRAME* frame = getEditFrame<PCB_EDIT_FRAME>();
+    // Said, not silent: a braid that cannot be edited now looked like one that cannot be picked
+    if( m_inRouterTool )
+    {
+        frame->ShowInfoBarMsg( _( "Leave the router (Esc) to edit a braid again." ) );
+        BRAID_TRACE( wxT( "edit braid %s refused: the router is running" ), braid->GetName() );
+        return 0;
+    }
+
+    if( braid->Spine().size() < 2 )
+    {
+        frame->ShowInfoBarError( _( "This braid has no spine to edit (its definition is "
+                                    "missing or damaged)." ),
+                                 true );
+        BRAID_TRACE( wxT( "edit braid %s refused: no spine" ), braid->GetName() );
+        return 0;
+    }
 
     if( braid->IsLocked() )
     {

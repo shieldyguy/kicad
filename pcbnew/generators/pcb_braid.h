@@ -82,6 +82,25 @@ public:
     EDA_ITEM* Clone() const override { return new PCB_BRAID( *this ); }
 
     const BOX2I GetBoundingBox() const override { return PCB_GROUP::GetBoundingBox(); }
+    const BOX2I ViewBBox() const override { return GetBoundingBox(); }
+
+    /**
+     * The group base registers only on LAYER_ANCHOR, which VIEW::Query skips: box select and
+     * select-all would never see the braid.  It is on every copper layer its copper is on.
+     */
+    std::vector<int> ViewGetLayers() const override;
+
+    /**
+     * A braid's copper is never selectable on its own (it is a generator's), so the braid has
+     * to answer for it: it is hit where any of its copper is.  The group base hits nothing,
+     * which left a committed braid impossible to click, box, select or reopen.
+     */
+    bool HitTest( const VECTOR2I& aPosition, int aAccuracy = 0 ) const override;
+    bool HitTest( const BOX2I& aRect, bool aContained, int aAccuracy = 0 ) const override;
+    bool HitTest( const SHAPE_LINE_CHAIN& aPoly, bool aContained ) const override;
+
+    /// A connected selection crossing the braid takes it in, as a tuning pattern.
+    bool IsSelectableAsConnected() const override { return true; }
 
     bool LayerFollowsMembers() const override { return false; }
 
