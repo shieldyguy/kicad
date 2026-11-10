@@ -910,7 +910,19 @@ bool PNS_PCBNEW_RULE_RESOLVER::HasUserDefinedPhysicalConstraint()
 int PNS_PCBNEW_RULE_RESOLVER::Clearance( const PNS::ITEM* aA, const PNS::ITEM* aB,
                                          bool aUseClearanceEpsilon )
 {
-    const bool bothOwned = aA && aB && aA->Owner() && aB->Owner();
+    // A hole's owner is its pad or via, never a node: it is a board item only when that one
+    // is.  A temporary via's hole cached by address would hand its clearance to whatever item
+    // is next allocated there.
+    auto owned =
+            []( const PNS::ITEM* aItem )
+            {
+                if( const PNS::ITEM* parent = aItem->ParentPadVia() )
+                    return parent->Owner() != nullptr;
+
+                return aItem->Owner() != nullptr;
+            };
+
+    const bool bothOwned = aA && aB && owned( aA ) && owned( aB );
 
     if( bothOwned )
     {
