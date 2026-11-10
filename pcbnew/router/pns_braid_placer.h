@@ -145,11 +145,13 @@ public:
 
     /**
      * The bundle's start pads.  Items that are not pads, have no net, or repeat a net are
-     * skipped; fewer than two left means no bundle (a single track, as milestone 1).
+     * skipped; none left means no bundle (a single track, as milestone 1).  (Hero finding 10)
+     * One pad is a braid of one: a single connection in the same mode, spine, curved ends,
+     * detours, layer change, arcs and all.
      */
     void SetBundlePads( const std::vector<ITEM*>& aPads );
 
-    bool IsBundle() const { return m_bundlePads.size() >= 2; }
+    bool IsBundle() const { return !m_bundlePads.empty(); }
 
     /// The bundle as last previewed or committed; null without bundle pads or a spine.
     const BRAID_BUNDLE* Bundle() const { return m_bundle.get(); }

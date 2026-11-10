@@ -1,0 +1,44 @@
+{
+ "board": "hero.kicad_pcb",
+ "bundles": [
+  {
+   "name": "O",
+   "pads": [
+    "J7.1"
+   ],
+   "steps": [
+    {
+     "spine": [
+      [
+       90,
+       116.5
+      ],
+      [
+       89,
+       100
+      ],
+      [
+       91,
+       76
+      ]
+     ]
+    },
+    {
+     "snapshot": "o-1"
+    },
+    {
+     "layer_change": {
+      "at": 12,
+      "to": "B.Cu"
+     }
+    },
+    {
+     "snapshot": "o-2"
+    },
+    {
+     "accept": true
+    }
+   ]
+  }
+ ]
+}

@@ -710,8 +710,8 @@ private:
             m_pads = aBundle.at( "pads" );
             m_items = findPads( m_pads, why );
 
-            if( m_items.size() < 2 && why.empty() )
-                why = "fewer than two pads found";
+            if( m_items.empty() && why.empty() )
+                why = "no pads found";
 
             m_front = F_Cu;
 
@@ -852,10 +852,10 @@ private:
         // delete) synced the world again, which freed the items found at the bundle's start
         m_items = findPads( m_pads, aWhy );
 
-        if( m_items.size() < 2 )
+        if( m_items.empty() )
         {
             if( aWhy.empty() )
-                aWhy = "fewer than two pads found";
+                aWhy = "no pads found";
 
             return false;
         }
@@ -898,7 +898,7 @@ private:
 
         if( !m_placer->IsBundle() )
         {
-            aWhy = "fewer than two of the pads have a net of their own";
+            aWhy = "none of the pads has a net of its own";
             return false;
         }
 
@@ -3785,6 +3785,28 @@ BOOST_AUTO_TEST_CASE( HeroGentleBendsCurve )
     }
 
     BOOST_CHECK_EQUAL( snap["collisions"]["total"].get<int>(), 0 );
+}
+
+
+/**
+ * Hero finding 10: "fewer than two pads found" refused a single net, half the signal nets of a
+ * real board.  One pad is now a braid of one: its spine, curved ends, layer change and accept.
+ */
+BOOST_AUTO_TEST_CASE( HeroBraidOfOne )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_one" );
+    const json                  snap = loadJson( out / "o-1.json" );
+    const json                  changed = loadJson( out / "o-2.json" );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+    BOOST_TEST_MESSAGE( "one: " << snap["connected"].dump() << ", " << snap["counts"].dump()
+                        << "; layer change " << changed["counts"].dump() );
+    BOOST_CHECK_EQUAL( snap["nets"].size(), 1 );
+    BOOST_CHECK_EQUAL( snap["connected"]["nets"].get<int>(), 1 );
+    BOOST_CHECK_EQUAL( snap["collisions"]["total"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( changed["counts"]["vias"].get<int>(), 1 );
+    BOOST_CHECK( drive.Records()[0].accepted );
 }
 
 
