@@ -410,6 +410,22 @@ void BRAID_OVERLAY::ViewDraw( int aLayer, VIEW* aView ) const
                          ANGLE_0 );
     }
 
+    // The layer change, named beside the bundle where it happens: "to B.Cu"
+    if( !m_changeLabel.IsEmpty() )
+    {
+        const int glyph = KiROUND( 11 * px );
+
+        gal->ResetTextAttributes();
+        gal->SetIsFill( false );
+        gal->SetIsStroke( true );
+        gal->SetStrokeColor( aux );
+        gal->SetLineWidth( 1.5 * px );
+        gal->SetGlyphSize( VECTOR2I( glyph, glyph ) );
+        gal->SetHorizontalJustify( GR_TEXT_H_ALIGN_CENTER );
+        gal->SetVerticalJustify( GR_TEXT_V_ALIGN_CENTER );
+        gal->BitmapText( m_changeLabel, m_changePos, ANGLE_0 );
+    }
+
     // The via in hand, under the cursor: bright and filled over an open target, else a grey
     // ring (dropping there keeps things as they are)
     if( m_floating )

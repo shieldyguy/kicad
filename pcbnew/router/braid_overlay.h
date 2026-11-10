@@ -121,6 +121,8 @@ public:
     int                     m_viaRadius = 0;
     wxString                m_label;      ///< The layer pair, in words.
     VECTOR2I                m_labelPos;   ///< Where it goes: the bundle's start.
+    wxString                m_changeLabel; ///< The layer change: the layer it goes on to.
+    VECTOR2I                m_changePos;   ///< Beside the bundle at the change.
 };
 
 #endif // __BRAID_OVERLAY_H

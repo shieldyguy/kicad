@@ -33,6 +33,7 @@
 #include <wx/ffile.h>
 #include <wx/filename.h>
 
+#include <router/braid_panel.h>
 #include <router/braid_settings.h>
 #include <router/pns_braid_placer.h>
 #include <router/pns_itemset.h>
@@ -3061,6 +3062,199 @@ BOOST_AUTO_TEST_CASE( BraidShapeSettingsRoundTripThroughProject )
 
 
 /**
+ * The panel's pad entry, row alongside, reach, through-vias and layer change parameters, through
+ * the very calls the panel makes (BraidParams()): each change is applied to the bundle in hand at
+ * once and is one edit step, its value read back as the panel shows it, and Reset brings the
+ * default back.  Every parameter key is unique.
+ */
+BOOST_AUTO_TEST_CASE( PanelPadEntryParams )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_REQUIRE( placer->Bundle() );
+
+    const std::vector<BRAID_PARAM>& params = BraidParams();
+    std::set<std::string>           keys;
+
+    for( const BRAID_PARAM& param : params )
+        BOOST_CHECK_MESSAGE( keys.insert( param.m_key ).second, "key twice: " << param.m_key );
+
+    auto find =
+            [&]( const std::string& aKey ) -> const BRAID_PARAM*
+            {
+                for( const BRAID_PARAM& param : params )
+                {
+                    if( aKey == param.m_key )
+                        return &param;
+                }
+
+                return nullptr;
+            };
+
+    const std::vector<std::pair<std::string, double>> asks = {
+        { "via_fan", 0.0 },           { "via_fan_rows", 1.0 },     { "via_fan_margin", 0.05 },
+        { "via_fan_shifts", 4.0 },    { "via_fan_candidates", 3.0 }, { "escape_spots", 2.0 },
+        { "via_in_pad", 1.0 },        { "facing_rows", 0.0 },      { "destination_reach", 6.0 },
+        { "row_alongside", 0.0 },     { "row_pads", 5.0 },         { "row_angle", 45.0 },
+        { "through_vias_only", 1.0 }, { "layer_change", 1.0 } };
+
+    for( const auto& [key, value] : asks )
+    {
+        const BRAID_PARAM* param = find( key );
+        BOOST_REQUIRE_MESSAGE( param, "no panel parameter " << key );
+        BOOST_REQUIRE( param->m_get && param->m_set );
+
+        const int    steps = placer->UndoSteps();
+        const double before = param->m_get( *placer );
+
+        BOOST_CHECK_MESSAGE( before != value, key << " asks for what it has" );
+        BOOST_CHECK_MESSAGE( param->m_set( *placer, value ), key << " changed nothing" );
+        BOOST_CHECK_CLOSE( param->m_get( *placer ), value, 1e-6 );
+        BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+        BOOST_REQUIRE( placer->Bundle() );
+
+        // Reset: the default again (through vias only: as the board, which has no blind vias)
+        BOOST_CHECK( param->m_set( *placer, param->m_default ) );
+
+        if( key == "through_vias_only" )
+            BOOST_CHECK_EQUAL( param->m_get( *placer ), 1.0 );
+        else
+            BOOST_CHECK_CLOSE( param->m_get( *placer ), param->m_default, 1e-6 );
+
+        BOOST_TEST_MESSAGE( key << ": " << before << " -> " << value << " -> "
+                            << param->m_get( *placer ) );
+    }
+
+    // The layer change the panel adds sits half way along the body
+    const BRAID_PARAM* change = find( "layer_change" );
+    BOOST_REQUIRE( change->m_set( *placer, 1.0 ) );
+    BOOST_REQUIRE( placer->LayerChangeAsked() );
+    BOOST_CHECK_CLOSE( *placer->LayerChangeAsked(), placer->Bundle()->Length() / 2.0, 5.0 );
+    BOOST_CHECK( !change->m_set( *placer, 1.0 ) );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
+/**
+ * The pad entry, row alongside, destination reach and through-vias settings round-trip through
+ * the project file (through vias only as asked, not as the board), a new bundle starts from them,
+ * and gives them back.
+ */
+BOOST_AUTO_TEST_CASE( BraidPadEntrySettingsRoundTripThroughProject )
+{
+    wxFileName dir( wxFileName::CreateTempFileName( wxT( "braid_pad_entry_settings" ) ) );
+    wxRemoveFile( dir.GetFullPath() );
+    dir.AssignDir( dir.GetFullPath() );
+    BOOST_REQUIRE( wxFileName::Mkdir( dir.GetPath(), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) );
+
+    wxFileName pro( dir.GetPath(), wxT( "braid_pad_entry.kicad_pro" ) );
+
+    {
+        wxFFile file( pro.GetFullPath(), wxT( "w" ) );
+        BOOST_REQUIRE( file.IsOpened() );
+        file.Write( wxT( "{ \"meta\": { \"filename\": \"braid_pad_entry.kicad_pro\", "
+                         "\"version\": 1 } }\n" ) );
+    }
+
+    auto ask =
+            []( BRAID_SETTINGS& aSettings )
+            {
+                aSettings.m_throughViasOnly = 0;
+                aSettings.m_destinationReach = 7.5;
+                aSettings.m_viaFan = false;
+                aSettings.m_viaFanRows = 3;
+                aSettings.m_viaFanMargin = 0.05;
+                aSettings.m_viaFanShifts = 5;
+                aSettings.m_viaFanCandidates = 9;
+                aSettings.m_escapeSpots = 4;
+                aSettings.m_viaInPad = true;
+                aSettings.m_facingRows = false;
+                aSettings.m_rowAlongside = false;
+                aSettings.m_rowPads = 6;
+                aSettings.m_rowAngle = 20.0;
+            };
+
+    {
+        SETTINGS_MANAGER manager;
+        BOOST_REQUIRE( manager.LoadProject( pro.GetFullPath() ) );
+
+        BRAID_SETTINGS              settings( &manager.Prj().GetProjectFile() );
+        const PNS::BRAID_FAN_PARAMS fan;
+
+        // A project that never touched them: the defaults, through vias as the board
+        BOOST_CHECK_EQUAL( settings.m_throughViasOnly, -1 );
+        BOOST_CHECK_CLOSE( settings.m_destinationReach, 12.0, 1e-9 );
+        BOOST_CHECK_EQUAL( settings.m_viaFan, fan.m_viaFan );
+        BOOST_CHECK_EQUAL( settings.m_viaFanRows, fan.m_viaFanRows );
+        BOOST_CHECK_EQUAL( settings.m_escapeSpots, fan.m_escapeSpots );
+        BOOST_CHECK( settings.m_rowAlongside );
+        BOOST_CHECK_EQUAL( settings.m_rowPads, 3 );
+
+        ask( settings );
+
+        BOOST_REQUIRE( manager.SaveProject() );
+        BOOST_REQUIRE( manager.UnloadProject( &manager.Prj(), false ) );
+    }
+
+    {
+        SETTINGS_MANAGER manager;
+        BOOST_REQUIRE( manager.LoadProject( pro.GetFullPath() ) );
+
+        BRAID_SETTINGS settings( &manager.Prj().GetProjectFile() );
+        BRAID_SETTINGS asked( nullptr );
+
+        ask( asked );
+        BOOST_CHECK( settings == asked );
+        BOOST_CHECK_EQUAL( settings.m_throughViasOnly, 0 );
+        BOOST_CHECK_CLOSE( settings.m_viaFanMargin, 0.05, 1e-9 );
+        BOOST_CHECK_CLOSE( settings.m_rowAngle, 20.0, 1e-9 );
+
+        BOOST_REQUIRE( manager.UnloadProject( &manager.Prj(), false ) );
+    }
+
+    wxFileName::Rmdir( dir.GetPath(), wxPATH_RMDIR_RECURSIVE );
+
+    // A new bundle starts from them, and gives them back
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+    BRAID_SETTINGS     settings( nullptr );
+
+    ask( settings );
+    settings.ApplyTo( *placer );
+
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_REQUIRE( placer->ThroughViasOnlyAsked() );
+    BOOST_CHECK( !*placer->ThroughViasOnlyAsked() );
+    BOOST_CHECK_EQUAL( placer->DestinationReach(), pcbIUScale.mmToIU( 7.5 ) );
+    BOOST_CHECK( !placer->FanParams().m_viaFan );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_viaFanRows, 3 );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_viaFanMargin, pcbIUScale.mmToIU( 0.05 ) );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_viaFanShifts, 5 );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_viaFanCandidates, 9 );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_escapeSpots, 4 );
+    BOOST_CHECK( placer->FanParams().m_viaInPad );
+    BOOST_CHECK( !placer->FanParams().m_facingRows );
+    BOOST_CHECK( !placer->RowAlongside() );
+    BOOST_CHECK_EQUAL( placer->RowPads(), 6 );
+    BOOST_CHECK_EQUAL( placer->RowAngle(), 20.0 );
+
+    BRAID_SETTINGS back( nullptr );
+    BOOST_CHECK( back.TakeFrom( *placer ) );
+    BOOST_CHECK( back == settings );
+    BOOST_CHECK( !back.TakeFrom( *placer ) );
+
+    m_router.StopRouting();
+}
+
+
+/**
  * The arrival hint: band B reverses its six nets onto J4.  Met from its other side, J4's row
  * gives its lanes in the reverse order, so the plan needs no stage at all; the hint says how many
  * vias that saves, as BRAID_PLAN gives them.
@@ -4459,6 +4653,125 @@ BOOST_AUTO_TEST_CASE( LayerChangeOnTheBoard )
     BOOST_CHECK( placer->SetLayerChange( std::nullopt ) );
     BOOST_REQUIRE( placer->Bundle() );
     BOOST_CHECK( !placer->Bundle()->LayerChange() );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
+/**
+ * The via fan's numbers change the bundle in hand: band V's end on B.Cu only is reached by the
+ * via fan in two staggered rows; one row lays its vias in one row, and the via fan off finds each
+ * net's via on its own (no rows planned).  Undone, the two rows come back.
+ */
+BOOST_AUTO_TEST_CASE( ViaFanParamsLive )
+{
+    setUp( wxT( "braid_trial/pads_board" ) );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_REQUIRE( placer->Bundle() );
+
+    const int fanVias = placer->Bundle()->ViaFanVias();
+    BOOST_REQUIRE_GT( fanVias, 0 );
+    BOOST_REQUIRE_EQUAL( placer->Bundle()->ViaFanRows(), 2 );
+
+    BOOST_REQUIRE( placer->SetViaFanRows( 1 ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaFanRows(), 1 );
+    BOOST_CHECK( !placer->SetViaFanRows( 1 ) );
+    BOOST_CHECK( !placer->SetViaFanRows( 0 ) );    // clamped to one: no change
+
+    BOOST_REQUIRE( placer->SetViaFan( false ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaFanRows(), 0 );
+
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK( placer->FanParams().m_viaFan );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaFanRows(), 2 );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaFanVias(), fanVias );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
+/**
+ * A layer change while editing is one edit step: undo takes it away (the very bundle shown
+ * before it comes back, no rebuild), redo brings it again, a move is another step, and taking it
+ * away is a step too.  Inside an open step (a drag of its pill) every move is one step together,
+ * and cancelling the step puts the change back where it was.
+ */
+BOOST_AUTO_TEST_CASE( LayerChangeIsOneEditStep )
+{
+    setUp( wxT( "braid_trial/pads_board" ) );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_REQUIRE( placer->Bundle() );
+
+    const PNS::BRAID_BUNDLE* plain = placer->Bundle();
+    const int                vias = plain->ViaCount();
+    const int                steps = placer->UndoSteps();
+
+    BOOST_REQUIRE( placer->SetLayerChange( pcbIUScale.mmToIU( 20 ) ) );
+    BOOST_REQUIRE( placer->Bundle() && placer->Bundle()->LayerChange() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+
+    const PNS::BRAID_BUNDLE* changed = placer->Bundle();
+    const double             at = *changed->LayerChange();
+
+    // Undone: no change, the bundle shown before
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK( !placer->LayerChangeAsked() );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK( !placer->Bundle()->LayerChange() );
+    BOOST_CHECK_EQUAL( placer->Bundle(), plain );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), vias );
+
+    // Redone: the change again, the very bundle
+    BOOST_REQUIRE( placer->RedoEdit() );
+    BOOST_REQUIRE( placer->LayerChangeAsked() );
+    BOOST_CHECK_EQUAL( placer->Bundle(), changed );
+    BOOST_CHECK_CLOSE( *placer->Bundle()->LayerChange(), at, 1e-6 );
+
+    // A drag of its pill: every frame inside one step; cancelled, back where it was
+    BOOST_REQUIRE( placer->BeginEditStep() );
+
+    for( int mm = 21; mm <= 25; mm++ )
+        BOOST_CHECK( placer->SetLayerChange( pcbIUScale.mmToIU( mm ) ) );
+
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+    placer->CancelEditStep();
+    BOOST_REQUIRE( placer->LayerChangeAsked() );
+    BOOST_CHECK_CLOSE( *placer->LayerChangeAsked(), pcbIUScale.mmToIU( 20 ), 1e-6 );
+
+    // Dragged and let go: one step for the whole drag
+    BOOST_REQUIRE( placer->BeginEditStep() );
+
+    for( int mm = 21; mm <= 25; mm++ )
+        placer->SetLayerChange( pcbIUScale.mmToIU( mm ) );
+
+    BOOST_CHECK( placer->EndEditStep() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 2 );
+
+    // Taken away (a double-click on the pill): a step; undone, back at 25 mm
+    BOOST_REQUIRE( placer->SetLayerChange( std::nullopt ) );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 3 );
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_REQUIRE( placer->LayerChangeAsked() );
+    BOOST_CHECK_CLOSE( *placer->LayerChangeAsked(), pcbIUScale.mmToIU( 25 ), 1e-6 );
+
+    // Two more undos: back to 20 mm, then to none
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK_CLOSE( *placer->LayerChangeAsked(), pcbIUScale.mmToIU( 20 ), 1e-6 );
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK( !placer->LayerChangeAsked() );
 
     m_router.AbortPlacement();
     m_router.StopRouting();

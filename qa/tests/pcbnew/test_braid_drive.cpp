@@ -1314,6 +1314,12 @@ private:
                 }
             }
 
+            // What an undo of a layer change shows: the change asked for after the step
+            if( m_placer->LayerChangeAsked() )
+                aResult["layer_change_mm"] = toMm( KiROUND( *m_placer->LayerChangeAsked() ) );
+            else
+                aResult["layer_change_mm"] = nullptr;
+
             return true;
         }
 
@@ -1930,7 +1936,19 @@ private:
                                     { "min_radius_mm", toMm( placer->FanMinRadius() ) },
                                     { "stagger", fan.m_deltaStagger },
                                     { "handle", fan.m_handle },
-                                    { "pad_run_mm", toMm( fan.m_padRun ) } } } };
+                                    { "pad_run_mm", toMm( fan.m_padRun ) },
+                                    { "via_fan", fan.m_viaFan },
+                                    { "via_fan_rows", fan.m_viaFanRows },
+                                    { "via_fan_margin_mm", toMm( fan.m_viaFanMargin ) },
+                                    { "via_fan_shifts", fan.m_viaFanShifts },
+                                    { "via_fan_candidates", fan.m_viaFanCandidates },
+                                    { "escape_spots", fan.m_escapeSpots },
+                                    { "via_in_pad", fan.m_viaInPad },
+                                    { "facing_rows", fan.m_facingRows } } },
+                         { "row_alongside", { { "on", placer->RowAlongside() },
+                                              { "pads", placer->RowPads() },
+                                              { "angle_deg", placer->RowAngle() } } },
+                         { "destination_reach_mm", toMm( placer->DestinationReach() ) } };
 
         json arrival = json::array();
 
@@ -1955,6 +1973,17 @@ private:
         }
 
         out["hints"] = { { "arrival", arrival }, { "underpass", underpass } };
+
+        // The layer change: as asked, and where the bundle has it (clamped to the body)
+        json layerChange = { { "asked_mm", nullptr }, { "s_mm", nullptr } };
+
+        if( placer->LayerChangeAsked() )
+            layerChange["asked_mm"] = toMm( KiROUND( *placer->LayerChangeAsked() ) );
+
+        if( bundle->LayerChange() )
+            layerChange["s_mm"] = toMm( KiROUND( *bundle->LayerChange() ) );
+
+        out["layer_change"] = layerChange;
 
         out["plan"] = { { "text", utf8( placer->PlanText() ) },
                         { "hand_made_groups", placer->UsesHandMadeGroups() },
@@ -3158,6 +3187,95 @@ BOOST_AUTO_TEST_CASE( ShapeSteps )
     BOOST_REQUIRE( !plain["hints"]["arrival"].empty() );
     BOOST_CHECK_LT( plain["hints"]["arrival"][0]["mirrored_vias"].get<int>(),
                     plain["hints"]["arrival"][0]["vias"].get<int>() );
+}
+
+
+/**
+ * A layer change of the whole bundle in the edit history: band A of the 2-layer test board, a
+ * change at 40 mm, moved to 60 mm, each one edit step; undone they go back one at a time (the
+ * very bundle shown before), redone they come again, and "none" is a step too.
+ */
+BOOST_AUTO_TEST_CASE( LayerChangeSteps )
+{
+    const std::filesystem::path out =
+            std::filesystem::temp_directory_path() / "braid_drive_layer_change_steps";
+    const std::filesystem::path board =
+            std::filesystem::path( KI_TEST::GetPcbnewTestDataDir() ) / "braid_test"
+            / "braid_test.kicad_pcb";
+
+    std::filesystem::remove_all( out );
+    std::filesystem::create_directories( out );
+
+    const json spine = json::array( { json::array( { 55, 60.89 } ),
+                                      json::array( { 145, 60.89 } ) } );
+    const json steps = json::array( { { { "spine", spine } },                         // 0
+                                      { { "snapshot", "a-plain" } },                  // 1
+                                      { { "layer_change", { { "at", 40 } } } },       // 2
+                                      { { "snapshot", "a-40" } },                     // 3
+                                      { { "layer_change", { { "at", 60 } } } },       // 4
+                                      { { "undo", 1 } },                              // 5
+                                      { { "snapshot", "a-undo-1" } },                 // 6
+                                      { { "undo", 1 } },                              // 7
+                                      { { "snapshot", "a-undo-2" } },                 // 8
+                                      { { "redo", 2 } },                              // 9
+                                      { { "snapshot", "a-redo" } },                   // 10
+                                      { { "layer_change", "none" } },                 // 11
+                                      { { "undo", 1 } } } );                          // 12
+    const json bundle = { { "name", "A" }, { "pads", json::array( { "J1" } ) },
+                          { "steps", steps } };
+    const json job = { { "board", board.string() }, { "bundles", json::array( { bundle } ) } };
+
+    const std::filesystem::path jobFile = out / "layer_change_steps.json";
+
+    {
+        std::ofstream file( jobFile );
+        file << job.dump( 2 );
+    }
+
+    BRAID_DRIVE drive;
+    BOOST_REQUIRE_MESSAGE( drive.Run( jobFile, out ), drive.Error() );
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+
+    const BUNDLE_RECORD& a = drive.Records().front();
+    BOOST_CHECK_MESSAGE( !a.failed, "a step failed: " << a.why );
+
+    auto load =
+            [&]( const char* aName )
+            {
+                std::ifstream in( out / aName );
+                return json::parse( in );
+            };
+
+    json plain = load( "a-plain.json" );
+    json at40 = load( "a-40.json" );
+    json undo1 = load( "a-undo-1.json" );
+    json undo2 = load( "a-undo-2.json" );
+    json redo = load( "a-redo.json" );
+
+    BOOST_CHECK( plain["layer_change"]["asked_mm"].is_null() );
+    BOOST_CHECK( plain["layer_change"]["s_mm"].is_null() );
+    BOOST_CHECK_CLOSE( at40["layer_change"]["asked_mm"].get<double>(), 40.0, 1e-6 );
+    BOOST_REQUIRE( !at40["layer_change"]["s_mm"].is_null() );
+    BOOST_CHECK_GT( at40["via_count"].get<int>(), plain["via_count"].get<int>() );
+
+    // One undo: back to 40 mm, the very bundle shown then
+    BOOST_CHECK_CLOSE( a.steps[5]["layer_change_mm"].get<double>(), 40.0, 1e-6 );
+    BOOST_CHECK_CLOSE( undo1["layer_change"]["asked_mm"].get<double>(), 40.0, 1e-6 );
+    BOOST_CHECK_EQUAL( undo1["via_count"].get<int>(), at40["via_count"].get<int>() );
+    BOOST_CHECK_CLOSE( undo1["layer_change"]["s_mm"].get<double>(),
+                       at40["layer_change"]["s_mm"].get<double>(), 1e-6 );
+
+    // Two: no change, as drawn
+    BOOST_CHECK( a.steps[7]["layer_change_mm"].is_null() );
+    BOOST_CHECK( undo2["layer_change"]["asked_mm"].is_null() );
+    BOOST_CHECK( undo2["layer_change"]["s_mm"].is_null() );
+    BOOST_CHECK_EQUAL( undo2["via_count"].get<int>(), plain["via_count"].get<int>() );
+
+    // Redone: at 60 mm again
+    BOOST_CHECK_CLOSE( redo["layer_change"]["asked_mm"].get<double>(), 60.0, 1e-6 );
+
+    // Taken away, and that undone
+    BOOST_CHECK_CLOSE( a.steps[12]["layer_change_mm"].get<double>(), 60.0, 1e-6 );
 }
 
 

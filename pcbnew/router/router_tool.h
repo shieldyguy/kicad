@@ -228,6 +228,12 @@ private:
      */
     int braidHandleAt( const VECTOR2I& aPos ) const;
 
+    /**
+     * The handle index of the bundle's layer change pill (after the peel handles), or -1 when
+     * the bundle on show changes no layer.  Its EDIT_POINT follows the stage pills.
+     */
+    int braidLayerHandle() const;
+
     /// How far from the bundle's spine a press at aPos still counts as on the bundle: its
     /// width there, as the lanes stand spread or tight.
     int braidReach( const VECTOR2I& aPos ) const;
@@ -269,6 +275,9 @@ private:
     std::optional<VECTOR2I>      m_braidAddAt;           // Cursor on the bundle, on no handle:
                                                          // where a press adds a spine point
     VECTOR2I                     m_braidCursor;          // Regroup drag: the via in hand
+    bool                         m_braidLayerDrag = false; // The layer change pill in hand
+                                                         // (m_braidDragS, m_braidDragNudge:
+                                                         // the arclength and change then)
 
     // Dive vias that may be dragged (their nets have another open regrouping), after the
     // vertices and stages

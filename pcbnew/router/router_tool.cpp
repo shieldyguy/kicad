@@ -2265,6 +2265,7 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
     m_braidHover = -1;
     m_braidTouched = -1;
     m_braidRegroupNet = nullptr;
+    m_braidLayerDrag = false;
     m_braidAddAt.reset();
     m_braidPanelStep = false;
     updateBraidHandles();
@@ -4314,6 +4315,13 @@ int ROUTER_TOOL::braidHandleAt( const VECTOR2I& aPos ) const
     if( int vertex = nearestPoint( 0, vertices ); vertex >= 0 )
         return vertex;
 
+    // Then the layer change's pill (its EDIT_POINT follows the stage pills)
+    if( int layer = braidLayerHandle(); layer >= 0 )
+    {
+        if( nearestPoint( vertices + stages, vertices + stages + 1 ) >= 0 )
+            return layer;
+    }
+
     // Then a dive via: within its drawn ring, or a handle's size when that is more
     const double viaReach = std::max( (double) size / 2.0,
                                       std::max( placer->ViaDiameter() / 2.0 * 1.4,
@@ -4375,6 +4383,18 @@ int ROUTER_TOOL::braidHandleAt( const VECTOR2I& aPos ) const
 }
 
 
+int ROUTER_TOOL::braidLayerHandle() const
+{
+    PNS::BRAID_PLACER* placer = braidEditing();
+
+    if( !placer || !placer->Bundle() || !placer->Bundle()->LayerChange() )
+        return -1;
+
+    return (int) placer->Spine().size() + (int) placer->Bundle()->Windows().size()
+           + (int) m_braidVias.size() + (int) m_braidPeels.size();
+}
+
+
 void ROUTER_TOOL::updateBraidHandles()
 {
     PNS::BRAID_PLACER* placer = braidEditing();
@@ -4429,6 +4449,18 @@ void ROUTER_TOOL::updateBraidHandles()
 
     for( const PNS::BRAID_BUNDLE::WINDOW& w : bundle->Windows() )
         add( bundle->PointAt( ( w.m_s0 + w.m_s1 ) / 2.0 ), true );
+
+    // The layer change: a pill like a stage's, on the spine where every net changes layer.  Its
+    // handle index comes after the peel handles (braidLayerHandle()), worked out below.
+    const std::optional<double> layerChange = bundle->LayerChange();
+
+    if( layerChange )
+    {
+        EDIT_POINT point( bundle->PointAt( *layerChange ) );
+        point.SetDrawCircle( true );
+        point.SetActive( m_braidLayerDrag );
+        m_braidHandles->AddPoint( point );
+    }
 
     if( fresh )
         view->Add( m_braidHandles.get() );
@@ -4527,6 +4559,24 @@ void ROUTER_TOOL::updateBraidHandles()
         m_braidMarks = overlay.MarkCount();
     }
 
+    // The layer change's pill lit under the cursor, and named: the layer the bundle goes on to
+    overlay.m_changeLabel.clear();
+
+    if( layerChange )
+    {
+        const int layerHandle = braidLayerHandle();
+
+        if( layerHandle >= 0 && m_braidHandles->PointsSize() > 0 )
+        {
+            m_braidHandles->Point( m_braidHandles->PointsSize() - 1 )
+                    .SetHover( !m_braidLayerDrag && layerHandle == m_braidHover );
+        }
+
+        overlay.m_changeLabel = wxString::Format( _( "to %s" ),
+                                                  placer->LayerName( placer->BundleLayers().m_other ) );
+        overlay.m_changePos = bundle->PointAt( *layerChange, bundle->HalfWidth() + bundle->Pitch() );
+    }
+
     if( freshOverlay )
         view->Add( m_braidOverlay.get() );
     else
@@ -4592,6 +4642,9 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
 
                 const int vias = (int) m_braidVias.size();
 
+                if( aHandle >= 0 && aHandle == braidLayerHandle() )
+                    return wxT( "layer change" );
+
                 return aHandle < 0                            ? wxT( "nothing" )
                        : aHandle < vertices                   ? wxT( "vertex" )
                        : aHandle < vertices + stages          ? wxT( "stage" )
@@ -4636,6 +4689,22 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
                     // Not grid-snapped: the via floats with the cursor, the plan snaps to the
                     // target it is over
                     braidRegroupTo( placer, VECTOR2I( aDrag.Position() ) );
+                }
+                else if( m_braidLayerDrag )
+                {
+                    // The layer change slides along the spine with the cursor, as a stage does;
+                    // the bundle keeps it a runway from either end
+                    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+                    const double             s = bundle->ArclengthAt( aDrag.Position() );
+                    const double at = std::clamp( m_braidDragNudge + s - m_braidDragS, 0.0,
+                                                  (double) bundle->Length() );
+
+                    placer->SetLayerChange( at );
+
+                    BRAID_TRACE( wxT( "drag layer change: asked %.2f mm, at %.2f mm" ), at / 1e6,
+                                 placer->Bundle() && placer->Bundle()->LayerChange()
+                                         ? *placer->Bundle()->LayerChange() / 1e6
+                                         : -1.0 );
                 }
                 else if( placer->IsPeelDragging() )
                 {
@@ -4697,7 +4766,14 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
                 BRAID_TRACE( wxT( "drag start: handle %d (%s) at (%d, %d)" ), aHandle,
                              kindOf( aHandle ), aOrigin.x, aOrigin.y );
 
-                if( aHandle >= vertices + stages + (int) m_braidVias.size() )
+                if( aHandle == braidLayerHandle() )
+                {
+                    // The layer change: dragged along the spine from where the bundle has it
+                    m_braidLayerDrag = true;
+                    m_braidDragS = placer->Bundle()->ArclengthAt( aOrigin );
+                    m_braidDragNudge = *placer->Bundle()->LayerChange();
+                }
+                else if( aHandle >= vertices + stages + (int) m_braidVias.size() )
                 {
                     // A peel handle: its exit dragged along the spine (or to the end)
                     const BRAID_VIA_HANDLE peel =
@@ -4799,6 +4875,8 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
             if( placer->IsPeelDragging() )
                 placer->EndPeelDrag( true );
 
+            m_braidLayerDrag = false;
+
             bool step = placer->EndEditStep();
 
             BRAID_TRACE( wxT( "edit step %s: %d to undo, %d to redo" ),
@@ -4822,6 +4900,7 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
 
             placer->CancelEditStep();
             m_braidRegroupNet = nullptr;
+            m_braidLayerDrag = false;
             m_braidDrag = -1;
             m_braidCount = true;
             edited();
@@ -4831,7 +4910,7 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         // No edit of another kind with the button down: no undo, delete or accept mid-drag.
         // Anything else (zoom, pan) goes on as usual.
         if( undo || redo || accept || remove || aEvent.IsClick( BUT_LEFT )
-            || aEvent.IsDblClick( BUT_LEFT ) )
+            || aEvent.IsDblClick( BUT_LEFT ) || aEvent.IsAction( &ACT_PlaceThroughVia ) )
         {
             BRAID_TRACE( wxT( "ignored mid-drag" ) );
             return BRAID_EDIT::HANDLED;
@@ -4886,12 +4965,29 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         return BRAID_EDIT::HANDLED;
     }
 
-    // Double-click on a spine point removes it (never below two); anywhere else, nothing
+    // Double-click on a spine point removes it (never below two), on the layer change's pill
+    // takes the change away; anywhere else, nothing
     if( aEvent.IsDblClick( BUT_LEFT ) )
     {
         int handle = braidHandleAt( pos );
 
-        if( handle >= 0 && handle < (int) placer->Spine().size() )
+        if( handle >= 0 && handle == braidLayerHandle() )
+        {
+            bool removed = placer->SetLayerChange( std::nullopt );
+
+            BRAID_TRACE( wxT( "double-click: layer change %s" ),
+                         removed ? wxT( "removed" ) : wxT( "not removed" ) );
+
+            if( removed )
+            {
+                m_braidHover = -1;
+                m_braidTouched = -1;
+                m_braidCount = true;
+                edited();
+                hoverAt( pos );
+            }
+        }
+        else if( handle >= 0 && handle < (int) placer->Spine().size() )
         {
             bool removed = placer->RemoveSpineVertex( handle );
 
@@ -4910,6 +5006,36 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         else
         {
             BRAID_TRACE( wxT( "double-click on %s: nothing" ), kindOf( handle ) );
+        }
+
+        return BRAID_EDIT::HANDLED;
+    }
+
+    // V (place a via) over the bundle: the whole bundle changes layer there, or the change it
+    // has moves there.  One edit step.
+    if( aEvent.IsAction( &ACT_PlaceThroughVia ) )
+    {
+        double dist = 0.0;
+        double s = placer->Bundle()->ArclengthAt( pos, &dist );
+
+        if( dist > braidReach( pos ) )
+        {
+            frame()->ShowInfoBarMsg( _( "Put the cursor on the bundle where it should change "
+                                        "layer, then press V." ) );
+            BRAID_TRACE( wxT( "V off the bundle: no layer change" ) );
+            return BRAID_EDIT::HANDLED;
+        }
+
+        bool changed = placer->SetLayerChange( s );
+
+        BRAID_TRACE( wxT( "V: layer change at %.2f mm along the spine%s" ), s / 1e6,
+                     changed ? wxT( "" ) : wxT( " (no change)" ) );
+
+        if( changed )
+        {
+            m_braidCount = true;
+            edited();
+            hoverAt( pos );
         }
 
         return BRAID_EDIT::HANDLED;
@@ -4949,8 +5075,10 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         int stages = (int) placer->Bundle()->Windows().size();
         bool done = false;
 
-        // A dive via has nothing to delete
-        if( handle >= 0 && handle < vertices )
+        // A dive via has nothing to delete; the layer change goes
+        if( handle >= 0 && handle == braidLayerHandle() )
+            done = placer->SetLayerChange( std::nullopt );
+        else if( handle >= 0 && handle < vertices )
             done = placer->RemoveSpineVertex( handle );
         else if( handle >= vertices && handle < vertices + stages )
             done = placer->NudgeStage( handle - vertices, 0.0 );

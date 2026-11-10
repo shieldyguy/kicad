@@ -89,8 +89,8 @@ Each step is an object with one key.
 | `{"exit": {"net": "A3", "at": 20}}` | Where a net leaves: `mm` along the bundle's rounded spine (`exits[].s_mm`; it lands as near as its side's order, its crossing and the spine's ends allow; the result's `s_mm` says where), `"end"` (it rides to the end and fans out there, its destination then its pad nearest the end), or `"auto"` (where the router puts it). One edit step. |
 | `{"narrowing": "far_edge"}` | Where nets leave, the rest carry on and the body is checked as narrower (`far_edge`, the default), or is checked at its full width all the way (`fixed`, the prototype's fixed lanes). |
 | `{"peel_length": mm}` | Same-side exits at least this far apart; 0 (the default) is three track pitches. `used_mm` says what is used. |
-| `{"layer_change": {"at": mm, "to": "B.Cu"}}` | The whole bundle changes layer at `mm` along its rounded spine: every net vias to the bundle's other layer there (the lanes spread for the row) and carries on there to its pads, the end fan arriving on that layer. `to` must be the other layer (set `other_layer` first). Stages stand before it. `"none"` takes it back. The result's `s_mm` is where it stands (clamped to the body). |
-| `{"undo": n}`, `{"redo": n}` | Step back or forward through the edits made while editing. |
+| `{"layer_change": {"at": mm, "to": "B.Cu"}}` | The whole bundle changes layer at `mm` along its rounded spine: every net vias to the bundle's other layer there (the lanes spread for the row) and carries on there to its pads, the end fan arriving on that layer. `to` must be the other layer (set `other_layer` first). Stages stand before it. `"none"` takes it back. The result's `s_mm` is where it stands (clamped to the body). One edit step: undo takes it back, a move or `"none"` is a step of its own (the GUI: V over the bundle, a pill on the spine dragged along it, double-clicked away; the panel's "Change layer" puts it half way). |
+| `{"undo": n}`, `{"redo": n}` | Step back or forward through the edits made while editing. The result's `layer_change_mm` is the layer change asked for after the step (null: none). |
 | `{"accept": true}` | Commit. Refused bundles record why and stop. Accepted copper goes into the board as real tracks and vias, and the router's world is synced again, so later bundles see it as obstacles. |
 
 ### Failed steps
@@ -143,7 +143,7 @@ JSON fields (all positions `[x, y]` in board mm, `s_mm` arclength along the bund
 | `track_mm_per_layer`, `via_count` | copper totals |
 | `width_mm` | `plain` (bundle width on tight stretches), `at_vias` (spread), the two pitches, `lane_gap`, `lane_gap_raised`, `uniform_pitch`, `uniform_fallback` (one pitch because the spreads did not settle and that had fewer problems), `spreads` |
 | `sizes` | `track_width_mm` and `track_width_min_mm` (the rules'), `via_diameter_mm`, `via_drill_mm`, `via_min_mm` (diameter, drill), `clearance_mm` and `via_clearance_mm` (the rules' between the bundle nets, custom rules too), `mixed_widths` (each net its class's width; `runs[].width_mm`), `ramp_slope`, `ramp_mm` (a spread's ramp length) |
-| `shape` | `min_bend_radius_mm` (asked; 0 the bundle's own), `own_bend_radius_mm`, `corner_radius_mm` (used), `crossing_slope`, `crossing_lead_mm`, and `fan`: `style` ("curved" or "45"), `min_radius_mm` (used), `stagger`, `handle`, `pad_run_mm` |
+| `shape` | `min_bend_radius_mm` (asked; 0 the bundle's own), `own_bend_radius_mm`, `corner_radius_mm` (used), `crossing_slope`, `crossing_lead_mm`, and `fan`: `style` ("curved" or "45"), `min_radius_mm` (used), `stagger`, `handle`, `pad_run_mm`, and the pad entry numbers the panel sets (`via_fan`, `via_fan_rows`, `via_fan_margin_mm`, `via_fan_shifts`, `via_fan_candidates`, `escape_spots`, `via_in_pad`, `facing_rows`); `row_alongside` (`on`, `pads`, `angle_deg`); `destination_reach_mm` |
 | `hints` | `arrival`: per end where arriving from the other side would need fewer stage vias, `end` (start/end), `vias` (now), `mirrored_vias` (BRAID_PLAN with that end's order reversed); `underpass`: per underpass going round the end of its crossing track would avoid, `underpass` (index), `at`, `vias` (two a net), `net`, `track_end`, `end_distance_mm` (from the bundle's edge), `tracks`. Empty when there is no cheaper way; the status says the same in words (`Approach`, `Underpass`) |
 | `plan` | the plan text ("F.Cu A1 A2; B.Cu (A3 A6) (A8)"), hand-made groups in use or dropped |
 | `stages` | per stage: number, window `from`/`to`, `s_mm`, nets diving, `nudge_mm` |
@@ -151,6 +151,7 @@ JSON fields (all positions `[x, y]` in board mm, `s_mm` arclength along the bund
 | `detours`, `underpasses` | where; detours with the obstacle they pass and the shift |
 | `regroup_handles` | per handle: net, `at`, and every option: `option` index, `kind`, `words`, `target_stage`, `vias`, `stages`, `open`, `why` (closed) |
 | `layers` | front, other, where the other came from (chosen / layer pair / fallback), `via_type`, `via_span`, the pair in words |
+| `layer_change` | `asked_mm` (null: none asked) and `s_mm` (where the bundle has it, clamped to the body; null when it has none) |
 | `ms` | the last rebuild and collision count, milliseconds |
 
 A good loop: snapshot after drawing, read `accept.why`, `problems` and `collisions.list`, move
