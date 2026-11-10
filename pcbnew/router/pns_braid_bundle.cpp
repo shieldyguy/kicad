@@ -1882,6 +1882,9 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
         key.Add( KiROUND( shape.m_cornerRadii * 1e6 ) );
         key.Add( shape.m_spacingMargin );
         key.Add( shape.m_padRun );
+        key.Add( shape.m_walkSteps );
+        key.Add( shape.m_walkHulls );
+        key.Add( KiROUND( shape.m_walkLength * 1e6 ) );
 
         for( const BRAID_FAN::NET_END& net : nets )
         {
@@ -1915,18 +1918,19 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
         const BRAID_BUNDLE* previous = m_params.m_previous;
         const double        reach = 2.0 * fanReach() + m_trim[end];
 
-        // Every input, exactly: what the fans of the other build are taken on
-        HASHER exact = key;
-
+        // Every input, exactly: a fan is taken from another bundle only when it would come out
+        // the same built here (the reach, the exact origin and way out, the region all shape it)
         for( double v : { reach, origin.x, origin.y, out.x, out.y } )
         {
             long long bits = 0;
             std::memcpy( &bits, &v, sizeof( bits ) );
-            exact.Add( bits );
+            key.Add( bits );
         }
 
-        exact.Add( region.GetOrigin() );
-        exact.Add( region.GetEnd() );
+        key.Add( region.GetOrigin() );
+        key.Add( region.GetEnd() );
+
+        const HASHER exact = key;
 
         m_fanReused[end] = false;
 

@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -47,6 +48,8 @@
 #include "pns_segment.h"
 #include "pns_sizes_settings.h"
 #include "pns_solid.h"
+#include "pns_topology.h"
+#include "pns_utils.h"
 #include "pns_walkaround.h"
 
 namespace PNS {
@@ -419,7 +422,9 @@ bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTO
         VECTOR2I pos = static_cast<SOLID*>( item )->Pos();
         double   dist = ( pos - aNear ).EuclideanNorm();
 
-        if( !found || r > rank || dist < best )
+        // The items come ordered by address: a tie goes by position, the same every time
+        if( !found || r > rank || dist < best
+            || ( dist == best && std::tie( pos.x, pos.y ) < std::tie( aPos.x, aPos.y ) ) )
         {
             found = true;
             rank = r;
@@ -1541,6 +1546,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
 
                 bool hit = aAsk();
                 m_probeCache.emplace( aKey, hit );
+
                 return hit;
             };
 
@@ -1769,23 +1775,173 @@ SHAPE_LINE_CHAIN BRAID_PLACER::walkFan( const SHAPE_LINE_CHAIN& aPath, int aLaye
     line.SetWidth( m_width );
     line.SetShape( aPath );
 
-    WALKAROUND walk( branch.get(), Router() );
-    walk.SetSolidsOnly( false );
-    walk.SetIterationLimit( 10 );
-    walk.SetAllowedPolicies( { WALKAROUND::WP_CCW, WALKAROUND::WP_CW } );
+    // PNS's own WALKAROUND, done here so that the walk is a function of the geometry alone: it
+    // takes the items of a cluster in the order of their addresses (a std::set of OBSTACLEs)
+    // and gives up on a cluster after a wall-clock timeout, so the same fan walked twice could
+    // come out two ways.  Here the obstacles go in a fixed geometric order, nearest-obstacle
+    // ties go the same way, and the budget is counted in work (BRAID_FAN_PARAMS::m_walkSteps,
+    // m_walkHulls).
+    NODE*                    node = branch.get();
+    RULE_RESOLVER*           resolver = node->GetRuleResolver();
+    const bool               boxHulls =
+            Settings().GetCornerMode() == DIRECTION_45::MITERED_90
+            || Settings().GetCornerMode() == DIRECTION_45::ROUNDED_90;
+    COLLISION_SEARCH_OPTIONS opts;
+    opts.m_useClearanceEpsilon = false;
 
-    WALKAROUND::RESULT result = walk.Route( line );
+    // A fixed order for items: kind, layers, the box of their shape on the walk's layer
+    using ITEM_KEY = std::tuple<int, int, int, int, int, int, int>;
+
+    auto keyOf =
+            [&]( const ITEM* aItem ) -> ITEM_KEY
+            {
+                const SHAPE* shape = aItem->Shape( aLayer );
+                const BOX2I  box = shape ? shape->BBox() : BOX2I();
+
+                return { (int) aItem->Kind(), aItem->Layers().Start(), aItem->Layers().End(),
+                         box.GetX(), box.GetY(), box.GetWidth(), box.GetHeight() };
+            };
+
+    auto hullOf =
+            [&]( const ITEM* aItem, int aThickness, const LINE& aLine )
+            {
+                const int clearance = node->GetClearance( aItem, &aLine, false )
+                                      + ( aThickness ? 0 : aLine.Width() / 2 );
+                SHAPE_LINE_CHAIN hull = resolver->HullCache( aItem, clearance, aThickness,
+                                                             aLine.Layer() );
+
+                if( boxHulls )
+                {
+                    const BOX2I      box = hull.BBox();
+                    SHAPE_LINE_CHAIN square;
+                    square.Append( box.GetLeft(), box.GetTop() );
+                    square.Append( box.GetRight(), box.GetTop() );
+                    square.Append( box.GetRight(), box.GetBottom() );
+                    square.Append( box.GetLeft(), box.GetBottom() );
+                    square.SetClosed( true );
+                    return square;
+                }
+
+                return hull;
+            };
+
+    // The obstacle the line meets first along itself; ties to the lower key
+    auto nearest =
+            [&]( const LINE& aLine ) -> const ITEM*
+            {
+                NODE::OBSTACLES found;
+
+                for( int i = 0; i < aLine.CLine().SegmentCount(); i++ )
+                {
+                    const SEGMENT s( aLine, aLine.CLine().CSegment( i ) );
+                    node->QueryColliding( &s, found, opts );
+                }
+
+                const ITEM* best = nullptr;
+                int         bestDist = INT_MAX;
+                ITEM_KEY    bestKey;
+
+                for( const OBSTACLE& obstacle : found )
+                {
+                    std::vector<SHAPE_LINE_CHAIN::INTERSECTION> ips;
+                    HullIntersection( hullOf( obstacle.m_item, 0, aLine ), aLine.CLine(), ips );
+
+                    int dist = INT_MAX;
+
+                    for( const SHAPE_LINE_CHAIN::INTERSECTION& ip : ips )
+                    {
+                        if( ip.valid )
+                            dist = std::min( dist, aLine.CLine().PathLength( ip.p, ip.index_their ) );
+                    }
+
+                    const ITEM_KEY key = keyOf( obstacle.m_item );
+
+                    if( !best || dist < bestDist || ( dist == bestDist && key < bestKey ) )
+                    {
+                        best = obstacle.m_item;
+                        bestDist = dist;
+                        bestKey = key;
+                    }
+                }
+
+                return best;
+            };
+
+    const int           maxSteps = std::max( 1, m_fanParams.m_walkSteps );
+    int                 hulls = std::max( 1, m_fanParams.m_walkHulls );
+    const double        initial = std::max<double>( 1.0, aPath.Length() );
     std::optional<LINE> best;
 
-    for( int policy : { WALKAROUND::WP_CW, WALKAROUND::WP_CCW } )
+    for( bool cw : { true, false } )
     {
-        if( result.status[policy] != WALKAROUND::ST_DONE )
+        LINE walked( line );
+        bool done = false;
+        bool stuck = false;
+
+        for( int step = 0; step < maxSteps && !done && !stuck; step++ )
+        {
+            const ITEM* obstacle = nearest( walked );
+
+            if( !obstacle )
+            {
+                done = true;
+                break;
+            }
+
+            // The obstacle and what touches it, as WALKAROUND gathers them, in a fixed order
+            TOPOLOGY                     topo( node );
+            const int                    margin = 2 * node->GetClearance( obstacle, &walked, false )
+                                                  + walked.Width();
+            const TOPOLOGY::CLUSTER      cluster = topo.AssembleCluster( const_cast<ITEM*>( obstacle ),
+                                                                         aLayer, 0.0, walked.Net(),
+                                                                         margin );
+            std::vector<const ITEM*>     items( cluster.m_items.begin(), cluster.m_items.end() );
+
+            std::stable_sort( items.begin(), items.end(),
+                              [&]( const ITEM* aA, const ITEM* aB )
+                              {
+                                  return keyOf( aA ) < keyOf( aB );
+                              } );
+
+            for( const ITEM* item : items )
+            {
+                if( hulls-- <= 0 )
+                {
+                    stuck = true;
+                    break;
+                }
+
+                SHAPE_LINE_CHAIN path;
+                walked.Line().Simplify2();
+
+                if( !walked.Walkaround( hullOf( item, walked.Width(), walked ), path, cw ) )
+                {
+                    stuck = true;
+                    break;
+                }
+
+                walked.SetShape( path );
+            }
+
+            // Far longer than it started: there is no short way round
+            if( walked.CLine().Length() > m_fanParams.m_walkLength * initial )
+                stuck = true;
+        }
+
+        if( !done && !stuck && !nearest( walked ) )
+            done = true;
+
+        if( !done || walked.CLine().PointCount() < 2
+            || walked.CLine().CPoint( 0 ) != aPath.CPoint( 0 )
+            || walked.CLine().CLastPoint() != aPath.CLastPoint() )
+        {
             continue;
+        }
 
-        LINE walked = result.lines[policy];
-        OPTIMIZER::Optimize( &walked, OPTIMIZER::MERGE_SEGMENTS, branch.get() );
+        walked.ClearLinks();
+        OPTIMIZER::Optimize( &walked, OPTIMIZER::MERGE_SEGMENTS, node );
 
-        if( branch->CheckColliding( &walked ) )
+        if( node->CheckColliding( &walked ) )
             continue;
 
         if( !best || walked.CLine().Length() < best->CLine().Length() )
@@ -1799,7 +1955,7 @@ SHAPE_LINE_CHAIN BRAID_PLACER::walkFan( const SHAPE_LINE_CHAIN& aPath, int aLaye
     SHAPE_LINE_CHAIN out = best ? best->CLine() : SHAPE_LINE_CHAIN();
 
     // The branch's items die with it, and the resolver cached their clearances by address
-    if( RULE_RESOLVER* resolver = Router()->GetRuleResolver() )
+    if( resolver )
     {
         resolver->ClearCacheForItems( added );
         resolver->ClearTemporaryCaches();
@@ -1890,12 +2046,33 @@ void BRAID_PLACER::countCollisions() const
 
         // A body piece is blamed as a body collision only for what it hits besides the fan
         // pieces: those carry the collision themselves
+        // The obstacles come ordered by address: the one blamed is chosen by what it is and
+        // where, so the same bundle always reports the same collision
         const ITEM* hit = nullptr;
+
+        auto keyOf =
+                []( const ITEM* aItem )
+                {
+                    const BOX2I box = aItem->Shape( aItem->Layer() )
+                                              ? aItem->Shape( aItem->Layer() )->BBox()
+                                              : BOX2I();
+
+                    return std::make_tuple( (int) aItem->Kind(), aItem->Layers().Start(),
+                                            aItem->Layers().End(), box.GetX(), box.GetY(),
+                                            box.GetWidth(), box.GetHeight(),
+                                            aItem->Parent() == nullptr );
+                };
 
         for( const OBSTACLE& obstacle : obstacles )
         {
-            if( !hit || ( fanPieces.count( hit ) && !fanPieces.count( obstacle.m_item ) ) )
+            const bool fan = fanPieces.count( obstacle.m_item ) > 0;
+
+            if( !hit || ( fanPieces.count( hit ) && !fan )
+                || ( fanPieces.count( hit ) == (size_t) fan
+                     && keyOf( obstacle.m_item ) < keyOf( hit ) ) )
+            {
                 hit = obstacle.m_item;
+            }
         }
 
         COLLISION collision;

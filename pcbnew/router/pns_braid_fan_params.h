@@ -103,6 +103,19 @@ struct BRAID_FAN_PARAMS
      * its corners rounded where they have the room).  Off, no walk.
      */
     bool m_walk = true;
+
+    /**
+     * The walk's budget, counted in work, never in time, so a walk gives the same path however
+     * busy the machine is: at most this many obstacles walked around (each a step: the nearest
+     * obstacle and the items touching it)...
+     */
+    int m_walkSteps = 10;
+
+    /// ...and at most this many obstacle outlines walked around in all, every side tried.
+    int m_walkHulls = 160;
+
+    /// A walk that grows longer than this many times the path it started from is given up.
+    double m_walkLength = 10.0;
 };
 
 } // namespace PNS

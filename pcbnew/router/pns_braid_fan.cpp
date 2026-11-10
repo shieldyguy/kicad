@@ -43,6 +43,9 @@ constexpr int MAX_VIA_SPOTS = 6;
 /// Samples along a curve, from which its chords are chosen.
 constexpr int DENSE = 256;
 
+/// A delta's chords are halved around a too sharp turn at most this many times over.
+constexpr int MAX_REFINE_ROUNDS = 8;
+
 /// Exit directions closer than this are one direction: their pads are one row for the delta.
 constexpr double SAME_EXIT = M_PI / 60.0;
 
@@ -486,7 +489,7 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
                 return true;
             };
 
-    for( int round = 0; round < 8; round++ )
+    for( int round = 0; round < MAX_REFINE_ROUNDS; round++ )
     {
         if( !build() )
             return std::vector<std::vector<VECTOR2D>>( count );
@@ -510,7 +513,9 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
             }
         }
 
-        if( more.empty() )
+        // The last round's chords stand as they are: refined further, the paths would have to
+        // be built again (the paths, not the picks, are what is checked below)
+        if( more.empty() || round + 1 == MAX_REFINE_ROUNDS )
             break;
 
         picked.insert( picked.end(), more.begin(), more.end() );
@@ -518,7 +523,9 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
         picked.erase( std::unique( picked.begin(), picked.end() ), picked.end() );
     }
 
-    const size_t n = picked.size();
+    // The paths as last built: every one has a vertex per pick (reading past them, when the
+    // picks had grown after the last build, made this depend on whatever lay in memory)
+    const size_t n = spine.size();
 
     // Each net's way, checked: no bend tighter than the minimum radius, never steeper across the
     // centre than the steepest angle, never turning back on it
@@ -652,11 +659,21 @@ double BRAID_FAN::DeltaDepth( const BRAID_BUNDLE::PARAMS& aParams,
                                    KiROUND( aParams.m_fan.m_handle * 1e6 ),
                                    KiROUND( aParams.m_fan.m_deltaStagger * 1e6 ) };
 
+    // Worked out from the offsets as keyed, a tenth of a micron: the depth is a function of the
+    // key, so which caller asked first never changes the answer
+    std::vector<double> lanes;
+    std::vector<double> pads;
+
     for( size_t k = 0; k < aLanes.size() && k < aPads.size(); k++ )
     {
         key.push_back( std::llround( aLanes[k] / 100.0 ) );
         key.push_back( std::llround( aPads[k] / 100.0 ) );
+        lanes.push_back( 100.0 * key[key.size() - 2] );
+        pads.push_back( 100.0 * key.back() );
     }
+
+    if( aLanes.size() != aPads.size() )
+        key.push_back( -1 );
 
     static std::mutex                               lock;
     static std::map<std::vector<long long>, double> memo;
@@ -668,7 +685,8 @@ double BRAID_FAN::DeltaDepth( const BRAID_BUNDLE::PARAMS& aParams,
             return it->second;
     }
 
-    const double depth = deltaDepthOf( aParams, aLanes, aPads );
+    const double depth = aLanes.size() == aPads.size() ? deltaDepthOf( aParams, lanes, pads )
+                                                        : std::numeric_limits<double>::max();
 
     std::lock_guard<std::mutex> guard( lock );
 
