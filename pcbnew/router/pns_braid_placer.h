@@ -679,6 +679,16 @@ public:
      * no change.
      */
     bool SetPeelOffs( bool aOn );
+
+    /**
+     * One layer change of the whole bundle: at aAt (IU along the bundle's rounded spine) every
+     * net vias to the other layer and carries on there to its pads; unset, none.  One edit step
+     * while editing; false for no change.  (The GUI has no handle for it yet: the driver's
+     * "layer_change" step sets it.)
+     */
+    bool SetLayerChange( std::optional<double> aAt );
+
+    std::optional<double> LayerChangeAsked() const { return m_layerChange; }
     bool PeelOffs() const { return m_peelOffs; }
 
     /// What the nets still in the bundle do where one leaves (BRAID_BUNDLE).  Rebuilds; one
@@ -1008,6 +1018,7 @@ private:
     bool                  m_idle;
 
     std::vector<BUNDLE_PAD>       m_bundlePads;
+    std::optional<double>            m_layerChange;   ///< SetLayerChange().
     std::vector<std::pair<int, int>> m_pairs;     ///< Differential pairs, bundle nets.
     int                              m_pairGap = 0;
     std::vector<NET_HANDLE>       m_bundleNets;    ///< Bundle net index -> net, this bundle.

@@ -352,6 +352,14 @@ public:
          */
         std::vector<std::pair<int, int>> m_pairs;
 
+        /**
+         * One layer change of the whole bundle (the user's, a handle along the spine): at this
+         * arclength along the rounded spine (IU) every net vias to the back layer, its lanes
+         * spread for the row of vias, and carries on there to its end pads, the end fan
+         * arriving on the back layer.  Stages stand before it.  Unset (the default): none.
+         */
+        std::optional<double> m_layerChange;
+
         /// Peel-offs: nets leaving along the way (see PEEL_PARAMS).
         struct PEEL_PARAMS
         {
@@ -771,6 +779,22 @@ public:
      * pad to its end pad.
      */
     bool Direct() const { return m_direct; }
+
+    /// Where the bundle changes layer as a whole (PARAMS::m_layerChange, clamped to the body),
+    /// or unset.
+    std::optional<double> LayerChange() const
+    {
+        if( !LayerChanged() )
+            return std::nullopt;
+
+        return m_underpasses.back().m_s0;
+    }
+
+    bool LayerChanged() const
+    {
+        return m_params.m_layerChange && !m_underpasses.empty()
+               && m_underpasses.back().m_s1 >= m_length - 1.0;
+    }
 
     /// The most rows of the via fans at the two ends (BRAID_FAN::PlanVias()); 0 for none.
     int ViaFanRows() const { return std::max( m_viaFanRows[0], m_viaFanRows[1] ); }

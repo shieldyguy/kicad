@@ -79,6 +79,7 @@ Each step is an object with one key.
 | `{"exit": {"net": "A3", "at": 20}}` | Where a net leaves: `mm` along the bundle's rounded spine (`exits[].s_mm`; it lands as near as its side's order, its crossing and the spine's ends allow; the result's `s_mm` says where), `"end"` (it rides to the end and fans out there, its destination then its pad nearest the end), or `"auto"` (where the router puts it). One edit step. |
 | `{"narrowing": "far_edge"}` | Where nets leave, the rest carry on and the body is checked as narrower (`far_edge`, the default), or is checked at its full width all the way (`fixed`, the prototype's fixed lanes). |
 | `{"peel_length": mm}` | Same-side exits at least this far apart; 0 (the default) is three track pitches. `used_mm` says what is used. |
+| `{"layer_change": {"at": mm, "to": "B.Cu"}}` | The whole bundle changes layer at `mm` along its rounded spine: every net vias to the bundle's other layer there (the lanes spread for the row) and carries on there to its pads, the end fan arriving on that layer. `to` must be the other layer (set `other_layer` first). Stages stand before it. `"none"` takes it back. The result's `s_mm` is where it stands (clamped to the body). |
 | `{"undo": n}`, `{"redo": n}` | Step back or forward through the edits made while editing. |
 | `{"accept": true}` | Commit. Refused bundles record why and stop. Accepted copper goes into the board as real tracks and vias, and the router's world is synced again, so later bundles see it as obstacles. |
 

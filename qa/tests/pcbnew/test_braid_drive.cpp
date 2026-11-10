@@ -111,6 +111,8 @@
  *           {"exit": {"net": "A3", "at": mm | "end" | "auto"}},   // mm along the spine
  *           {"narrowing": "far_edge" | "fixed"},
  *           {"peel_length": mm},                // 0: three track pitches
+ *           {"layer_change": {"at": mm, "to": "B.Cu"}},   // the whole bundle, at mm along
+ *                                                   // the spine, to its other layer; "none
  *           {"undo": 1}, {"redo": 1},
  *           {"accept": true}
  *         ] } ] }
@@ -982,6 +984,45 @@ private:
                 aWhy = arg.get<std::string>() + " is the front layer";
                 return false;
             }
+
+            return true;
+        }
+
+        // One layer change of the whole bundle: at mm along the bundle's rounded spine, to the
+        // bundle's other layer (the only one it can change to), or "none"
+        if( op == "layer_change" )
+        {
+            if( arg.is_string() && arg.get<std::string>() == "none" )
+            {
+                if( !m_placer->SetLayerChange( std::nullopt ) )
+                    aResult["note"] = "no change";
+
+                return true;
+            }
+
+            if( !arg.is_object() || !arg.contains( "at" ) || !arg["at"].is_number() )
+            {
+                aWhy = "layer_change is {\"at\": mm, \"to\": layer} or \"none\"";
+                return false;
+            }
+
+            if( arg.contains( "to" ) )
+            {
+                PCB_LAYER_ID layer = layerByName( arg["to"].get<std::string>() );
+
+                if( layer == UNDEFINED_LAYER
+                    || m_iface.GetPNSLayerFromBoardLayer( layer ) != m_placer->BundleLayers().m_other )
+                {
+                    aWhy = "a layer change goes to the bundle's other layer; set other_layer first";
+                    return false;
+                }
+            }
+
+            if( !m_placer->SetLayerChange( pcbIUScale.mmToIU( arg["at"].get<double>() ) ) )
+                aResult["note"] = "no change";
+
+            if( const PNS::BRAID_BUNDLE* bundle = m_placer->Bundle(); bundle && bundle->LayerChange() )
+                aResult["s_mm"] = toMm( *bundle->LayerChange() );
 
             return true;
         }

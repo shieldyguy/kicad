@@ -4417,4 +4417,48 @@ BOOST_AUTO_TEST_CASE( FacingRowsOnTheBoard )
 }
 
 
+/**
+ * (Trial 9) Band V again, the whole bundle changing to B.Cu half way: every net vias down in one
+ * row there, and the end fan runs on B.Cu straight into the pads, no via near them.  Undo takes
+ * the change back.
+ */
+BOOST_AUTO_TEST_CASE( LayerChangeOnTheBoard )
+{
+    setUp( wxT( "braid_trial/pads_board" ) );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_REQUIRE( placer->Bundle() );
+    const int viasBefore = placer->Bundle()->ViaCount();
+
+    BOOST_REQUIRE( placer->SetLayerChange( pcbIUScale.mmToIU( 20 ) ) );
+
+    picture( placer );
+
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    BOOST_REQUIRE( bundle );
+    BOOST_REQUIRE( bundle->LayerChange() );
+    report( placer );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK_EQUAL( placer->ConnectedNets(), 10 );
+    BOOST_CHECK_EQUAL( bundle->ViaFanVias(), 0 );
+    BOOST_CHECK_EQUAL( bundle->ViaCount(), 10 );
+
+    for( const auto& [label, text] : placer->Status() )
+        BOOST_TEST_MESSAGE( "status " << label << ": " << text );
+
+    BOOST_TEST_MESSAGE( "vias: " << viasBefore << " by the via fan, " << bundle->ViaCount()
+                        << " with the layer change" );
+
+    BOOST_CHECK( !placer->SetLayerChange( pcbIUScale.mmToIU( 20 ) ) );
+    BOOST_CHECK( placer->SetLayerChange( std::nullopt ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK( !placer->Bundle()->LayerChange() );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

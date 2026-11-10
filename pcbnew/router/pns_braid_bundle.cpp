@@ -1967,7 +1967,8 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
                 flagCuts( cuts, loops );
             };
 
-    shape( m_plan->StageCount() > 0 ? viaPitch : trackPitch );
+    // (A layer change is a row of vias too)
+    shape( m_plan->StageCount() > 0 || m_params.m_layerChange ? viaPitch : trackPitch );
 
     if( m_pitch != viaPitch && !m_blockedFront.empty() )
         shape( viaPitch );
@@ -2020,7 +2021,8 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
 
     std::set<int> surface = buildFans( aStart, aEnd, stayDown );
 
-    if( !surface.empty() )
+    // (After a layer change there is no surfacing: the nets are down to the end)
+    if( !surface.empty() && !LayerChanged() )
     {
         for( int net : surface )
             stayDown.erase( net );
@@ -2301,6 +2303,24 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
 std::set<int> BRAID_BUNDLE::stayDownNets( const std::vector<PAD_END>& aEnd ) const
 {
     std::set<int> nets;
+
+    // After a layer change every net arrives at its end pads on the other layer
+    if( LayerChanged() )
+    {
+        for( const RUN& run : m_runs )
+        {
+            if( !ExitOf( run.m_net ) )
+                nets.insert( run.m_net );
+        }
+
+        for( int net : m_plan->StartOrder() )
+        {
+            if( !ExitOf( net ) )
+                nets.insert( net );
+        }
+
+        return nets;
+    }
 
     if( m_windows.empty() )
         return nets;
@@ -3794,6 +3814,23 @@ void BRAID_BUNDLE::findUnderpasses()
             m_underpasses.push_back( { dive, surface } );
         }
     }
+
+    // The user's layer change (PARAMS::m_layerChange): from there on every net runs on the
+    // other layer, to its end pads, as an underpass that does not surface; it starts a runway
+    // from either end of the body at the least
+    if( m_params.m_layerChange && m_length > 2.0 * m_runway )
+    {
+        const double at = std::clamp( *m_params.m_layerChange, m_runway, m_length - m_runway );
+
+        m_underpasses.erase( std::remove_if( m_underpasses.begin(), m_underpasses.end(),
+                                             [&]( const SPAN& aSpan )
+                                             {
+                                                 return aSpan.m_s1 > at;
+                                             } ),
+                             m_underpasses.end() );
+
+        m_underpasses.push_back( { at, m_length } );
+    }
 }
 
 
@@ -4410,7 +4447,10 @@ std::vector<BRAID_BUNDLE::SPAN> BRAID_BUNDLE::viaFlats() const
     for( const SPAN& under : m_underpasses )
     {
         flats.push_back( { under.m_s0 - reach, under.m_s0 + reach } );
-        flats.push_back( { under.m_s1 - reach, under.m_s1 + reach } );
+
+        // (A layer change does not surface: no vias at its end)
+        if( !( m_params.m_layerChange && under.m_s1 >= m_length - 1.0 ) )
+            flats.push_back( { under.m_s1 - reach, under.m_s1 + reach } );
     }
 
     // The ends spread for the fans' hop vias, when asked

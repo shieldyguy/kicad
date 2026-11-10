@@ -4068,4 +4068,64 @@ BOOST_AUTO_TEST_CASE( ParallelRowPeelsOff )
 }
 
 
+/**
+ * (Trial 9) One layer change of the whole bundle along its run (the CM5's MIPI pairs do so mid
+ * way): six nets onto pads on the back layer only, with a stage on the way.  Without a change
+ * each net reaches its pad by a via near it.  With a change at 35 mm every net vias to the back
+ * layer there, its lanes spread for the row, the stage before it, and the end fans run on the
+ * back layer to the pads with no via: as many vias, the row in one place along the run.
+ */
+BOOST_AUTO_TEST_CASE( LayerChangeAlongTheRun )
+{
+    ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 1, 0, 2, 3, 4, 5 } );
+
+    for( BUNDLE::PAD_END& pad : c.m_ends )
+    {
+        pad.m_onFront = false;
+        pad.m_onBack = true;
+    }
+
+    BUNDLE::PARAMS p = params();
+    BUNDLE         before( c.m_starts, c.m_ends, c.m_spine, p );
+
+    p.m_layerChange = mm( 35 );
+
+    BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, p );
+
+    BOOST_REQUIRE( bundle.LayerChange() );
+    BOOST_CHECK_CLOSE( *bundle.LayerChange(), mm( 35 ), 1.0 );
+    checkBundle( bundle, c.m_starts, c.m_ends, params(), bundle.ViaCount() );
+    BOOST_CHECK_EQUAL( bundle.FanGaps().size(), 0 );
+    BOOST_CHECK( bundle.Fits() );
+    BOOST_CHECK_EQUAL( bundle.FanHops(), 0 );
+
+    // Each net: down at the change, on the back layer to its pad; the stage's vias before it
+    for( const BUNDLE::RUN& run : bundle.Runs() )
+    {
+        BOOST_TEST_CONTEXT( "net " << run.m_net )
+        {
+            BOOST_CHECK( run.m_bodyEndsDown );
+            BOOST_CHECK_EQUAL( run.m_pieces.back().m_layer, BACK );
+            BOOST_REQUIRE( !run.m_backSpans.empty() );
+            BOOST_CHECK_LE( run.m_backSpans.back().m_s0, *bundle.LayerChange() + 1.0 );
+        }
+    }
+
+    for( const BUNDLE::WINDOW& w : bundle.Windows() )
+        BOOST_CHECK_LT( w.m_s1, *bundle.LayerChange() );
+
+    BOOST_TEST_MESSAGE( "vias: " << before.ViaCount() << " without the change ("
+                        << before.FanHops() << " hops at the pads), " << bundle.ViaCount()
+                        << " with it" );
+    BOOST_CHECK_LE( bundle.ViaCount(), before.ViaCount() );
+
+    BUNDLE again( c.m_starts, c.m_ends, c.m_spine, p );
+    BOOST_CHECK_EQUAL( BRAID_QA::Digest( again ), BRAID_QA::Digest( bundle ) );
+
+    padsPicture( before, params(), c.m_starts, c.m_ends, nullptr, "_before" );
+    padsPicture( bundle, params(), c.m_starts, c.m_ends, nullptr, "",
+                 "the whole bundle changes to the back layer at 35 mm" );
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

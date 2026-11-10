@@ -1675,6 +1675,13 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         if( m_bundle->Direct() )
             add( _( "facing rows: no body, every net one curve from pad to pad" ) );
 
+        if( m_bundle->LayerChange() )
+            add( wxString::Format( _( "the bundle changes to %s at %.1f mm" ),
+                                   LayerName( m_bundleLayers.m_other ),
+                                   *m_bundle->LayerChange() / 1e6 ) );
+        else if( m_layerChange )
+            add( _( "the layer change asked for has no room on the body" ) );
+
         if( m_bundle->ViaFanVias() > 0 && m_bundle->ViaFanRows() > 1 )
             add( wxString::Format( _( "%d vias near the pads, staggered in %d rows" ),
                                    m_bundle->ViaFanVias(), m_bundle->ViaFanRows() ) );
@@ -2436,6 +2443,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     }
 
     params.m_pairs = m_pairs;
+    params.m_layerChange = m_layerChange;
 
     // Lanes one pitch apart: a pair's gap wider than the lane gap widens them all (the pairs at
     // their gap, the others wider than they need); a narrower one cannot be had, the lanes
@@ -4342,6 +4350,26 @@ void BRAID_PLACER::peelChanged( const wxString& aWhat )
         rebuildBranch();
 
     editDone();
+}
+
+
+bool BRAID_PLACER::SetLayerChange( std::optional<double> aAt )
+{
+    if( aAt == m_layerChange )
+        return false;
+
+    m_layerChange = aAt;
+
+    if( aAt )
+        BRAID_TRACE( wxT( "layer change at %.2f mm along the spine" ), *aAt / 1e6 );
+    else
+        BRAID_TRACE( wxT( "no layer change" ) );
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+    return true;
 }
 
 
