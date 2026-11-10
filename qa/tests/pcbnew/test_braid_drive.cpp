@@ -2190,6 +2190,33 @@ BOOST_AUTO_TEST_CASE( TrialBoardSteps )
 }
 
 
+/**
+ * Trial finding 22: the router holds keepouts and board edges as solids, as it holds pads, so
+ * collisions with them were labelled "pad".  They are named for what they are now.
+ */
+BOOST_AUTO_TEST_CASE( CollisionKinds )
+{
+    BOARD board;
+    ZONE  keepout( &board );
+    ZONE  zone( &board );
+    PCB_SHAPE edge( &board );
+    PCB_SHAPE silk( &board );
+
+    keepout.SetIsRuleArea( true );
+    keepout.SetZoneName( wxT( "K1" ) );
+    edge.SetLayer( Edge_Cuts );
+    silk.SetLayer( F_SilkS );
+
+    BOOST_CHECK_EQUAL( obstacleKind( PNS::ITEM::SOLID_T, &keepout ), "keepout" );
+    BOOST_CHECK_EQUAL( obstacleKind( PNS::ITEM::SOLID_T, &zone ), "zone" );
+    BOOST_CHECK_EQUAL( obstacleKind( PNS::ITEM::SOLID_T, &edge ), "board edge" );
+    BOOST_CHECK_EQUAL( obstacleKind( PNS::ITEM::SOLID_T, &silk ), "drawing" );
+    BOOST_CHECK_EQUAL( obstacleKind( PNS::ITEM::SOLID_T, nullptr ), "pad" );
+    BOOST_CHECK_EQUAL( itemWords( &keepout ), "keepout K1" );
+    BOOST_CHECK_EQUAL( itemWords( &edge ), "board edge" );
+}
+
+
 /// Trial finding 21: caption lines longer than the picture is wide wrap, none cut off.
 BOOST_AUTO_TEST_CASE( CaptionsWrap )
 {
