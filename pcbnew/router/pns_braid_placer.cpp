@@ -33,14 +33,17 @@
 #include <geometry/shape_line_chain.h>
 #include <layer_ids.h>
 #include <lset.h>
+#include <netinfo.h>
 #include <pad.h>
 
 #include "braid_trace.h"
 
+#include "pns_optimizer.h"
 #include "pns_router.h"
 #include "pns_segment.h"
 #include "pns_sizes_settings.h"
 #include "pns_solid.h"
+#include "pns_walkaround.h"
 
 namespace PNS {
 
@@ -128,7 +131,10 @@ bool BRAID_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
     m_redo.clear();
     m_stepOpen = false;
 
-    // The world may have changed since the last placement
+    // The world may have changed since the last placement: nothing of the last bundle carries
+    // over, its fans included
+    m_bundle.reset();
+    m_bundleLines.clear();
     m_probeCache.clear();
     m_probeContext = PROBE_CONTEXT();
     m_cacheHits = 0;
@@ -343,13 +349,13 @@ std::vector<VECTOR2I> BRAID_PLACER::spinePoints( bool aWithHead ) const
 
 
 bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear,
-                               int aLayer, VECTOR2I& aPos, ITEM** aItem ) const
+                               int aLayer, VECTOR2I& aPos, ITEM** aItem, int aOther ) const
 {
     std::set<ITEM*> items;
     m_world->AllItemsInNet( aNet, items, ITEM::SOLID_T );
 
     bool   found = false;
-    bool   reaches = false;
+    int    rank = 0;
     double best = 0.0;
 
     for( ITEM* item : items )
@@ -357,19 +363,22 @@ bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTO
         if( item == aExcept || !item->Parent() || item->Parent()->Type() != PCB_PAD_T )
             continue;
 
-        // A pad on the layer beats any pad off it, however near
-        const bool on = item->Layers().Overlaps( aLayer );
+        // A pad on the layer beats any pad off it, however near; one on the other layer (a
+        // via away) beats one on neither
+        const int r = item->Layers().Overlaps( aLayer )                    ? 2
+                      : ( aOther >= 0 && item->Layers().Overlaps( aOther ) ) ? 1
+                                                                            : 0;
 
-        if( found && reaches && !on )
+        if( found && r < rank )
             continue;
 
         VECTOR2I pos = static_cast<SOLID*>( item )->Pos();
         double   dist = ( pos - aNear ).EuclideanNorm();
 
-        if( !found || ( on && !reaches ) || dist < best )
+        if( !found || r > rank || dist < best )
         {
             found = true;
-            reaches = on;
+            rank = r;
             best = dist;
             aPos = pos;
 
@@ -379,6 +388,31 @@ bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTO
     }
 
     return found;
+}
+
+
+BRAID_BUNDLE::PAD_END BRAID_PLACER::padEnd( const ITEM* aPad, int aIndex,
+                                            const LAYERS& aLayers ) const
+{
+    BRAID_BUNDLE::PAD_END end;
+    end.m_pos = static_cast<const SOLID*>( aPad )->Pos();
+    end.m_net = aIndex;
+    end.m_onFront = aPad->Layers().Overlaps( aLayers.m_front );
+    end.m_onBack = aPad->Layers().Overlaps( aLayers.m_other );
+
+    if( aPad->Parent() && aPad->Parent()->Type() == PCB_PAD_T )
+    {
+        const PAD*         pad = static_cast<const PAD*>( aPad->Parent() );
+        const int          layer = end.m_onFront ? aLayers.m_front : aLayers.m_other;
+        const PCB_LAYER_ID board = Router()->GetInterface()->GetBoardLayerFromPNSLayer( layer );
+
+        end.m_size = pad->GetSize( board );
+        // KiCad turns counterclockwise as seen, its y axis pointing down
+        end.m_orient = -pad->GetOrientation().AsRadians();
+        end.m_round = pad->GetShape( board ) == PAD_SHAPE::CIRCLE;
+    }
+
+    return end;
 }
 
 
@@ -749,6 +783,10 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
             phrase = count == 1 ? _( "no via spot for an underpass" )
                                 : wxString::Format( _( "no via spot for %d underpasses" ), count );
             break;
+
+        case BRAID_BUNDLE::PROBLEM_KIND::FAN_ROOM:
+            phrase = _( "the spine ends too close to the pads for a clean fan" );
+            break;
         }
 
         problems += ( problems.IsEmpty() ? wxString() : wxString( wxT( ", " ) ) ) + phrase;
@@ -756,12 +794,66 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
     lines.emplace_back( _( "Problems" ), problems.IsEmpty() ? _( "none" ) : problems );
 
+    // The fans: how they reached the pads, and who was left out (the user decides)
+    {
+        wxString fans;
+
+        auto add =
+                [&]( const wxString& aPhrase )
+                {
+                    fans += ( fans.IsEmpty() ? wxString() : wxString( wxT( ", " ) ) ) + aPhrase;
+                };
+
+        const double trim = std::max( m_bundle->TrimStart(), m_bundle->TrimEnd() );
+
+        if( trim > 0.0 )
+        {
+            add( wxString::Format( _( "body cut back %.1f / %.1f mm from the spine's ends for "
+                                      "room" ),
+                                   m_bundle->TrimStart() / 1e6, m_bundle->TrimEnd() / 1e6 ) );
+        }
+
+        if( m_bundle->FanHops() > 0 )
+            add( wxString::Format( _( "%d hop through %s by a via" ), m_bundle->FanHops(),
+                                   LayerName( m_bundleLayers.m_other ) ) );
+
+        if( m_bundle->FanWalks() > 0 )
+            add( wxString::Format( _( "%d walked around copper" ), m_bundle->FanWalks() ) );
+
+        if( m_bundle->ViasSaved() > 0 )
+            add( wxString::Format( _( "%d stay on %s to the pad (a via saved each)" ),
+                                   m_bundle->ViasSaved(), LayerName( m_bundleLayers.m_other ) ) );
+
+        if( !m_bundleLayers.m_otherLayerPads.empty() )
+            add( wxString::Format( _( "%d end pads on %s only, reached by a via" ),
+                                   (int) m_bundleLayers.m_otherLayerPads.size(),
+                                   LayerName( m_bundleLayers.m_other ) ) );
+
+        const std::vector<wxString> gaps = FanGapText();
+
+        for( const wxString& gap : gaps )
+            add( gap );
+
+        if( gaps.empty() )
+            fans = fans.IsEmpty() ? _( "every pad reached" ) : _( "every pad reached; " ) + fans;
+
+        lines.emplace_back( _( "Fanout" ), fans );
+
+        if( !gaps.empty() )
+        {
+            lines.emplace_back( _( "Left out" ),
+                                wxString::Format( _( "%d nets stop at their lane's end (marked); "
+                                                     "accepting leaves them as ratsnest" ),
+                                                  (int) gaps.size() ) );
+        }
+    }
+
     if( !m_bundleLayers.m_problems.empty() )
     {
         lines.emplace_back( _( "Accept" ),
-                            wxString::Format( _( "refused: the bundle runs on %s and places no via "
-                                                 "for a pad off it" ),
-                                              LayerName( m_bundleLayers.m_front ) ) );
+                            wxString::Format( _( "refused: the bundle runs on %s and %s only" ),
+                                              LayerName( m_bundleLayers.m_front ),
+                                              LayerName( m_bundleLayers.m_other ) ) );
     }
 
     if( m_bundleStale )
@@ -772,14 +864,14 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
     if( aCountCollisions || m_collisionsCounted )
     {
-        m_lastCollisions = wxString::Format( _( "%d (%d in the bundle body)" ), Collisions(),
-                                             BodyCollisions() );
+        m_lastCollisions = wxString::Format( _( "%d (%d in the body, %d in the fans)" ),
+                                             Collisions(), BodyCollisions(), FanCollisions() );
         lines.emplace_back( _( "Collisions" ), m_lastCollisions );
 
-        if( BodyCollisions() > 0 )
+        if( Collisions() > 0 )
         {
-            lines.emplace_back( _( "Accept" ), _( "refused while the body collides: move the "
-                                                  "spine clear of what is marked" ) );
+            lines.emplace_back( _( "Accept" ), _( "refused while anything drawn collides: move "
+                                                  "the spine clear of what is marked" ) );
         }
     }
     else if( !m_lastCollisions.IsEmpty() )
@@ -821,7 +913,7 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
     }
 
     m_marks.clear();
-    buildFresh( aWithHead );
+    buildFresh( aWithHead, last.get() );
 
     if( !m_bundle && m_editing && last )
     {
@@ -889,10 +981,10 @@ wxString BRAID_PLACER::CommitRefusal() const
 
     if( !m_bundleLayers.m_problems.empty() )
     {
-        return wxString::Format( _( "Not accepted: %s; the bundle runs on %s and places no via "
-                                    "for a pad off it" ),
+        return wxString::Format( _( "Not accepted: %s; the bundle runs on %s and %s only" ),
                                  m_bundleLayers.m_problems.front(),
-                                 LayerName( m_bundleLayers.m_front ) );
+                                 LayerName( m_bundleLayers.m_front ),
+                                 LayerName( m_bundleLayers.m_other ) );
     }
 
     for( const BRAID_BUNDLE::PROBLEM& problem : m_bundle->Problems() )
@@ -904,11 +996,14 @@ wxString BRAID_PLACER::CommitRefusal() const
         }
     }
 
-    const int body = BodyCollisions();
+    // Everything drawn: the body and the fans.  Nets the fans left out are not drawn.
+    const int all = Collisions();
 
-    if( body == 0 )
+    if( all == 0 )
         return wxEmptyString;
 
+    const int body = BodyCollisions();
+    const int fan = FanCollisions();
     const int both = m_bundle->BlockedBothCount();
 
     if( both > 0 )
@@ -918,12 +1013,66 @@ wxString BRAID_PLACER::CommitRefusal() const
                                  both, body );
     }
 
-    return wxString::Format( _( "Not accepted: %d body pieces collide (marked); move the spine "
-                                "clear" ), body );
+    if( fan > 0 && body == 0 )
+    {
+        return wxString::Format( _( "Not accepted: %d fan pieces collide (marked); move the "
+                                    "spine's end" ), fan );
+    }
+
+    return wxString::Format( _( "Not accepted: %d pieces collide (%d in the body, marked); move "
+                                "the spine clear" ), all, body );
 }
 
 
-void BRAID_PLACER::buildFresh( bool aWithHead )
+int BRAID_PLACER::FanCollisions() const
+{
+    int count = 0;
+
+    for( const COLLISION& collision : CollisionList() )
+    {
+        if( collision.m_fan )
+            count++;
+    }
+
+    return count;
+}
+
+
+std::vector<wxString> BRAID_PLACER::FanGapText() const
+{
+    std::vector<wxString> out;
+
+    if( !m_bundle )
+        return out;
+
+    for( const BRAID_BUNDLE::FAN_GAP& gap : m_bundle->FanGaps() )
+    {
+        wxString name;
+
+        if( gap.m_net >= 0 && gap.m_net < (int) m_bundleNets.size() )
+        {
+            NET_HANDLE net = m_bundleNets[gap.m_net];
+
+            name = Router()->GetInterface()->GetNetName( net );
+
+            // A board's net handles are its nets
+            if( name.IsEmpty() && net )
+                name = static_cast<NETINFO_ITEM*>( net )->GetNetname();
+        }
+
+        if( name.IsEmpty() )
+            name = wxString::Format( wxT( "#%d" ), gap.m_net );
+
+        out.push_back( wxString::Format( gap.m_atEnd ? _( "%s: no clear path to its pad at the end" )
+                                                     : _( "%s: no clear path to its pad at the start" ),
+                                         name ) );
+    }
+
+    return out;
+}
+
+
+void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
 {
     using CLOCK = std::chrono::steady_clock;
 
@@ -945,8 +1094,8 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
         return;
 
     // Each net's end is its other pad nearest the spine's end, of those on the front layer when
-    // it has any; a net with none drops out.  An end the front layer does not reach is a
-    // problem: no via is guessed for it.
+    // it has any, else of those on the other layer (the fan reaches it through a via); a net
+    // with none drops out.  An end on neither layer is a problem: no via goes there.
     std::vector<BRAID_BUNDLE::PAD_END> starts;
     std::vector<BRAID_BUNDLE::PAD_END> ends;
     std::set<const ITEM*>              ownPads;
@@ -956,20 +1105,31 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
         VECTOR2I endPos;
         ITEM*    endItem = nullptr;
 
-        if( !findEndPad( pad.m_net, pad.m_item, spine.back(), layers.m_front, endPos, &endItem ) )
+        if( !findEndPad( pad.m_net, pad.m_item, spine.back(), layers.m_front, endPos, &endItem,
+                         layers.m_other ) )
+        {
             continue;
+        }
 
         if( !endItem->Layers().Overlaps( layers.m_front ) )
         {
-            layers.m_problems.push_back( wxString::Format( _( "end pad %s is not on %s" ),
-                                                           padText( endItem ),
-                                                           LayerName( layers.m_front ) ) );
+            if( endItem->Layers().Overlaps( layers.m_other ) )
+            {
+                layers.m_otherLayerPads.push_back( padText( endItem ) );
+            }
+            else
+            {
+                layers.m_problems.push_back(
+                        wxString::Format( _( "end pad %s is on neither %s nor %s" ),
+                                          padText( endItem ), LayerName( layers.m_front ),
+                                          LayerName( layers.m_other ) ) );
+            }
         }
 
         int index = (int) m_bundleNets.size();
         m_bundleNets.push_back( pad.m_net );
-        starts.push_back( { pad.m_pos, index } );
-        ends.push_back( { endPos, index } );
+        starts.push_back( padEnd( pad.m_item, index, layers ) );
+        ends.push_back( padEnd( endItem, index, layers ) );
         ownPads.insert( pad.m_item );
         ownPads.insert( endItem );
     }
@@ -1079,6 +1239,47 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
                                } );
             };
 
+    // Fan probes (milestone 8) see every copper but the net's own: the bundle's other pads are
+    // what a fan piece must keep off.  Keyed apart from the body's probes.
+    COLLISION_SEARCH_OPTIONS fanOpts;
+    fanOpts.m_limitCount = 1;
+
+    constexpr int FAN_KEY = 1 << 20;
+
+    params.m_fanTrackBlocked =
+            [cached, world, nets, width, fanOpts]( const SEG& aSeg, int aLayer, int aNet )
+            {
+                return cached( { aSeg.A.x, aSeg.A.y, aSeg.B.x, aSeg.B.y, aLayer + FAN_KEY, aNet },
+                               [&]()
+                               {
+                                   SEGMENT probe( aSeg, aNet >= 0 ? nets[aNet] : nullptr );
+                                   probe.SetWidth( width );
+                                   probe.SetLayer( aLayer );
+                                   return world->CheckColliding( &probe, fanOpts ).has_value();
+                               } );
+            };
+
+    params.m_fanViaBlocked =
+            [cached, world, nets, viaDiameter, viaDrill, viaType, probeVia, viaKey,
+             fanOpts]( const VECTOR2I& aPos, int aNet )
+            {
+                return cached( { aPos.x, aPos.y, aPos.x, aPos.y, viaKey - FAN_KEY, aNet },
+                               [&]()
+                               {
+                                   VIA probe( aPos, probeVia, viaDiameter, viaDrill,
+                                              aNet >= 0 ? nets[aNet] : nullptr, viaType );
+                                   return world->CheckColliding( &probe, fanOpts ).has_value();
+                               } );
+            };
+
+    params.m_fanWalk =
+            [this, layers]( const SHAPE_LINE_CHAIN& aPath, int aLayer, int aNet,
+                            const std::vector<BRAID_BUNDLE::COPPER>& aOthers )
+            {
+                return walkFan( aPath, aLayer, aNet, aOthers, layers );
+            };
+
+    params.m_previous = aPrevious;
     params.m_stageNudges = m_stageNudges;
     params.m_detourHints = m_detourHints;
 
@@ -1132,6 +1333,20 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
     for( const wxString& problem : layers.m_problems )
         BRAID_TRACE( wxT( "  layer problem: %s" ), problem );
 
+    for( const wxString& pad : layers.m_otherLayerPads )
+        BRAID_TRACE( wxT( "  end pad on %s only, a via near it: %s" ), LayerName( layers.m_other ),
+                     pad );
+
+    BRAID_TRACE( wxT( "  fans: body cut back %.2f mm at the start, %.2f mm at the end; %d hops, "
+                      "%d walked, %d vias saved, %d left out; %d fan probes; reused %s/%s" ),
+                 m_bundle->TrimStart() / 1e6, m_bundle->TrimEnd() / 1e6, m_bundle->FanHops(),
+                 m_bundle->FanWalks(), m_bundle->ViasSaved(), (int) m_bundle->FanGaps().size(),
+                 m_bundle->FanProbeCount(), m_bundle->FanReused( 0 ) ? wxT( "start" ) : wxT( "-" ),
+                 m_bundle->FanReused( 1 ) ? wxT( "end" ) : wxT( "-" ) );
+
+    for( const wxString& gap : FanGapText() )
+        BRAID_TRACE( wxT( "  left out: %s" ), gap );
+
     const PNS_LAYER_RANGE viaLayers = layers.m_viaLayers;
 
     for( const BRAID_BUNDLE::RUN& run : m_bundle->Runs() )
@@ -1160,6 +1375,96 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
             m_bundleLines.push_back( line );
         }
     }
+}
+
+
+SHAPE_LINE_CHAIN BRAID_PLACER::walkFan( const SHAPE_LINE_CHAIN& aPath, int aLayer, int aNet,
+                                        const std::vector<BRAID_BUNDLE::COPPER>& aOthers,
+                                        const LAYERS& aLayers ) const
+{
+    if( !m_world || aNet < 0 || aNet >= (int) m_bundleNets.size() )
+        return SHAPE_LINE_CHAIN();
+
+    // A branch of the world with the bundle's own copper near the fan in it, so the walk keeps
+    // off the other nets' lanes and fan pieces as well as the board
+    std::unique_ptr<NODE>    branch( m_world->Branch() );
+    std::vector<const ITEM*> added;
+
+    for( const BRAID_BUNDLE::COPPER& c : aOthers )
+    {
+        NET_HANDLE net = c.m_net >= 0 && c.m_net < (int) m_bundleNets.size() ? m_bundleNets[c.m_net]
+                                                                             : nullptr;
+
+        if( c.m_layer < 0 )
+        {
+            std::unique_ptr<VIA> via = std::make_unique<VIA>( c.m_seg.A, aLayers.m_viaLayers,
+                                                              m_viaDiameter, m_viaDrill, net,
+                                                              aLayers.m_viaType );
+            added.push_back( via.get() );
+
+            if( via->Hole() )
+                added.push_back( via->Hole() );
+
+            branch->Add( std::move( via ) );
+            continue;
+        }
+
+        if( c.m_seg.A == c.m_seg.B )
+            continue;
+
+        std::unique_ptr<SEGMENT> seg = std::make_unique<SEGMENT>( c.m_seg, net );
+        seg->SetWidth( m_width );
+        seg->SetLayer( c.m_layer );
+
+        const ITEM* raw = seg.get();
+
+        if( branch->Add( std::move( seg ) ) )
+            added.push_back( raw );
+    }
+
+    LINE line;
+    line.SetNet( m_bundleNets[aNet] );
+    line.SetLayer( aLayer );
+    line.SetWidth( m_width );
+    line.SetShape( aPath );
+
+    WALKAROUND walk( branch.get(), Router() );
+    walk.SetSolidsOnly( false );
+    walk.SetIterationLimit( 10 );
+    walk.SetAllowedPolicies( { WALKAROUND::WP_CCW, WALKAROUND::WP_CW } );
+
+    WALKAROUND::RESULT result = walk.Route( line );
+    std::optional<LINE> best;
+
+    for( int policy : { WALKAROUND::WP_CW, WALKAROUND::WP_CCW } )
+    {
+        if( result.status[policy] != WALKAROUND::ST_DONE )
+            continue;
+
+        LINE walked = result.lines[policy];
+        OPTIMIZER::Optimize( &walked, OPTIMIZER::MERGE_SEGMENTS, branch.get() );
+
+        if( branch->CheckColliding( &walked ) )
+            continue;
+
+        if( !best || walked.CLine().Length() < best->CLine().Length() )
+            best = walked;
+    }
+
+    BRAID_TRACE( wxT( "  fan walk net #%d on %s: %s" ), aNet, LayerName( aLayer ),
+                 best ? wxString::Format( wxT( "%d points" ), best->PointCount() )
+                      : wxString( wxT( "stuck" ) ) );
+
+    SHAPE_LINE_CHAIN out = best ? best->CLine() : SHAPE_LINE_CHAIN();
+
+    // The branch's items die with it, and the resolver cached their clearances by address
+    if( RULE_RESOLVER* resolver = Router()->GetRuleResolver() )
+    {
+        resolver->ClearCacheForItems( added );
+        resolver->ClearTemporaryCaches();
+    }
+
+    return out;
 }
 
 
@@ -1193,7 +1498,7 @@ void BRAID_PLACER::countCollisions() const
                 std::unique_ptr<VIA> via = std::make_unique<VIA>( piece.m_pos, viaLayers,
                                                                   m_viaDiameter, m_viaDrill, net,
                                                                   viaType );
-                added.emplace_back( via.get(), true );
+                added.emplace_back( via.get(), !piece.m_fan );
                 scratch->Add( std::move( via ) );
                 continue;
             }
@@ -1202,29 +1507,24 @@ void BRAID_PLACER::countCollisions() const
 
             for( int k = 0; k < line.SegmentCount(); k++ )
             {
-                SEG  seg = line.CSegment( k );
-                bool fromPad = i == 0 && k == 0 && seg.A == run.m_startPad;
-                bool toPad = i + 1 == run.m_pieces.size() && k == line.SegmentCount() - 1
-                             && seg.B == run.m_endPad;
-
-                std::unique_ptr<SEGMENT> item = std::make_unique<SEGMENT>( seg, net );
+                std::unique_ptr<SEGMENT> item = std::make_unique<SEGMENT>( line.CSegment( k ), net );
                 item->SetWidth( m_width );
                 item->SetLayer( piece.m_layer );
 
                 ITEM* raw = item.get();
 
                 if( scratch->Add( std::move( item ) ) )
-                    added.emplace_back( raw, !fromPad && !toPad );
+                    added.emplace_back( raw, !piece.m_fan );
             }
         }
     }
 
-    std::set<const ITEM*> padPieces;
+    std::set<const ITEM*> fanPieces;
 
     for( const auto& [item, body] : added )
     {
         if( !body )
-            padPieces.insert( item );
+            fanPieces.insert( item );
     }
 
     for( const auto& [item, body] : added )
@@ -1234,19 +1534,19 @@ void BRAID_PLACER::countCollisions() const
         if( scratch->QueryColliding( item, obstacles ) == 0 )
             continue;
 
-        // A body piece is blamed only for what it hits besides the pad pieces: those are
-        // fanout's business, and they carry the collision themselves
+        // A body piece is blamed as a body collision only for what it hits besides the fan
+        // pieces: those carry the collision themselves
         const ITEM* hit = nullptr;
 
         for( const OBSTACLE& obstacle : obstacles )
         {
-            if( !hit || ( padPieces.count( hit ) && !padPieces.count( obstacle.m_item ) ) )
+            if( !hit || ( fanPieces.count( hit ) && !fanPieces.count( obstacle.m_item ) ) )
                 hit = obstacle.m_item;
         }
 
         COLLISION collision;
-        collision.m_body = body && !padPieces.count( hit );
-        collision.m_padPiece = !body;
+        collision.m_body = body && !fanPieces.count( hit );
+        collision.m_fan = !body;
         collision.m_net = item->Net();
         collision.m_kind = item->Kind();
         collision.m_layer = item->Layer();
@@ -1267,7 +1567,7 @@ void BRAID_PLACER::countCollisions() const
 
         m_collisions.push_back( collision );
 
-        if( collision.m_body )
+        // Everything drawn that collides is marked, fans included
         {
             const bool via = item->Kind() == ITEM::VIA_T;
             LINE       mark;

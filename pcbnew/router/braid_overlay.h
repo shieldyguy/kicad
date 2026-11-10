@@ -72,6 +72,13 @@ public:
         int      m_radius = 0;
     };
 
+    /// A net the fan left out at one end: from its lane's end to its pad, as ratsnest would be.
+    struct GAP
+    {
+        VECTOR2I m_lane;
+        VECTOR2I m_pad;
+    };
+
     BRAID_OVERLAY();
 
     EDA_ITEM* Clone() const override { return new BRAID_OVERLAY( *this ); }
@@ -84,10 +91,13 @@ public:
 
     void ViewDraw( int aLayer, KIGFX::VIEW* aView ) const override;
 
-    /// Rebuild the marks from the placer's bundle: blocked stretches and counted collisions.
+    /**
+     * Rebuild the marks from the placer's bundle: blocked stretches, counted collisions (body
+     * and fans), and the nets the fans left out (a dashed line from lane to pad, a ring on it).
+     */
     void SetMarks( const PNS::BRAID_PLACER& aPlacer );
 
-    int MarkCount() const { return (int) ( m_bands.size() + m_rings.size() ); }
+    int MarkCount() const { return (int) ( m_bands.size() + m_rings.size() + m_gaps.size() ); }
 
     /// A band over stage aStage's window of aBundle, across the whole bundle.
     static BAND StageBand( const PNS::BRAID_BUNDLE& aBundle, int aStage );
@@ -105,6 +115,7 @@ public:
     std::vector<BAND>       m_lit;        ///< Lit: what would be grabbed, or the drop target.
     std::vector<BAND>       m_bands;
     std::vector<RING>       m_rings;
+    std::vector<GAP>        m_gaps;
     int                     m_viaRadius = 0;
     wxString                m_label;      ///< The layer pair, in words.
     VECTOR2I                m_labelPos;   ///< Where it goes: the bundle's start.

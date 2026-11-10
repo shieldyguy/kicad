@@ -403,6 +403,16 @@ inline void DrawBundle( SVG& aSvg, const PNS::BRAID_BUNDLE& aBundle, int aFrontL
         }
     }
 
+    // Nets the fans left out (milestone 8): a dashed magenta line from the lane's end to the
+    // pad, as ratsnest, and a ring on the pad
+    for( const PNS::BRAID_BUNDLE::FAN_GAP& gap : aBundle.FanGaps() )
+    {
+        aSvg.Polyline( { gap.m_lane, gap.m_pad }, std::max( 1, aTrackWidth / 3 ), "#ff00ff", 1.0,
+                       "stroke-dasharray=\"" + std::to_string( aTrackWidth * 2 / 1e6 ) + " "
+                               + std::to_string( aTrackWidth / 1e6 ) + "\"" );
+        aSvg.Circle( gap.m_pad, 4 * aTrackWidth, "none", 1.0, "#ff00ff", aTrackWidth / 2 );
+    }
+
     std::vector<VECTOR2I> spine( aBundle.RoundedSpine() );
     aSvg.Polyline( spine, std::max( 1, aTrackWidth / 6 ), "#000000", 0.7,
                    "stroke-dasharray=\"" + std::to_string( aTrackWidth * 2 / 1e6 ) + " "

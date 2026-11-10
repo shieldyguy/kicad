@@ -51,10 +51,12 @@
  *   Stress     a QA port of the prototype's stress.ts: per band, a few hundred seeded spines of
  *              2 to 6 vertices (random, doubling back, near-coincident vertices, sharp zigzags,
  *              vertices on and beside the holes, spines along the holes), every one built and
- *              checked: same-layer body pieces of different nets never closer than track width
- *              plus clearance (vias too), and no body piece through board copper unless the
- *              bundle reports a problem there and refuses to commit.  Rates are printed;
- *              violations must be zero.  With BRAID_QA_SVG_DIR set, pictures of the worst.
+ *              checked: same-layer pieces of different nets never closer than track width
+ *              plus clearance (vias too), fans included; no body piece through board copper
+ *              (a bundle pad included) unless the bundle reports a problem there and refuses to
+ *              commit; no fan piece through copper at all.  Rates are printed, the nets the
+ *              fans left out among them; violations must be zero.  With BRAID_QA_SVG_DIR set,
+ *              pictures of the worst.
  *   Locality   a vertex far from a hole moved in steps: the pieces near the hole never change.
  *   Continuity a vertex swept across a hole and back: the side the bundle passes it on flips
  *              at most once per pass.
@@ -92,8 +94,10 @@ struct VERDICT
     int         m_selfViolations = 0;   ///< Same-layer body pieces (or vias) too close.
     int         m_unflagged = 0;        ///< Body pieces through board copper, no problem there.
     int         m_boardHits = 0;        ///< Body pieces through board copper.
-    int         m_padHits = 0;          ///< Of those, on another bundle net's own pad (the
-                                        ///< pads are fanout's: the bundle does not see them).
+    int         m_padHits = 0;          ///< Of those, on another bundle net's own pad.
+    int         m_fanHits = 0;          ///< Fan pieces through copper: a fan draws only what
+                                        ///< came clean, so any is a violation.
+    int         m_leftOut = 0;          ///< Net ends the fans left out (not drawn).
     bool        m_refused = false;      ///< CommitRefusal() says no.
     bool        m_problems = false;
     bool        m_stale = false;
@@ -102,10 +106,14 @@ struct VERDICT
 
     bool Violates() const
     {
-        return m_selfViolations > 0 || m_unflagged > 0 || ( m_boardHits > 0 && !m_refused );
+        return m_selfViolations > 0 || m_unflagged > 0 || m_fanHits > 0
+               || ( m_boardHits > 0 && !m_refused );
     }
 
-    bool Clean() const { return !Violates() && !m_problems && m_boardHits == 0 && !m_stale; }
+    bool Clean() const
+    {
+        return !Violates() && !m_problems && m_boardHits == 0 && !m_stale && m_leftOut == 0;
+    }
 };
 
 
@@ -261,16 +269,9 @@ struct GEOMETRY_FIXTURE
                     continue;
                 }
 
+                // Every segment, the fans' too (milestone 8)
                 for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
-                {
-                    SEG  seg = piece.m_line.CSegment( k );
-                    bool fromPad = i == 0 && k == 0 && seg.A == run.m_startPad;
-                    bool toPad = i + 1 == run.m_pieces.size()
-                                 && k == piece.m_line.SegmentCount() - 1 && seg.B == run.m_endPad;
-
-                    if( !fromPad && !toPad )
-                        segs.push_back( { run.m_net, piece.m_layer, seg } );
-                }
+                    segs.push_back( { run.m_net, piece.m_layer, piece.m_line.CSegment( k ) } );
             }
         }
 
@@ -314,11 +315,26 @@ struct GEOMETRY_FIXTURE
             }
         }
 
-        // Board copper: only where the bundle says there is a problem, and never committed
+        v.m_leftOut = (int) bundle->FanGaps().size();
+
+        // Board copper: only where the bundle says there is a problem, and never committed.
+        // A fan piece never: the fans draw only what came clean.
         const double width = 2.0 * bundle->HalfWidth() + bundle->Pitch();
 
         for( const PNS::BRAID_PLACER::COLLISION& c : aPlacer->CollisionList() )
         {
+            if( c.m_fan )
+            {
+                if( v.m_fanHits++ == 0 )
+                {
+                    why << "fan " << ( c.m_kind == PNS::ITEM::VIA_T ? "via" : "segment" ) << " "
+                        << c.m_seg << " layer " << c.m_layer << " hits kind "
+                        << (int) c.m_obstacleKind << "; ";
+                }
+
+                continue;
+            }
+
             if( !c.m_body )
                 continue;
 
@@ -340,12 +356,9 @@ struct GEOMETRY_FIXTURE
 
             v.m_boardHits++;
 
-            // The bundle's own pads are fanout's business: refused, not reported by the bundle
+            // The body over a bundle net's own pad: it stops short of them since milestone 8
             if( c.m_obstacleParent && c.m_obstacleParent->Type() == PCB_PAD_T && bundleNet )
-            {
                 v.m_padHits++;
-                continue;
-            }
 
             // Where along the bundle the piece lies (a long lane segment spans a stretch)
             const double sa = bundle->ArclengthAt( c.m_seg.A );
@@ -706,6 +719,9 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
 
         int    clean = 0;
         int    padHits = 0;
+        int    leftOutSpines = 0;
+        int    leftOutNets = 0;
+        int    netEnds = 0;
         int    flagged = 0;
         int    violating = 0;
         int    stale = 0;
@@ -739,6 +755,11 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
             const VERDICT v = aF.judge( placer );
 
             padHits += v.m_padHits > 0 ? 1 : 0;
+            leftOutSpines += v.m_leftOut > 0 ? 1 : 0;
+            leftOutNets += v.m_leftOut;
+
+            if( placer->Bundle() )
+                netEnds += 2 * (int) placer->Bundle()->Runs().size();
 
             if( placer->Bundle() )
             {
@@ -768,8 +789,10 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
                 kindFlagged[i % 6]++;
             }
 
-            const int score = v.Violates() ? 1000 + v.m_selfViolations + v.m_unflagged
-                                           : ( v.m_problems ? 10 + v.m_boardHits : 0 );
+            const int score = v.Violates() ? 1000 + v.m_selfViolations + v.m_unflagged + v.m_fanHits
+                                           : ( v.m_problems || v.m_leftOut ? 10 + v.m_boardHits
+                                                                             + v.m_leftOut
+                                                                           : 0 );
 
             if( score > 0 )
                 worst.push_back( { score, i, spine } );
@@ -780,8 +803,10 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
                             << " violating, " << stale << " gave no bundle; rebuild "
                             << totalMs / SPINES << " ms mean, " << worstMs << " ms worst" );
 
-        BOOST_TEST_MESSAGE( "  " << padHits << " ran over another bundle net's own pad near an "
-                            "end (fanout's business; refused)" );
+        BOOST_TEST_MESSAGE( "  " << padHits << " ran the body over a bundle net's own pad; "
+                            << leftOutSpines << " left nets out (" << leftOutNets << " of "
+                            << netEnds << " net ends, "
+                            << ( netEnds ? 100.0 * leftOutNets / netEnds : 0.0 ) << "%)" );
 
         for( int k = 0; k < 6; k++ )
         {
@@ -1206,3 +1231,4 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
 
 
 BOOST_AUTO_TEST_SUITE_END()
+

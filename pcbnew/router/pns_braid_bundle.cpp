@@ -28,7 +28,10 @@
 #include <tuple>
 
 #include <geometry/seg.h>
+#include <math/box2.h>
 #include <math/util.h>
+
+#include "pns_braid_fan.h"
 
 namespace PNS {
 
@@ -219,6 +222,7 @@ const char* BRAID_BUNDLE::ProblemName( PROBLEM_KIND aKind )
     case PROBLEM_KIND::BLOCKED_BOTH: return "blocked on both layers";
     case PROBLEM_KIND::NO_VIA_SPOT:  return "no via spot for an underpass";
     case PROBLEM_KIND::OVERRUN:      return "stages run past the spine's end";
+    case PROBLEM_KIND::FAN_ROOM:     return "too close to the pads for a clean fan";
     }
 
     return "";
@@ -366,6 +370,39 @@ int BRAID_BUNDLE::ViaCount() const
 }
 
 
+int BRAID_BUNDLE::FanHops() const
+{
+    int count = 0;
+
+    for( const RUN& run : m_runs )
+        count += ( run.m_startFan == FAN_HOW::HOP ) + ( run.m_endFan == FAN_HOW::HOP );
+
+    return count;
+}
+
+
+int BRAID_BUNDLE::FanWalks() const
+{
+    int count = 0;
+
+    for( const RUN& run : m_runs )
+        count += ( run.m_startFan == FAN_HOW::WALKED ) + ( run.m_endFan == FAN_HOW::WALKED );
+
+    return count;
+}
+
+
+int BRAID_BUNDLE::ViasSaved() const
+{
+    int count = 0;
+
+    for( const RUN& run : m_runs )
+        count += run.m_endFan == FAN_HOW::DOWN;
+
+    return count;
+}
+
+
 namespace {
 
 /// Arclength along aPts at each of its vertices.
@@ -480,6 +517,98 @@ void cleanSpine( std::vector<VECTOR2D>& aPts )
 
     aPts = std::move( out );
 }
+
+
+/// The point at arclength aS along aPts (aCum its arclengths), and the direction there.
+VECTOR2D pointAlong( const std::vector<VECTOR2D>& aPts, const std::vector<double>& aCum, double aS,
+                     VECTOR2D* aTangent = nullptr )
+{
+    const int      j = segmentAt( aCum, aS );
+    const VECTOR2D t = unit( aPts[j + 1] - aPts[j] );
+
+    if( aTangent )
+        *aTangent = t;
+
+    return aPts[j] + t * ( aS - aCum[j] );
+}
+
+
+/// The stretch of aPts from arclength aS0 to aS1.
+std::vector<VECTOR2D> cutSpine( const std::vector<VECTOR2D>& aPts, double aS0, double aS1 )
+{
+    const std::vector<double> cum = arclengths( aPts );
+    std::vector<VECTOR2D>     out = { pointAlong( aPts, cum, aS0 ) };
+
+    for( size_t i = 1; i + 1 < aPts.size(); i++ )
+    {
+        if( cum[i] > aS0 + S_EPSILON && cum[i] < aS1 - S_EPSILON )
+            out.push_back( aPts[i] );
+    }
+
+    out.push_back( pointAlong( aPts, cum, aS1 ) );
+    return out;
+}
+
+
+/**
+ * aSeg cut to aBox (Liang-Barsky); false when none of it is inside.  A fan only meets the
+ * copper near it, and a long lane cut to the fan's region is the same there however far away it
+ * ends: what the fan is built from stays the same when the spine changes far off.
+ */
+bool clipTo( SEG& aSeg, const BOX2I& aBox )
+{
+    const VECTOR2D a( aSeg.A );
+    const VECTOR2D d = VECTOR2D( aSeg.B ) - a;
+    double         t0 = 0.0;
+    double         t1 = 1.0;
+
+    const double p[4] = { -d.x, d.x, -d.y, d.y };
+    const double q[4] = { a.x - aBox.GetLeft(), aBox.GetRight() - a.x, a.y - aBox.GetTop(),
+                          aBox.GetBottom() - a.y };
+
+    for( int k = 0; k < 4; k++ )
+    {
+        if( p[k] == 0.0 )
+        {
+            if( q[k] < 0.0 )
+                return false;
+
+            continue;
+        }
+
+        const double r = q[k] / p[k];
+
+        if( p[k] < 0.0 )
+            t0 = std::max( t0, r );
+        else
+            t1 = std::min( t1, r );
+
+        if( t0 > t1 )
+            return false;
+    }
+
+    const SEG clipped( toGrid( a + d * t0 ), toGrid( a + d * t1 ) );
+    aSeg = clipped;
+    return true;
+}
+
+
+/// A running hash of ints, for the fans' inputs.
+struct HASHER
+{
+    size_t m_h = 1469598103934665603ULL;
+
+    void Add( long long aV )
+    {
+        m_h = ( m_h ^ (size_t) aV ) * 1099511628211ULL;
+    }
+
+    void Add( const VECTOR2I& aP )
+    {
+        Add( aP.x );
+        Add( aP.y );
+    }
+};
 
 
 /**
@@ -797,19 +926,68 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
                 return order;
             };
 
-    std::vector<int> startOrder = orderAcross( aStart, fitted.front(),
-                                               unit( fitted[1] - fitted[0] ) );
-    std::vector<int> targetOrder = orderAcross( aEnd, fitted.back(),
-                                                unit( fitted.back() - fitted[fitted.size() - 2] ) );
+    std::vector<int> startOrder;
+    std::vector<int> targetOrder;
 
-    // Due is uniform for now: stages go in group order
-    m_plan = std::make_unique<BRAID_PLAN>( startOrder, targetOrder, std::map<int, double>(),
-                                           m_params.m_groups );
+    auto makePlan =
+            [&]()
+            {
+                startOrder = orderAcross( aStart, fitted.front(), unit( fitted[1] - fitted[0] ) );
+                targetOrder = orderAcross( aEnd, fitted.back(),
+                                           unit( fitted.back() - fitted[fitted.size() - 2] ) );
 
-    if( !m_plan->IsValid() )
-    {
-        m_plan.reset();
+                // Due is uniform for now: stages go in group order
+                m_plan = std::make_unique<BRAID_PLAN>( startOrder, targetOrder,
+                                                       std::map<int, double>(), m_params.m_groups );
+
+                if( !m_plan->IsValid() )
+                    m_plan.reset();
+
+                return m_plan != nullptr;
+            };
+
+    if( !makePlan() )
         return;
+
+    // Milestone 8: the body stops short of the pads, with room for the fans.  The spine is cut
+    // back at each end as far as that end's pads need; only the spine near an end decides it.
+    {
+        const int             fanPitch = m_plan->StageCount() > 0 ? viaPitch : trackPitch;
+        std::vector<VECTOR2D> reversed( spine.rbegin(), spine.rend() );
+        std::vector<int>      endAcross( targetOrder.rbegin(), targetOrder.rend() );
+        const double          total = arclengths( spine ).back();
+
+        m_trim[0] = trimFor( spine, aStart, startOrder, fanPitch, m_cramped[0] );
+        m_trim[1] = trimFor( reversed, aEnd, endAcross, fanPitch, m_cramped[1] );
+
+        // Never more than most of the spine between them
+        const double most = 0.7 * total;
+
+        if( m_trim[0] + m_trim[1] > most )
+        {
+            const double scale = most / ( m_trim[0] + m_trim[1] );
+
+            m_trim[0] *= scale;
+            m_trim[1] *= scale;
+            m_cramped[0] = m_cramped[1] = true;
+        }
+
+        if( m_trim[0] > S_EPSILON || m_trim[1] > S_EPSILON )
+        {
+            spine = cutSpine( spine, m_trim[0], total - m_trim[1] );
+            cleanSpine( spine );
+
+            if( spine.size() < 2 )
+                return;
+
+            m_lanes = (int) aStart.size();
+            setPitch( viaPitch );
+            fitted = spine;
+            fitSpine( fitted, m_radius, nullptr );
+
+            if( !makePlan() )
+                return;
+        }
     }
 
     m_lanes = (int) startOrder.size();
@@ -871,9 +1049,423 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
     for( const VECTOR2D& p : k )
         m_deflectedSpine.push_back( toGrid( p ) );
 
-    buildRuns( aStart, aEnd );
+    // Milestone 8: an end too close to its pads for the fan to come clean, and too short to be
+    // cut back far enough
+    if( m_cramped[0] )
+        addProblem( PROBLEM_KIND::FAN_ROOM, 0.0, std::min( m_length, m_runway ) );
+
+    if( m_cramped[1] )
+        addProblem( PROBLEM_KIND::FAN_ROOM, std::max( 0.0, m_length - m_runway ), m_length );
+
+    // The runs, then the fans; a net staying down to its end pad whose fan does not come clean
+    // on the other layer surfaces where it did before, and its fan is made again
+    std::set<int> stayDown = stayDownNets( aEnd );
+
+    buildRuns( aStart, aEnd, stayDown );
+
+    std::set<int> surface = buildFans( aStart, aEnd, stayDown );
+
+    if( !surface.empty() )
+    {
+        for( int net : surface )
+            stayDown.erase( net );
+
+        buildRuns( aStart, aEnd, stayDown );
+        buildFans( aStart, aEnd, stayDown );
+    }
 
     m_valid = true;
+}
+
+
+double BRAID_BUNDLE::fanReach() const
+{
+    // A few bundle widths and twenty track spacings: the pads trimFor() looks at
+    return 4.0 * Width() + 20.0 * ( m_params.m_trackWidth + m_params.m_clearance );
+}
+
+
+double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::vector<PAD_END>& aPads,
+                              const std::vector<int>& aOrder, int aPitch, bool& aCramped ) const
+{
+    aCramped = false;
+
+    if( aSpine.size() < 2 || aPads.empty() || aOrder.empty() )
+        return 0.0;
+
+    const std::vector<double> cum = arclengths( aSpine );
+    const double              length = cum.back();
+    const int                 lanes = (int) aOrder.size();
+    const double              half = ( lanes - 1 ) / 2.0 * aPitch;
+    const double              width = 2.0 * half + aPitch;
+    const double              track = m_params.m_trackWidth;
+    const double              gap = track + m_params.m_clearance;
+    const double              escape = track / 2.0 + m_params.m_clearance;
+
+    // The body's copper keeps a clearance and a fan track's room from the pads
+    const double keep = half + gap / 2.0 + m_params.m_clearance + gap;
+
+    // Pads further off than this are a long way to go, not a fan: they do not move the body
+    const double reach = 4.0 * width + 20.0 * gap;
+    // Never past the user's first vertex, nor into the corner there: the cut is along the end
+    // stretch only, so what the spine does beyond it stays the user's (and an edit there leaves
+    // the cut as it was)
+    const double corner = aSpine.size() > 2 ? half + aPitch : 0.0;
+    const double most = std::max( 0.0, std::min( { reach, 0.35 * length, cum[1] - corner } ) );
+
+    // Neighbouring diagonals closer than the spacing turn one after another: the staircase
+    const double stair = lanes / 2.0 * std::max( 0.0, gap * M_SQRT2 - aPitch );
+    const double step = std::max( m_step, aPitch / 2.0 );
+
+    std::map<int, int> laneOf;
+
+    for( int k = 0; k < lanes; k++ )
+        laneOf[aOrder[k]] = k;
+
+    std::vector<const PAD_END*> near;
+
+    for( const PAD_END& pad : aPads )
+    {
+        if( ( VECTOR2D( pad.m_pos ) - aSpine.front() ).EuclideanNorm() < reach && laneOf.count( pad.m_net ) )
+            near.push_back( &pad );
+    }
+
+    if( near.empty() )
+        return 0.0;
+
+    double best = -1.0;
+    double bestNeed = std::numeric_limits<double>::max();
+    double firstClear = -1.0;
+
+    for( double t = 0.0; t <= most + S_EPSILON; t += step )
+    {
+        VECTOR2D       tangent;
+        const VECTOR2D at = pointAlong( aSpine, cum, t, &tangent );
+        const VECTOR2D out = -tangent;
+        const VECTOR2D across = leftNormal( tangent );
+
+        // The body from here on, as far as it could meet these pads, keeps clear of them
+        bool clearOf = true;
+
+        for( size_t j = 0; j + 1 < aSpine.size() && clearOf; j++ )
+        {
+            const double a = std::max( t, cum[j] );
+            const double b = std::min( std::min( length / 2.0, t + reach ), cum[j + 1] );
+
+            if( b <= a )
+                continue;
+
+            const SEG seg( toGrid( pointAlong( aSpine, cum, a ) ), toGrid( pointAlong( aSpine, cum, b ) ) );
+
+            for( const PAD_END* pad : near )
+            {
+                if( BRAID_FAN::PadDistance( *pad, seg ) < keep )
+                {
+                    clearOf = false;
+                    break;
+                }
+            }
+        }
+
+        if( !clearOf )
+            continue;
+
+        if( firstClear < 0.0 )
+            firstClear = t;
+
+        // Pads not ahead are only waited for along the stretch the body is first clear on:
+        // past a corner the spine is the user's way, not the fan's room
+        if( best < 0.0 && segmentAt( cum, t ) != segmentAt( cum, firstClear ) )
+            break;
+
+        // Every pad ahead of the end, and room for a 45 degree fan: each net's diagonal ends
+        // before its pad's exit
+        bool   ahead = true;
+        double need = -std::numeric_limits<double>::max();
+
+        for( const PAD_END* pad : near )
+        {
+            const VECTOR2D rel = VECTOR2D( pad->m_pos ) - at;
+            const double   depth = rel.Dot( out );
+            const double   extent = BRAID_FAN::PadExtent( *pad, out );
+
+            if( depth - extent <= 0.0 )
+                ahead = false;
+
+            const double offset = ( laneOf[pad->m_net] - ( lanes - 1 ) / 2.0 ) * aPitch;
+
+            need = std::max( need, std::abs( rel.Dot( across ) - offset ) + escape + extent + gap
+                                           + stair - depth );
+        }
+
+        if( ahead && need <= 0.0 )
+            return t;
+
+        if( ahead && need < bestNeed )
+        {
+            bestNeed = need;
+            best = t;
+        }
+    }
+
+    // Pads that never all come ahead (beside the spine, behind it): the body only keeps clear
+    // of them, and the fan takes them as it can
+    if( best < 0.0 && firstClear >= 0.0 )
+        return firstClear;
+
+    aCramped = true;
+    return best >= 0.0 ? best : most;
+}
+
+
+std::set<int> BRAID_BUNDLE::stayDownNets( const std::vector<PAD_END>& aEnd ) const
+{
+    std::set<int> nets;
+
+    if( m_windows.empty() )
+        return nets;
+
+    // A net of the last stage stays on the other layer to its end pad when the pad is there and
+    // the other layer is open from the stage on: no lane moves after the last stage
+    const WINDOW& last = m_windows.back();
+
+    if( overlaps( m_blockedBack, last.m_s1, m_length ) )
+        return nets;
+
+    for( int net : m_plan->StageNets( last.m_stage ) )
+    {
+        for( const PAD_END& pad : aEnd )
+        {
+            if( pad.m_net == net && pad.m_onBack )
+                nets.insert( net );
+        }
+    }
+
+    return nets;
+}
+
+
+std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
+                                       const std::vector<PAD_END>& aEnd,
+                                       const std::set<int>& aStayDown )
+{
+    std::set<int> surface;
+
+    m_fanGaps.clear();
+
+    if( m_sp.m_tangent.empty() )
+        return surface;
+
+    auto padOf =
+            []( const std::vector<PAD_END>& aPads, int aNet ) -> const PAD_END*
+            {
+                for( const PAD_END& pad : aPads )
+                {
+                    if( pad.m_net == aNet )
+                        return &pad;
+                }
+
+                return nullptr;
+            };
+
+    const int front = m_params.m_frontLayer;
+    const int back = m_params.m_backLayer;
+
+    for( int end = 0; end < 2; end++ )
+    {
+        const bool                   atEnd = end == 1;
+        const std::vector<PAD_END>&  pads = atEnd ? aEnd : aStart;
+        const VECTOR2D               origin = pointAt( atEnd ? m_length : 0.0, 0.0 );
+        const VECTOR2D               out = atEnd ? m_sp.m_tangent.back() : -m_sp.m_tangent.front();
+
+        std::vector<BRAID_FAN::NET_END> nets;
+        BOX2I                           region( toGrid( origin ) );
+
+        for( const RUN& run : m_runs )
+        {
+            const PAD_END* pad = padOf( pads, run.m_net );
+
+            if( !pad )
+                continue;
+
+            BRAID_FAN::NET_END net;
+            net.m_net = run.m_net;
+            net.m_lane = atEnd ? run.m_bodyEnd : run.m_bodyStart;
+            net.m_layer = ( atEnd && aStayDown.count( run.m_net ) ) ? back : front;
+            net.m_pad = *pad;
+            nets.push_back( net );
+
+            region.Merge( net.m_lane );
+            region.Merge( pad->m_pos );
+        }
+
+        region.Inflate( KiROUND( Width() + 6.0 * ( m_params.m_trackWidth + m_params.m_clearance ) + m_params.m_viaDiameter ) );
+
+        // The bundle's copper near this end: the body, and at the end the start's fan too
+        std::vector<COPPER> copper;
+
+        for( const RUN& run : m_runs )
+        {
+            for( const PIECE& piece : run.m_pieces )
+            {
+                if( piece.m_fan && atEnd == false )
+                    continue;
+
+                if( piece.m_kind == PIECE_KIND::VIA )
+                {
+                    if( region.Contains( piece.m_pos ) )
+                        copper.push_back( { run.m_net, -1, SEG( piece.m_pos, piece.m_pos ) } );
+
+                    continue;
+                }
+
+                // Cut to the region: a lane is the same copper near the fan however far off
+                // it ends
+                for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
+                {
+                    SEG seg = piece.m_line.CSegment( k );
+
+                    if( clipTo( seg, region ) )
+                        copper.push_back( { run.m_net, piece.m_layer, seg } );
+                }
+            }
+        }
+
+        // What the fan depends on: the same as last time, the same fan
+        HASHER key;
+
+        key.Add( toGrid( origin ) );
+        key.Add( toGrid( out * 1e6 ) );
+        key.Add( m_params.m_trackWidth );
+        key.Add( m_params.m_clearance );
+        key.Add( m_params.m_viaDiameter );
+        key.Add( front );
+        key.Add( back );
+
+        for( const BRAID_FAN::NET_END& net : nets )
+        {
+            key.Add( net.m_net );
+            key.Add( net.m_lane );
+            key.Add( net.m_layer );
+            key.Add( net.m_pad.m_pos );
+            key.Add( net.m_pad.m_size );
+            key.Add( KiROUND( net.m_pad.m_orient * 1e6 ) );
+            key.Add( net.m_pad.m_round * 4 + net.m_pad.m_onFront * 2 + net.m_pad.m_onBack );
+        }
+
+        for( const std::vector<PAD_END>* list : { &aStart, &aEnd } )
+        {
+            for( const PAD_END& pad : *list )
+            {
+                key.Add( pad.m_net );
+                key.Add( pad.m_pos );
+                key.Add( pad.m_size );
+            }
+        }
+
+        for( const COPPER& c : copper )
+        {
+            key.Add( c.m_net );
+            key.Add( c.m_layer );
+            key.Add( c.m_seg.A );
+            key.Add( c.m_seg.B );
+        }
+
+        const BRAID_BUNDLE* previous = m_params.m_previous;
+
+        m_fanReused[end] = false;
+
+        if( previous && previous->m_fanKey[end] == key.m_h )
+        {
+            m_fanPieces[end] = previous->m_fanPieces[end];
+            m_fanHow[end] = previous->m_fanHow[end];
+            m_fanReused[end] = true;
+        }
+        else if( m_fanKey[end] != key.m_h || m_fanHow[end].empty() )
+        {
+            BRAID_FAN fan( m_params, origin, out );
+
+            // As far as a fan reaches: the pads trimFor() looks at, from a body cut back as far
+            // as it may be; further is a long way across the board, not a fan
+            fan.SetReach( 2.0 * fanReach() + m_trim[end] );
+            fan.SetRegion( region );
+
+            for( const std::vector<PAD_END>* list : { &aStart, &aEnd } )
+            {
+                for( const PAD_END& pad : *list )
+                    fan.AddPad( pad );
+            }
+
+            for( const COPPER& c : copper )
+                fan.AddCopper( c );
+
+            m_fanPieces[end].clear();
+            m_fanHow[end].clear();
+
+            for( BRAID_FAN::RESULT& result : fan.Build( nets ) )
+            {
+                m_fanHow[end].emplace_back( result.m_net, result.m_how );
+                m_fanPieces[end].emplace_back( result.m_net, std::move( result.m_pieces ) );
+            }
+
+            m_fanProbes += fan.Probes();
+            m_probes += fan.Probes();
+        }
+
+        m_fanKey[end] = key.m_h;
+
+        // Into the runs: the start's pieces pad first, before the body; the end's after it
+        for( size_t i = 0; i < m_fanHow[end].size(); i++ )
+        {
+            const int net = m_fanHow[end][i].first;
+            FAN_HOW   how = m_fanHow[end][i].second;
+            RUN*      run = nullptr;
+
+            for( RUN& r : m_runs )
+            {
+                if( r.m_net == net )
+                    run = &r;
+            }
+
+            if( !run )
+                continue;
+
+            const bool down = atEnd && aStayDown.count( net );
+
+            if( down && ( how == FAN_HOW::NONE || how == FAN_HOW::HOP ) )
+                surface.insert( net );
+
+            if( down && how != FAN_HOW::NONE && how != FAN_HOW::HOP )
+                how = FAN_HOW::DOWN;
+
+            ( atEnd ? run->m_endFan : run->m_startFan ) = how;
+
+            if( how == FAN_HOW::NONE )
+            {
+                m_fanGaps.push_back( { net, atEnd, atEnd ? run->m_bodyEnd : run->m_bodyStart,
+                                       atEnd ? run->m_endPad : run->m_startPad } );
+                continue;
+            }
+
+            std::vector<PIECE> pieces = m_fanPieces[end][i].second;
+
+            if( !atEnd )
+            {
+                std::reverse( pieces.begin(), pieces.end() );
+
+                for( PIECE& piece : pieces )
+                    piece.m_line = piece.m_line.Reverse();
+
+                run->m_pieces.insert( run->m_pieces.begin(), pieces.begin(), pieces.end() );
+            }
+            else
+            {
+                run->m_pieces.insert( run->m_pieces.end(), pieces.begin(), pieces.end() );
+            }
+        }
+    }
+
+    return surface;
 }
 
 
@@ -2323,7 +2915,7 @@ VECTOR2D BRAID_BUNDLE::PATH::PointAt( double aS, double aOffset ) const
 
 
 void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
-                              const std::vector<PAD_END>& aEnd )
+                              const std::vector<PAD_END>& aEnd, const std::set<int>& aStayDown )
 {
     m_runs.clear();
 
@@ -2412,6 +3004,10 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
 
         run.m_backSpans = backSpansOf( net );
 
+        // A net of the last stage landing on a pad on the other layer stays down to it
+        if( aStayDown.count( net ) && !run.m_backSpans.empty() )
+            run.m_backSpans.back().m_s1 = m_length;
+
         for( const SPAN& back : run.m_backSpans )
         {
             spans.emplace_back( cursor, back.m_s0 );
@@ -2419,23 +3015,16 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
             cursor = back.m_s1;
         }
 
-        spans.emplace_back( cursor, m_length );
+        if( cursor < m_length - S_EPSILON || run.m_backSpans.empty() )
+            spans.emplace_back( cursor, m_length );
 
         run.m_bodyStart = lanePoint( 0.0 );
         run.m_bodyEnd = lanePoint( m_length );
 
+        // The body only: the fans join the pads to its ends (buildFans())
         for( size_t i = 0; i < spans.size(); i++ )
         {
             std::vector<VECTOR2I> pts = stretch( spans[i].first, spans[i].second );
-
-            if( i == 0 && pts.front() != run.m_startPad )
-                pts.insert( pts.begin(), run.m_startPad );
-
-            if( i + 1 == spans.size() && pts.back() != run.m_endPad )
-                pts.push_back( run.m_endPad );
-
-            // A pad in line with its lane merges into it
-            pts = simplify( pts );
 
             if( i > 0 )
             {

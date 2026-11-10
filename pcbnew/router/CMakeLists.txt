@@ -27,6 +27,7 @@ set( PCBNEW_PNS_SRCS
     braid_overlay.cpp
     pns_block_dragger.cpp
     pns_braid_bundle.cpp
+    pns_braid_fan.cpp
     pns_braid_placer.cpp
     pns_braid_plan.cpp
     pns_component_dragger.cpp
@@ -73,6 +74,7 @@ set( PCBNEW_PNS_QA_SRCS
     pns_arc.cpp
     pns_block_dragger.cpp
     pns_braid_bundle.cpp
+    pns_braid_fan.cpp
     pns_braid_placer.cpp
     pns_braid_plan.cpp
     pns_component_dragger.cpp

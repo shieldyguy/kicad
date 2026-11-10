@@ -57,11 +57,16 @@ void BRAID_OVERLAY::SetMarks( const PNS::BRAID_PLACER& aPlacer )
 {
     m_bands.clear();
     m_rings.clear();
+    m_gaps.clear();
 
     const PNS::BRAID_BUNDLE* bundle = aPlacer.Bundle();
 
     if( !bundle )
         return;
+
+    // Nets the fans left out: where the copper stops, to the pad it should reach
+    for( const PNS::BRAID_BUNDLE::FAN_GAP& gap : bundle->FanGaps() )
+        m_gaps.push_back( { gap.m_lane, gap.m_pad } );
 
     const int width = KiROUND( 2.0 * bundle->HalfWidth() + bundle->Pitch() );
 
@@ -85,15 +90,12 @@ void BRAID_OVERLAY::SetMarks( const PNS::BRAID_PLACER& aPlacer )
                              width / 2 } );
     }
 
-    // Body collisions, once counted: a ring around what each hits when it is a via, pad or
-    // hole (a footprint's pad, the hole of a mounting hole), else around the piece
+    // Collisions, once counted, body and fans: a ring around what each hits when it is a via,
+    // pad or hole (a footprint's pad, the hole of a mounting hole), else around the piece
     if( aPlacer.CollisionsCounted() )
     {
         for( const PNS::BRAID_PLACER::COLLISION& c : aPlacer.CollisionList() )
         {
-            if( !c.m_body )
-                continue;
-
             VECTOR2I at = ( c.m_seg.A + c.m_seg.B ) / 2;
 
             if( c.m_obstacleParent
@@ -242,6 +244,28 @@ void BRAID_OVERLAY::ViewDraw( int aLayer, VIEW* aView ) const
 
     for( const RING& ring : m_rings )
         gal->DrawCircle( ring.m_pos, std::max<double>( ring.m_radius, 10 * px ) );
+
+    // Nets left out by the fans: a dashed magenta line from where the copper stops to the pad,
+    // and a ring on the pad
+    gal->SetLineWidth( 2 * px );
+
+    for( const GAP& gap : m_gaps )
+    {
+        const VECTOR2D a( gap.m_lane );
+        const VECTOR2D b( gap.m_pad );
+        const double   length = ( b - a ).EuclideanNorm();
+        const double   dash = 8 * px;
+
+        if( length > 0.0 )
+        {
+            const VECTOR2D t = ( b - a ) / length;
+
+            for( double s = 0.0; s < length; s += 2 * dash )
+                gal->DrawLine( a + t * s, a + t * std::min( length, s + dash ) );
+        }
+
+        gal->DrawCircle( b, 7 * px );
+    }
 
     // Lit: what the cursor would grab, or the drop target it is over; translucent, edged
     for( const BAND& band : m_lit )

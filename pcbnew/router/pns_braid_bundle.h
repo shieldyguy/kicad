@@ -23,6 +23,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <vector>
 
 #include <geometry/seg.h>
@@ -71,8 +72,17 @@ namespace PNS {
  *   Nudges  (milestone 5) the user may slide a stage along the spine: PARAMS::m_stageNudges
  *           asks for an offset from where the layout put the window by itself, and the window
  *           takes the legal spot nearest that, never passing its neighbours.
- *   Ends   a straight piece from each start pad to its lane at the bundle start, and from its
- *           lane at the bundle end to its end pad.  Real fanout is milestone 8.
+ *   Fans   (milestone 8) the pieces between the pads and the lanes' ends, at both ends; see
+ *           BRAID_FAN.  The body stops short of the pads: the spine is cut back at each end
+ *           until the body keeps clear of that end's pads and, when the pads lie ahead of it,
+ *           far enough for a 45 degree fan (TrimStart(), TrimEnd()); where the spine is too
+ *           short for that the fan is cramped (FAN_ROOM).  Each fan piece leaves its pad along
+ *           the pad's long axis, turns 45 degrees and runs into its lane's end, the turns
+ *           staggered so neighbouring pieces keep the spacing; a piece that cannot be made clean
+ *           on its layer tries another shape, then a hop to the other layer, then a walk around
+ *           (PARAMS::m_fanWalk); failing all of those the net is left out (FanGaps()), its
+ *           copper stopping at its lane's end.  A net of the last stage landing on a pad of the
+ *           other layer stays down to it, saving a via, when that is clean.
  *
  *   Obstacles  the rounded spine is probed in cells along its arclength, on each layer, by
  *           lane-width segments along every lane and half lane (so a moving lane is covered
@@ -114,6 +124,25 @@ public:
     {
         VECTOR2I m_pos;
         int      m_net;
+
+        /// (milestone 8) The pad's copper, as fans keep clear of it: a rectangle of this full
+        /// size along the pad's own axes (a circle of m_size.x when m_round); zero, a point.
+        VECTOR2I m_size = VECTOR2I( 0, 0 );
+        double   m_orient = 0.0;     ///< Radians from the board's x axis to the pad's.
+        bool     m_round = false;
+        bool     m_onFront = true;   ///< On the bundle's front layer.
+        bool     m_onBack = false;   ///< On its back (other) layer.
+    };
+
+    /**
+     * (milestone 8) Copper of the bundle that a fan piece keeps clear of: a track segment of
+     * net m_net on m_layer, or a via (m_layer -1, m_seg.A == m_seg.B).
+     */
+    struct COPPER
+    {
+        int m_net = -1;
+        int m_layer = -1;
+        SEG m_seg;
     };
 
     struct PARAMS
@@ -164,6 +193,31 @@ public:
         };
 
         std::vector<DETOUR_HINT> m_detourHints;
+
+        /**
+         * (milestone 8) As m_trackBlocked and m_viaBlocked, for fan pieces: every copper but
+         * aNet's own counts, the bundle's other pads included.  Optional; without them the fans
+         * use m_trackBlocked and m_viaBlocked.  Fans always keep clear of the bundle's own pads
+         * and pieces by geometry.
+         */
+        std::function<bool( const SEG& aSeg, int aLayer, int aNet )> m_fanTrackBlocked;
+        std::function<bool( const VECTOR2I& aPos, int aNet )>        m_fanViaBlocked;
+
+        /**
+         * (milestone 8) Walk a fan piece around what is in its way: aPath, net aNet's piece on
+         * aLayer from its lane's end to its pad, collides.  aOthers is the bundle's copper of
+         * other nets near the fan.  Returns a path with the same ends, or an empty chain; the
+         * fan checks what it gets as it checks its own pieces.  Optional.
+         */
+        std::function<SHAPE_LINE_CHAIN( const SHAPE_LINE_CHAIN& aPath, int aLayer, int aNet,
+                                        const std::vector<COPPER>& aOthers )> m_fanWalk;
+
+        /**
+         * (milestone 8) The bundle built before this one, if any: a fan whose inputs (the lanes'
+         * ends, the pads, the copper near them) are the same as that bundle's is taken from it,
+         * not built again.  Only read while building.
+         */
+        const BRAID_BUNDLE* m_previous = nullptr;
     };
 
     /// A stretch of the rounded spine, in arclength (IU).
@@ -179,8 +233,10 @@ public:
         SQUEEZED,       ///< The stages did not fit around the obstacles: they stand on it.
         BLOCKED_BOTH,   ///< Copper on both layers across the bundle: it cannot pass there.
         NO_VIA_SPOT,    ///< An underpass found no clear spot for its vias on one side.
-        OVERRUN         ///< The stages need more spine than there is: the body runs on
+        OVERRUN,        ///< The stages need more spine than there is: the body runs on
                         ///< straight past the spine's end (and may not be committed).
+        FAN_ROOM        ///< (milestone 8) The spine ends too close to the pads for a clean
+                        ///< fan, and is too short to be cut back far enough.
     };
 
     struct PROBLEM
@@ -204,9 +260,25 @@ public:
         int              m_layer = 0;   ///< TRACK only.
         SHAPE_LINE_CHAIN m_line;        ///< TRACK only, straight segments.
         VECTOR2I         m_pos;         ///< VIA only.
+        bool             m_fan = false; ///< (milestone 8) Part of a fan, not of the body.
     };
 
-    /// One net from start pad to end pad: track, via, track, ... in order.
+    /// How a fan piece reached its pad.
+    enum class FAN_HOW
+    {
+        NONE,       ///< It did not: the net is left out at that end.
+        STRAIGHT,   ///< Out of the pad, one 45 degree turn, into the lane.
+        SHAPED,     ///< Another shape on the layer it arrives on.
+        HOP,        ///< Through a via and a run on the other layer.
+        DOWN,       ///< On the other layer the whole way, the net staying down to its pad.
+        WALKED      ///< Walked around what was in its way (PARAMS::m_fanWalk).
+    };
+
+    /**
+     * One net from start pad to end pad, in order: a track, then a via and a track on the other
+     * layer, and so on.  Fan pieces (m_fan) come first and last; a fan track and the body's track
+     * on the same layer follow each other where they meet.
+     */
     struct RUN
     {
         int                m_net = -1;
@@ -216,6 +288,17 @@ public:
         VECTOR2I           m_bodyEnd;     ///< The net's lane at the bundle end.
         std::vector<SPAN>  m_backSpans;   ///< Where the net runs on the back layer.
         std::vector<PIECE> m_pieces;
+        FAN_HOW            m_startFan = FAN_HOW::NONE;   ///< How the start fan reached the pad.
+        FAN_HOW            m_endFan = FAN_HOW::NONE;
+    };
+
+    /// (milestone 8) A net whose fan at one end could not be made clean: it is left out there.
+    struct FAN_GAP
+    {
+        int      m_net;
+        bool     m_atEnd;   ///< False at the start pads.
+        VECTOR2I m_lane;    ///< Where the net's copper stops: its lane's end.
+        VECTOR2I m_pad;
     };
 
     /// A detour around something blocked on both layers.
@@ -353,6 +436,28 @@ public:
     /// Distance from the spine to the outermost lanes.
     double HalfWidth() const { return ( m_lanes - 1 ) / 2.0 * m_pitch; }
 
+    /// (milestone 8) Nets left out at an end: no clean fan piece reached the pad.
+    const std::vector<FAN_GAP>& FanGaps() const { return m_fanGaps; }
+
+    /// How far the spine was cut back at its start and at its end for the fans (IU).
+    double TrimStart() const { return m_trim[0]; }
+    double TrimEnd() const { return m_trim[1]; }
+
+    /// Fan pieces at both ends that went through the other layer (HOP).
+    int FanHops() const;
+
+    /// Fan pieces at both ends walked around something (WALKED).
+    int FanWalks() const;
+
+    /// Vias saved by nets staying on the other layer down to their end pad (DOWN).
+    int ViasSaved() const;
+
+    /// Which ends' fans (0 start, 1 end) were taken from PARAMS::m_previous, not built.
+    bool FanReused( int aEnd ) const { return m_fanReused[aEnd & 1]; }
+
+    /// Board probes the fans made (part of ProbeCount()).
+    int FanProbeCount() const { return m_fanProbes; }
+
 private:
     /// A polyline with per segment tangents, normals and arclengths: the rounded spine.
     struct PATH
@@ -392,7 +497,14 @@ private:
                        std::vector<double>& aOut ) const;
     double windowFrom( int aStage, double aS0, double aLength ) const;
     bool   viaSpotOk( double aS, const std::vector<std::pair<double, int>>& aLanes ) const;
-    void   buildRuns( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd );
+    void   buildRuns( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
+                      const std::set<int>& aStayDown );
+    std::set<int> stayDownNets( const std::vector<PAD_END>& aEnd ) const;
+    std::set<int> buildFans( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
+                             const std::set<int>& aStayDown );
+    double fanReach() const;
+    double trimFor( const std::vector<VECTOR2D>& aSpine, const std::vector<PAD_END>& aPads,
+                    const std::vector<int>& aOrder, int aPitch, bool& aCramped ) const;
     std::vector<SPAN> backSpansOf( int aNet ) const;
     bool   overlaps( const std::vector<SPAN>& aSpans, double aA, double aB ) const;
     void   addProblem( PROBLEM_KIND aKind, double aS0, double aS1 );
@@ -431,6 +543,18 @@ private:
     std::vector<WINDOW>         m_windows;
     std::vector<WINDOW>         m_baseWindows;
     std::vector<RUN>            m_runs;
+
+    // Milestone 8: the fans
+    double                      m_trim[2] = { 0.0, 0.0 };
+    bool                        m_cramped[2] = { false, false };
+    std::vector<FAN_GAP>        m_fanGaps;
+    bool                        m_fanReused[2] = { false, false };
+    int                         m_fanProbes = 0;
+
+    /// What each end's fan was built from, and what it gave: for PARAMS::m_previous.
+    size_t                                      m_fanKey[2] = { 0, 0 };
+    std::vector<std::pair<int, std::vector<PIECE>>> m_fanPieces[2];   ///< Per net, lane first.
+    std::vector<std::pair<int, FAN_HOW>>            m_fanHow[2];
 };
 
 } // namespace PNS

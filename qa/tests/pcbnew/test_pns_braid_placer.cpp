@@ -43,6 +43,7 @@
 #include <chrono>
 #include <map>
 #include <memory>
+#include <set>
 #include <vector>
 
 
@@ -510,7 +511,7 @@ BOOST_AUTO_TEST_CASE( BundleReadsLiveCopper )
 
     for( const PNS::BRAID_PLACER::COLLISION& c : placer->CollisionList() )
     {
-        BOOST_TEST_MESSAGE( ( c.m_body ? "body" : c.m_padPiece ? "pad piece" : "body (hit by a pad piece)" ) << " "
+        BOOST_TEST_MESSAGE( ( c.m_body ? "body" : c.m_fan ? "fan piece" : "body (hit by a fan piece)" ) << " "
                             << ( c.m_kind == PNS::ITEM::VIA_T ? "via" : "segment" ) << " "
                             << c.m_seg << " layer " << c.m_layer << " net "
                             << netName( c.m_net ) << " hits a "
@@ -556,7 +557,7 @@ BOOST_AUTO_TEST_CASE( BundleReadsLiveCopper )
                         c.m_body ? "#ff00ff" : "#ff7f0e", pcbIUScale.mmToIU( 0.05 ) );
         }
 
-        // Framed on the body; the pad pieces run off it to MCIO1 above and IN1 below right
+        // Framed on the body; the fans run off it to MCIO1 above and IN1 below right
         BOX2I frame( bundle->RoundedSpine().front() );
 
         for( const VECTOR2I& p : bundle->RoundedSpine() )
@@ -567,12 +568,12 @@ BOOST_AUTO_TEST_CASE( BundleReadsLiveCopper )
 
         std::ostringstream caption;
         caption << "collisions " << placer->Collisions() << ", body " << placer->BodyCollisions()
-                << "; circled: magenta body, orange pad pieces";
+                << "; circled: magenta body, orange fan pieces";
         svg.Caption( caption.str() );
 
         std::ostringstream timing;
         timing << "rebuild " << ( bundleMs + collisionMs ) / frames
-               << " ms per frame; pad pieces run off the frame to MCIO1 and IN1";
+               << " ms per frame; fans run off the frame to MCIO1 and IN1";
         svg.Caption( timing.str() );
         BOOST_CHECK( svg.Write() );
     }
@@ -801,7 +802,7 @@ struct BRAID_TEST_BOARD_FIXTURE
 
         for( const PNS::BRAID_PLACER::COLLISION& c : aPlacer->CollisionList() )
         {
-            BOOST_TEST_MESSAGE( ( c.m_body ? "body" : c.m_padPiece ? "pad piece" : "body (hit by a pad piece)" ) << " "
+            BOOST_TEST_MESSAGE( ( c.m_body ? "body" : c.m_fan ? "fan piece" : "body (hit by a fan piece)" ) << " "
                                 << ( c.m_kind == PNS::ITEM::VIA_T ? "via" : "segment" ) << " "
                                 << c.m_seg << " layer " << c.m_layer << " net "
                                 << netName( c.m_net ) << " hits a "
@@ -863,7 +864,7 @@ struct BRAID_TEST_BOARD_FIXTURE
 
         std::ostringstream caption;
         caption << "collisions " << aPlacer->Collisions() << ", body " << aPlacer->BodyCollisions()
-                << "; circled: magenta body, grey pad pieces; rebuild " << m_frameMs
+                << "; circled: magenta body, grey fan pieces; rebuild " << m_frameMs
                 << " ms per frame";
         svg.Caption( caption.str() );
 
@@ -934,6 +935,10 @@ BOOST_AUTO_TEST_CASE( BandCUnderTrackAroundVias )
     BOOST_CHECK( bundle->Fits() );
     BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
 
+    // Milestone 8: the fans too, nothing at all collides (was 0 before fanout as well)
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK( bundle->FanGaps().empty() );
+
     // Finishing the drawing starts editing; accepting commits the whole bundle in one go
     BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
     BOOST_CHECK( placer->IsEditing() );
@@ -961,6 +966,11 @@ BOOST_AUTO_TEST_CASE( BandAAroundHoles )
     BOOST_CHECK_EQUAL( bundle->BlockedBothCount(), 0 );
     BOOST_CHECK( bundle->Fits() );
     BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    // Milestone 8: the straight pieces to the pads collided 8 times; the fans not at all
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK( bundle->FanGaps().empty() );
+    BOOST_CHECK( placer->CommitRefusal().IsEmpty() );
 
     m_router.StopRouting();
 }
@@ -1112,6 +1122,7 @@ BOOST_AUTO_TEST_CASE( BandABentSpineAroundHoles )
     BOOST_CHECK_EQUAL( bundle->BlockedBothCount(), 0 );
     BOOST_CHECK( bundle->Fits() );
     BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
 
     m_router.StopRouting();
 }
@@ -1135,6 +1146,7 @@ BOOST_AUTO_TEST_CASE( BandCZigzagAroundVias )
     BOOST_CHECK_EQUAL( bundle->BlockedBothCount(), 0 );
     BOOST_CHECK( bundle->Fits() );
     BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
 
     m_router.StopRouting();
 }
@@ -1709,6 +1721,19 @@ BOOST_AUTO_TEST_CASE( BandBReversalAroundHole )
     BOOST_CHECK_EQUAL( bundle->BlockedBothCount(), 0 );
     BOOST_CHECK( bundle->Fits() );
     BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    // Milestone 8: the straight pieces to the pads collided twice; the fans not at all.  The
+    // net of the last stage lands on the through-hole header on B.Cu, saving its last via.
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK( bundle->FanGaps().empty() );
+    BOOST_CHECK_GE( bundle->ViasSaved(), 1 );
+
+    std::set<int> header;
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+        header.insert( run.m_net );
+
+    BOOST_CHECK_EQUAL( bundle->ViaCount(), bundle->Plan()->ViaCount( header ) );
 
     m_router.StopRouting();
 }
@@ -2428,11 +2453,11 @@ BOOST_AUTO_TEST_CASE( OtherLayerSwitchMidEdit )
 
 
 /**
- * Band D: J8's SMD pads are on B.Cu, which the bundle's front layer (F.Cu, J7's) does not
- * reach.  Each is a named problem, the status says so, and accepting is refused; no via is
- * guessed for them.
+ * Band D: J8's SMD pads are on B.Cu, which the bundle's front layer (F.Cu, J7's) does not reach.
+ * Milestone 8: no longer refused.  Each net ends on B.Cu through a via near its pad, a short
+ * B.Cu piece into it; nothing collides, and accepting commits those vias and B.Cu pieces.
  */
-BOOST_AUTO_TEST_CASE( UnreachableEndPadRefused )
+BOOST_AUTO_TEST_CASE( BandDEndsOnBackThroughVias )
 {
     setUp( wxT( "braid_test4/braid_test4" ) );
 
@@ -2441,35 +2466,263 @@ BOOST_AUTO_TEST_CASE( UnreachableEndPadRefused )
     picture( placer );
 
     const PNS::BRAID_PLACER::LAYERS& layers = placer->BundleLayers();
+    const PNS::BRAID_BUNDLE*         bundle = placer->Bundle();
 
     BOOST_CHECK_EQUAL( layers.m_front, m_front );
-    BOOST_REQUIRE_EQUAL( layers.m_problems.size(), 3 );
-    BOOST_CHECK( layers.m_problems.front().Contains( wxT( "J8" ) ) );
-    BOOST_CHECK( layers.m_problems.front().Contains( wxT( "not on F.Cu" ) ) );
+    BOOST_CHECK( layers.m_problems.empty() );
+    BOOST_REQUIRE_EQUAL( layers.m_otherLayerPads.size(), 3 );
+    BOOST_CHECK( layers.m_otherLayerPads.front().Contains( wxT( "J8" ) ) );
 
-    wxString problems;
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK( bundle->FanGaps().empty() );
+    BOOST_CHECK_EQUAL( bundle->FanHops(), 3 );
+    BOOST_CHECK( placer->CommitRefusal().IsEmpty() );
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+    {
+        BOOST_CHECK( run.m_endFan == PNS::BRAID_BUNDLE::FAN_HOW::HOP );
+        BOOST_REQUIRE_GE( run.m_pieces.size(), 3 );
+
+        // The last piece runs on B.Cu into the pad, from a via near it
+        const PNS::BRAID_BUNDLE::PIECE& via = run.m_pieces[run.m_pieces.size() - 2];
+        BOOST_CHECK( via.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA );
+        BOOST_CHECK_EQUAL( run.m_pieces.back().m_layer, m_back );
+        BOOST_CHECK_LT( ( via.m_pos - run.m_endPad ).EuclideanNorm(), pcbIUScale.mmToIU( 3 ) );
+    }
+
+    wxString fanout;
 
     for( const auto& [label, text] : placer->Status() )
     {
-        if( label == wxT( "Problems" ) )
-            problems = text;
+        if( label == wxT( "Fanout" ) )
+            fanout = text;
     }
 
-    BOOST_TEST_MESSAGE( "problems: " << problems.ToStdString() );
-    BOOST_CHECK( problems.Contains( wxT( "end pad J8" ) ) );
-    BOOST_CHECK( !placer->CommitRefusal().IsEmpty() );
-    BOOST_TEST_MESSAGE( "refusal: " << placer->CommitRefusal().ToStdString() );
+    BOOST_TEST_MESSAGE( "fanout: " << fanout.ToStdString() );
+    BOOST_CHECK( fanout.Contains( wxT( "every pad reached" ) ) );
 
-    // Finishing the drawing starts editing; accepting is refused, editing goes on
+    const int vias = bundle->ViaCount();
+
+    // Finishing the drawing starts editing; accepting commits it all, B.Cu pieces included
     BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
     BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_CHECK( m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    m_router.StopRouting();
+
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+    BOOST_CHECK_EQUAL( m_iface.m_vias, vias );
+    BOOST_CHECK( std::count( m_iface.m_segmentLayers.begin(), m_iface.m_segmentLayers.end(),
+                             B_Cu ) >= 3 );
+}
+
+
+BOOST_AUTO_TEST_SUITE_END()
+
+
+/**
+ * Milestone 8 on the 2-layer board, with the board edited: copper of another net put in a fan's
+ * way, which the fan walks around (or takes another shape or layer around), and a pad walled in,
+ * which no fan can reach: that net is left out, named, and the rest accepted.
+ */
+BOOST_FIXTURE_TEST_SUITE( PnsBraidFans, BRAID_TEST_BOARD_FIXTURE )
+
+
+namespace
+{
+
+/// A track of net aNet (by name) on aLayer, put on the board; the router's world resynced.
+void addTrack( BRAID_TEST_BOARD_FIXTURE& aF, const VECTOR2D& aA, const VECTOR2D& aB, double aWidth,
+               PCB_LAYER_ID aLayer, const wxString& aNet )
+{
+    PCB_TRACK* track = new PCB_TRACK( aF.m_board.get() );
+
+    track->SetStart( VECTOR2I( pcbIUScale.mmToIU( aA.x ), pcbIUScale.mmToIU( aA.y ) ) );
+    track->SetEnd( VECTOR2I( pcbIUScale.mmToIU( aB.x ), pcbIUScale.mmToIU( aB.y ) ) );
+    track->SetWidth( pcbIUScale.mmToIU( aWidth ) );
+    track->SetLayer( aLayer );
+    track->SetNet( aF.m_board->FindNet( aNet ) );
+    aF.m_board->Add( track );
+}
+
+
+void resync( BRAID_TEST_BOARD_FIXTURE& aF )
+{
+    aF.m_router.ClearWorld();
+    aF.m_router.SyncWorld();
+}
+
+} // namespace
+
+
+/**
+ * A short F.Cu track of net C1 across where A1's start fan would turn: the fan goes around it
+ * (another shape, a hop or a walk); nothing collides.
+ */
+BOOST_AUTO_TEST_CASE( FanAroundTrackInTheWay )
+{
+    setUp();
+
+    // A1 leaves J1 pad 1 (52, 52) and turns down to its lane; this crosses that diagonal
+    addTrack( *this, VECTOR2D( 56.6, 54.6 ), VECTOR2D( 57.6, 55.6 ), 0.25, F_Cu, wxT( "C1" ) );
+    addTrack( *this, VECTOR2D( 56.6, 55.6 ), VECTOR2D( 57.6, 54.6 ), 0.25, F_Cu, wxT( "C1" ) );
+    resync( *this );
+
+    PNS::BRAID_PLACER*       placer = band( wxT( "J1" ), wxT( "J2" ) );
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    picture( placer );
+
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK( bundle->FanGaps().empty() );
+    BOOST_CHECK( placer->CommitRefusal().IsEmpty() );
+
+    int around = 0;
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+    {
+        if( run.m_startFan != PNS::BRAID_BUNDLE::FAN_HOW::STRAIGHT )
+        {
+            around++;
+            BOOST_TEST_MESSAGE( "net #" << run.m_net << " start fan "
+                                        << (int) run.m_startFan << " (2 shaped, 3 hop, 5 walked)" );
+        }
+    }
+
+    BOOST_CHECK_GE( around, 1 );
+    m_router.StopRouting();
+}
+
+
+/**
+ * A wall of net C1 on both layers across A1's way out of J1 pad 1, down to just above A2's: no
+ * 45 degree piece gets past it.  A1 goes around its end, by a hop through B.Cu as it turns out
+ * (a walk with PNS walkaround is the next resort); nothing collides, nothing is left out.
+ */
+BOOST_AUTO_TEST_CASE( FanAroundWallOnBothLayers )
+{
+    setUp();
+
+    for( PCB_LAYER_ID layer : { F_Cu, B_Cu } )
+        addTrack( *this, VECTOR2D( 55.0, 48.0 ), VECTOR2D( 55.0, 53.0 ), 0.25, layer, wxT( "C1" ) );
+
+    resync( *this );
+
+    PNS::BRAID_PLACER*       placer = band( wxT( "J1" ), wxT( "J2" ) );
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    picture( placer );
+
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK( bundle->FanGaps().empty() );
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+    {
+        BOOST_TEST_MESSAGE( "net #" << run.m_net << " start fan " << (int) run.m_startFan
+                                    << " (1 straight, 2 shaped, 3 hop, 5 walked)" );
+    }
+
+    BOOST_TEST_MESSAGE( "walked: " << bundle->FanWalks() );
+    BOOST_CHECK( bundle->RunOf( 0 )->m_startFan != PNS::BRAID_BUNDLE::FAN_HOW::STRAIGHT );
+    m_router.StopRouting();
+}
+
+
+/**
+ * J1 pad 1 walled in by an F.Cu ring of net C1: A1 cannot reach it.  A1 is left out at the
+ * start and named; nothing drawn collides; accepting commits the rest, A1's copper stopping at
+ * its lane's end (ratsnest to the pad).
+ */
+BOOST_AUTO_TEST_CASE( FanLeftOutWhenPadWalledIn )
+{
+    setUp();
+
+    const std::vector<VECTOR2D> ring = { VECTOR2D( 50.2, 50.9 ), VECTOR2D( 53.8, 50.9 ),
+                                         VECTOR2D( 53.8, 53.1 ), VECTOR2D( 50.2, 53.1 ) };
+
+    for( size_t k = 0; k < ring.size(); k++ )
+        addTrack( *this, ring[k], ring[( k + 1 ) % ring.size()], 0.25, F_Cu, wxT( "C1" ) );
+
+    resync( *this );
+
+    PNS::BRAID_PLACER*       placer = band( wxT( "J1" ), wxT( "J2" ) );
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    picture( placer );
+
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_REQUIRE_EQUAL( bundle->FanGaps().size(), 1 );
+    BOOST_CHECK( !bundle->FanGaps().front().m_atEnd );
+
+    const std::vector<wxString> gaps = placer->FanGapText();
+    BOOST_REQUIRE_EQUAL( gaps.size(), 1 );
+    BOOST_CHECK( gaps.front().StartsWith( wxT( "A1: no clear path to its pad" ) ) );
+
+    bool named = false;
+    bool leftOut = false;
+
+    for( const auto& [label, text] : placer->Status() )
+    {
+        named |= label == wxT( "Fanout" ) && text.Contains( wxT( "A1: no clear path to its pad" ) );
+        leftOut |= label == wxT( "Left out" );
+    }
+
+    BOOST_CHECK( named );
+    BOOST_CHECK( leftOut );
+    BOOST_CHECK( placer->CommitRefusal().IsEmpty() );
+
+    const VECTOR2I pad( pcbIUScale.mmToIU( 52 ), pcbIUScale.mmToIU( 52 ) );
+
     BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
-    BOOST_CHECK( placer->IsEditing() );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_CHECK( m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    m_router.StopRouting();
+
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+
+    for( const SEG& seg : m_iface.m_segments )
+        BOOST_CHECK( seg.A != pad && seg.B != pad );
+}
+
+
+/**
+ * The fans are taken from the bundle before when a mid-spine edit leaves the ends alone: a
+ * vertex in the middle of band A moved, both fans reused; the end moved, the end's fan built.
+ */
+BOOST_AUTO_TEST_CASE( FanReusedOnMidSpineEdit )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+
+    // Three points on the straight spine, the middle one moved: the first and last stretches,
+    // where the fans are, stay as they were
+    const VECTOR2I span = m_spineEnd - m_spineStart;
+
+    BOOST_REQUIRE_GE( placer->InsertSpineVertex( m_spineStart + span / 4, pcbIUScale.mmToIU( 0.5 ) ), 1 );
+    BOOST_REQUIRE_GE( placer->InsertSpineVertex( m_spineStart + span * 3 / 4, pcbIUScale.mmToIU( 0.5 ) ), 1 );
+
+    const VECTOR2I mid = m_spineStart + span * 5 / 8;
+    const int      vertex = placer->InsertSpineVertex( mid, pcbIUScale.mmToIU( 0.5 ) );
+
+    BOOST_REQUIRE_GE( vertex, 1 );
+    BOOST_REQUIRE( placer->MoveSpineVertex( vertex, mid + VECTOR2I( 0, pcbIUScale.mmToIU( 1 ) ) ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK( placer->Bundle()->FanReused( 0 ) );
+    BOOST_CHECK( placer->Bundle()->FanReused( 1 ) );
+    BOOST_CHECK_EQUAL( placer->Bundle()->FanProbeCount(), 0 );
+
+    BOOST_REQUIRE( placer->MoveSpineVertex( (int) placer->Spine().size() - 1,
+                                            m_spineEnd + VECTOR2I( 0, pcbIUScale.mmToIU( 0.5 ) ) ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK( placer->Bundle()->FanReused( 0 ) );
+    BOOST_CHECK( !placer->Bundle()->FanReused( 1 ) );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
 
     m_router.AbortPlacement();
     m_router.StopRouting();
-    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
-    BOOST_CHECK_EQUAL( m_iface.m_added, 0 );
 }
 
 

@@ -3799,9 +3799,9 @@ void ROUTER_TOOL::updateBraidStatus()
         for( const auto& [label, text] : placer->Status( count ) )
             status += label + wxT( ": " ) + text + wxT( "\n" );
 
-        // The count marks the colliding body pieces: redraw to show them.  While editing a
-        // redraw does not rebuild, so the marks stay.
-        if( count && placer->IsEditing() && placer->BodyCollisions() > 0 )
+        // The count marks the colliding pieces, body and fans: redraw to show them.  While
+        // editing a redraw does not rebuild, so the marks stay.
+        if( count && placer->IsEditing() && placer->Collisions() > 0 )
             m_router->Move( m_endSnapPoint, nullptr );
     }
     else

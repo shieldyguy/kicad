@@ -96,8 +96,17 @@ class ROUTER;
  * without one, B.Cu (F.Cu when the front is B.Cu).  SetOtherLayer() and CycleOtherLayer() choose
  * another, live, one edit step while editing.  Vias span exactly the pair: through vias when
  * the pair is the two outer layers or the board's rules forbid blind and buried vias, else
- * blind or buried vias.  An end pad the front layer does not reach is a named problem and the
- * bundle is refused; no via is guessed for it.
+ * blind or buried vias.  An end pad on the other layer only is reached by the fan through a via
+ * near it (milestone 8); an end pad on neither layer is a named problem and the bundle is
+ * refused.
+ *
+ * Milestone 8: fanout.  The bundle joins every pad to its lane's end by a fan piece checked
+ * against the board (probes that see the bundle's other pads too) and, where the construction
+ * collides, walked around with PNS walkaround (on a branch holding the bundle's own copper).  A
+ * net whose fan cannot be made clean is left out at that end and named in the status; the
+ * bundle may still be accepted, that net left as ratsnest.  Collisions now cover everything the
+ * bundle draws, fans included, and accepting is refused while anything drawn collides.  A fan is
+ * taken from the bundle before when its end is unchanged (a mid-spine edit), not built again.
  *
  * Without bundle pads it is the milestone 1 spike: finishing commits the spine as one
  * straight-segment track on the start item's net.  No walkaround, no shove; DRC is the
@@ -161,7 +170,9 @@ public:
         PNS_LAYER_RANGE       m_viaLayers;      ///< What every bundle via spans.
         bool                  m_blindRefused = false;   ///< Through vias only because the rules
                                                         ///< forbid the blind/buried ones.
-        std::vector<wxString> m_problems;       ///< Pads the front layer cannot reach, in words.
+        std::vector<wxString> m_problems;       ///< Pads neither layer reaches, in words.
+        std::vector<wxString> m_otherLayerPads; ///< End pads on the other layer only, reached
+                                                ///< through a via by the fan, in words.
     };
 
     /// The layers of the bundle on show (or, before there is one, as they would be now).
@@ -371,9 +382,8 @@ public:
     struct COLLISION
     {
         bool             m_body;       ///< A body piece hitting the board or another body piece;
-                                       ///< false for the straight pieces to and from the pads
-                                       ///< and for whatever only they hit.
-        bool             m_padPiece;   ///< One of the straight pieces to or from the pads.
+                                       ///< false for fan pieces and for whatever only they hit.
+        bool             m_fan;        ///< A fan piece (milestone 8).
         NET_HANDLE       m_net;
         ITEM::PnsKind    m_kind;       ///< SEGMENT_T or VIA_T.
         int              m_layer;      ///< SEGMENT_T only.
@@ -385,12 +395,17 @@ public:
     };
 
     /**
-     * Bundle pieces (track segments and vias, the straight pieces to and from the pads
-     * included) that collide with the board or with another bundle net, after the last
-     * rebuild.  Counted on first asking after a rebuild, not by the rebuild itself: on a busy
-     * board the count costs more than the bundle.
+     * Bundle pieces (track segments and vias, fans included) that collide with the board or
+     * with another bundle net, after the last rebuild.  Counted on first asking after a
+     * rebuild, not by the rebuild itself: on a busy board the count costs more than the bundle.
      */
     int Collisions() const { return (int) CollisionList().size(); }
+
+    /// Fan pieces that collide (milestone 8): the fans draw only what came clean, so none.
+    int FanCollisions() const;
+
+    /// (milestone 8) The nets left out at an end, in words: "A3: no clear path to its pad".
+    std::vector<wxString> FanGapText() const;
 
     /// Body pieces that collide with the board or with another net's body piece.
     int BodyCollisions() const;
@@ -411,11 +426,12 @@ public:
 
     /**
      * Why the bundle may not be committed as it is, in words; empty when it may.  A bundle
-     * whose body collides with the board or with itself (BodyCollisions(), counted here if it
-     * was not yet) is refused, as is one whose body runs past the spine's end for want of room
-     * for its stages (OVERRUN), and one left on show from before an edit that gave no bundle.
-     * Committing it (CommitPlacement(), or FixRoute finishing while editing) then does nothing
-     * and editing goes on.
+     * any piece of which collides with the board or with itself (Collisions(), counted here if
+     * it was not yet; fans included) is refused, as is one whose body runs past the spine's end
+     * for want of room for its stages (OVERRUN), one with an end pad on neither of its layers,
+     * and one left on show from before an edit that gave no bundle.  Nets left out by the fans
+     * are not refused: they stay ratsnest (the status names them).  Committing a refused bundle
+     * (CommitPlacement(), or FixRoute finishing while editing) does nothing and editing goes on.
      */
     wxString CommitRefusal() const;
 
@@ -549,8 +565,16 @@ private:
      */
     void buildBundle( bool aWithHead );
 
-    /// buildBundle()'s work, with no bundle at all when the spine gives none.
-    void buildFresh( bool aWithHead );
+    /**
+     * buildBundle()'s work, with no bundle at all when the spine gives none.  aPrevious, the
+     * bundle on show before, lends its fans where their ends did not change.
+     */
+    void buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious = nullptr );
+
+    /// Walk a fan piece around what is in its way (BRAID_BUNDLE::PARAMS::m_fanWalk).
+    SHAPE_LINE_CHAIN walkFan( const SHAPE_LINE_CHAIN& aPath, int aLayer, int aNet,
+                              const std::vector<BRAID_BUNDLE::COPPER>& aOthers,
+                              const LAYERS& aLayers ) const;
 
     /// The marks for a stretch blocked on both layers, per lane.
     void markBlocked();
@@ -560,7 +584,10 @@ private:
      * there is one, else of all.  False if the net has none.
      */
     bool findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear, int aLayer,
-                     VECTOR2I& aPos, ITEM** aItem = nullptr ) const;
+                     VECTOR2I& aPos, ITEM** aItem = nullptr, int aOther = -1 ) const;
+
+    /// A pad as the bundle's fans see it: its copper, and which of the bundle's layers it is on.
+    BRAID_BUNDLE::PAD_END padEnd( const ITEM* aPad, int aIndex, const LAYERS& aLayers ) const;
 
     /// The bundle's layers as the pads, the layer pair and the choice give them now.
     LAYERS workOutLayers() const;
