@@ -69,13 +69,20 @@ class ROUTER;
  * Milestone 5 (second part): regrouping by dragging, the declarative way.  A grabbed net
  * (BeginRegroup()) has a few legal regroupings one move away (BRAID_PLAN::Regroupings()): its
  * group's partner states.  Each is built once, as a whole bundle with obstacles, nudges and its
- * collision count, when the drag starts; the drag then only picks among them
- * (RegroupNearest(), ChooseRegroup()), so a frame costs no rebuild.  A chosen regrouping
+ * collision count, when the drag starts; the drag then only picks among them by the target the
+ * cursor is over (DragRegroupTo(): another stage joins it, open bundle dives it alone, off the
+ * bundle keeps it on the front layer), so a frame costs no rebuild.  A chosen regrouping
  * becomes hand-made groups, kept through later edits; when the spine as edited gives a net
  * order they do not fit, the plan falls back to automatic groups (the status says so) and the
  * hand-made ones come back once they fit again.  Stage nudges are remapped across a regroup: a
  * stage keeps its nudge when its group, but for the grabbed net, is a group that was there
  * before; a new group starts unnudged and a group that went takes its nudge with it.
+ *
+ * Edits made while editing are kept as history: UndoEdit() and RedoEdit() step through them.
+ * An edit made on its own (a vertex removed, a stage nudged) is one step; edits between
+ * BeginEditStep() and EndEditStep() (a drag, every frame of it) are one step together, and
+ * CancelEditStep() puts back what was there when the step began.  Each step keeps the bundle
+ * it showed, so stepping back shows the very same bundle again and costs no rebuild.
  *
  * Every rebuild probes the world through a cache that lives as long as the placement: the
  * world does not change while a bundle is drawn or edited, so an answer once given holds.
@@ -125,6 +132,9 @@ public:
     /// The bundle as last previewed or committed; null without bundle pads or a spine.
     const BRAID_BUNDLE* Bundle() const { return m_bundle.get(); }
 
+    /// The nets of Bundle(), by its net index.
+    const std::vector<NET_HANDLE>& BundleNets() const { return m_bundleNets; }
+
     /**
      * Stop drawing and edit the bundle: the head is dropped, the fixed spine stays.  Needs a
      * bundle and at least two spine vertices.  Nothing is committed.
@@ -146,9 +156,16 @@ public:
     bool SetSpine( const std::vector<VECTOR2I>& aSpine );
 
     /**
+     * Where InsertSpineVertex() would put a vertex for aP: aP's foot on the drawn spine
+     * segment nearest it (aSegment, its index).  False when aP is not within aReach of the
+     * bundle's rounded spine or the drawn spine.
+     */
+    bool SpineFootAt( const VECTOR2I& aP, int aReach, int& aSegment, VECTOR2I& aFoot ) const;
+
+    /**
      * Insert a spine vertex on the bundle near aP: on the drawn spine segment nearest aP, at
-     * aP's foot on it.  aP must be within aReach of the bundle's rounded spine or the drawn
-     * spine.  Returns the new vertex's index, the index of a vertex already there, or -1.
+     * aP's foot on it (SpineFootAt()).  Returns the new vertex's index, the index of a vertex
+     * already there, or -1.
      */
     int InsertSpineVertex( const VECTOR2I& aP, int aReach );
 
@@ -164,6 +181,31 @@ public:
     /// The nudges asked for, per stage (may be shorter than the stage count).
     const std::vector<double>& StageNudges() const { return m_stageNudges; }
 
+    /**
+     * Open a history step (a drag begins): the edits until EndEditStep() make one step.
+     * False when not editing or a step is open already.
+     */
+    bool BeginEditStep();
+
+    /// Close the step: one history step when anything changed.  True when one was made.
+    bool EndEditStep();
+
+    /// Put back what was there when the step began (a regroup in hand is dropped) and close it.
+    void CancelEditStep();
+
+    bool IsEditStepOpen() const { return m_stepOpen; }
+
+    /**
+     * Step back through the edits made since editing began, or forward again.  False with
+     * nothing to step to, a step open or a regroup in hand.  A new edit after stepping back
+     * drops the steps that could have been redone.
+     */
+    bool UndoEdit();
+    bool RedoEdit();
+
+    int UndoSteps() const { return (int) m_undo.size(); }
+    int RedoSteps() const { return (int) m_redo.size(); }
+
     /// Cache probe answers (the default).  Off, every probe asks the world: for timing.
     void SetProbeCaching( bool aEnable ) { m_probeCaching = aEnable; m_probeCache.clear(); }
 
@@ -171,27 +213,29 @@ public:
     int ProbeCacheHits() const { return m_cacheHits; }
     int ProbeCacheMisses() const { return m_cacheMisses; }
 
-    /// A net's regroup handle: its dive via, or for a net on the front layer the spot on its
-    /// lane where it may be grabbed to dive.
+    /// A diving net's regroup handle: its dive via.
     struct REGROUP_HANDLE
     {
         NET_HANDLE m_net = nullptr;
         VECTOR2I   m_pos;
-        bool       m_dives = false;
     };
 
     /**
-     * Every bundle net's regroup handle, in start-lane order.  A front layer net's sits on its
-     * lane past the last stage (halfway to the body's end), or mid-bundle with no stages.
+     * The regroup handles, in start-lane order: the dive via of each diving net that has at
+     * least one open regrouping besides the one it is in (a net with none has nothing to drag
+     * to, so no handle).  Knowing which are open takes building them (BeginRegroup()), so the
+     * answer is kept until the bundle on show changes.  Empty while a regroup is in hand.
      */
-    std::vector<REGROUP_HANDLE> RegroupHandles() const;
+    std::vector<REGROUP_HANDLE> RegroupHandles();
 
     /// One regrouping of the grabbed net, built.
     struct REGROUP_OPTION
     {
         BRAID_PLAN::REGROUP m_regroup;        ///< In bundle nets; the plan's costs.
+        int                 m_stage = -1;     ///< The stage of the bundle it was grabbed in that
+                                              ///< is its drop target: JOIN, the joined group's;
+                                              ///< CURRENT, the net's own; else -1.
         bool                m_dives = false;  ///< Does the grabbed net dive in it?
-        VECTOR2I            m_handle;         ///< Its dive via, or its lane where it was grabbed.
         int                 m_vias = 0;       ///< The built bundle's vias, underpasses included.
         int                 m_stages = 0;
         bool                m_fits = false;
@@ -215,10 +259,37 @@ public:
 
     NET_HANDLE RegroupNet() const { return m_regroupNet; }
 
+    /// The grabbed net's index among the bundle nets, or -1.
+    int RegroupNetIndex() const;
+
     const std::vector<REGROUP_OPTION>& RegroupOptions() const { return m_regroupOptions; }
 
-    /// The available option whose handle is nearest aP, or -1 when not regrouping.
-    int RegroupNearest( const VECTOR2I& aP ) const;
+    /// The bundle as it was when the regroup began: where the drop targets are.
+    const BRAID_BUNDLE* RegroupBase() const;
+
+    /**
+     * The option whose drop target aP is over, open or not, or -1 for none: over a stage's
+     * window on the bundle (within aReach of its spine), that stage (joined, or the net's own:
+     * the current plan); over the bundle away from every stage, a stage of its own; off the
+     * bundle, staying on the front layer.  Targets are the regroup's base bundle's.
+     */
+    int RegroupAt( const VECTOR2I& aP, int aReach ) const;
+
+    /// A point over option aIndex's drop target, the inverse of RegroupAt(); false for none.
+    bool RegroupDropPoint( int aIndex, int aReach, VECTOR2I& aP ) const;
+
+    /**
+     * The drag is at aP: show the option whose target it is over (RegroupAt()) when that one
+     * is open, else the current one.  Returns the option chosen.
+     */
+    int DragRegroupTo( const VECTOR2I& aP, int aReach );
+
+    /// The option under the cursor at the last DragRegroupTo(), open or not; -1 for none.
+    int RegroupHover() const { return m_regroupHover; }
+
+    /// Option aIndex in plain words: "stay as is", "join stage 2", "dive alone (a new stage)"
+    /// or "stay on F.Cu".
+    wxString RegroupWords( int aIndex ) const;
 
     /**
      * Show option aIndex and make it the plan (its groups hand-made, its nudges); no rebuild.
@@ -382,6 +453,34 @@ private:
     SHOWN takeShown();
     void  putShown( SHOWN aShown );
 
+    /// A copy of what is on show; nothing is taken.
+    SHOWN copyShown() const;
+
+    /// An edit's state: what it changes, and the bundle it showed.
+    struct EDIT_STATE
+    {
+        std::vector<VECTOR2I>                               m_spine;
+        std::vector<double>                                 m_nudges;
+        std::optional<std::vector<std::vector<NET_HANDLE>>> m_groups;
+        SHOWN                                               m_shown;
+    };
+
+    EDIT_STATE editState() const;
+
+    /// True when aState's spine, nudges and groups are the ones in use now.
+    bool sameEdit( const EDIT_STATE& aState ) const;
+
+    void restoreEdit( const EDIT_STATE& aState );
+
+    /// Start the history over from the state as it is.
+    void resetHistory();
+
+    /// After an edit made on its own (no step open, no regroup in hand): one history step.
+    void editDone();
+
+    /// Record a history step if the state changed since the last one.
+    bool checkpoint();
+
     /// The stage nudges of aGroups (in bundle nets) carried over from the bundle on show.
     std::vector<double> remapNudges( const std::vector<std::vector<int>>& aGroups,
                                      int aNet ) const;
@@ -463,6 +562,18 @@ private:
     std::optional<std::vector<std::vector<NET_HANDLE>>> m_regroupGroupsBefore;
     std::vector<double>           m_regroupNudgesBefore;
     double                        m_regroupMs;
+    int                           m_regroupHover;
+
+    /// RegroupHandles() as last worked out; valid until the bundle on show changes.
+    std::vector<REGROUP_HANDLE>   m_regroupHandles;
+    bool                          m_regroupHandlesValid;
+
+    /// Edit history: the states before each step, the states undone, and the state the last
+    /// step left (what an open step started from).
+    std::vector<EDIT_STATE>       m_undo;
+    std::vector<EDIT_STATE>       m_redo;
+    EDIT_STATE                    m_editBase;
+    bool                          m_stepOpen;
 
     PROBE_CONTEXT                                       m_probeContext;
     std::unordered_map<PROBE_KEY, bool, PROBE_KEY_HASH> m_probeCache;

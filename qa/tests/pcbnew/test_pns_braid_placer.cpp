@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -1157,6 +1158,15 @@ BOOST_AUTO_TEST_CASE( BandADragEveryVertex )
  * Milestone 5, regrouping: grab a net, build its regroupings, report them.  Returns the index of
  * the first available option other than the current one, or -1.
  */
+static int regroupReach( const PNS::BRAID_PLACER* aPlacer )
+{
+    // As the tool's: within the bundle's width of its spine
+    const PNS::BRAID_BUNDLE* bundle = aPlacer->Bundle();
+
+    return KiROUND( bundle->HalfWidth() + bundle->Pitch() / 2.0 );
+}
+
+
 static int listRegroups( PNS::BRAID_PLACER* aPlacer, PNS::NET_HANDLE aNet )
 {
     BOOST_REQUIRE( aPlacer->BeginRegroup( aNet ) );
@@ -1183,18 +1193,34 @@ static int listRegroups( PNS::BRAID_PLACER* aPlacer, PNS::NET_HANDLE aNet )
                             << " vias, " << o.m_stages << " stages, fits " << o.m_fits
                             << ", body collisions " << o.m_bodyCollisions << ", "
                             << ( o.m_available ? std::string( "open" ) : o.m_why.ToStdString() )
-                            << ", handle " << o.m_handle << ", " << o.m_ms << " ms" );
+                            << ", " << aPlacer->RegroupWords( i ).ToStdString() << ", " << o.m_ms
+                            << " ms" );
 
         if( o.m_available )
-        {
             BOOST_CHECK_EQUAL( o.m_bodyCollisions, 0 );
-            BOOST_CHECK_EQUAL( aPlacer->RegroupNearest( o.m_handle ), i );
+
+        // Its drop target picks it, when it is open; else the current plan stays
+        VECTOR2I drop;
+
+        if( aPlacer->RegroupDropPoint( i, regroupReach( aPlacer ), drop ) )
+        {
+            BOOST_CHECK_EQUAL( aPlacer->DragRegroupTo( drop, regroupReach( aPlacer ) ),
+                               o.m_available ? i : 0 );
+            BOOST_CHECK_EQUAL( aPlacer->RegroupHover(), i );
+        }
+        else
+        {
+            BOOST_CHECK_MESSAGE( o.m_regroup.m_kind == PNS::BRAID_PLAN::REGROUP_KIND::CURRENT
+                                         && o.m_stage < 0,
+                                 "option " << i << " has no drop target" );
         }
 
         if( pick < 0 && i > 0 && o.m_available )
             pick = i;
     }
 
+    // Back to the current plan, as the drag began
+    BOOST_REQUIRE( aPlacer->ChooseRegroup( 0 ) );
     return pick;
 }
 
@@ -1225,27 +1251,45 @@ BOOST_AUTO_TEST_CASE( BandARegroupThenCommit )
 
     PNS::NET_HANDLE grabbed = nullptr;
     int             pick = -1;
-    int             handles = 0;
 
-    for( const PNS::BRAID_PLACER::REGROUP_HANDLE& handle : placer->RegroupHandles() )
+    // A handle on each diving net with an open regrouping, and on no other net
+    const std::vector<PNS::BRAID_PLACER::REGROUP_HANDLE> handles = placer->RegroupHandles();
+    const std::vector<PNS::NET_HANDLE>                   nets = placer->BundleNets();
+
+    BOOST_CHECK( !handles.empty() );
+
+    for( int n = 0; n < (int) nets.size(); n++ )
     {
-        handles++;
+        const bool dives = placer->Bundle()->Plan()->Dives( n );
+        const bool handled = std::any_of( handles.begin(), handles.end(),
+                                          [&]( const auto& h ) { return h.m_net == nets[n]; } );
 
-        if( !handle.m_dives || grabbed )
+        BOOST_TEST_MESSAGE( "net " << netName( nets[n] ) << ( dives ? " dives" : " stays up" )
+                            << ( handled ? ", handle" : ", no handle" ) );
+
+        if( !dives )
+        {
+            BOOST_CHECK( !handled );
             continue;
+        }
 
-        BOOST_TEST_MESSAGE( "grab " << netName( handle.m_net ) << " at " << handle.m_pos );
+        int open = listRegroups( placer, nets[n] );
 
-        pick = listRegroups( placer, handle.m_net );
+        BOOST_CHECK_EQUAL( handled, open > 0 );
+        placer->EndRegroup( false );
 
-        if( pick > 0 )
-            grabbed = handle.m_net;
-        else
-            placer->EndRegroup( false );
+        if( open > 0 && !grabbed )
+            grabbed = nets[n];
     }
 
-    BOOST_CHECK_EQUAL( handles, 8 );
     BOOST_REQUIRE_MESSAGE( grabbed, "no diving net of band A has an open regrouping" );
+
+    // Nothing changed by looking: the handles are as they were
+    BOOST_CHECK_EQUAL( placer->RegroupHandles().size(), handles.size() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 1 );   // the nudge
+
+    pick = listRegroups( placer, grabbed );
+    BOOST_REQUIRE_GT( pick, 0 );
 
     const int  before = placer->Bundle()->ViaCount();
     const auto option = placer->RegroupOptions()[pick];
@@ -1345,18 +1389,23 @@ BOOST_AUTO_TEST_CASE( BandBRegroupKeptNet )
     const int       before = placer->Bundle()->ViaCount();
     PNS::NET_HANDLE kept = nullptr;
 
-    for( const PNS::BRAID_PLACER::REGROUP_HANDLE& handle : placer->RegroupHandles() )
+    // No diving net has anywhere else to go, so none has a handle
+    BOOST_CHECK( placer->RegroupHandles().empty() );
+
+    for( int n = 0; n < (int) placer->BundleNets().size(); n++ )
     {
-        if( handle.m_dives )
+        const PNS::NET_HANDLE net = placer->BundleNets()[n];
+
+        if( placer->Bundle()->Plan()->Dives( n ) )
         {
-            listRegroups( placer, handle.m_net );
+            listRegroups( placer, net );
             BOOST_CHECK_EQUAL( placer->RegroupOptions().size(), 1 );
             placer->EndRegroup( false );
         }
         else
         {
             BOOST_CHECK( !kept );
-            kept = handle.m_net;
+            kept = net;
         }
     }
 
@@ -1384,6 +1433,42 @@ BOOST_AUTO_TEST_CASE( BandBRegroupKeptNet )
     BOOST_CHECK( placer->UsesHandMadeGroups() );
     BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
     picture( placer );
+
+    // Now it dives, and may go back up: its via is a handle (and others may join its new
+    // stage), and dragged off the bundle it stays on F.Cu, two vias fewer
+    const auto handles = placer->RegroupHandles();
+
+    BOOST_CHECK( std::any_of( handles.begin(), handles.end(),
+                              [&]( const auto& h ) { return h.m_net == kept; } ) );
+    BOOST_TEST_MESSAGE( handles.size() << " handles after the kept net dives alone" );
+    BOOST_REQUIRE( placer->BeginRegroup( kept ) );
+
+    int surface = -1;
+
+    for( int i = 0; i < (int) placer->RegroupOptions().size(); i++ )
+    {
+        if( placer->RegroupOptions()[i].m_regroup.m_kind == PNS::BRAID_PLAN::REGROUP_KIND::SURFACE )
+            surface = i;
+    }
+
+    BOOST_REQUIRE_GE( surface, 0 );
+    BOOST_REQUIRE( placer->RegroupOptions()[surface].m_available );
+
+    VECTOR2I off;
+    BOOST_REQUIRE( placer->RegroupDropPoint( surface, regroupReach( placer ), off ) );
+
+    double dist = 0.0;
+    placer->RegroupBase()->ArclengthAt( off, &dist );
+    BOOST_CHECK_GT( dist, regroupReach( placer ) );
+    BOOST_CHECK_EQUAL( placer->DragRegroupTo( off, regroupReach( placer ) ), surface );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), before );
+
+    // Back over its own stage: as it is
+    VECTOR2I own;
+    BOOST_REQUIRE( placer->RegroupDropPoint( 0, regroupReach( placer ), own ) );
+    BOOST_CHECK_EQUAL( placer->DragRegroupTo( own, regroupReach( placer ) ), 0 );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), before + 2 );
+    placer->EndRegroup( false );
 
     const int expectedVias = placer->Bundle()->ViaCount();
 
@@ -1414,7 +1499,7 @@ BOOST_AUTO_TEST_CASE( BandARegroupInvalidatedByEdit )
 
     for( const PNS::BRAID_PLACER::REGROUP_HANDLE& handle : placer->RegroupHandles() )
     {
-        if( chosen || !handle.m_dives )
+        if( chosen )
             continue;
 
         int pick = listRegroups( placer, handle.m_net );
@@ -1481,30 +1566,56 @@ BOOST_AUTO_TEST_CASE( BandARegroupTiming )
     double totalFrame = 0.0;
     int    frames = 0;
 
-    for( const PNS::BRAID_PLACER::REGROUP_HANDLE& handle : placer->RegroupHandles() )
+    CLOCK::time_point h0 = CLOCK::now();
+    const int         handles = (int) placer->RegroupHandles().size();
+    const double      handleMs = std::chrono::duration<double, std::milli>( CLOCK::now() - h0 ).count();
+
+    h0 = CLOCK::now();
+    placer->RegroupHandles();
+
+    const double againMs = std::chrono::duration<double, std::milli>( CLOCK::now() - h0 ).count();
+
+    BOOST_TEST_MESSAGE( "band A regroup handles: " << handles << ", worked out in " << handleMs
+                        << " ms, asked again " << againMs << " ms" );
+
+    const std::vector<PNS::NET_HANDLE> nets = placer->BundleNets();
+
+    for( int n = 0; n < (int) nets.size(); n++ )
     {
-        BOOST_REQUIRE( placer->BeginRegroup( handle.m_net ) );
+        BOOST_REQUIRE( placer->BeginRegroup( nets[n] ) );
 
         const double start = placer->LastRegroupMs();
         const auto   options = placer->RegroupOptions();
+        const int    reach = regroupReach( placer );
 
         worstStart = std::max( worstStart, start );
 
-        BOOST_TEST_MESSAGE( "band A regroup " << netName( handle.m_net )
-                            << ( handle.m_dives ? " (diving)" : " (front)" ) << ": "
-                            << options.size() << " options, drag start " << start << " ms" );
+        BOOST_TEST_MESSAGE( "band A regroup " << netName( nets[n] )
+                            << ( placer->Bundle()->Plan()->Dives( n ) ? " (diving)" : " (front)" )
+                            << ": " << options.size() << " options, drag start " << start
+                            << " ms" );
 
-        // The cursor sweeps from each option's handle to the next and back, a frame a step
+        // The cursor sweeps over each option's drop target in turn, a frame a step
+        std::vector<VECTOR2I> drops;
+
+        for( int i = 0; i < (int) options.size(); i++ )
+        {
+            VECTOR2I drop;
+
+            if( placer->RegroupDropPoint( i, reach, drop ) )
+                drops.push_back( drop );
+        }
+
+        if( drops.empty() )
+            drops.push_back( placer->Bundle()->PointAt( 0.0 ) );
+
         for( int k = 0; k < 20; k++ )
         {
-            const VECTOR2I p = options[k % options.size()].m_handle
-                               + VECTOR2I( pcbIUScale.mmToIU( 0.01 * k ), 0 );
+            const VECTOR2I p = drops[k % drops.size()] + VECTOR2I( pcbIUScale.mmToIU( 0.01 * k ), 0 );
 
             CLOCK::time_point t0 = CLOCK::now();
 
-            int nearest = placer->RegroupNearest( p );
-            BOOST_REQUIRE_GE( nearest, 0 );
-            placer->ChooseRegroup( nearest );
+            BOOST_REQUIRE_GE( placer->DragRegroupTo( p, reach ), 0 );
             BOOST_REQUIRE( m_router.Move( p, nullptr ) );
 
             double ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
@@ -1544,6 +1655,334 @@ BOOST_AUTO_TEST_CASE( BandBReversalAroundHole )
     BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
 
     m_router.StopRouting();
+}
+
+
+/**
+ * The edit history on band B: a point added, moved, dragged (one step for every frame of the
+ * drag), a stage slid and a point removed are a step each; a step that changes nothing is
+ * none, and a cancelled one puts back what was there.  Undo walks back to the bundle editing
+ * began with, redo forward to the last, each step showing the very bundle it showed before; a
+ * new edit after undo drops what could have been redone.
+ */
+BOOST_AUTO_TEST_CASE( BandBEditHistory )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+
+    struct SNAP
+    {
+        std::vector<VECTOR2I>    m_spine;
+        std::vector<double>      m_nudges;
+        const PNS::BRAID_BUNDLE* m_bundle;
+        std::vector<VECTOR2I>    m_rounded;
+        int                      m_vias;
+        int                      m_lines;
+    };
+
+    auto snap =
+            [&]()
+            {
+                return SNAP{ placer->Spine(), placer->StageNudges(), placer->Bundle(),
+                             placer->Bundle()->RoundedSpine(), placer->Bundle()->ViaCount(),
+                             placer->Traces().Size() };
+            };
+
+    auto same =
+            [&]( const SNAP& aSnap, const std::string& aWhat )
+            {
+                BOOST_TEST_CONTEXT( aWhat )
+                {
+                    BOOST_CHECK( placer->Spine() == aSnap.m_spine );
+                    BOOST_CHECK( placer->StageNudges() == aSnap.m_nudges );
+                    BOOST_REQUIRE( placer->Bundle() );
+                    BOOST_CHECK( placer->Bundle() == aSnap.m_bundle );
+                    BOOST_CHECK( placer->Bundle()->RoundedSpine() == aSnap.m_rounded );
+                    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), aSnap.m_vias );
+                    BOOST_CHECK_EQUAL( placer->Traces().Size(), aSnap.m_lines );
+                }
+            };
+
+    std::vector<SNAP> states = { snap() };
+
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 0 );
+    BOOST_CHECK( !placer->UndoEdit() );
+
+    const VECTOR2I grab = m_spineStart + ( m_spineEnd - m_spineStart ) * 7 / 8;
+    const int      mm1 = pcbIUScale.mmToIU( 1 );
+
+    // A point added
+    BOOST_REQUIRE_EQUAL( placer->InsertSpineVertex( grab, mm1 ), 1 );
+    states.push_back( snap() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 1 );
+
+    // Moved
+    BOOST_REQUIRE( placer->MoveSpineVertex( 1, grab + VECTOR2I( 0, pcbIUScale.mmToIU( 0.5 ) ) ) );
+    states.push_back( snap() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 2 );
+
+    // Dragged: every frame of it one step
+    BOOST_REQUIRE( placer->BeginEditStep() );
+    BOOST_CHECK( !placer->BeginEditStep() );
+
+    for( int k = 1; k <= 5; k++ )
+    {
+        BOOST_REQUIRE( placer->MoveSpineVertex(
+                1, grab + VECTOR2I( 0, pcbIUScale.mmToIU( 0.5 + 0.1 * k ) ) ) );
+    }
+
+    // No undo while the drag is under way
+    BOOST_CHECK( !placer->UndoEdit() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 2 );
+    BOOST_CHECK( placer->EndEditStep() );
+    states.push_back( snap() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 3 );
+
+    // A stage slid
+    const int stages = (int) placer->Bundle()->Windows().size();
+
+    BOOST_REQUIRE_GT( stages, 0 );
+    BOOST_REQUIRE( placer->NudgeStage( stages - 1, mm1 ) );
+    states.push_back( snap() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 4 );
+
+    // A point removed
+    BOOST_REQUIRE( placer->RemoveSpineVertex( 1 ) );
+    states.push_back( snap() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 5 );
+
+    // A step that changes nothing is none; a cancelled one puts everything back
+    BOOST_REQUIRE( placer->BeginEditStep() );
+    BOOST_CHECK( !placer->EndEditStep() );
+
+    BOOST_REQUIRE( placer->BeginEditStep() );
+    BOOST_REQUIRE_EQUAL( placer->InsertSpineVertex( grab, mm1 ), 1 );
+    BOOST_REQUIRE( placer->MoveSpineVertex( 1, grab + VECTOR2I( 0, mm1 ) ) );
+    placer->CancelEditStep();
+    BOOST_CHECK( !placer->IsEditStepOpen() );
+    same( states.back(), "after a cancelled step" );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 5 );
+    BOOST_CHECK_EQUAL( placer->RedoSteps(), 0 );
+
+    // Undo to the start, each step the bundle it was
+    for( int i = (int) states.size() - 1; i > 0; i-- )
+    {
+        BOOST_REQUIRE( placer->UndoEdit() );
+        same( states[i - 1], "undo to state " + std::to_string( i - 1 ) );
+    }
+
+    BOOST_CHECK( !placer->UndoEdit() );
+    BOOST_CHECK_EQUAL( placer->RedoSteps(), 5 );
+
+    // Redo to the end
+    for( int i = 1; i < (int) states.size(); i++ )
+    {
+        BOOST_REQUIRE( placer->RedoEdit() );
+        same( states[i], "redo to state " + std::to_string( i ) );
+    }
+
+    BOOST_CHECK( !placer->RedoEdit() );
+
+    // Back two, then a new edit: what could have been redone is gone
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_REQUIRE( placer->UndoEdit() );
+    same( states[3], "two back" );
+    BOOST_CHECK_EQUAL( placer->RedoSteps(), 2 );
+    BOOST_REQUIRE( placer->MoveSpineVertex( 1, grab + VECTOR2I( 0, pcbIUScale.mmToIU( 0.2 ) ) ) );
+    BOOST_CHECK_EQUAL( placer->RedoSteps(), 0 );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 4 );
+    BOOST_CHECK( !placer->RedoEdit() );
+
+    BOOST_REQUIRE( placer->UndoEdit() );
+    same( states[3], "the new edit undone" );
+
+    // Accept: one commit, the bundle as it stands
+    const int expectedVias = placer->Bundle()->ViaCount();
+
+    BOOST_CHECK( m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    m_router.StopRouting();
+
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+    BOOST_CHECK_EQUAL( m_iface.m_vias, expectedVias );
+}
+
+
+/**
+ * Regroup by drop target on band A: for every handle's net, each option's target (another
+ * stage to join, open bundle for a stage of its own, off the bundle to stay on F.Cu) picks
+ * that option when it is open, and the current plan when it is not; the bundle shown has the
+ * option's vias, which are the plan's (band A has no underpass), and the status says it in
+ * words.  A kept regroup is one undo step; a cancelled one leaves nothing.
+ */
+BOOST_AUTO_TEST_CASE( BandARegroupByTarget )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_REQUIRE( placer->Bundle()->Underpasses().empty() );
+
+    const int  before = placer->Bundle()->ViaCount();
+    const auto handles = placer->RegroupHandles();
+
+    BOOST_REQUIRE( !handles.empty() );
+
+    std::map<PNS::BRAID_PLAN::REGROUP_KIND, int> reached;
+    PNS::NET_HANDLE                              keepNet = nullptr;
+    int                                          keepOption = -1;
+
+    for( const PNS::BRAID_PLACER::REGROUP_HANDLE& handle : handles )
+    {
+        BOOST_REQUIRE( placer->BeginRegroup( handle.m_net ) );
+
+        const PNS::BRAID_BUNDLE* base = placer->RegroupBase();
+        const int                reach = regroupReach( placer );
+        const auto&              options = placer->RegroupOptions();
+
+        BOOST_REQUIRE( base );
+        BOOST_CHECK( placer->RegroupHandles().empty() );   // none while one is in hand
+
+        for( int i = 0; i < (int) options.size(); i++ )
+        {
+            const auto& o = options[i];
+            VECTOR2I    drop;
+
+            if( !placer->RegroupDropPoint( i, reach, drop ) )
+                continue;
+
+            BOOST_TEST_CONTEXT( netName( handle.m_net ) << " option " << i << " ("
+                                << placer->RegroupWords( i ).ToStdString() << ")" )
+            {
+                double dist = 0.0;
+                double s = base->ArclengthAt( drop, &dist );
+                int    window = -1;
+
+                for( const PNS::BRAID_BUNDLE::WINDOW& w : base->Windows() )
+                {
+                    if( s >= w.m_s0 && s <= w.m_s1 )
+                        window = w.m_stage;
+                }
+
+                switch( o.m_regroup.m_kind )
+                {
+                case PNS::BRAID_PLAN::REGROUP_KIND::JOIN:
+                case PNS::BRAID_PLAN::REGROUP_KIND::CURRENT:
+                    BOOST_CHECK_LE( dist, reach );
+                    BOOST_CHECK_EQUAL( window, o.m_stage );
+                    break;
+
+                case PNS::BRAID_PLAN::REGROUP_KIND::ALONE:
+                    BOOST_CHECK_LE( dist, reach );
+                    BOOST_CHECK_EQUAL( window, -1 );
+                    break;
+
+                case PNS::BRAID_PLAN::REGROUP_KIND::SURFACE:
+                    BOOST_CHECK_GT( dist, reach );
+                    break;
+                }
+
+                const int chosen = placer->DragRegroupTo( drop, reach );
+
+                BOOST_CHECK_EQUAL( placer->RegroupHover(), i );
+                BOOST_CHECK_EQUAL( chosen, o.m_available ? i : 0 );
+                BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), options[chosen].m_vias );
+
+                if( o.m_available )
+                {
+                    BOOST_CHECK_EQUAL( o.m_vias, o.m_regroup.m_viaCount );
+                    reached[o.m_regroup.m_kind]++;
+
+                    if( i > 0 && !keepNet )
+                    {
+                        keepNet = handle.m_net;
+                        keepOption = i;
+                    }
+                }
+
+                // The status says what a drop here does, in words, with the via count
+                bool said = false;
+
+                for( const auto& [label, text] : placer->Status( false ) )
+                {
+                    if( !label.StartsWith( wxT( "Regroup" ) ) )
+                        continue;
+
+                    BOOST_TEST_MESSAGE( label << ": " << text );
+                    said = text.StartsWith( placer->RegroupWords( chosen ) );
+
+                    if( chosen > 0 )
+                    {
+                        said &= text.Contains( wxString::Format( wxT( "%d vias -> %d" ), before,
+                                                                 options[chosen].m_vias ) );
+                    }
+                }
+
+                BOOST_CHECK( said );
+            }
+        }
+
+        // Let go: the plan as it was
+        placer->EndRegroup( false );
+        BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), before );
+    }
+
+    for( const auto& [kind, count] : reached )
+        BOOST_TEST_MESSAGE( PNS::BRAID_PLAN::RegroupName( kind ) << ": " << count << " reached" );
+
+    BOOST_REQUIRE_MESSAGE( keepNet, "no open regrouping reached by its drop target" );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 0 );
+
+    // Dragged onto a target and Esc: nothing changes, no step
+    BOOST_REQUIRE( placer->BeginEditStep() );
+    BOOST_REQUIRE( placer->BeginRegroup( keepNet ) );
+
+    VECTOR2I drop;
+    BOOST_REQUIRE( placer->RegroupDropPoint( keepOption, regroupReach( placer ), drop ) );
+    BOOST_REQUIRE_EQUAL( placer->DragRegroupTo( drop, regroupReach( placer ) ), keepOption );
+
+    const int vias = placer->Bundle()->ViaCount();
+
+    placer->CancelEditStep();
+    BOOST_CHECK( !placer->IsRegrouping() );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), before );
+    BOOST_CHECK( !placer->UsesHandMadeGroups() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 0 );
+
+    // Dropped there: kept, one step; undo puts the plan back, redo brings it again
+    BOOST_REQUIRE( placer->BeginEditStep() );
+    BOOST_REQUIRE( placer->BeginRegroup( keepNet ) );
+    BOOST_REQUIRE_EQUAL( placer->DragRegroupTo( drop, regroupReach( placer ) ), keepOption );
+    placer->EndRegroup( true );
+    BOOST_CHECK( placer->EndEditStep() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 1 );
+    BOOST_CHECK( placer->UsesHandMadeGroups() );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), vias );
+
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK( !placer->UsesHandMadeGroups() );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), before );
+
+    BOOST_REQUIRE( placer->RedoEdit() );
+    BOOST_CHECK( placer->UsesHandMadeGroups() );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), vias );
+
+    // A regroup dropped on its own (no step open) is a step too
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_REQUIRE( placer->BeginRegroup( keepNet ) );
+    BOOST_REQUIRE_EQUAL( placer->DragRegroupTo( drop, regroupReach( placer ) ), keepOption );
+    placer->EndRegroup( true );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 1 );
+    BOOST_CHECK_EQUAL( placer->RedoSteps(), 0 );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
 }
 
 

@@ -62,6 +62,9 @@ BRAID_PLACER::BRAID_PLACER( ROUTER* aRouter ) :
         m_regroupNet( nullptr ),
         m_regroupChosen( -1 ),
         m_regroupMs( 0.0 ),
+        m_regroupHover( -1 ),
+        m_regroupHandlesValid( false ),
+        m_stepOpen( false ),
         m_cacheHits( 0 ),
         m_cacheMisses( 0 ),
         m_probeCaching( true )
@@ -110,6 +113,11 @@ bool BRAID_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
     m_regroupOptions.clear();
     m_regroupShown.clear();
     m_regroupChosen = -1;
+    m_regroupHover = -1;
+    m_regroupHandlesValid = false;
+    m_undo.clear();
+    m_redo.clear();
+    m_stepOpen = false;
 
     // The world may have changed since the last placement
     m_probeCache.clear();
@@ -211,6 +219,11 @@ bool BRAID_PLACER::AbortPlacement()
     m_regroupOptions.clear();
     m_regroupShown.clear();
     m_regroupChosen = -1;
+    m_regroupHover = -1;
+    m_regroupHandlesValid = false;
+    m_undo.clear();
+    m_redo.clear();
+    m_stepOpen = false;
     return true;
 }
 
@@ -397,11 +410,17 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
     if( IsEditing() )
     {
+#ifdef __WXMAC__
         lines.emplace_back( _( "Editing" ),
-                            _( "Enter or double-click on empty space accepts, Esc cancels; drag "
-                               "vertices, stage pills and dive vias (regroup; front layer nets "
-                               "show theirs with the cursor on the bundle), click the bundle to "
-                               "add a vertex, Delete removes one" ) );
+                            _( "drag points (drag the bundle to add one), drag crossings, drag a "
+                               "dive via onto another crossing; double-click a point to remove "
+                               "it; Cmd+Z undo, Shift+Cmd+Z redo; Enter accepts, Esc cancels" ) );
+#else
+        lines.emplace_back( _( "Editing" ),
+                            _( "drag points (drag the bundle to add one), drag crossings, drag a "
+                               "dive via onto another crossing; double-click a point to remove "
+                               "it; Ctrl+Z undo, Ctrl+Y redo; Enter accepts, Esc cancels" ) );
+#endif
     }
 
     wxString bundle = wxString::Format( _( "%d nets, %d vias" ), (int) m_bundle->Runs().size(),
@@ -428,22 +447,28 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
     lines.emplace_back( _( "Plan" ), plan );
 
+    // A regroup in hand: what dropping it here does, and what it costs, in plain words
     if( IsRegrouping() && m_regroupChosen >= 0 )
     {
         const REGROUP_OPTION& chosen = m_regroupOptions[m_regroupChosen];
         const int             base = m_regroupOptions.front().m_vias;
-        int                   open = 0;
+        wxString              netName = Router()->GetInterface()->GetNetName( m_regroupNet );
+        wxString              text = RegroupWords( m_regroupChosen );
 
-        for( const REGROUP_OPTION& option : m_regroupOptions )
-            open += option.m_available ? 1 : 0;
+        if( netName.IsEmpty() )
+            netName = wxString::Format( wxT( "#%d" ), RegroupNetIndex() );
 
-        lines.emplace_back( _( "Regroup" ),
-                            wxString::Format( _( "%s: %d vias (%+d), %d stages; %d of %d "
-                                                 "choices open" ),
-                                              BRAID_PLAN::RegroupName( chosen.m_regroup.m_kind ),
-                                              chosen.m_vias, chosen.m_vias - base,
-                                              chosen.m_stages, open,
-                                              (int) m_regroupOptions.size() ) );
+        if( chosen.m_regroup.m_kind != BRAID_PLAN::REGROUP_KIND::CURRENT )
+            text += wxString::Format( _( ", %d vias -> %d" ), base, chosen.m_vias );
+
+        if( m_regroupHover >= 0 && !m_regroupOptions[m_regroupHover].m_available )
+        {
+            text += wxT( "; " ) + wxString::Format( _( "cannot %s here: %s" ),
+                                                    RegroupWords( m_regroupHover ),
+                                                    m_regroupOptions[m_regroupHover].m_why );
+        }
+
+        lines.emplace_back( wxString::Format( _( "Regroup %s" ), netName ), text );
     }
 
     // Problems in words, one phrase per kind
@@ -532,6 +557,8 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
     std::shared_ptr<BRAID_BUNDLE> last = std::move( m_bundle );
     std::vector<LINE>             lastLines = std::move( m_bundleLines );
     std::vector<NET_HANDLE>       lastNets = std::move( m_bundleNets );
+
+    m_regroupHandlesValid = false;
 
     // Hysteresis for detours: each obstacle passed on the side the bundle on show passes it,
     // unless the other side has become clearly better.  Kept here, not in the bundle, so the
@@ -1065,6 +1092,7 @@ bool BRAID_PLACER::BeginEditing()
         return false;
     }
 
+    resetHistory();
     return true;
 }
 
@@ -1076,6 +1104,9 @@ void BRAID_PLACER::EndEditing()
 
     m_editing = false;
     m_head = m_spine.back();
+    m_undo.clear();
+    m_redo.clear();
+    m_stepOpen = false;
 
     if( !m_idle )
         rebuildBranch();
@@ -1091,6 +1122,7 @@ bool BRAID_PLACER::MoveSpineVertex( int aIndex, const VECTOR2I& aPos )
     {
         m_spine[aIndex] = aPos;
         rebuildBranch();
+        editDone();
     }
 
     return true;
@@ -1107,16 +1139,18 @@ bool BRAID_PLACER::SetSpine( const std::vector<VECTOR2I>& aSpine )
         m_spine = aSpine;
         m_head = m_spine.back();
         rebuildBranch();
+        editDone();
     }
 
     return true;
 }
 
 
-int BRAID_PLACER::InsertSpineVertex( const VECTOR2I& aP, int aReach )
+bool BRAID_PLACER::SpineFootAt( const VECTOR2I& aP, int aReach, int& aSegment,
+                                VECTOR2I& aFoot ) const
 {
     if( !IsEditing() || m_spine.size() < 2 )
-        return -1;
+        return false;
 
     // On the bundle: near its rounded spine, or near the drawn one
     double nearBundle = std::numeric_limits<double>::max();
@@ -1139,9 +1173,21 @@ int BRAID_PLACER::InsertSpineVertex( const VECTOR2I& aP, int aReach )
     }
 
     if( segment < 0 || std::min( nearBundle, nearSpine ) > aReach )
-        return -1;
+        return false;
 
-    const VECTOR2I foot = SEG( m_spine[segment], m_spine[segment + 1] ).NearestPoint( aP );
+    aSegment = segment;
+    aFoot = SEG( m_spine[segment], m_spine[segment + 1] ).NearestPoint( aP );
+    return true;
+}
+
+
+int BRAID_PLACER::InsertSpineVertex( const VECTOR2I& aP, int aReach )
+{
+    int      segment = -1;
+    VECTOR2I foot;
+
+    if( !SpineFootAt( aP, aReach, segment, foot ) )
+        return -1;
 
     for( int end : { segment, segment + 1 } )
     {
@@ -1151,6 +1197,7 @@ int BRAID_PLACER::InsertSpineVertex( const VECTOR2I& aP, int aReach )
 
     m_spine.insert( m_spine.begin() + segment + 1, foot );
     rebuildBranch();
+    editDone();
     return segment + 1;
 }
 
@@ -1163,6 +1210,7 @@ bool BRAID_PLACER::RemoveSpineVertex( int aIndex )
     m_spine.erase( m_spine.begin() + aIndex );
     m_head = m_spine.back();
     rebuildBranch();
+    editDone();
     return true;
 }
 
@@ -1179,8 +1227,135 @@ bool BRAID_PLACER::NudgeStage( int aStage, double aOffset )
     {
         m_stageNudges[aStage] = aOffset;
         rebuildBranch();
+        editDone();
     }
 
+    return true;
+}
+
+
+BRAID_PLACER::EDIT_STATE BRAID_PLACER::editState() const
+{
+    EDIT_STATE state;
+    state.m_spine = m_spine;
+    state.m_nudges = m_stageNudges;
+    state.m_groups = m_groups;
+    state.m_shown = copyShown();
+    return state;
+}
+
+
+bool BRAID_PLACER::sameEdit( const EDIT_STATE& aState ) const
+{
+    // Trailing zero nudges ask for nothing
+    auto trimmed =
+            []( std::vector<double> aNudges )
+            {
+                while( !aNudges.empty() && aNudges.back() == 0.0 )
+                    aNudges.pop_back();
+
+                return aNudges;
+            };
+
+    return aState.m_spine == m_spine && trimmed( aState.m_nudges ) == trimmed( m_stageNudges )
+           && aState.m_groups == m_groups;
+}
+
+
+void BRAID_PLACER::restoreEdit( const EDIT_STATE& aState )
+{
+    m_spine = aState.m_spine;
+    m_head = m_spine.back();
+    m_stageNudges = aState.m_nudges;
+    m_groups = aState.m_groups;
+
+    // The very bundle it showed: no rebuild, so the same detours and the same vias
+    putShown( aState.m_shown );
+}
+
+
+void BRAID_PLACER::resetHistory()
+{
+    m_undo.clear();
+    m_redo.clear();
+    m_stepOpen = false;
+    m_editBase = editState();
+}
+
+
+bool BRAID_PLACER::checkpoint()
+{
+    if( sameEdit( m_editBase ) )
+        return false;
+
+    m_undo.push_back( std::move( m_editBase ) );
+    m_redo.clear();
+    m_editBase = editState();
+    return true;
+}
+
+
+void BRAID_PLACER::editDone()
+{
+    if( IsEditing() && !m_stepOpen && !IsRegrouping() )
+        checkpoint();
+}
+
+
+bool BRAID_PLACER::BeginEditStep()
+{
+    if( !IsEditing() || m_stepOpen )
+        return false;
+
+    m_stepOpen = true;
+    return true;
+}
+
+
+bool BRAID_PLACER::EndEditStep()
+{
+    if( !m_stepOpen )
+        return false;
+
+    m_stepOpen = false;
+    return IsEditing() && checkpoint();
+}
+
+
+void BRAID_PLACER::CancelEditStep()
+{
+    if( IsRegrouping() )
+        EndRegroup( false );
+
+    if( m_stepOpen && IsEditing() && !sameEdit( m_editBase ) )
+        restoreEdit( m_editBase );
+
+    m_stepOpen = false;
+}
+
+
+bool BRAID_PLACER::UndoEdit()
+{
+    if( !IsEditing() || m_stepOpen || IsRegrouping() || m_undo.empty() )
+        return false;
+
+    m_redo.push_back( std::move( m_editBase ) );
+    m_editBase = std::move( m_undo.back() );
+    m_undo.pop_back();
+    restoreEdit( m_editBase );
+    return true;
+}
+
+
+bool BRAID_PLACER::RedoEdit()
+{
+    if( !IsEditing() || m_stepOpen || IsRegrouping() || m_redo.empty() )
+        return false;
+
+    m_undo.push_back( std::move( m_editBase ) );
+    m_editBase = std::move( m_redo.back() );
+    m_redo.pop_back();
+    restoreEdit( m_editBase );
     return true;
 }
 
@@ -1210,8 +1385,26 @@ BRAID_PLACER::SHOWN BRAID_PLACER::takeShown()
 }
 
 
+BRAID_PLACER::SHOWN BRAID_PLACER::copyShown() const
+{
+    SHOWN shown;
+    shown.m_bundle = m_bundle;
+    shown.m_nets = m_bundleNets;
+    shown.m_lines = m_bundleLines;
+    shown.m_marks = m_marks;
+    shown.m_collisions = m_collisions;
+    shown.m_counted = m_collisionsCounted;
+    shown.m_lastCollisions = m_lastCollisions;
+    shown.m_stale = m_bundleStale;
+    shown.m_bundleMs = m_bundleMs;
+    shown.m_collisionMs = m_collisionMs;
+    return shown;
+}
+
+
 void BRAID_PLACER::putShown( SHOWN aShown )
 {
+    m_regroupHandlesValid = false;
     m_bundle = std::move( aShown.m_bundle );
     m_bundleNets = std::move( aShown.m_nets );
     m_bundleLines = std::move( aShown.m_lines );
@@ -1225,41 +1418,52 @@ void BRAID_PLACER::putShown( SHOWN aShown )
 }
 
 
-std::vector<BRAID_PLACER::REGROUP_HANDLE> BRAID_PLACER::RegroupHandles() const
+std::vector<BRAID_PLACER::REGROUP_HANDLE> BRAID_PLACER::RegroupHandles()
 {
+    if( IsRegrouping() || !IsEditing() || !m_bundle || m_bundleStale || !m_bundle->Plan() )
+        return {};
+
+    if( m_regroupHandlesValid )
+        return m_regroupHandles;
+
     std::vector<REGROUP_HANDLE> handles;
 
-    if( !m_bundle )
-        return handles;
+    // Which diving nets have somewhere open to go.  The plan's legal regroupings are cheap and
+    // rule most out; the rest are built (and dropped again) to see whether they are open.
+    // Each build swaps what is on show out and back, which marks the answer stale: it is
+    // made valid once, at the end.
+    const std::shared_ptr<BRAID_BUNDLE> bundle = m_bundle;
+    const std::vector<NET_HANDLE>       nets = m_bundleNets;
 
-    const BRAID_BUNDLE& bundle = *m_bundle;
-    const double        length = bundle.Length();
-    double              sFront = length / 2.0;
-
-    // Past the last stage, halfway to the end of the body, where diving alone would put it
-    if( !bundle.Windows().empty() )
-    {
-        double after = ( bundle.Windows().back().m_s1 + length - bundle.Runway() ) / 2.0;
-
-        if( after > bundle.Windows().back().m_s1 )
-            sFront = after;
-    }
-
-    for( const BRAID_BUNDLE::RUN& run : bundle.Runs() )
+    for( const BRAID_BUNDLE::RUN& run : bundle->Runs() )
     {
         REGROUP_HANDLE handle;
         double         s = 0.0;
 
-        handle.m_net = m_bundleNets[run.m_net];
-        handle.m_dives = bundle.Plan()->Dives( run.m_net )
-                         && bundle.DiveAt( run.m_net, handle.m_pos, s );
+        if( !bundle->Plan()->Dives( run.m_net ) || !bundle->DiveAt( run.m_net, handle.m_pos, s ) )
+            continue;
 
-        if( !handle.m_dives )
-            handle.m_pos = bundle.LanePoint( run.m_net, sFront );
+        if( bundle->Plan()->Regroupings( run.m_net ).size() < 2 )
+            continue;
 
-        handles.push_back( handle );
+        handle.m_net = nets[run.m_net];
+
+        if( !BeginRegroup( handle.m_net ) )
+            continue;
+
+        bool open = false;
+
+        for( size_t i = 1; i < m_regroupOptions.size(); i++ )
+            open |= m_regroupOptions[i].m_available;
+
+        EndRegroup( false );
+
+        if( open )
+            handles.push_back( handle );
     }
 
+    m_regroupHandles = handles;
+    m_regroupHandlesValid = true;
     return handles;
 }
 
@@ -1333,19 +1537,7 @@ bool BRAID_PLACER::BeginRegroup( NET_HANDLE aNet )
     m_regroupNet = aNet;
     m_regroupGroupsBefore = m_groups;
     m_regroupNudgesBefore = m_stageNudges;
-
-    // Where the grabbed handle is: the option that keeps the net up shows its lane there
-    VECTOR2I grabPos;
-    double   grabS = 0.0;
-
-    if( !m_bundle->DiveAt( net, grabPos, grabS ) )
-    {
-        for( const REGROUP_HANDLE& handle : RegroupHandles() )
-        {
-            if( handle.m_net == aNet )
-                grabS = m_bundle->ArclengthAt( handle.m_pos );
-        }
-    }
+    m_regroupHover = -1;
 
     // Problems the bundle has now: an option is not refused for what it cannot help
     std::set<BRAID_BUNDLE::PROBLEM_KIND> problemsNow;
@@ -1353,15 +1545,24 @@ bool BRAID_PLACER::BeginRegroup( NET_HANDLE aNet )
     for( const BRAID_BUNDLE::PROBLEM& problem : m_bundle->Problems() )
         problemsNow.insert( problem.m_kind );
 
-    auto handleOf =
-            [&]( const BRAID_BUNDLE& aBundle, bool& aDives )
+    auto divesIn =
+            [&]( const BRAID_BUNDLE& aBundle )
             {
                 VECTOR2I pos;
                 double   s = 0.0;
 
-                aDives = aBundle.Plan()->Dives( net ) && aBundle.DiveAt( net, pos, s );
+                return aBundle.Plan()->Dives( net ) && aBundle.DiveAt( net, pos, s );
+            };
 
-                return aDives ? pos : aBundle.LanePoint( net, grabS );
+    // The stage of the bundle on show where group aGroup (an index into its plan's groups)
+    // dives: a drop target
+    auto stageOf =
+            [&]( const BRAID_PLAN& aPlan, int aGroup )
+            {
+                const std::vector<int>& order = aPlan.StageOrder();
+                auto                    it = std::find( order.begin(), order.end(), aGroup );
+
+                return it == order.end() ? -1 : (int) ( it - order.begin() );
             };
 
     // The bundle nets, while what is on show is taken out to build the options
@@ -1392,13 +1593,24 @@ bool BRAID_PLACER::BeginRegroup( NET_HANDLE aNet )
         REGROUP_OPTION option;
         option.m_regroup = regroup;
 
+        if( regroup.m_kind == BRAID_PLAN::REGROUP_KIND::JOIN )
+            option.m_stage = stageOf( plan, regroup.m_group );
+
         if( regroup.m_kind == BRAID_PLAN::REGROUP_KIND::CURRENT )
         {
-            // The bundle on show, as it is
+            // The bundle on show, as it is; its target is the net's own stage
+            for( int k = 0; k < plan.StageCount(); k++ )
+            {
+                const std::vector<int>& nets = plan.StageNets( k );
+
+                if( std::find( nets.begin(), nets.end(), net ) != nets.end() )
+                    option.m_stage = k;
+            }
+
             putShown( std::move( current ) );
 
             option.m_nudges = m_stageNudges;
-            option.m_handle = handleOf( *m_bundle, option.m_dives );
+            option.m_dives = divesIn( *m_bundle );
             option.m_vias = m_bundle->ViaCount();
             option.m_stages = (int) m_bundle->Windows().size();
             option.m_fits = m_bundle->Fits();
@@ -1424,11 +1636,11 @@ bool BRAID_PLACER::BeginRegroup( NET_HANDLE aNet )
 
         if( !m_bundle || m_bundleNets != bundleNets )
         {
-            option.m_why = _( "gives no bundle" );
+            option.m_why = _( "the bundle cannot be built that way" );
         }
         else
         {
-            option.m_handle = handleOf( *m_bundle, option.m_dives );
+            option.m_dives = divesIn( *m_bundle );
             option.m_vias = m_bundle->ViaCount();
             option.m_stages = (int) m_bundle->Windows().size();
             option.m_fits = m_bundle->Fits();
@@ -1440,13 +1652,13 @@ bool BRAID_PLACER::BeginRegroup( NET_HANDLE aNet )
                 worse |= !problemsNow.count( problem.m_kind );
 
             if( !m_bundle->Plan()->UsesHandMadeGroups() )
-                option.m_why = _( "not a valid plan" );
+                option.m_why = _( "the nets would cross on one layer" );
             else if( option.m_bodyCollisions > 0 )
-                option.m_why = _( "collides" );
+                option.m_why = _( "the bundle would hit copper on the board" );
             else if( worse )
-                option.m_why = _( "does not fit" );
+                option.m_why = _( "the stages would not fit on the spine" );
             else if( option.m_dives != ( regroup.m_kind != BRAID_PLAN::REGROUP_KIND::SURFACE ) )
-                option.m_why = _( "no via spot" );
+                option.m_why = _( "no room for its vias" );
         }
 
         option.m_available = option.m_why.IsEmpty();
@@ -1467,28 +1679,164 @@ bool BRAID_PLACER::BeginRegroup( NET_HANDLE aNet )
 }
 
 
-int BRAID_PLACER::RegroupNearest( const VECTOR2I& aP ) const
+int BRAID_PLACER::RegroupNetIndex() const
 {
-    int    best = -1;
-    double bestDist = 0.0;
+    if( !IsRegrouping() )
+        return -1;
 
-    for( int i = 0; i < (int) m_regroupOptions.size(); i++ )
+    const std::vector<NET_HANDLE>& nets = m_regroupShown.front().m_nets;
+    auto                           it = std::find( nets.begin(), nets.end(), m_regroupNet );
+
+    return it == nets.end() ? -1 : (int) ( it - nets.begin() );
+}
+
+
+const BRAID_BUNDLE* BRAID_PLACER::RegroupBase() const
+{
+    return IsRegrouping() ? m_regroupShown.front().m_bundle.get() : nullptr;
+}
+
+
+int BRAID_PLACER::RegroupAt( const VECTOR2I& aP, int aReach ) const
+{
+    const BRAID_BUNDLE* base = RegroupBase();
+
+    if( !base )
+        return -1;
+
+    auto find =
+            [&]( BRAID_PLAN::REGROUP_KIND aKind, int aStage )
+            {
+                for( int i = 0; i < (int) m_regroupOptions.size(); i++ )
+                {
+                    const REGROUP_OPTION& option = m_regroupOptions[i];
+
+                    if( option.m_regroup.m_kind == aKind
+                        && ( aStage < 0 || option.m_stage == aStage ) )
+                    {
+                        return i;
+                    }
+                }
+
+                return -1;
+            };
+
+    double dist = 0.0;
+    double s = base->ArclengthAt( aP, &dist );
+
+    // Off the bundle, sideways or past an end: the net stays on the front layer
+    if( dist > aReach )
+        return find( BRAID_PLAN::REGROUP_KIND::SURFACE, -1 );
+
+    // Over a stage: that stage, joined, or the net's own (as it is)
+    for( const BRAID_BUNDLE::WINDOW& w : base->Windows() )
     {
-        const REGROUP_OPTION& option = m_regroupOptions[i];
-
-        if( !option.m_available )
+        if( s < w.m_s0 || s > w.m_s1 )
             continue;
 
-        double dist = ( option.m_handle - aP ).EuclideanNorm();
+        int join = find( BRAID_PLAN::REGROUP_KIND::JOIN, w.m_stage );
 
-        if( best < 0 || dist < bestDist )
-        {
-            best = i;
-            bestDist = dist;
-        }
+        return join >= 0 ? join : find( BRAID_PLAN::REGROUP_KIND::CURRENT, w.m_stage );
     }
 
-    return best;
+    // Open bundle: a stage of its own
+    return find( BRAID_PLAN::REGROUP_KIND::ALONE, -1 );
+}
+
+
+bool BRAID_PLACER::RegroupDropPoint( int aIndex, int aReach, VECTOR2I& aP ) const
+{
+    const BRAID_BUNDLE* base = RegroupBase();
+
+    if( !base || aIndex < 0 || aIndex >= (int) m_regroupOptions.size() )
+        return false;
+
+    const REGROUP_OPTION& option = m_regroupOptions[aIndex];
+    const double          length = base->Length();
+
+    switch( option.m_regroup.m_kind )
+    {
+    case BRAID_PLAN::REGROUP_KIND::CURRENT:
+    case BRAID_PLAN::REGROUP_KIND::JOIN:
+    {
+        if( option.m_stage < 0 || option.m_stage >= (int) base->Windows().size() )
+            return false;
+
+        const BRAID_BUNDLE::WINDOW& w = base->Windows()[option.m_stage];
+        aP = base->PointAt( ( w.m_s0 + w.m_s1 ) / 2.0 );
+        break;
+    }
+
+    case BRAID_PLAN::REGROUP_KIND::ALONE:
+    {
+        // The middle of the longest stretch between stages (or the bundle's ends)
+        double from = 0.0;
+        double best = -1.0;
+        double at = length / 2.0;
+
+        auto gap =
+                [&]( double aS0, double aS1 )
+                {
+                    if( aS1 - aS0 > best )
+                    {
+                        best = aS1 - aS0;
+                        at = ( aS0 + aS1 ) / 2.0;
+                    }
+                };
+
+        for( const BRAID_BUNDLE::WINDOW& w : base->Windows() )
+        {
+            gap( from, w.m_s0 );
+            from = w.m_s1;
+        }
+
+        gap( from, length );
+        aP = base->PointAt( at );
+        break;
+    }
+
+    case BRAID_PLAN::REGROUP_KIND::SURFACE:
+        aP = base->PointAt( length / 2.0, base->HalfWidth() + base->Pitch() + 2.0 * aReach );
+        break;
+    }
+
+    return RegroupAt( aP, aReach ) == aIndex;
+}
+
+
+int BRAID_PLACER::DragRegroupTo( const VECTOR2I& aP, int aReach )
+{
+    if( !IsRegrouping() )
+        return -1;
+
+    m_regroupHover = RegroupAt( aP, aReach );
+
+    const int target = m_regroupHover >= 0 && m_regroupOptions[m_regroupHover].m_available
+                               ? m_regroupHover
+                               : 0;
+
+    ChooseRegroup( target );
+    return m_regroupChosen;
+}
+
+
+wxString BRAID_PLACER::RegroupWords( int aIndex ) const
+{
+    if( aIndex < 0 || aIndex >= (int) m_regroupOptions.size() )
+        return wxEmptyString;
+
+    const REGROUP_OPTION& option = m_regroupOptions[aIndex];
+
+    switch( option.m_regroup.m_kind )
+    {
+    case BRAID_PLAN::REGROUP_KIND::CURRENT: return _( "stay as is" );
+    case BRAID_PLAN::REGROUP_KIND::JOIN:
+        return wxString::Format( _( "join stage %d" ), option.m_stage + 1 );
+    case BRAID_PLAN::REGROUP_KIND::ALONE:   return _( "dive alone (a new stage)" );
+    case BRAID_PLAN::REGROUP_KIND::SURFACE: return _( "stay on F.Cu" );
+    }
+
+    return wxEmptyString;
 }
 
 
@@ -1545,6 +1893,10 @@ void BRAID_PLACER::EndRegroup( bool aKeep )
     m_regroupOptions.clear();
     m_regroupShown.clear();
     m_regroupChosen = -1;
+    m_regroupHover = -1;
+
+    if( aKeep )
+        editDone();
 }
 
 

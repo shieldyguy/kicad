@@ -109,6 +109,75 @@ void BRAID_OVERLAY::SetMarks( const PNS::BRAID_PLACER& aPlacer )
 }
 
 
+BRAID_OVERLAY::BAND BRAID_OVERLAY::StageBand( const PNS::BRAID_BUNDLE& aBundle, int aStage )
+{
+    BAND band;
+
+    if( aStage < 0 || aStage >= (int) aBundle.Windows().size() )
+        return band;
+
+    const PNS::BRAID_BUNDLE::WINDOW& w = aBundle.Windows()[aStage];
+
+    band.m_width = KiROUND( aBundle.Width() );
+
+    for( int k = 0; k <= 16; k++ )
+        band.m_spine.push_back( aBundle.PointAt( w.m_s0 + ( w.m_s1 - w.m_s0 ) * k / 16.0 ) );
+
+    return band;
+}
+
+
+void BRAID_OVERLAY::SetRegroupTarget( const PNS::BRAID_PLACER& aPlacer )
+{
+    const int hover = aPlacer.RegroupHover();
+
+    if( !aPlacer.IsRegrouping() || hover < 0 || hover != aPlacer.ChosenRegroup() )
+        return;
+
+    const auto&               option = aPlacer.RegroupOptions()[hover];
+    const PNS::BRAID_BUNDLE*  base = aPlacer.RegroupBase();
+    const PNS::BRAID_BUNDLE*  shown = aPlacer.Bundle();
+    const int                 net = aPlacer.RegroupNetIndex();
+
+    if( !base || !shown || net < 0 )
+        return;
+
+    switch( option.m_regroup.m_kind )
+    {
+    case PNS::BRAID_PLAN::REGROUP_KIND::CURRENT:
+    case PNS::BRAID_PLAN::REGROUP_KIND::JOIN:
+        // The stage under the cursor, where it was when the drag began
+        m_lit.push_back( StageBand( *base, option.m_stage ) );
+        break;
+
+    case PNS::BRAID_PLAN::REGROUP_KIND::ALONE:
+        // Its own stage, where the bundle on show puts it
+        for( int k = 0; k < shown->Plan()->StageCount(); k++ )
+        {
+            const std::vector<int>& nets = shown->Plan()->StageNets( k );
+
+            if( std::find( nets.begin(), nets.end(), net ) != nets.end() )
+                m_lit.push_back( StageBand( *shown, k ) );
+        }
+
+        break;
+
+    case PNS::BRAID_PLAN::REGROUP_KIND::SURFACE:
+    {
+        // Its lane, the whole way on the front layer
+        BAND band;
+        band.m_width = KiROUND( shown->Pitch() * 0.6 );
+
+        for( int k = 0; k <= 64; k++ )
+            band.m_spine.push_back( shown->LanePoint( net, shown->Length() * k / 64.0 ) );
+
+        m_lit.push_back( std::move( band ) );
+        break;
+    }
+    }
+}
+
+
 void BRAID_OVERLAY::ViewDraw( int aLayer, VIEW* aView ) const
 {
     GAL*             gal = aView->GetGAL();
@@ -174,72 +243,92 @@ void BRAID_OVERLAY::ViewDraw( int aLayer, VIEW* aView ) const
     for( const RING& ring : m_rings )
         gal->DrawCircle( ring.m_pos, std::max<double>( ring.m_radius, 10 * px ) );
 
-    // Ghosts of a regroup drag: a ring where the handle would be, its cost beside it
-    const double ghostR = std::max<double>( m_viaRadius * 1.6, 7 * px );
-
-    gal->SetGlyphSize( VECTOR2D( 11 * px, 11 * px ) );
-    gal->SetHorizontalJustify( GR_TEXT_H_ALIGN_LEFT );
-    gal->SetVerticalJustify( GR_TEXT_V_ALIGN_CENTER );
-    gal->SetTextMirrored( false );
-    gal->SetFontBold( false );
-    gal->SetFontItalic( false );
-    gal->SetFontUnderlined( false );
-
-    for( const GHOST& ghost : m_ghosts )
+    // Lit: what the cursor would grab, or the drop target it is over; translucent, edged
+    for( const BAND& band : m_lit )
     {
-        const COLOR4D color = ghost.m_available ? ( ghost.m_chosen ? bright : aux ) : grey;
+        if( band.m_spine.size() < 2 )
+            continue;
 
-        gal->SetStrokeColor( color );
-        gal->SetFillColor( color.WithAlpha( 0.4 ) );
-        gal->SetIsFill( ghost.m_chosen );
-        gal->SetIsStroke( true );
-        gal->SetLineWidth( ( ghost.m_chosen ? 3 : 1.5 ) * px );
-        gal->DrawCircle( ghost.m_pos, ghostR );
+        std::vector<VECTOR2D> pts( band.m_spine.begin(), band.m_spine.end() );
+        const double          width = std::max<double>( band.m_width, 6 * px );
 
-        if( !ghost.m_available )
-        {
-            const VECTOR2D d( ghostR * 0.7, ghostR * 0.7 );
-            gal->DrawLine( VECTOR2D( ghost.m_pos ) - d, VECTOR2D( ghost.m_pos ) + d );
-            gal->DrawLine( VECTOR2D( ghost.m_pos ) + VECTOR2D( d.x, -d.y ),
-                           VECTOR2D( ghost.m_pos ) - VECTOR2D( d.x, -d.y ) );
-        }
+        gal->SetIsFill( true );
+        gal->SetIsStroke( false );
+        gal->SetFillColor( bright.WithAlpha( 0.25 ) );
+        gal->SetStrokeColor( bright.WithAlpha( 0.25 ) );
+        gal->DrawSegmentChain( pts, width );
 
         gal->SetIsFill( false );
+        gal->SetIsStroke( true );
+        gal->SetStrokeColor( bright );
         gal->SetLineWidth( 1.5 * px );
-        gal->BitmapText( ghost.m_label, VECTOR2I( ghost.m_pos ) + VECTOR2I( KiROUND( ghostR + 4 * px ), 0 ),
-                         ANGLE_HORIZONTAL );
+
+        for( double side : { -1.0, 1.0 } )
+        {
+            std::vector<VECTOR2D> edge;
+
+            for( size_t i = 0; i < pts.size(); i++ )
+            {
+                VECTOR2D t = pts[std::min( i + 1, pts.size() - 1 )] - pts[i == 0 ? 0 : i - 1];
+
+                if( t.EuclideanNorm() < 1.0 )
+                    continue;
+
+                t = t / t.EuclideanNorm();
+                edge.push_back( pts[i] + VECTOR2D( -t.y, t.x ) * ( side * width / 2.0 ) );
+            }
+
+            if( edge.size() >= 2 )
+                gal->DrawPolyline( edge );
+        }
     }
 
-    // Regroup handles: a via ring with a dot for a dive via, a small diamond for a front
-    // layer net; brighter under the cursor or in hand
+    // Where pressing on the bundle would add a spine point: a hollow square
+    if( m_addPoint )
+    {
+        const double   half = 4 * px;
+        const VECTOR2D p( *m_addPoint );
+
+        gal->SetIsFill( false );
+        gal->SetIsStroke( true );
+        gal->SetStrokeColor( bright );
+        gal->SetLineWidth( 1.5 * px );
+        gal->DrawRectangle( p - VECTOR2D( half, half ), p + VECTOR2D( half, half ) );
+    }
+
+    // Dive vias that may be dragged: a via ring with a dot, brighter under the cursor
     const double viaR = std::max<double>( m_viaRadius * 1.4, 5 * px );
-    const double diamond = 5 * px;
 
     for( const HANDLE& handle : m_handles )
     {
-        const bool    lit = handle.m_hover || handle.m_active;
-        const COLOR4D color = lit ? bright : aux;
+        const COLOR4D  color = handle.m_hover ? bright : aux;
         const VECTOR2D p( handle.m_pos );
 
         gal->SetStrokeColor( color );
         gal->SetFillColor( color );
         gal->SetIsStroke( true );
-        gal->SetLineWidth( ( lit ? 3 : 2 ) * px );
+        gal->SetLineWidth( ( handle.m_hover ? 3 : 2 ) * px );
+        gal->SetIsFill( false );
+        gal->DrawCircle( p, viaR );
+        gal->SetIsFill( true );
+        gal->DrawCircle( p, std::max( viaR / 3, 1.5 * px ) );
+    }
 
-        if( handle.m_dives )
-        {
-            gal->SetIsFill( false );
-            gal->DrawCircle( p, viaR );
-            gal->SetIsFill( true );
-            gal->DrawCircle( p, std::max( viaR / 3, 1.5 * px ) );
-        }
-        else
-        {
-            gal->SetIsFill( false );
-            gal->DrawLine( p + VECTOR2D( 0, -diamond ), p + VECTOR2D( diamond, 0 ) );
-            gal->DrawLine( p + VECTOR2D( diamond, 0 ), p + VECTOR2D( 0, diamond ) );
-            gal->DrawLine( p + VECTOR2D( 0, diamond ), p + VECTOR2D( -diamond, 0 ) );
-            gal->DrawLine( p + VECTOR2D( -diamond, 0 ), p + VECTOR2D( 0, -diamond ) );
-        }
+    // The via in hand, under the cursor: bright and filled over an open target, else a grey
+    // ring (dropping there keeps things as they are)
+    if( m_floating )
+    {
+        const VECTOR2D p( m_floating->m_pos );
+        const COLOR4D  color = m_floating->m_onTarget ? bright : grey;
+
+        gal->SetStrokeColor( color );
+        gal->SetFillColor( color.WithAlpha( 0.5 ) );
+        gal->SetIsStroke( true );
+        gal->SetIsFill( m_floating->m_onTarget );
+        gal->SetLineWidth( 3 * px );
+        gal->DrawCircle( p, viaR );
+        gal->SetIsFill( true );
+        gal->SetFillColor( color );
+        gal->DrawCircle( p, std::max( viaR / 3, 1.5 * px ) );
     }
 }

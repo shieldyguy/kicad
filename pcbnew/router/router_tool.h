@@ -26,6 +26,8 @@
 #include "pns_tool_base.h"
 #include <board_design_settings.h>
 
+#include <optional>
+
 class BRAID_OVERLAY;
 class EDIT_POINTS;
 class FOOTPRINT;
@@ -181,12 +183,17 @@ private:
     void updateBraidHandles();
 
     /**
-     * The braid handle under aPos, or -1.  Indices: the spine vertices, then the stage pills,
-     * then the regroup handles (m_braidVias): the nearest handle the cursor is on wins.
+     * The braid handle a press at aPos would grab, or -1.  Indices: the spine vertices, then
+     * the stages (a stage by its pill or anywhere on the bundle within its window), then the
+     * dive vias (m_braidVias).  Where they overlap a spine vertex wins, then a dive via, then a
+     * stage; the nearest of a kind.
      */
     int braidHandleAt( const VECTOR2I& aPos ) const;
 
-    /// A regroup drag: snap to the regrouping nearest aPos and show it.
+    /// How far from the bundle's spine a press still counts as on the bundle.
+    int braidReach() const;
+
+    /// A regroup drag: show the regrouping whose drop target aPos is over.
     void braidRegroupTo( PNS::BRAID_PLACER* aPlacer, const VECTOR2I& aPos );
 
     bool prepareInteractive( VECTOR2D aStartPosition );
@@ -218,22 +225,23 @@ private:
     int                          m_braidHover = -1;      // Handle under the cursor
     int                          m_braidTouched = -1;    // Handle last clicked or dragged
     int                          m_braidDrag = -1;       // Handle being dragged
-    double                       m_braidDragS = 0.0;     // Pill drag: arclength at the start
-    double                       m_braidDragNudge = 0.0; // Pill drag: the stage's nudge then
+    double                       m_braidDragS = 0.0;     // Stage drag: arclength at the start
+    double                       m_braidDragNudge = 0.0; // Stage drag: the stage's nudge then
+    std::optional<VECTOR2I>      m_braidAddAt;           // Cursor on the bundle, on no handle:
+                                                         // where a press adds a spine point
+    VECTOR2I                     m_braidCursor;          // Regroup drag: the via in hand
 
-    // Regroup handles, after the vertices and pills: every diving net's dive via, and while
-    // the cursor is on the bundle (m_braidShowFront) every front layer net's dive spot
+    // Dive vias that may be dragged (their nets have another open regrouping), after the
+    // vertices and stages
     struct BRAID_VIA_HANDLE
     {
         PNS::NET_HANDLE m_net;
         VECTOR2I        m_pos;
-        bool            m_dives;
     };
 
     std::vector<BRAID_VIA_HANDLE>  m_braidVias;
-    bool                           m_braidShowFront = false;
-    PNS::NET_HANDLE                m_braidRegroupNet = nullptr; // Net whose handle is dragged
-    std::unique_ptr<BRAID_OVERLAY> m_braidOverlay;    // Regroup handles, ghosts, marks
+    PNS::NET_HANDLE                m_braidRegroupNet = nullptr; // Net whose via is dragged
+    std::unique_ptr<BRAID_OVERLAY> m_braidOverlay;    // Via handles, lit targets, marks
     int                            m_braidMarks = 0;  // Marks last drawn, for the trace
 
     // A staggered via stack queued mid-route, committed after the PNS world is torn down.

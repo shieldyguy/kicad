@@ -21,6 +21,7 @@
 #ifndef __BRAID_OVERLAY_H
 #define __BRAID_OVERLAY_H
 
+#include <optional>
 #include <vector>
 
 #include <eda_item.h>
@@ -28,16 +29,19 @@
 #include <wx/string.h>
 
 namespace PNS {
+class BRAID_BUNDLE;
 class BRAID_PLACER;
 }
 
 /**
  * What the braid tool draws over a bundle being edited, besides the spine squares and stage
- * pills (EDIT_POINTS): the regroup handles (a via ring on each diving net's dive via, a small
- * diamond for a front layer net), the ghosts of a regroup drag with their costs, and the
- * collision marks in a colour no copper has (a magenta band over each stretch blocked on both
- * layers, a ring around what it hits and around each colliding body piece).  Sizes are in
- * screen pixels where they must read at any zoom.
+ * pills (EDIT_POINTS): a via ring on each dive via that may be dragged elsewhere, what the
+ * cursor would grab lit before the press (a stage's whole stretch, the spot a new spine point
+ * would go), and in a regroup drag the via floating under the cursor and the drop target it is
+ * over lit.  The collision marks are in a colour no copper has (a magenta band over each
+ * stretch blocked on both layers, a ring around what it hits and around each colliding body
+ * piece).  No text: what things cost is said in the message panel.  Sizes are in screen pixels
+ * where they must read at any zoom.
  */
 class BRAID_OVERLAY : public EDA_ITEM
 {
@@ -45,17 +49,14 @@ public:
     struct HANDLE
     {
         VECTOR2I m_pos;
-        bool     m_dives = false;
         bool     m_hover = false;
-        bool     m_active = false;
     };
 
-    struct GHOST
+    /// The via in hand during a regroup drag, under the cursor.
+    struct FLOATING
     {
         VECTOR2I m_pos;
-        wxString m_label;
-        bool     m_available = false;
-        bool     m_chosen = false;
+        bool     m_onTarget = false;   ///< Over an open drop target.
     };
 
     struct BAND
@@ -87,11 +88,23 @@ public:
 
     int MarkCount() const { return (int) ( m_bands.size() + m_rings.size() ); }
 
-    std::vector<HANDLE> m_handles;
-    std::vector<GHOST>  m_ghosts;
-    std::vector<BAND>   m_bands;
-    std::vector<RING>   m_rings;
-    int                 m_viaRadius = 0;
+    /// A band over stage aStage's window of aBundle, across the whole bundle.
+    static BAND StageBand( const PNS::BRAID_BUNDLE& aBundle, int aStage );
+
+    /**
+     * In a regroup drag, light the drop target the cursor is over when it is open: the stage
+     * joined (or the net's own), the stage of its own it would get, or its lane on the front
+     * layer.  Nothing when the target is not open or there is none.
+     */
+    void SetRegroupTarget( const PNS::BRAID_PLACER& aPlacer );
+
+    std::vector<HANDLE>     m_handles;
+    std::optional<FLOATING> m_floating;
+    std::optional<VECTOR2I> m_addPoint;   ///< Where pressing on the bundle adds a spine point.
+    std::vector<BAND>       m_lit;        ///< Lit: what would be grabbed, or the drop target.
+    std::vector<BAND>       m_bands;
+    std::vector<RING>       m_rings;
+    int                     m_viaRadius = 0;
 };
 
 #endif // __BRAID_OVERLAY_H
