@@ -110,6 +110,7 @@
  *           {"fan_handle": x},                  // 0.1 (tight) .. 0.5 (loose); 1/3 by default
  *           {"fan_pad_run": mm},                // straight out of the pad first; 0 by default
  *           {"via_fan": true | false},          // pads off the layer reached by vias; on
+ *           {"arcs": true | false},             // the curves as arc tracks (on), or chords
  *           {"other_layer": "B.Cu"},
  *           {"peel_offs": true | false},        // nets leave along the way; on by default
  *           {"exit": {"net": "A3", "at": mm | "end" | "auto"}},   // mm along the spine
@@ -1224,6 +1225,22 @@ private:
             return true;
         }
 
+        // The copper as arcs and lines, or as chords (BRAID_FAN_PARAMS::m_arcs)
+        if( op == "arcs" )
+        {
+            if( !arg.is_boolean() )
+            {
+                aWhy = "arcs is true or false";
+                return false;
+            }
+
+            if( m_placer->FanParams().m_arcs == arg.get<bool>() )
+                aResult["note"] = "no change";
+
+            m_placer->SetArcs( arg.get<bool>() );
+            return true;
+        }
+
         // The via fan (BRAID_FAN_PARAMS::m_viaFan): on or off
         if( op == "via_fan" )
         {
@@ -1761,6 +1778,36 @@ private:
 
         out["nets"] = netList;
 
+        // The copper's pieces: arcs and straight segments, the body's and the fans' apart
+        int arcs = 0;
+        int lines = 0;
+        int bodyPieces = 0;
+        int fanPieces = 0;
+
+        for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+        {
+            for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+            {
+                if( piece.m_kind != PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
+                    continue;
+
+                const int n = piece.m_line.ShapeCount();
+
+                arcs += (int) piece.m_line.ArcCount();
+                lines += n - (int) piece.m_line.ArcCount();
+                ( piece.m_fan ? fanPieces : bodyPieces ) += n;
+            }
+        }
+
+        out["copper"] = { { "arcs", arcs },
+                          { "segments", lines },
+                          { "body_pieces", bodyPieces },
+                          { "fan_pieces", fanPieces },
+                          { "pieces_per_net", bundle->Runs().empty()
+                                                      ? 0.0
+                                                      : ( arcs + lines )
+                                                                / (double) bundle->Runs().size() } };
+
         out["counts"] = { { "nets", (int) bundle->Runs().size() },
                           { "vias", bundle->ViaCount() },
                           { "stages", (int) bundle->Windows().size() },
@@ -2018,7 +2065,8 @@ private:
                                     { "via_fan_candidates", fan.m_viaFanCandidates },
                                     { "escape_spots", fan.m_escapeSpots },
                                     { "via_in_pad", fan.m_viaInPad },
-                                    { "facing_rows", fan.m_facingRows } } },
+                                    { "facing_rows", fan.m_facingRows },
+                                    { "arcs", fan.m_arcs } } },
                          { "row_alongside", { { "on", placer->RowAlongside() },
                                               { "pads", placer->RowPads() },
                                               { "angle_deg", placer->RowAngle() } } },
@@ -3312,6 +3360,149 @@ BOOST_AUTO_TEST_CASE( SizeSteps )
     BOOST_CHECK_CLOSE( undone["width_mm"]["plain"].get<double>(),
                        plain["width_mm"]["plain"].get<double>(), 1e-6 );
     BOOST_CHECK_CLOSE( undone["sizes"]["ramp_slope"].get<double>(), 1.0, 1e-6 );
+}
+
+
+/**
+ * Arcs through the driver, accepted and checked by KiCad's DRC: band A bent over the holes and
+ * band B (a reversal: stages, so ramps and crossings) on the 2-layer board, and the peel bus,
+ * each job run with arcs on and with arcs off.  With arcs the accepted copper has arc tracks and
+ * fewer pieces, the snapshot's "copper" says so, and the DRC finds nothing on the accepted copper
+ * (no more errors on the board than the chords give).
+ */
+BOOST_AUTO_TEST_CASE( ArcsAcceptDrcClean )
+{
+    struct JOB
+    {
+        const char* m_name;
+        const char* m_folder;
+        const char* m_board;
+        json        m_bundles;
+    };
+
+    auto bundle =
+            []( const char* aName, const char* aPads, const json& aSpine )
+            {
+                return json( { { "name", aName },
+                               { "pads", json::array( { aPads } ) },
+                               { "spine", aSpine } } );
+            };
+
+    const std::vector<JOB> jobs = {
+        { "two_layer", "braid_test", "braid_test.kicad_pcb",
+          json::array( { bundle( "A", "J1", json::parse( "[[55, 60.89], [86, 60], [106, 65], [145, 60.89]]" ) ),
+                         bundle( "B", "J3", json::parse( "[[55, 90.35], [145, 90.35]]" ) ) } ) },
+        { "peel", "braid_peel", "braid_peel.kicad_pcb",
+          json::array( { bundle( "P", "J1", json::parse( "[[55, 63.43], [189, 63.43]]" ) ) } ) },
+    };
+
+    for( const JOB& j : jobs )
+    {
+        std::map<bool, int>  pieces;
+        std::map<bool, int>  arcs;
+        std::map<bool, int>  errors;
+
+        for( bool on : { false, true } )
+        {
+            BOOST_TEST_CONTEXT( j.m_name << ( on ? ", arcs" : ", chords" ) )
+            {
+                const std::filesystem::path out =
+                        std::filesystem::temp_directory_path()
+                        / ( std::string( "braid_drive_arcs_" ) + j.m_name + ( on ? "_on" : "_off" ) );
+                const std::filesystem::path board =
+                        std::filesystem::path( KI_TEST::GetPcbnewTestDataDir() ) / j.m_folder
+                        / j.m_board;
+
+                std::filesystem::remove_all( out );
+                std::filesystem::create_directories( out );
+
+                json bundles = json::array();
+
+                for( const json& b : j.m_bundles )
+                {
+                    const json steps = json::array( { { { "spine", b["spine"] } },
+                                                      { { "arcs", on } },
+                                                      { { "snapshot", b["name"].get<std::string>() } },
+                                                      { { "accept", true } },
+                                                      { { "drc", true } } } );
+
+                    bundles.push_back( { { "name", b["name"] }, { "pads", b["pads"] },
+                                         { "steps", steps } } );
+                }
+
+                const json job = { { "board", board.string() },
+                                   { "out_board", "out.kicad_pcb" },
+                                   { "bundles", bundles } };
+                const std::filesystem::path jobFile = out / "arcs.json";
+
+                {
+                    std::ofstream file( jobFile );
+                    file << job.dump( 2 );
+                }
+
+                BRAID_DRIVE drive;
+                BOOST_REQUIRE_MESSAGE( drive.Run( jobFile, out ), drive.Error() );
+
+                int ours = 0;
+                int total = 0;
+
+                for( const BUNDLE_RECORD& r : drive.Records() )
+                {
+                    BOOST_CHECK_MESSAGE( r.accepted, r.name << " not accepted: " << r.why );
+                    BOOST_REQUIRE_EQUAL( r.steps.size(), 5 );
+
+                    const json& drc = r.steps[4];
+                    BOOST_REQUIRE( drc["ok"].get<bool>() );
+                    ours += (int) drc["accepted_copper"].size();
+                    total = drc["errors"].get<int>();
+
+                    std::ifstream in( out / ( r.name + ".json" ) );
+                    const json    snap = json::parse( in );
+
+                    BOOST_CHECK_EQUAL( snap["shape"]["fan"]["arcs"].get<bool>(), on );
+                    BOOST_TEST_MESSAGE( j.m_name << " " << r.name << ( on ? " arcs: " : " chords: " )
+                                        << snap["copper"].dump() << ", drc " << drc["errors"]
+                                        << " errors, " << drc["accepted_copper"].size()
+                                        << " on the accepted copper" );
+                }
+
+                BOOST_CHECK_EQUAL( ours, 0 );
+                errors[on] = total;
+
+                // The saved board: arc tracks with arcs, none without
+                std::unique_ptr<BOARD> saved =
+                        KI_TEST::ReadBoardFromFileOrStream( drive.OutBoard().string() );
+                BOOST_REQUIRE( saved );
+
+                // The bundles' nets are named after them (A1.., B1.., P1..)
+                for( PCB_TRACK* track : saved->Tracks() )
+                {
+                    bool bundleNet = false;
+
+                    for( const BUNDLE_RECORD& r : drive.Records() )
+                        bundleNet |= track->GetNetname().StartsWith( wxString( r.name ) );
+
+                    if( !bundleNet )
+                        continue;
+
+                    if( track->Type() == PCB_ARC_T )
+                        arcs[on]++;
+
+                    if( track->Type() != PCB_VIA_T )
+                        pieces[on]++;
+                }
+            }
+        }
+
+        BOOST_TEST_MESSAGE( j.m_name << ": accepted track pieces " << pieces[false]
+                            << " as chords, " << pieces[true] << " with arcs (" << arcs[true]
+                            << " arcs); drc errors on the board " << errors[false] << " / "
+                            << errors[true] );
+        BOOST_CHECK_EQUAL( arcs[false], 0 );
+        BOOST_CHECK_GT( arcs[true], 0 );
+        BOOST_CHECK_LT( pieces[true], pieces[false] );
+        BOOST_CHECK_LE( errors[true], errors[false] );
+    }
 }
 
 

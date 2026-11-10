@@ -319,6 +319,15 @@ const std::vector<BRAID_PARAM>& BraidParams()
           nullptr,
           []( PLACER& p, double v ) { return p.SetFacingRows( v != 0.0 ); } },
 
+        { "arcs", _( "Arcs" ), wxEmptyString, KIND::CHECK, 0.0, 1.0, 1.0, 1.0, _( "on" ),
+          wxEmptyString, wxEmptyString,
+          _( "The curves as arc tracks: the corners as arcs concentric with the spine's, the ramps, "
+             "crossings and fans as arcs within 3 micrometres of their curves.  Off, they are "
+             "short straight segments." ),
+          []( const PLACER& p ) { return p.FanParams().m_arcs ? 1.0 : 0.0; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetArcs( v != 0.0 ); } },
+
         { "peel_offs", _( "Nets leave along the way" ), wxEmptyString, KIND::CHECK, 0.0, 1.0,
           1.0, 1.0, _( "on" ), wxEmptyString, wxEmptyString,
           _( "Each net goes to its first pad beside the spine and peels off there; the rest "
