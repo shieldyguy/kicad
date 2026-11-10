@@ -26,7 +26,8 @@
 #include <vector>
 
 #include <wx/event.h>
-#include <wx/frame.h>
+#include <wx/panel.h>
+#include <wx/scrolwin.h>
 #include <wx/timer.h>
 
 class EDA_DRAW_FRAME;
@@ -158,45 +159,31 @@ struct BRAID_PANEL_LINK
     void Deliver( const BRAID_PANEL_CHANGE& aChange ) const;
 };
 
+
 /**
- * The braid router's settings panel: a small floating tool window over the board while Route
- * Braid is active with a bundle.  Its controls change the live bundle as they move, through the
- * router tool (each change is posted to it as a BRAID_PANEL_CHANGE and applied in the tool's
- * event loop, where the placer is safe to change).
+ * The braid router's settings panel: a pane of the board editor's frame (an AUI pane, in the
+ * Properties pane's place while Route Braid is active), its parameters in collapsible groups,
+ * scrolled when taller than the pane.  Its controls change the live bundle as they move,
+ * through the router tool (BRAID_PANEL_LINK).
  *
- * It never keeps the keyboard from the canvas: it is shown without being activated, focus goes
- * back to the canvas after every completed change, and keys pressed while it has the focus (but
- * for typing into a number) are passed on to the canvas, as the router's status popups do.
+ * It never keeps the keyboard from the canvas for long: focus goes back to the canvas after a
+ * click on a check box, a choice or a reset, and keys pressed while it has the focus (but for
+ * typing into a number) are passed on to the canvas.  While a slider is dragged or a number
+ * stepped the focus stays with the control.
  */
-class BRAID_PANEL : public wxFrame
+class BRAID_PANEL : public wxPanel
 {
 public:
     using HANDLER = std::function<void( const BRAID_PANEL_CHANGE& )>;
 
-    BRAID_PANEL( EDA_DRAW_FRAME* aFrame, HANDLER aHandler );
+    BRAID_PANEL( wxWindow* aParent, EDA_DRAW_FRAME* aFrame );
     ~BRAID_PANEL() override;
 
-    /// Show the panel where it was last (first time: the canvas's top left), not activated.
-    void Appear();
+    /// Where the changes go (the router tool); none drops them.
+    void SetHandler( HANDLER aHandler ) { m_handler = std::move( aHandler ); }
 
-    /// Hide it, keeping its position for the next Appear().
-    void Disappear();
-
-    /// What became of the panel, for the state handler.
-    enum class STATE
-    {
-        MOVED,      ///< The user moved it.
-        HIDDEN,     ///< Hidden (Disappear()): Route Braid has no bundle in hand.
-        CLOSED      ///< The user closed it (its close box).
-    };
-
-    using STATE_HANDLER = std::function<void( STATE, const wxPoint& )>;
-
-    /// Told when the panel moves, hides or is closed, with its position: to keep them on disk.
-    void SetStateHandler( STATE_HANDLER aHandler ) { m_stateHandler = std::move( aHandler ); }
-
-    /// Where the next Appear() shows it (kept from an earlier session); on no display, ignored.
-    void SetKeptPosition( const wxPoint& aPosition );
+    /// End a run of changes open (the panel is hidden, the bundle gone).
+    void EndRun() { endRun(); }
 
     /// The layers the LAYER control offers: PNS layer and name, the front layer left out.
     using LAYER_LIST = std::vector<std::pair<int, wxString>>;
@@ -231,22 +218,21 @@ private:
     /// Give the keyboard back to the canvas (unless the user is typing into a number).
     void giveBackFocus( bool aEvenFromText = false );
 
+    /// The groups opened or closed, or labels grew: the scrolled area follows.
+    void relayout();
+
     void onCharHook( wxKeyEvent& aEvent );
-    void onClose( wxCloseEvent& aEvent );
-    void onMove( wxMoveEvent& aEvent );
     void onRunTimer( wxTimerEvent& aEvent );
 
     EDA_DRAW_FRAME*         m_frame;
     HANDLER                 m_handler;
+    wxScrolledWindow*       m_scroll;
     std::vector<ROW>        m_rows;
     wxStaticText*           m_viaType;
     wxTimer                 m_runTimer;
     int                     m_runParam;      ///< The parameter of the run open, or -1.
     bool                    m_syncing;       ///< Setting controls from the placer: no events.
-    bool                    m_placing;       ///< Appear() placing it: not the user's move.
-    STATE_HANDLER           m_stateHandler;
     std::vector<double>     m_shown;         ///< The values last synced, per parameter.
-    std::optional<wxPoint>  m_position;      ///< Where the user left it.
 };
 
 #endif // BRAID_PANEL_H

@@ -25,8 +25,9 @@
 #include <wx/button.h>
 #include <wx/checkbox.h>
 #include <wx/choice.h>
-#include <wx/display.h>
+#include <wx/collpane.h>
 #include <wx/panel.h>
+#include <wx/scrolwin.h>
 #include <wx/settings.h>
 #include <wx/sizer.h>
 #include <wx/slider.h>
@@ -45,6 +46,29 @@
 
 /// Milliseconds of quiet that end a run of changes (a slider drag, typing, stepping a number).
 static constexpr int RUN_QUIET_MS = 600;
+
+
+/// The panel's groups: each starts at its first parameter (BraidParams() order) and runs to
+/// the next.  Shown as collapsible headings.
+struct BRAID_GROUP
+{
+    const char* m_firstKey;
+    wxString    m_title;
+};
+
+
+static const std::vector<BRAID_GROUP>& braidGroups()
+{
+    static const std::vector<BRAID_GROUP> groups = {
+        { "lane_gap",        _( "Tracks and vias" ) },
+        { "crossing_length", _( "Crossings and layers" ) },
+        { "fan_style",       _( "Fans" ) },
+        { "via_fan",         _( "Via fan and escapes" ) },
+        { "peel_offs",       _( "Nets leaving along the way" ) },
+    };
+
+    return groups;
+}
 
 
 static double toMm( int aIU )
@@ -132,6 +156,15 @@ const std::vector<BRAID_PARAM>& BraidParams()
           },
           []( const PLACER& p ) { return toMm( p.OwnBendRadius() ); },
           []( PLACER& p, double v ) { return p.SetMinBendRadius( fromMm( v ) ); } },
+
+        { "arcs", _( "Arcs" ), wxEmptyString, KIND::CHECK, 0.0, 1.0, 1.0, 1.0, _( "on" ),
+          wxEmptyString, wxEmptyString,
+          _( "The curves as arc tracks: the corners as arcs concentric with the spine's, the ramps, "
+             "crossings and fans as arcs within 3 micrometres of their curves.  Off, they are "
+             "short straight segments." ),
+          []( const PLACER& p ) { return p.FanParams().m_arcs ? 1.0 : 0.0; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetArcs( v != 0.0 ); } },
 
         { "crossing_length", _( "Crossing length" ), _( "%" ), KIND::SLIDER, 100.0,
           std::floor( 100.0 * PLACER::MAX_CROSSING_SLOPE / PLACER::MIN_CROSSING_SLOPE ), 1.0,
@@ -334,15 +367,6 @@ const std::vector<BRAID_PARAM>& BraidParams()
           nullptr,
           []( PLACER& p, double v ) { return p.SetFacingRows( v != 0.0 ); } },
 
-        { "arcs", _( "Arcs" ), wxEmptyString, KIND::CHECK, 0.0, 1.0, 1.0, 1.0, _( "on" ),
-          wxEmptyString, wxEmptyString,
-          _( "The curves as arc tracks: the corners as arcs concentric with the spine's, the ramps, "
-             "crossings and fans as arcs within 3 micrometres of their curves.  Off, they are "
-             "short straight segments." ),
-          []( const PLACER& p ) { return p.FanParams().m_arcs ? 1.0 : 0.0; },
-          nullptr,
-          []( PLACER& p, double v ) { return p.SetArcs( v != 0.0 ); } },
-
         { "peel_offs", _( "Nets leave along the way" ), wxEmptyString, KIND::CHECK, 0.0, 1.0,
           1.0, 1.0, _( "on" ), wxEmptyString, wxEmptyString,
           _( "Each net goes to its first pad beside the spine and peels off there; the rest "
@@ -503,23 +527,18 @@ void BRAID_PANEL_LINK::Deliver( const BRAID_PANEL_CHANGE& aChange ) const
 }
 
 
-BRAID_PANEL::BRAID_PANEL( EDA_DRAW_FRAME* aFrame, HANDLER aHandler ) :
-        wxFrame( aFrame, wxID_ANY, _( "Braid" ), wxDefaultPosition, wxDefaultSize,
-                 wxCAPTION | wxCLOSE_BOX | wxFRAME_TOOL_WINDOW | wxFRAME_FLOAT_ON_PARENT
-                         | wxFRAME_NO_TASKBAR ),
+BRAID_PANEL::BRAID_PANEL( wxWindow* aParent, EDA_DRAW_FRAME* aFrame ) :
+        wxPanel( aParent, wxID_ANY ),
         m_frame( aFrame ),
-        m_handler( std::move( aHandler ) ),
+        m_scroll( nullptr ),
         m_viaType( nullptr ),
         m_runTimer( this ),
         m_runParam( -1 ),
-        m_syncing( false ),
-        m_placing( false )
+        m_syncing( false )
 {
     build();
 
     Bind( wxEVT_CHAR_HOOK, &BRAID_PANEL::onCharHook, this );
-    Bind( wxEVT_CLOSE_WINDOW, &BRAID_PANEL::onClose, this );
-    Bind( wxEVT_MOVE, &BRAID_PANEL::onMove, this );
     Bind( wxEVT_TIMER, &BRAID_PANEL::onRunTimer, this, m_runTimer.GetId() );
 }
 
@@ -536,12 +555,15 @@ void BRAID_PANEL::build()
 
     const std::vector<BRAID_PARAM>& params = BraidParams();
 
-    wxPanel*         panel = new wxPanel( this );
-    wxBoxSizer*      top = new wxBoxSizer( wxVERTICAL );
-    wxFlexGridSizer* grid = new wxFlexGridSizer( 5, FromDIP( 2 ), FromDIP( 6 ) );
-    wxString         notes;
+    // Scrolled when taller than the pane; a collapsible heading per group
+    m_scroll = new wxScrolledWindow( this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                     wxVSCROLL );
+    m_scroll->SetScrollRate( 0, FromDIP( 8 ) );
 
-    grid->AddGrowableCol( 1 );
+    wxBoxSizer*      top = new wxBoxSizer( wxVERTICAL );
+    wxFlexGridSizer* grid = nullptr;
+    wxWindow*        panel = nullptr;
+    wxString         notes;
 
     m_rows.resize( params.size() );
     m_shown.assign( params.size(), std::nan( "" ) );
@@ -550,7 +572,45 @@ void BRAID_PANEL::build()
     {
         const BRAID_PARAM& param = params[i];
         ROW&               row = m_rows[i];
-        wxStaticText*      name = new wxStaticText( panel, wxID_ANY, param.m_name );
+
+        // A group begins (or the first parameter is in none): its heading, its own grid
+        const BRAID_GROUP* begins = nullptr;
+
+        for( const BRAID_GROUP& group : braidGroups() )
+        {
+            if( std::string( group.m_firstKey ) == param.m_key )
+                begins = &group;
+        }
+
+        if( begins || !grid )
+        {
+            if( grid && panel )
+            {
+                wxBoxSizer* inner = new wxBoxSizer( wxVERTICAL );
+                inner->Add( grid, 0, wxEXPAND | wxALL, FromDIP( 4 ) );
+                panel->SetSizer( inner );
+            }
+
+            wxCollapsiblePane* pane = new wxCollapsiblePane( m_scroll, wxID_ANY,
+                                                             begins ? begins->m_title
+                                                                    : wxString( _( "Braid" ) ),
+                                                             wxDefaultPosition, wxDefaultSize,
+                                                             wxCP_DEFAULT_STYLE
+                                                                     | wxCP_NO_TLW_RESIZE );
+            pane->Expand();
+            pane->Bind( wxEVT_COLLAPSIBLEPANE_CHANGED,
+                        [this]( wxCollapsiblePaneEvent& )
+                        {
+                            relayout();
+                        } );
+            top->Add( pane, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP( 4 ) );
+
+            panel = pane->GetPane();
+            grid = new wxFlexGridSizer( 5, FromDIP( 2 ), FromDIP( 6 ) );
+            grid->AddGrowableCol( 1 );
+        }
+
+        wxStaticText* name = new wxStaticText( panel, wxID_ANY, param.m_name );
         wxWindow*          control = nullptr;
 
         grid->Add( name, 0, wxALIGN_CENTER_VERTICAL );
@@ -733,95 +793,38 @@ void BRAID_PANEL::build()
         }
     }
 
-    top->Add( grid, 0, wxEXPAND | wxALL, FromDIP( 8 ) );
+    if( grid && panel )
+    {
+        wxBoxSizer* inner = new wxBoxSizer( wxVERTICAL );
+        inner->Add( grid, 0, wxEXPAND | wxALL, FromDIP( 4 ) );
+        panel->SetSizer( inner );
+    }
 
     if( !notes.IsEmpty() )
     {
-        wxStaticText* text = new wxStaticText( panel, wxID_ANY, notes );
+        wxStaticText* text = new wxStaticText( m_scroll, wxID_ANY, notes );
         text->SetForegroundColour( wxSystemSettings::GetColour( wxSYS_COLOUR_GRAYTEXT ) );
-        text->Wrap( FromDIP( 360 ) );
-        top->Add( text, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP( 8 ) );
+        text->Wrap( FromDIP( 300 ) );
+        top->Add( text, 0, wxEXPAND | wxALL, FromDIP( 8 ) );
     }
 
-    panel->SetSizer( top );
+    m_scroll->SetSizer( top );
 
-    wxBoxSizer* frameSizer = new wxBoxSizer( wxVERTICAL );
-    frameSizer->Add( panel, 1, wxEXPAND );
-    SetSizerAndFit( frameSizer );
+    wxBoxSizer* outer = new wxBoxSizer( wxVERTICAL );
+    outer->Add( m_scroll, 1, wxEXPAND );
+    SetSizer( outer );
+    relayout();
 }
 
 
-void BRAID_PANEL::SetKeptPosition( const wxPoint& aPosition )
+void BRAID_PANEL::relayout()
 {
-    m_position = aPosition;
-}
-
-
-void BRAID_PANEL::Appear()
-{
-    if( IsShown() )
+    if( !m_scroll )
         return;
 
-    // A position kept from a screen no longer there (a display unplugged): the canvas's corner
-    if( m_position && wxDisplay::GetFromPoint( *m_position ) == wxNOT_FOUND )
-    {
-        BRAID_TRACE( wxT( "panel: kept position (%d, %d) is on no display; back to the canvas" ),
-                     m_position->x, m_position->y );
-        m_position.reset();
-    }
-
-    if( !m_position )
-    {
-        wxWindow* canvas = m_frame->GetCanvas();
-        m_position = canvas->GetScreenPosition() + wxPoint( FromDIP( 16 ), FromDIP( 16 ) );
-    }
-
-    m_placing = true;
-    SetPosition( *m_position );
-    m_placing = false;
-
-    BRAID_TRACE( wxT( "panel shown at (%d, %d)" ), m_position->x, m_position->y );
-
-#if defined( __WXOSX__ ) || defined( __WXMSW__ )
-    // Shown, never made the key window: the canvas keeps the keyboard
-    ShowWithoutActivating();
-#else
-    Show( true );
-#endif
-
-    giveBackFocus( true );
-}
-
-
-void BRAID_PANEL::Disappear()
-{
-    endRun();
-
-    if( !IsShown() )
-        return;
-
-    m_position = GetPosition();
-    Show( false );
-
-    BRAID_TRACE( wxT( "panel hidden; position (%d, %d) kept" ), m_position->x, m_position->y );
-
-    if( m_stateHandler )
-        m_stateHandler( STATE::HIDDEN, *m_position );
-}
-
-
-void BRAID_PANEL::onMove( wxMoveEvent& aEvent )
-{
-    aEvent.Skip();
-
-    // Moved by the user (not placed by Appear()): where it goes, it stays, on disk too
-    if( m_placing || !IsShown() )
-        return;
-
-    m_position = GetPosition();
-
-    if( m_stateHandler )
-        m_stateHandler( STATE::MOVED, *m_position );
+    m_scroll->FitInside();
+    m_scroll->Layout();
+    Layout();
 }
 
 
@@ -972,14 +975,7 @@ void BRAID_PANEL::Sync( const PNS::BRAID_PLACER* aPlacer, const LAYER_LIST& aLay
     m_syncing = false;
 
     // Labels may have grown
-    if( wxSizer* sizer = GetSizer() )
-    {
-        wxSize size = sizer->GetMinSize();
-
-        size.IncTo( GetClientSize() );
-        sizer->Layout();
-        SetClientSize( size );
-    }
+    relayout();
 }
 
 
@@ -1050,10 +1046,7 @@ void BRAID_PANEL::giveBackFocus( bool aEvenFromText )
 
     if( m_frame && m_frame->GetCanvas() )
     {
-        // The board's window has the keyboard again (the panel floats over it regardless)
-        if( IsActive() )
-            m_frame->Raise();
-
+        // The board's window has the keyboard again
         m_frame->GetCanvas()->SetFocus();
     }
 }
@@ -1082,9 +1075,8 @@ void BRAID_PANEL::onCharHook( wxKeyEvent& aEvent )
         return;
     }
 
-    // Any other key is the board's: hotkeys keep working while the panel has the focus.  As
-    // the router's status popups do it (key events from a floating window do not reach the
-    // canvas on their own on macOS).
+    // Any other key is the board's: hotkeys keep working while the panel has the focus (and
+    // while it floats, when key events do not reach the canvas on their own on macOS)
     BRAID_TRACE( wxT( "panel: key %d passed to the canvas" ), aEvent.GetKeyCode() );
 
     aEvent.SetEventType( wxEVT_CHAR );
@@ -1093,23 +1085,3 @@ void BRAID_PANEL::onCharHook( wxKeyEvent& aEvent )
 }
 
 
-void BRAID_PANEL::onClose( wxCloseEvent& aEvent )
-{
-    // Closing hides it (the router tool keeps it closed until shown again from the router's
-    // menu); it is the router tool's to destroy
-    if( aEvent.CanVeto() )
-    {
-        aEvent.Veto();
-        Disappear();
-
-        BRAID_TRACE( wxT( "panel closed by the user" ) );
-
-        if( m_stateHandler && m_position )
-            m_stateHandler( STATE::CLOSED, *m_position );
-
-        giveBackFocus( true );
-        return;
-    }
-
-    aEvent.Skip();
-}

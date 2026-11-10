@@ -147,10 +147,6 @@ public:
         int   design_blocks_panel_docked_width;
         int   design_blocks_panel_float_width;
         int   design_blocks_panel_float_height;
-        bool  show_braid_panel;         ///< The braid router's panel, unless the user closed it.
-        bool  braid_panel_placed;       ///< braid_panel_x/y were kept (the user had it out).
-        int   braid_panel_x;            ///< Screen position of the braid panel.
-        int   braid_panel_y;
     };
 
     struct DIALOG_EXPORT_D356

@@ -73,6 +73,8 @@ const VIA_STACK_PRESET* MatchPendingStackExpansion( PCB_VIA* aVia, const std::se
 PCB_LAYER_ID ViaStackTargetLayer( PCB_LAYER_ID aStart, PCB_LAYER_ID aEnd, PCB_LAYER_ID aCurrent );
 
 
+class PCB_EDIT_FRAME;
+
 class ROUTER_TOOL : public PNS::TOOL_BASE
 {
 public:
@@ -201,18 +203,22 @@ private:
     bool braidLayerCommand( const TOOL_EVENT& aEvent, bool aForceVia );
 
     /**
-     * The braid panel (BRAID_PANEL): shown with the bundle's values while a bundle is drawn or
-     * edited, its controls disabled between bundles, hidden when the tool ends (aShow false).
+     * The braid panel (BRAID_PANEL, the frame's pane in the Properties pane's place): shown
+     * while Route Braid is active, with the bundle's values while a bundle is drawn or edited,
+     * its controls disabled between bundles, hidden when the tool ends (aShow false).
      */
     void showBraidPanel( bool aShow );
 
     /// How the braid panel's changes reach the routing loop: at once while it waits.
     BRAID_PANEL_LINK braidPanelLink();
 
-    /// The braid panel is wanted (KiCad's settings: the user has not closed it).
-    bool braidPanelWanted() const;
+    /// The board editor's frame, where the braid pane is (none in the footprint editor).
+    PCB_EDIT_FRAME* braidFrame() const;
 
-    /// Show the braid panel or hide it, from the menu; it stays so across sessions.
+    /// The braid pane is on screen.
+    bool braidPanelShown() const;
+
+    /// Show the braid pane or hide it, from the menus (it is back at the next Route Braid).
     void toggleBraidPanel();
 
     /// Bring the braid panel up to date with the bundle in hand (or none) and take the values
