@@ -64,6 +64,14 @@ public:
     /// Remove tuning patterns that were deselected without producing any meanders.
     int RemoveDeselectedEmptyPatterns( const TOOL_EVENT& aEvent );
 
+    /**
+     * After a change to the board: braids whose pads changed (a pin swap from the schematic, a
+     * pad deleted, a footprint moved) are built again, in the same undo step as the change, when
+     * the new bundle is clean and no worse; else they keep their copper and say why they need
+     * attention.
+     */
+    int CheckBraids( const TOOL_EVENT& aEvent );
+
 private:
     /// Set up handlers for various events.
     void setTransitions() override;
@@ -77,6 +85,9 @@ private:
 
     /// Tuning patterns selected as of the last selection event.
     std::set<KIID> m_selectedTuningPatterns;
+
+    /// CheckBraids() is running (its own commit changes the model too).
+    bool m_checkingBraids = false;
 };
 
 #endif
