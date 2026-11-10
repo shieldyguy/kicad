@@ -113,6 +113,7 @@ BRAID_SETTINGS::BRAID_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath
     m_params.emplace_back( new PARAM<bool>( "via_in_pad", &m_viaInPad, defaultFan.m_viaInPad ) );
     m_params.emplace_back( new PARAM<bool>( "facing_rows", &m_facingRows,
                                             defaultFan.m_facingRows ) );
+    m_params.emplace_back( new PARAM<bool>( "arcs", &m_arcs, defaultFan.m_arcs ) );
     m_params.emplace_back( new PARAM<bool>( "row_alongside", &m_rowAlongside,
                                             defaultPeel.m_rowAlongside ) );
     m_params.emplace_back( new PARAM<int>( "row_pads", &m_rowPads, defaultPeel.m_rowPads, 2,
@@ -162,6 +163,7 @@ void BRAID_SETTINGS::Reset()
     m_escapeSpots = defaultFan.m_escapeSpots;
     m_viaInPad = defaultFan.m_viaInPad;
     m_facingRows = defaultFan.m_facingRows;
+    m_arcs = defaultFan.m_arcs;
     m_rowAlongside = defaultPeel.m_rowAlongside;
     m_rowPads = defaultPeel.m_rowPads;
     m_rowAngle = defaultPeel.m_rowAngle;
@@ -200,6 +202,7 @@ void BRAID_SETTINGS::ApplyTo( PNS::BRAID_PLACER& aPlacer ) const
     aPlacer.SetEscapeSpots( m_escapeSpots );
     aPlacer.SetViaInPad( m_viaInPad );
     aPlacer.SetFacingRows( m_facingRows );
+    aPlacer.SetArcs( m_arcs );
     aPlacer.SetRowAlongside( m_rowAlongside );
     aPlacer.SetRowPads( m_rowPads );
     aPlacer.SetRowAngle( m_rowAngle );
@@ -256,6 +259,7 @@ bool BRAID_SETTINGS::TakeFrom( const PNS::BRAID_PLACER& aPlacer )
     take( m_escapeSpots, fan.m_escapeSpots );
     take( m_viaInPad, fan.m_viaInPad );
     take( m_facingRows, fan.m_facingRows );
+    take( m_arcs, fan.m_arcs );
     take( m_rowAlongside, aPlacer.RowAlongside() );
     take( m_rowPads, aPlacer.RowPads() );
     take( m_rowAngle, aPlacer.RowAngle() );
@@ -283,6 +287,7 @@ bool BRAID_SETTINGS::operator==( const BRAID_SETTINGS& aOther ) const
            && m_viaFanShifts == aOther.m_viaFanShifts
            && m_viaFanCandidates == aOther.m_viaFanCandidates
            && m_escapeSpots == aOther.m_escapeSpots && m_viaInPad == aOther.m_viaInPad
-           && m_facingRows == aOther.m_facingRows && m_rowAlongside == aOther.m_rowAlongside
+           && m_facingRows == aOther.m_facingRows && m_arcs == aOther.m_arcs
+           && m_rowAlongside == aOther.m_rowAlongside
            && m_rowPads == aOther.m_rowPads && same( m_rowAngle, aOther.m_rowAngle );
 }

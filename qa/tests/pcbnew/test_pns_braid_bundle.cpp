@@ -27,6 +27,7 @@
 
 #include <geometry/seg.h>
 
+#include <router/pns_braid_arcs.h>
 #include <router/pns_braid_bundle.h>
 #include <router/pns_braid_fan.h>
 #include <router/pns_braid_placer.h>
@@ -39,6 +40,7 @@
 #include <router/pns_sizes_settings.h>
 #include <router/pns_via.h>
 
+#include "braid_qa_shapes.h"
 #include "braid_qa_svg.h"
 
 #include <algorithm>
@@ -130,10 +132,11 @@ void padsFor( const std::vector<VECTOR2I>& aSpine, const std::vector<int>& aStar
 
 struct LAID_SEG
 {
-    int  m_net;
-    int  m_layer;
-    SEG  m_seg;
-    bool m_fan = false;
+    int              m_net;
+    int              m_layer;
+    SEG              m_seg;     ///< An arc's chord.
+    bool             m_fan = false;
+    BRAID_QA::STROKE m_stroke;  ///< The copper: the segment, or the arc.
 };
 
 
@@ -276,20 +279,31 @@ void checkBundle( const BUNDLE& aBundle, const std::vector<BUNDLE::PAD_END>& aSt
 
                 const SHAPE_LINE_CHAIN& line = piece.m_line;
 
-                // Every segment counts, the fans' too
-                for( int k = 0; k < line.SegmentCount(); k++ )
+                // Every segment and arc counts, the fans' too
+                for( const BRAID_QA::STROKE& stroke : BRAID_QA::Strokes( line ) )
                 {
-                    SEG seg = line.CSegment( k );
-
-                    BOOST_CHECK( seg.A != seg.B );
-                    segs.push_back( { run.m_net, piece.m_layer, seg, piece.m_fan } );
+                    BOOST_CHECK( stroke.m_seg.A != stroke.m_seg.B );
+                    segs.push_back( { run.m_net, piece.m_layer, stroke.m_seg, piece.m_fan, stroke } );
                 }
 
-                // No collinear points left behind
+                // No collinear points left behind (between straight segments)
                 for( int k = 1; k + 1 < line.PointCount(); k++ )
                 {
-                    SEG chord( line.CPoint( k - 1 ), line.CPoint( k + 1 ) );
-                    BOOST_CHECK_GT( chord.Distance( line.CPoint( k ) ), 0 );
+                    BOOST_CHECK_MESSAGE( !BRAID_QA::RedundantVertex( line, k ),
+                                         ( piece.m_fan ? "fan" : "body" ) << " vertex " << k << " of "
+                                         << line.PointCount() << " in line: " << line.CPoint( k - 1 )
+                                         << " " << line.CPoint( k ) << " " << line.CPoint( k + 1 ) );
+
+                    if( BRAID_QA::RedundantVertex( line, k ) && getenv( "DBG" ) )
+                    {
+                        std::ostringstream d;
+                        for( int q = 0; q < line.PointCount(); q++ )
+                            d << q << ":" << line.CPoint( q ) << ( line.IsPtOnArc( q ) ? "a" : "" ) << " ";
+                        for( const SHAPE_ARC& a : line.CArcs() )
+                            d << "\n arc " << a.GetP0() << a.GetArcMid() << a.GetP1() << " r " << a.GetRadius();
+                        BOOST_TEST_MESSAGE( d.str() );
+                        break;
+                    }
                 }
             }
 
@@ -322,7 +336,7 @@ void checkBundle( const BUNDLE& aBundle, const std::vector<BUNDLE::PAD_END>& aSt
                                 || ( seg.m_layer == BACK && pad.m_onBack )
                                 || ( pad.m_ownLayer >= 0 && seg.m_layer == pad.m_ownLayer );
                 const bool counts = on && ( seg.m_net != pad.m_net || !seg.m_fan );
-                const double d = PNS::BRAID_FAN::PadDistance( pad, seg.m_seg );
+                const double d = BRAID_QA::PadDistance( pad, seg.m_stroke );
 
                 if( counts && d < padTrackGap && padViolations++ < 5 )
                 {
@@ -359,7 +373,7 @@ void checkBundle( const BUNDLE& aBundle, const std::vector<BUNDLE::PAD_END>& aSt
             if( segs[i].m_net == segs[j].m_net || segs[i].m_layer != segs[j].m_layer )
                 continue;
 
-            int d = segs[i].m_seg.Distance( segs[j].m_seg );
+            int d = KiROUND( BRAID_QA::Distance( segs[i].m_stroke, segs[j].m_stroke ) );
             minGap = std::min( minGap, d );
 
             if( d < trackGap && violations++ < 5 )
@@ -385,12 +399,13 @@ void checkBundle( const BUNDLE& aBundle, const std::vector<BUNDLE::PAD_END>& aSt
     {
         for( const LAID_SEG& seg : segs )
         {
-            if( seg.m_net != via.m_net && seg.m_seg.Distance( via.m_pos ) < viaTrackGap )
+            if( seg.m_net != via.m_net
+                && BRAID_QA::Distance( seg.m_stroke, via.m_pos ) < viaTrackGap )
             {
                 if( viaViolations++ < 5 )
                 {
                     BOOST_ERROR( "via of net " << via.m_net << " at " << via.m_pos << " is "
-                                               << seg.m_seg.Distance( via.m_pos )
+                                               << BRAID_QA::Distance( seg.m_stroke, via.m_pos )
                                                << " from net " << seg.m_net << ", need "
                                                << viaTrackGap );
                 }
@@ -654,11 +669,9 @@ void checkObstacles( const BUNDLE& aBundle, const OBSTACLES& aObstacles )
                     continue;
                 }
 
-                // Every segment, the fans' too
-                for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
+                // Every segment, the fans' too, an arc by chords within 50 nm of it
+                for( const SEG& seg : PNS::BRAID_ARCS::Segments( piece.m_line, 50 ) )
                 {
-                    SEG seg = piece.m_line.CSegment( k );
-
                     if( aObstacles.TrackBlocked( seg, piece.m_layer ) && problems++ < 5 )
                     {
                         BOOST_ERROR( "track " << seg << " on layer " << piece.m_layer
@@ -1775,7 +1788,59 @@ void checkCurves( const BUNDLE& aBundle, const BUNDLE::PARAMS& aParams,
             if( how == BUNDLE::FAN_HOW::WALKED )
                 continue;
 
-            const SHAPE_LINE_CHAIN& line = piece.m_line;
+            // The curve as the fan drew it: its chords (with arcs, the arcs stand for them
+            // and are checked on their own: no tighter than the radius, meeting without a turn)
+            const SHAPE_LINE_CHAIN& line = piece.m_chords.PointCount() > 0 ? piece.m_chords
+                                                                            : piece.m_line;
+
+            for( const SHAPE_ARC& arc : piece.m_line.CArcs() )
+            {
+                tightest = std::min( tightest, arc.GetRadius() );
+
+                if( arc.GetRadius() < 0.95 * radius && problems++ < 5 )
+                {
+                    BOOST_ERROR( "net " << run.m_net << " fan arc at " << arc.GetArcMid()
+                                        << ": radius " << arc.GetRadius() << " (least " << radius
+                                        << ")" );
+                }
+            }
+
+            {
+                const std::vector<BRAID_QA::STROKE> strokes = BRAID_QA::OrderedStrokes( piece.m_line );
+
+                auto dirAt =
+                        []( const BRAID_QA::STROKE& aS, bool aEnd )
+                        {
+                            if( !aS.m_isArc )
+                                return unitOf( aS.m_seg.B - aS.m_seg.A );
+
+                            // An arc's way at its end: across its radius there
+                            const VECTOR2D c( aS.m_arc.GetCenter() );
+                            const VECTOR2D p( aEnd ? aS.m_arc.GetP1() : aS.m_arc.GetP0() );
+                            const VECTOR2D r = p - c;
+                            const VECTOR2D t( -r.y, r.x );
+                            const VECTOR2D chord = VECTOR2D( aS.m_seg.B - aS.m_seg.A );
+                            const double   ccw = ( VECTOR2D( aS.m_arc.GetArcMid() ) - c ).Cross( chord ) > 0.0
+                                                         ? 1.0
+                                                         : -1.0;
+                            return t * ( ccw / t.EuclideanNorm() );
+                        };
+
+                for( size_t k = 1; k < strokes.size(); k++ )
+                {
+                    const double turn = angleBetween( dirAt( strokes[k - 1], true ),
+                                                      dirAt( strokes[k], false ) );
+
+                    sharpest = std::max( sharpest, turn );
+
+                    if( turn > 1.3 * step && problems++ < 5 )
+                    {
+                        BOOST_ERROR( "net " << run.m_net << " fan turns " << turn * 180.0 / M_PI
+                                            << " degrees where two pieces meet at "
+                                            << strokes[k].m_seg.A );
+                    }
+                }
+            }
 
             for( int k = 1; k + 1 < line.PointCount(); k++ )
             {

@@ -89,6 +89,7 @@ public:
     int    m_escapeSpots;
     bool   m_viaInPad;
     bool   m_facingRows;
+    bool   m_arcs;              ///< The copper as arcs and lines where it curves (on), or chords.
 
     // A row alongside the spine's last stretch (PEEL_PARAMS)
     bool   m_rowAlongside;

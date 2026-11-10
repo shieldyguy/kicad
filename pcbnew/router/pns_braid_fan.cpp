@@ -21,9 +21,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 
 #include <math/util.h>
 
@@ -80,6 +82,30 @@ VECTOR2D leftOf( const VECTOR2D& aT )
 double angleOf( const VECTOR2D& aA, const VECTOR2D& aB )
 {
     return std::abs( std::atan2( crossOf( aA, aB ), aA.Dot( aB ) ) );
+}
+
+
+/**
+ * angleOf( aA, aB ) > aLimit, aTanLimit being tan( aLimit ): the clear cases (well inside or
+ * well past the limit, by a millionth) told from the cross and dot products alone, the rest
+ * by angleOf() itself, so the answer is always angleOf()'s.
+ */
+bool turnsPast( const VECTOR2D& aA, const VECTOR2D& aB, double aLimit, double aTanLimit )
+{
+    const double d = aA.Dot( aB );
+
+    if( d > 0.0 && aLimit > 0.0 && aLimit < 1.5 )
+    {
+        const double c = std::abs( crossOf( aA, aB ) );
+
+        if( c < d * aTanLimit * ( 1.0 - 1e-6 ) )
+            return false;
+
+        if( c > d * aTanLimit * ( 1.0 + 1e-6 ) )
+            return true;
+    }
+
+    return angleOf( aA, aB ) > aLimit;
 }
 
 
@@ -353,6 +379,17 @@ VECTOR2D BRAID_FAN::ExitOf( const PAD_END& aPad, const VECTOR2D& aToward, const 
 }
 
 
+/// BRAID_FAN::DeltaCurves(), worked out.
+static std::vector<std::vector<VECTOR2D>> deltaCurvesOf( const BRAID_FAN_PARAMS& aFan,
+                                                         double aMinRadius,
+                                                         const VECTOR2D& aOrigin,
+                                                         const VECTOR2D& aOut,
+                                                         const VECTOR2D& aEnd,
+                                                         const VECTOR2D& aIn,
+                                                         const std::vector<double>& aLanes,
+                                                         const std::vector<double>& aPads );
+
+
 std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAMS& aFan,
                                                            double aMinRadius,
                                                            const VECTOR2D& aOrigin,
@@ -361,6 +398,79 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
                                                            const VECTOR2D& aIn,
                                                            const std::vector<double>& aLanes,
                                                            const std::vector<double>& aPads )
+{
+    // A pure function of its inputs, the same curves asked for again and again (the staggers
+    // tried for each net, attempt after attempt, rebuild after rebuild): the answers are kept,
+    // keyed by every input bit for bit (a few thousand, then forgotten all at once)
+    struct KEY
+    {
+        std::vector<double> m_values;
+
+        // Bit for bit (0.0 and -0.0 apart)
+        bool operator==( const KEY& aOther ) const
+        {
+            return m_values.size() == aOther.m_values.size()
+                   && std::memcmp( m_values.data(), aOther.m_values.data(),
+                                   m_values.size() * sizeof( double ) ) == 0;
+        }
+    };
+
+    struct KEY_HASH
+    {
+        size_t operator()( const KEY& aKey ) const
+        {
+            uint64_t h = 1469598103934665603ULL;
+
+            for( double v : aKey.m_values )
+            {
+                uint64_t bits = 0;
+                std::memcpy( &bits, &v, sizeof( bits ) );
+                h ^= bits + 0x9e3779b97f4a7c15ULL + ( h << 6 ) + ( h >> 2 );
+            }
+
+            return (size_t) h;
+        }
+    };
+
+    static std::mutex                                                          lock;
+    static std::unordered_map<KEY, std::vector<std::vector<VECTOR2D>>, KEY_HASH> memo;
+
+    KEY key;
+    key.m_values = { aFan.m_handle, aFan.m_deltaStagger, (double) aFan.m_chordError,
+                     (double) aFan.m_minChord, aFan.m_arcStep, aFan.m_maxAngle, aMinRadius,
+                     aOrigin.x, aOrigin.y, aOut.x, aOut.y, aEnd.x, aEnd.y, aIn.x, aIn.y,
+                     (double) aLanes.size(), (double) aPads.size() };
+    key.m_values.insert( key.m_values.end(), aLanes.begin(), aLanes.end() );
+    key.m_values.insert( key.m_values.end(), aPads.begin(), aPads.end() );
+
+    {
+        std::lock_guard<std::mutex> guard( lock );
+
+        if( auto it = memo.find( key ); it != memo.end() )
+            return it->second;
+    }
+
+    std::vector<std::vector<VECTOR2D>> out = deltaCurvesOf( aFan, aMinRadius, aOrigin, aOut, aEnd,
+                                                            aIn, aLanes, aPads );
+
+    std::lock_guard<std::mutex> guard( lock );
+
+    if( memo.size() > 8192 )
+        memo.clear();
+
+    memo.emplace( std::move( key ), out );
+    return out;
+}
+
+
+static std::vector<std::vector<VECTOR2D>> deltaCurvesOf( const BRAID_FAN_PARAMS& aFan,
+                                                         double aMinRadius,
+                                                         const VECTOR2D& aOrigin,
+                                                         const VECTOR2D& aOut,
+                                                         const VECTOR2D& aEnd,
+                                                         const VECTOR2D& aIn,
+                                                         const std::vector<double>& aLanes,
+                                                         const std::vector<double>& aPads )
 {
     const size_t                       count = aLanes.size();
     std::vector<std::vector<VECTOR2D>> out( count );
@@ -440,6 +550,10 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
             way[k][j] = k < count ? centre[j] + normal[j] * offset( k, j ) : centre[j];
     }
 
+    const double tanArcStep = std::tan( aFan.m_arcStep );
+
+    // (Any net straying, either way, is a stray: the cheap test first for every net, then the
+    // turns, each of those settled without an arctangent where it is clear)
     auto strays =
             [&]( int aFrom, int aTo )
             {
@@ -452,12 +566,6 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
                     if( len < 1e-9 )
                         continue;
 
-                    if( angleOf( way[k][aFrom + 1] - a, way[k][aTo] - way[k][aTo - 1] )
-                        > aFan.m_arcStep )
-                    {
-                        return true;
-                    }
-
                     for( int q = 1; q < 4; q++ )
                     {
                         const int m = aFrom + ( aTo - aFrom ) * q / 4;
@@ -467,6 +575,21 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
 
                         if( std::abs( crossOf( d, way[k][m] - a ) ) / len > aFan.m_chordError )
                             return true;
+                    }
+                }
+
+                for( size_t k = 0; k <= count; k++ )
+                {
+                    const VECTOR2D& a = way[k][aFrom];
+                    const VECTOR2D  d = way[k][aTo] - a;
+
+                    if( d.EuclideanNorm() < 1e-9 )
+                        continue;
+
+                    if( turnsPast( way[k][aFrom + 1] - a, way[k][aTo] - way[k][aTo - 1],
+                                   aFan.m_arcStep, tanArcStep ) )
+                    {
+                        return true;
                     }
                 }
 
@@ -484,7 +607,7 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
 
     for( int j = 2; j < DENSE - 1; j++ )
     {
-        if( strays( anchor, j + 1 ) && !shortChord( anchor, j ) )
+        if( !shortChord( anchor, j ) && strays( anchor, j + 1 ) )
         {
             picked.push_back( j );
             anchor = j;
@@ -571,8 +694,11 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
 
             for( size_t i = 1; i + 1 < path.size(); i++ )
             {
-                if( angleOf( path[i] - path[i - 1], path[i + 1] - path[i] ) <= aFan.m_arcStep )
+                if( !turnsPast( path[i] - path[i - 1], path[i + 1] - path[i], aFan.m_arcStep,
+                                tanArcStep ) )
+                {
                     continue;
+                }
 
                 if( picked[i] - picked[i - 1] > 1 )
                     more.insert( ( picked[i] + picked[i - 1] ) / 2 );
@@ -1305,13 +1431,16 @@ bool BRAID_FAN::geometryClear( const std::vector<PIECE>& aPieces, int aNet ) con
 
                 const BOX2I copperBox = boxOf( aCopper.m_seg );
 
-                if( !near( copperBox, pieceBox, reach ) )
+                // (A body chord its arcs bow past: that much further)
+                const int bow = aCopper.m_bow;
+
+                if( !near( copperBox, pieceBox, reach + bow ) )
                     return false;
 
                 if( aPiece.m_kind == BRAID_BUNDLE::PIECE_KIND::VIA )
                 {
                     const int d = aCopper.m_seg.Distance( aPiece.m_pos );
-                    return d < ( copperVia ? viaViaGap : viaTrackGap );
+                    return d < ( copperVia ? viaViaGap : viaTrackGap + bow );
                 }
 
                 if( !copperVia && aCopper.m_layer != aPiece.m_layer )
@@ -1323,11 +1452,11 @@ bool BRAID_FAN::geometryClear( const std::vector<PIECE>& aPieces, int aNet ) con
                 {
                     const SEG seg = line.CSegment( k );
 
-                    if( !near( boxOf( seg ), copperBox, reach ) )
+                    if( !near( boxOf( seg ), copperBox, reach + bow ) )
                         continue;
 
                     if( copperVia ? seg.Distance( aCopper.m_seg.A ) < viaTrackGap
-                                  : seg.Distance( aCopper.m_seg ) < trackGap )
+                                  : seg.Distance( aCopper.m_seg ) < trackGap + bow )
                     {
                         return true;
                     }
@@ -2432,6 +2561,7 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
 
         if( start )
         {
+            // (The arcs' bow is within the walk's own margin, BRAID_FAN_PARAMS::m_walkTolerance)
             std::vector<COPPER> others = m_copper;
 
             for( const COPPER& c : m_reserved )

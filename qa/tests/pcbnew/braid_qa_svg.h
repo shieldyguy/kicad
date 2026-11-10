@@ -44,6 +44,8 @@
 
 #include <router/pns_braid_bundle.h>
 
+#include "braid_qa_shapes.h"
+
 
 /**
  * Pictures of the braid router's test cases.  When BRAID_QA_SVG_DIR is set, each case writes
@@ -396,6 +398,60 @@ inline const char* ObstacleColor( PCB_LAYER_ID aLayer )
     case In1_Cu: return "#d6d68f";
     case In2_Cu: return "#f7c38f";
     default:     return "#a8dbe0";
+    }
+}
+
+
+/**
+ * Every track piece's copper stroke by stroke, consecutive strokes in alternating colours (arcs
+ * orange and purple, straight segments black and grey) and a dot at every joint, so the pieces
+ * can be counted.  aOnly, when not empty, draws the strokes inside it only.
+ */
+inline void DrawStrokes( SVG& aSvg, const PNS::BRAID_BUNDLE& aBundle, int aWidth,
+                         const BOX2I& aOnly = BOX2I() )
+{
+    static const char* const ARC_COLORS[2] = { "#ff7f0e", "#9467bd" };
+    static const char* const LINE_COLORS[2] = { "#000000", "#8c8c8c" };
+
+    const bool clip = aOnly.GetWidth() > 0;
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind != PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
+                continue;
+
+            int k = 0;
+
+            for( const STROKE& stroke : OrderedStrokes( piece.m_line ) )
+            {
+                if( clip && !aOnly.Intersects( BOX2I( stroke.m_seg.A ).Merge( stroke.m_seg.B ) ) )
+                {
+                    k++;
+                    continue;
+                }
+
+                std::vector<VECTOR2I> pts;
+
+                if( stroke.m_isArc )
+                {
+                    const SHAPE_LINE_CHAIN poly = stroke.m_arc.ConvertToPolyline( 200 );
+
+                    for( int i = 0; i < poly.PointCount(); i++ )
+                        pts.push_back( poly.CPoint( i ) );
+                }
+                else
+                {
+                    pts = { stroke.m_seg.A, stroke.m_seg.B };
+                }
+
+                aSvg.Polyline( pts, aWidth, stroke.m_isArc ? ARC_COLORS[k % 2] : LINE_COLORS[k % 2],
+                               0.9, "stroke-linecap=\"butt\"", !clip );
+                aSvg.Circle( stroke.m_seg.A, aWidth / 2, "#2ca02c", 1.0, "none", 0, !clip );
+                k++;
+            }
+        }
     }
 }
 

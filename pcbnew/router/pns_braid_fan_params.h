@@ -65,6 +65,15 @@ struct BRAID_FAN_PARAMS
     double m_arcStep = M_PI / 18.0;
 
     /**
+     * The copper carries arcs (KiCad's arc tracks) where the curves are: the body's corners
+     * as arcs concentric with the spine's (exact), its ramps and stage motion, the fans and the
+     * peels as arcs fitted within m_chordError of their curves, tangent where they meet.  The
+     * bundle is still worked out on its chords; the placer's probes are twice the chord error
+     * wider each side for the arcs' bow past them and a fit's stray.  Off: the chords are the copper, as before arcs.
+     */
+    bool m_arcs = true;
+
+    /**
      * How far each chord along a circle of radius aRadius turns: as far as the chord error
      * allows, not less than the shortest chord needs, never more than m_arcStep.
      */

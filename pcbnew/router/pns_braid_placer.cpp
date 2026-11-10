@@ -42,6 +42,7 @@
 #include <pcb_track.h>
 
 #include "braid_trace.h"
+#include "pns_arc.h"
 
 #include "pns_hole.h"
 #include "pns_joint.h"
@@ -1280,7 +1281,7 @@ static bool sameFan( const BRAID_FAN_PARAMS& aA, const BRAID_FAN_PARAMS& aB )
            && aA.m_viaFanShifts == aB.m_viaFanShifts && aA.m_viaFanMargin == aB.m_viaFanMargin
            && aA.m_viaFanCandidates == aB.m_viaFanCandidates
            && aA.m_escapeSpots == aB.m_escapeSpots && aA.m_viaInPad == aB.m_viaInPad
-           && aA.m_facingRows == aB.m_facingRows;
+           && aA.m_facingRows == aB.m_facingRows && aA.m_arcs == aB.m_arcs;
 }
 
 
@@ -1419,6 +1420,14 @@ bool BRAID_PLACER::SetFacingRows( bool aOn )
     BRAID_FAN_PARAMS fan = m_fanParams;
     fan.m_facingRows = aOn;
     return setFan( fan, aOn ? wxT( "facing rows on" ) : wxT( "facing rows off" ) );
+}
+
+
+bool BRAID_PLACER::SetArcs( bool aOn )
+{
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_arcs = aOn;
+    return setFan( fan, aOn ? wxT( "arcs" ) : wxT( "chords" ) );
 }
 
 
@@ -2912,18 +2921,27 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     const int  reach = m_world->GetMaxClearance() + 2;
     const bool shortCuts = m_shortCuts;
 
+    // (The pads shared, not copied: every probe copies its options, the filter with them, twice)
+    auto ownPadSet = std::make_shared<const std::set<const ITEM*>>( ownPads );
+
     opts.m_filter =
-            [ownPads, reach, shortCuts]( const ITEM* aCandidate, const ITEM* aProbe )
+            [ownPadSet, reach, shortCuts]( const ITEM* aCandidate, const ITEM* aProbe )
             {
                 const ITEM* owner = aCandidate->OfKind( ITEM::HOLE_T ) ? aCandidate->ParentPadVia()
                                                                          : aCandidate;
-                return !ownPads.count( owner )
+                return !ownPadSet->count( owner )
                        && ( !shortCuts || mayCollide( aCandidate, aProbe, reach ) );
             };
 
     NODE*                   world = m_world;
     std::vector<NET_HANDLE> nets = m_bundleNets;
-    const int               width = m_width;
+
+    // Copper of arcs bows past the chords the bundle is probed along by up to a chord error,
+    // and a fitted arc strays up to one more from its curve: the track probes are that much
+    // wider each side, and keyed apart from the chords' (BRAID_FAN_PARAMS::m_arcs)
+    const bool              arcs = m_fanParams.m_arcs;
+    const int               width = m_width + ( arcs ? 4 * std::max( 0, m_fanParams.m_chordError ) : 0 );
+    const int               arcKey = arcs ? ( 1 << 22 ) : 0;
     const int               viaDiameter = m_viaDiameter;
     const int               viaDrill = m_viaDrill;
     const VIATYPE           viaType = layers.m_viaType;
@@ -2960,9 +2978,9 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
             };
 
     params.m_trackBlocked =
-            [cached, world, nets, width, opts]( const SEG& aSeg, int aLayer, int aNet )
+            [cached, world, nets, width, arcKey, opts]( const SEG& aSeg, int aLayer, int aNet )
             {
-                return cached( { aSeg.A.x, aSeg.A.y, aSeg.B.x, aSeg.B.y, aLayer, aNet },
+                return cached( { aSeg.A.x, aSeg.A.y, aSeg.B.x, aSeg.B.y, aLayer + arcKey, aNet },
                                [&]()
                                {
                                    SEGMENT probe( aSeg, aNet >= 0 ? nets[aNet] : nullptr );
@@ -3003,9 +3021,10 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     constexpr int FAN_KEY = 1 << 20;
 
     params.m_fanTrackBlocked =
-            [cached, world, nets, width, fanOpts]( const SEG& aSeg, int aLayer, int aNet )
+            [cached, world, nets, width, arcKey, fanOpts]( const SEG& aSeg, int aLayer, int aNet )
             {
-                return cached( { aSeg.A.x, aSeg.A.y, aSeg.B.x, aSeg.B.y, aLayer + FAN_KEY, aNet },
+                return cached( { aSeg.A.x, aSeg.A.y, aSeg.B.x, aSeg.B.y,
+                                 aLayer + FAN_KEY + arcKey, aNet },
                                [&]()
                                {
                                    SEGMENT probe( aSeg, aNet >= 0 ? nets[aNet] : nullptr );
@@ -3591,9 +3610,26 @@ void BRAID_PLACER::countCollisions() const
 
             const SHAPE_LINE_CHAIN& line = piece.m_line;
 
+            // The copper as committed: its straight segments and its arcs (BRAID_FAN_PARAMS::
+            // m_arcs), each arc whole
             for( int k = 0; k < line.SegmentCount(); k++ )
             {
+                if( line.IsArcSegment( k ) )
+                    continue;
+
                 std::unique_ptr<SEGMENT> item = std::make_unique<SEGMENT>( line.CSegment( k ), net );
+                item->SetWidth( NetTrackWidth( net ) );
+                item->SetLayer( piece.m_layer );
+
+                ITEM* raw = item.get();
+
+                if( scratch->Add( std::move( item ) ) )
+                    added.emplace_back( raw, !piece.m_fan );
+            }
+
+            for( size_t k = 0; k < line.ArcCount(); k++ )
+            {
+                std::unique_ptr<ARC> item = std::make_unique<ARC>( line.Arc( k ), net );
                 item->SetWidth( NetTrackWidth( net ) );
                 item->SetLayer( piece.m_layer );
 
@@ -3679,6 +3715,11 @@ void BRAID_PLACER::countCollisions() const
         {
             VECTOR2I pos = static_cast<VIA*>( item )->Pos();
             collision.m_seg = SEG( pos, pos );
+        }
+        else if( item->Kind() == ITEM::ARC_T )
+        {
+            const SHAPE_ARC* arc = static_cast<const SHAPE_ARC*>( static_cast<ARC*>( item )->Shape( -1 ) );
+            collision.m_seg = SEG( arc->GetP0(), arc->GetP1() );
         }
         else
         {

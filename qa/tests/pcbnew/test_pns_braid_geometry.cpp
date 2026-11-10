@@ -26,12 +26,14 @@
 #include <pcbnew_utils/board_test_utils.h>
 #include <settings/settings_manager.h>
 
+#include <router/pns_braid_arcs.h>
 #include <router/pns_braid_placer.h>
 #include <router/pns_kicad_iface.h>
 #include <router/pns_router.h>
 #include <router/pns_routing_settings.h>
 #include <router/pns_sizes_settings.h>
 
+#include "braid_qa_shapes.h"
 #include "braid_qa_svg.h"
 
 #include <algorithm>
@@ -41,6 +43,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <vector>
@@ -201,6 +204,11 @@ struct GEOMETRY_FIXTURE
         BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, false, false ) );
         BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
         BOOST_REQUIRE( placer->IsEditing() );
+
+        // BRAID_QA_ARCS=0: the copper as chords (BRAID_FAN_PARAMS::m_arcs off), to compare
+        if( const char* arcs = std::getenv( "BRAID_QA_ARCS" ) )
+            placer->SetArcs( std::atoi( arcs ) != 0 );
+
         return placer;
     }
 
@@ -256,9 +264,12 @@ struct GEOMETRY_FIXTURE
 
         struct LAID
         {
-            int m_net;
-            int m_layer;
-            SEG m_seg;
+            int              m_net;
+            int              m_layer;
+            SEG              m_seg;      ///< An arc's chord.
+            BRAID_QA::STROKE m_stroke;   ///< The copper: the segment, or the arc.
+            bool             m_fan = false;
+            bool             m_chords = false;   ///< Left as its chords (no arcs).
         };
 
         std::vector<LAID>                    segs;
@@ -276,9 +287,12 @@ struct GEOMETRY_FIXTURE
                     continue;
                 }
 
-                // Every segment, the fans' too (milestone 8)
-                for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
-                    segs.push_back( { run.m_net, piece.m_layer, piece.m_line.CSegment( k ) } );
+                // Every segment and arc, the fans' too (milestone 8)
+                for( const BRAID_QA::STROKE& stroke : BRAID_QA::Strokes( piece.m_line ) )
+                {
+                    segs.push_back( { run.m_net, piece.m_layer, stroke.m_seg, stroke, piece.m_fan,
+                                      piece.m_line.ArcCount() == 0 } );
+                }
             }
         }
 
@@ -291,14 +305,32 @@ struct GEOMETRY_FIXTURE
                 if( segs[i].m_net == segs[j].m_net || segs[i].m_layer != segs[j].m_layer )
                     continue;
 
-                const int d = segs[i].m_seg.Distance( segs[j].m_seg );
+                const int d = KiROUND( BRAID_QA::Distance( segs[i].m_stroke, segs[j].m_stroke ) );
                 v.m_minGap = std::min( v.m_minGap, d );
 
                 if( d < trackGap )
                 {
                     if( v.m_selfViolations++ == 0 )
+                    {
+                        auto words =
+                                []( const LAID& aL )
+                                {
+                                    std::ostringstream w;
+                                    w << ( aL.m_fan ? "fan " : "body " )
+                                      << ( aL.m_chords ? "(no arcs) " : "" )
+                                      << ( aL.m_stroke.m_isArc ? "arc " : "segment " )
+                                      << aL.m_seg.A << " " << aL.m_seg.B;
+
+                                    if( aL.m_stroke.m_isArc )
+                                        w << " r " << aL.m_stroke.m_arc.GetRadius();
+
+                                    return w.str();
+                                };
+
                         why << "nets " << segs[i].m_net << "/" << segs[j].m_net << " " << d
-                            << " apart at " << segs[i].m_seg.A << "; ";
+                            << " apart at " << segs[i].m_seg.A << " (" << words( segs[i] )
+                            << " / " << words( segs[j] ) << "); ";
+                    }
                 }
             }
         }
@@ -307,7 +339,7 @@ struct GEOMETRY_FIXTURE
         {
             for( const LAID& seg : segs )
             {
-                if( seg.m_net != net && seg.m_seg.Distance( pos ) < viaTrackGap )
+                if( seg.m_net != net && BRAID_QA::Distance( seg.m_stroke, pos ) < viaTrackGap )
                 {
                     if( v.m_selfViolations++ == 0 )
                         why << "via of net " << net << " at " << pos << " on net " << seg.m_net
@@ -842,6 +874,13 @@ std::string fanStyleAsked( PNS::BRAID_PLACER* aPlacer )
         name += ", chord error " + std::string( error );
     }
 
+    // BRAID_QA_ARCS=0: the copper as chords (BRAID_FAN_PARAMS::m_arcs off), to compare
+    if( const char* arcs = std::getenv( "BRAID_QA_ARCS" ) )
+    {
+        fan.m_arcs = std::atoi( arcs ) != 0;
+        name += fan.m_arcs ? ", arcs" : ", chords";
+    }
+
     aPlacer->SetFanParams( fan );
     return name;
 }
@@ -897,6 +936,9 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
         int    spread = 0;
         long   bodyVertices = 0;
         long   fanVertices = 0;
+        long   bodyPieces = 0;
+        long   fanPieces = 0;
+        long   arcCount = 0;
         int    built = 0;
         double worstMs = 0.0;
         double totalMs = 0.0;
@@ -922,6 +964,13 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
         {
             const std::vector<VECTOR2I> spine = stressSpine( rng, i, aF.m_spineStart,
                                                              aF.m_spineEnd, holes );
+
+            // BRAID_QA_STRESS_ONLY=n: that spine only (the ones before drawn, not built)
+            if( std::getenv( "BRAID_QA_STRESS_ONLY" )
+                && i != std::atoi( std::getenv( "BRAID_QA_STRESS_ONLY" ) ) )
+            {
+                continue;
+            }
 
             CLOCK::time_point t0 = CLOCK::now();
             BOOST_REQUIRE( placer->SetSpine( spine ) );
@@ -964,13 +1013,22 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
             {
                 built++;
 
-                // Vertices drawn: what the chord tessellation costs in copper
+                // Vertices of the chords (what the chord tessellation costs in copper without
+                // arcs), and the pieces committed: arcs and straight segments
                 for( const PNS::BRAID_BUNDLE::RUN& run : placer->Bundle()->Runs() )
                 {
                     for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
                     {
-                        if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
-                            ( piece.m_fan ? fanVertices : bodyVertices ) += piece.m_line.PointCount();
+                        if( piece.m_kind != PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
+                            continue;
+
+                        const SHAPE_LINE_CHAIN& chords = piece.m_chords.PointCount() > 0
+                                                                 ? piece.m_chords
+                                                                 : piece.m_line;
+
+                        ( piece.m_fan ? fanVertices : bodyVertices ) += chords.PointCount();
+                        ( piece.m_fan ? fanPieces : bodyPieces ) += piece.m_line.ShapeCount();
+                        arcCount += (int) piece.m_line.ArcCount();
                     }
                 }
 
@@ -986,7 +1044,9 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
                         if( !piece.m_fan || piece.m_kind != PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
                             continue;
 
-                        const SHAPE_LINE_CHAIN& line = piece.m_line;
+                        const SHAPE_LINE_CHAIN& line = piece.m_chords.PointCount() > 0
+                                                               ? piece.m_chords
+                                                               : piece.m_line;
                         bool                    corner = false;
 
                         for( int k = 1; k + 1 < line.PointCount() && !corner; k++ )
@@ -1107,7 +1167,11 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
 
         BOOST_TEST_MESSAGE( "  vertices per bundle: " << ( built ? bodyVertices / built : 0 )
                             << " in the body, " << ( built ? fanVertices / built : 0 )
-                            << " in the fans" );
+                            << " in the fans; pieces committed (arcs "
+                            << ( placer->FanParams().m_arcs ? "on" : "off" ) << "): "
+                            << ( built ? bodyPieces / built : 0 ) << " in the body, "
+                            << ( built ? fanPieces / built : 0 ) << " in the fans, "
+                            << ( built ? arcCount / built : 0 ) << " of them arcs" );
 
         BOOST_TEST_MESSAGE( "  " << padHits << " ran the body over a bundle net's own pad; "
                             << leftOutSpines << " left nets out (" << leftOutNets << " of "
@@ -2086,6 +2150,12 @@ BOOST_AUTO_TEST_CASE( BandARebuildBudget )
     std::vector<std::pair<double, std::vector<VECTOR2I>>> timed;
     double                                                total = 0.0;
 
+    // BRAID_PROFILE=1: the builds' time per phase, printed at the end
+    const bool profile = std::getenv( "BRAID_PROFILE" ) != nullptr;
+
+    PNS::BRAID_BUNDLE::ResetProfile();
+    PNS::BRAID_BUNDLE::SetProfiling( profile );
+
     for( int i = 0; i < SPINES; i++ )
     {
         const std::vector<VECTOR2I> spine = stressSpine( rng, i, m_spineStart, m_spineEnd, holes );
@@ -2096,6 +2166,12 @@ BOOST_AUTO_TEST_CASE( BandARebuildBudget )
         const double ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
         total += ms;
         timed.emplace_back( ms, spine );
+    }
+
+    if( profile )
+    {
+        BOOST_TEST_MESSAGE( PNS::BRAID_BUNDLE::ProfileText() );
+        PNS::BRAID_BUNDLE::SetProfiling( false );
     }
 
     std::sort( timed.begin(), timed.end(),
@@ -2126,6 +2202,423 @@ BOOST_AUTO_TEST_CASE( BandARebuildBudget )
 
     m_router.AbortPlacement();
     m_router.StopRouting();
+}
+
+
+/**
+ * Arcs (BRAID_FAN_PARAMS::m_arcs): bands on the three test boards, straight and bent, each built
+ * with the copper as chords (arcs off) and as arcs and lines (on).  Reports the pieces per lane
+ * both ways (the body's and the fans' apart) and how far the copper moved.  With arcs, on every
+ * band:
+ *   - fewer pieces than chords;
+ *   - every vertex of the chords within the chord error of the arcs standing for them, and every
+ *     point of the arcs within twice that of the chords (an arc bows past its chords by up to
+ *     the chord error, and a fitted one strays up to that much more);
+ *   - joints exact: each piece ends where the next starts, a via where its tracks meet;
+ *   - no arc tighter than the bundle's lanes turn (the innermost lane's radius: the corner
+ *     radius less the half width) or than the fans bend (BRAID_FAN::MinRadius());
+ *   - no spacing between the bundle's own nets closer than the rule (judge()), and no more
+ *     collisions with the board than the chords had.
+ * With BRAID_QA_SVG_DIR set, per band a picture with the strokes in alternating colours
+ * (<case>_<band>_strokes), a close look at a corner and a fan, and the chords over the arcs
+ * (<case>_<band>_chords).
+ */
+BOOST_AUTO_TEST_CASE( ArcsAgainstChords )
+{
+    struct ARC_BAND
+    {
+        const char*                                          m_name;
+        wxString                                             m_board;
+        const char*                                          m_from;
+        const char*                                          m_to;
+        std::vector<VECTOR2D>                                m_inner;   ///< mm, between the ends
+        std::optional<std::pair<PCB_LAYER_ID, PCB_LAYER_ID>> m_pair;
+    };
+
+    const std::vector<ARC_BAND> bands = {
+        { "A", wxT( "braid_test/braid_test" ), "J1", "J2", {}, std::nullopt },
+        { "A_bent", wxT( "braid_test/braid_test" ), "J1", "J2",
+          { VECTOR2D( 86, 60 ), VECTOR2D( 106, 65 ) }, std::nullopt },
+        { "A_s_bend", wxT( "braid_test/braid_test" ), "J1", "J2",
+          { VECTOR2D( 68, 60.89 ), VECTOR2D( 78, 54 ), VECTOR2D( 92, 52 ), VECTOR2D( 104, 60 ),
+            VECTOR2D( 118, 70 ), VECTOR2D( 132, 66 ) },
+          std::nullopt },
+        { "B", wxT( "braid_test/braid_test" ), "J3", "J4", {}, std::nullopt },
+        { "C", wxT( "braid_test/braid_test" ), "J5", "J6", {}, std::nullopt },
+        { "4L_A", wxT( "braid_test4/braid_test4" ), "J1", "J2", {},
+          std::make_pair( F_Cu, In2_Cu ) },
+        { "peel_P", wxT( "braid_peel/braid_peel" ), "J1", "J2", {}, std::nullopt },
+    };
+
+    for( const ARC_BAND& band : bands )
+    {
+        BOOST_TEST_CONTEXT( "band " << band.m_name )
+        {
+            m_pair = band.m_pair;
+            setUp( band.m_board );
+
+            PNS::BRAID_PLACER*    placer = begin( wxString( band.m_from ), wxString( band.m_to ) );
+            std::vector<VECTOR2I> spine = { m_spineStart };
+
+            for( const VECTOR2D& p : band.m_inner )
+                spine.push_back( at( p.x, p.y ) );
+
+            spine.push_back( m_spineEnd );
+
+            struct COUNT
+            {
+                int    m_body = 0;
+                int    m_fans = 0;
+                int    m_arcs = 0;
+                int    m_nets = 0;
+                double PerLane() const { return m_nets ? ( m_body + m_fans ) / (double) m_nets : 0.0; }
+            };
+
+            auto count =
+                    []( const PNS::BRAID_BUNDLE& aBundle )
+                    {
+                        COUNT c;
+                        c.m_nets = (int) aBundle.Runs().size();
+
+                        for( const PNS::BRAID_BUNDLE::RUN& run : aBundle.Runs() )
+                        {
+                            for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+                            {
+                                if( piece.m_kind != PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
+                                    continue;
+
+                                ( piece.m_fan ? c.m_fans : c.m_body ) += piece.m_line.ShapeCount();
+                                c.m_arcs += (int) piece.m_line.ArcCount();
+                            }
+                        }
+
+                        return c;
+                    };
+
+            // Chords
+            placer->SetArcs( false );
+            BOOST_REQUIRE( placer->SetSpine( spine ) );
+            BOOST_REQUIRE( placer->Bundle() );
+
+            const COUNT   off = count( *placer->Bundle() );
+            const VERDICT offVerdict = judge( placer );
+            const int     offCollisions = placer->Collisions();
+
+            std::map<int, std::vector<SHAPE_LINE_CHAIN>> offBody;
+
+            for( const PNS::BRAID_BUNDLE::RUN& run : placer->Bundle()->Runs() )
+            {
+                for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+                {
+                    if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::TRACK && !piece.m_fan )
+                        offBody[run.m_net].push_back( piece.m_line );
+                }
+            }
+
+            if( BRAID_QA::SVG::Enabled() )
+                picture( placer, caseName() + "_" + band.m_name + "_off", spine, "arcs off" );
+
+            // Arcs
+            placer->SetArcs( true );
+            BOOST_REQUIRE( placer->SetSpine( spine ) );
+            BOOST_REQUIRE( placer->Bundle() );
+
+            const PNS::BRAID_BUNDLE& bundle = *placer->Bundle();
+            const COUNT              on = count( bundle );
+            const VERDICT            onVerdict = judge( placer );
+            const double             tolerance = placer->FanParams().m_chordError;
+            const double least = std::min( bundle.CornerRadius() - bundle.HalfWidth(),
+                                           (double) placer->FanMinRadius() );
+
+            // Where lanes move (ramps, stage windows): their arcs are fitted to the curve, as
+            // tight as it bends there
+            auto moving =
+                    [&]( double aS )
+                    {
+                        for( const PNS::BRAID_BUNDLE::WINDOW& w : bundle.Windows() )
+                        {
+                            if( aS >= w.m_s0 && aS <= w.m_s1 )
+                                return true;
+                        }
+
+                        for( const PNS::BRAID_BUNDLE::SPREAD& z : bundle.Spreads() )
+                        {
+                            if( ( aS >= z.m_in && aS <= z.m_s0 ) || ( aS >= z.m_s1 && aS <= z.m_out ) )
+                                return true;
+                        }
+
+                        return false;
+                    };
+
+            double worstLane = 0.0;      // a body arc's point off its lane (the true curve)
+            double worstVertex = 0.0;    // a chord's vertex off the arcs
+            double worstArc = 0.0;       // an arc's point off the chords
+            double tightest = std::numeric_limits<double>::max();
+            double moved = 0.0;          // the body's copper from where the chords were
+            int    joints = 0;
+            int    tight = 0;
+
+            for( const PNS::BRAID_BUNDLE::RUN& run : bundle.Runs() )
+            {
+                size_t body = 0;
+
+                for( size_t i = 0; i < run.m_pieces.size(); i++ )
+                {
+                    const PNS::BRAID_BUNDLE::PIECE& piece = run.m_pieces[i];
+
+                    if( i > 0 )
+                    {
+                        const PNS::BRAID_BUNDLE::PIECE& prev = run.m_pieces[i - 1];
+                        const VECTOR2I end = prev.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA
+                                                     ? prev.m_pos
+                                                     : prev.m_line.CLastPoint();
+                        const VECTOR2I start = piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA
+                                                       ? piece.m_pos
+                                                       : piece.m_line.CPoint( 0 );
+
+                        joints += end != start ? 1 : 0;
+                    }
+
+                    if( piece.m_kind != PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
+                        continue;
+
+                    BOOST_REQUIRE( piece.m_chords.PointCount() >= 2 );
+                    BOOST_CHECK( piece.m_chords.CPoint( 0 ) == piece.m_line.CPoint( 0 ) );
+                    BOOST_CHECK( piece.m_chords.CLastPoint() == piece.m_line.CLastPoint() );
+
+                    for( int k = 0; k < piece.m_chords.PointCount(); k++ )
+                    {
+                        worstVertex = std::max( worstVertex,
+                                                PNS::BRAID_ARCS::Distance( piece.m_line,
+                                                                           piece.m_chords.CPoint( k ) ) );
+                    }
+
+                    const std::vector<VECTOR2I> samples = [&]()
+                    {
+                        std::vector<VECTOR2I> out;
+
+                        for( const SHAPE_ARC& arc : piece.m_line.CArcs() )
+                        {
+                            const SHAPE_LINE_CHAIN poly = arc.ConvertToPolyline( 100 );
+
+                            for( int k = 0; k < poly.PointCount(); k++ )
+                                out.push_back( poly.CPoint( k ) );
+
+                            const double s = bundle.ArclengthAt( arc.GetArcMid() );
+
+                            // The body's corners: concentric, the innermost lane a pitch of
+                            // radius at least; the fans no tighter than they bend
+                            if( piece.m_fan || !moving( s ) )
+                            {
+                                tightest = std::min( tightest, arc.GetRadius() );
+
+                                if( arc.GetRadius() < 0.98 * least )
+                                    tight++;
+                            }
+                        }
+
+                        return out;
+                    }();
+
+                    for( const VECTOR2I& q : samples )
+                        worstArc = std::max( worstArc, PNS::BRAID_ARCS::Distance( piece.m_chords, q ) );
+
+                    // A body arc against its lane: the lane's points every 2 um around it
+                    if( !piece.m_fan )
+                    {
+                        for( const VECTOR2I& q : samples )
+                        {
+                            const double     s = bundle.ArclengthAt( q );
+                            SHAPE_LINE_CHAIN lane;
+
+                            for( int k = -40; k <= 40; k++ )
+                            {
+                                const double at = std::clamp( s + 2000.0 * k, 0.0, bundle.Length() );
+                                lane.Append( bundle.LanePoint( run.m_net, at ) );
+                            }
+
+                            worstLane = std::max( worstLane, PNS::BRAID_ARCS::Distance( lane, q ) );
+                        }
+                    }
+
+                    // How far the body moved from its chords as they were with arcs off
+                    if( !piece.m_fan && offBody.count( run.m_net )
+                        && body < offBody[run.m_net].size() )
+                    {
+                        const SHAPE_LINE_CHAIN& was = offBody[run.m_net][body];
+
+                        for( const VECTOR2I& q : samples )
+                            moved = std::max( moved, PNS::BRAID_ARCS::Distance( was, q ) );
+
+                        body++;
+                    }
+                }
+            }
+
+            if( std::getenv( "BRAID_QA_ARCS_DUMP" ) )
+            {
+                const PNS::BRAID_BUNDLE::RUN& run = bundle.Runs()[std::atoi( std::getenv( "BRAID_QA_ARCS_DUMP" ) )];
+
+                for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+                {
+                    if( piece.m_kind != PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
+                        continue;
+
+                    std::ostringstream d;
+                    d << ( piece.m_fan ? "fan" : "body" ) << " " << piece.m_line.ShapeCount()
+                      << " pieces, " << piece.m_chords.PointCount() << " chord points:";
+
+                    for( const BRAID_QA::STROKE& st : BRAID_QA::OrderedStrokes( piece.m_line ) )
+                    {
+                        d << "\n   " << ( st.m_isArc ? "arc " : "seg " ) << st.m_seg.A << " "
+                          << st.m_seg.B << " len " << st.m_seg.Length();
+
+                        if( st.m_isArc )
+                            d << " r " << st.m_arc.GetRadius();
+                    }
+
+                    BOOST_TEST_MESSAGE( d.str() );
+                }
+            }
+
+            std::ostringstream msg;
+            msg << "arcs, band " << band.m_name << " (" << band.m_board << ", " << on.m_nets
+                << " nets): pieces per lane " << off.PerLane() << " as chords, " << on.PerLane()
+                << " as arcs (body " << off.m_body / (double) std::max( 1, off.m_nets ) << " -> "
+                << on.m_body / (double) std::max( 1, on.m_nets ) << ", fans "
+                << off.m_fans / (double) std::max( 1, off.m_nets ) << " -> "
+                << on.m_fans / (double) std::max( 1, on.m_nets ) << "), " << on.m_arcs
+                << " arcs; worst chord vertex off the arcs " << worstVertex / 1000.0
+                << " um, worst arc point off the chords " << worstArc / 1000.0
+                << " um, worst body arc point off its lane " << worstLane / 1000.0
+                << " um, tightest arc " << tightest / 1e6 << " mm (least " << least / 1e6
+                << " mm), body moved at most " << moved / 1000.0 << " um; collisions "
+                << offCollisions << " -> " << placer->Collisions();
+
+            BOOST_TEST_MESSAGE( msg.str() );
+
+            BOOST_CHECK_LT( on.m_body + on.m_fans, off.m_body + off.m_fans );
+            BOOST_CHECK_GT( on.m_arcs, 0 );
+            BOOST_CHECK_LE( worstVertex, tolerance + 200.0 );
+            BOOST_CHECK_LE( worstArc, 3.0 * tolerance );
+            BOOST_CHECK_LE( worstLane, tolerance + 2.0 );
+            BOOST_CHECK_EQUAL( joints, 0 );
+            BOOST_CHECK_EQUAL( tight, 0 );
+            BOOST_CHECK_MESSAGE( onVerdict.m_selfViolations == 0 && onVerdict.m_fanHits == 0,
+                                 onVerdict.m_why );
+            BOOST_CHECK_LE( placer->Collisions(), offCollisions );
+            BOOST_CHECK_LE( onVerdict.m_boardHits, offVerdict.m_boardHits );
+
+            if( BRAID_QA::SVG::Enabled() )
+            {
+                picture( placer, caseName() + "_" + band.m_name + "_on", spine, "arcs on" );
+
+                const int width = m_router.Sizes().TrackWidth();
+
+                // The strokes, alternate ones coloured apart
+                {
+                    BRAID_QA::SVG svg( caseName() + "_" + band.m_name + "_strokes" );
+                    BOX2I         area( bundle.RoundedSpine().front() );
+
+                    for( const PNS::BRAID_BUNDLE::RUN& run : bundle.Runs() )
+                    {
+                        area.Merge( run.m_startPad );
+                        area.Merge( run.m_endPad );
+                    }
+
+                    area.Inflate( pcbIUScale.mmToIU( 2 ) );
+                    BRAID_QA::DrawBoardCopper( svg, m_board.get(), area );
+                    BRAID_QA::DrawStrokes( svg, bundle, width );
+                    svg.Caption( msg.str() );
+                    svg.Caption( "arcs orange and purple, straight segments black and grey, "
+                                 "alternately; a green dot where each piece starts" );
+                    BOOST_CHECK( svg.Write() );
+                }
+
+                // A close look: the first corner of the spine (or its middle) and the end fan
+                for( int look = 0; look < 2; look++ )
+                {
+                    VECTOR2I centre = look == 0 ? bundle.PointAt( bundle.Length() / 2.0 )
+                                                : bundle.RoundedSpine().back();
+
+                    if( look == 0 )
+                    {
+                        for( size_t j = 1; j + 1 < bundle.RoundedSpine().size(); j++ )
+                        {
+                            const VECTOR2I a = bundle.RoundedSpine()[j - 1];
+                            const VECTOR2I b = bundle.RoundedSpine()[j];
+                            const VECTOR2I c = bundle.RoundedSpine()[j + 1];
+
+                            if( ( b - a ).EuclideanNorm() < pcbIUScale.mmToIU( 0.5 )
+                                && ( c - b ).EuclideanNorm() < pcbIUScale.mmToIU( 0.5 ) )
+                            {
+                                centre = b;
+                                break;
+                            }
+                        }
+                    }
+
+                    BRAID_QA::SVG svg( caseName() + "_" + band.m_name
+                                       + ( look == 0 ? "_strokes_corner" : "_strokes_fan" ) );
+                    const int     half = pcbIUScale.mmToIU( look == 0 ? 2.5 : 4.0 );
+                    const BOX2I   frame( centre - VECTOR2I( half, half ), VECTOR2I( 2 * half, 2 * half ) );
+
+                    BRAID_QA::DrawBoardCopper( svg, m_board.get(), frame );
+                    BRAID_QA::DrawStrokes( svg, bundle, width, frame );
+                    svg.Frame( frame );
+                    svg.Caption( std::string( "close look at " )
+                                 + ( look == 0 ? "a corner" : "the end fan" ) + ", band "
+                                 + band.m_name );
+                    svg.Caption( "arcs orange and purple, straight segments black and grey, "
+                                 "alternately; a green dot where each piece starts" );
+                    BOOST_CHECK( svg.Write( 0.2 ) );
+                }
+
+                // The chords as they were (arcs off, thin black) over the arcs (wide, light)
+                {
+                    BRAID_QA::SVG svg( caseName() + "_" + band.m_name + "_chords" );
+                    VECTOR2I      centre = bundle.PointAt( bundle.Length() / 2.0 );
+
+                    for( size_t j = 1; j + 1 < bundle.RoundedSpine().size(); j++ )
+                    {
+                        const VECTOR2I a = bundle.RoundedSpine()[j - 1];
+                        const VECTOR2I b = bundle.RoundedSpine()[j];
+                        const VECTOR2I c = bundle.RoundedSpine()[j + 1];
+
+                        if( ( b - a ).EuclideanNorm() < pcbIUScale.mmToIU( 0.5 )
+                            && ( c - b ).EuclideanNorm() < pcbIUScale.mmToIU( 0.5 ) )
+                        {
+                            centre = b;
+                            break;
+                        }
+                    }
+
+                    const int   half = pcbIUScale.mmToIU( 1.5 );
+                    const BOX2I frame( centre - VECTOR2I( half, half ), VECTOR2I( 2 * half, 2 * half ) );
+
+                    BRAID_QA::DrawStrokes( svg, bundle, width, frame );
+
+                    for( const auto& [net, lines] : offBody )
+                    {
+                        for( const SHAPE_LINE_CHAIN& line : lines )
+                            svg.Chain( line, width / 10, "#000000", 1.0 );
+                    }
+
+                    svg.Frame( frame );
+                    svg.Caption( "the body's chords with arcs off (thin black) over its arcs "
+                                 "(wide, alternating colours), band " + std::string( band.m_name )
+                                 + "; the copper moved at most "
+                                 + std::to_string( moved / 1000.0 ) + " um" );
+                    BOOST_CHECK( svg.Write( 0.2 ) );
+                }
+            }
+
+            m_router.AbortPlacement();
+            m_router.StopRouting();
+        }
+    }
+
+    m_pair.reset();
 }
 
 
