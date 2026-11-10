@@ -178,6 +178,13 @@ public:
                                                         ///< (through-hole): BRAID_PLAN::ViaCount.
         double                  m_peel = 0.0;      ///< The user's nudge of its exit along the
                                                    ///< spine (the prototype's state.peel).
+
+        /**
+         * The side it leaves by, when the caller decides: END rides to the end whatever its
+         * pad (the user dragged its exit there), LEFT or RIGHT leave by that edge (the side
+         * worked out on another spine, kept).  Unset: from where its pad lies.
+         */
+        std::optional<SIDE>     m_side;
     };
 
     struct EXIT

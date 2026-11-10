@@ -133,6 +133,12 @@ public:
     /// Build every net's piece, in the order of aNets in the result.
     std::vector<RESULT> Build( const std::vector<NET_END>& aNets );
 
+    /**
+     * Would aPieces of net aNet come clean: clear of the copper and pads given, of what was
+     * placed, and of the board (the probes)?  For copper a caller adds to a fan's pieces.
+     */
+    bool Clear( const std::vector<PIECE>& aPieces, int aNet ) { return clear( aPieces, aNet ); }
+
     /// Board probes made.
     int Probes() const { return m_probes; }
 

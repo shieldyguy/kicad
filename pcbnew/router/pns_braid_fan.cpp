@@ -1245,10 +1245,16 @@ bool BRAID_FAN::geometryClear( const std::vector<PIECE>& aPieces, int aNet ) con
     auto hitsCopper =
             [&]( const COPPER& aCopper, const PIECE& aPiece ) -> bool
             {
-                if( aCopper.m_net == aNet )
-                    return false;
-
                 const bool  copperVia = aCopper.m_layer < 0;
+
+                // The net's own copper is no obstacle, but for two of its vias: their holes
+                // keep apart (a peel's hop beside its own body's via)
+                if( aCopper.m_net == aNet
+                    && !( copperVia && aPiece.m_kind == BRAID_BUNDLE::PIECE_KIND::VIA ) )
+                {
+                    return false;
+                }
+
                 const BOX2I copperBox = boxOf( aCopper.m_seg );
 
                 if( !near( copperBox, pieceBox, reach ) )
