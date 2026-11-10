@@ -76,7 +76,9 @@ BRAID_PLACER::BRAID_PLACER( ROUTER* aRouter ) :
         m_stepOpen( false ),
         m_cacheHits( 0 ),
         m_cacheMisses( 0 ),
-        m_probeCaching( true )
+        m_probeCaching( true ),
+        m_uniformPitch( false ),
+        m_laneGap( 0 )
 {
 }
 
@@ -597,6 +599,35 @@ bool BRAID_PLACER::SetOtherLayer( int aLayer )
 }
 
 
+void BRAID_PLACER::SetUniformPitch( bool aUniform )
+{
+    if( aUniform == m_uniformPitch )
+        return;
+
+    m_uniformPitch = aUniform;
+
+    if( !m_idle )
+        rebuildBranch();
+}
+
+
+bool BRAID_PLACER::SetLaneGap( int aGap )
+{
+    aGap = std::max( aGap, 0 );
+
+    if( aGap == m_laneGap )
+        return false;
+
+    m_laneGap = aGap;
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+    return true;
+}
+
+
 bool BRAID_PLACER::CycleOtherLayer( int aStep )
 {
     if( m_idle || !IsBundle() )
@@ -691,6 +722,22 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         bundle += wxString::Format( _( ", %d detours" ), (int) m_bundle->Deflections().size() );
 
     lines.emplace_back( _( "Braid" ), bundle );
+
+    // Lane spacing: the gap where no via is near, and the vias' pitch where the lanes spread
+    wxString spacing = wxString::Format( _( "lane gap %s mm" ),
+                                         wxString::FromCDouble( m_bundle->LaneGap() / 1e6, 3 ) );
+
+    if( m_bundle->LaneGapRaised() )
+        spacing += wxT( " " ) + wxString::Format( _( "(%s mm asked: below the clearance)" ),
+                                                  wxString::FromCDouble( m_laneGap / 1e6, 3 ) );
+
+    if( m_bundle->UniformPitch() )
+        spacing += wxT( "; " ) + _( "one pitch throughout" );
+    else if( !m_bundle->Spreads().empty() )
+        spacing += wxT( "; " ) + wxString::Format( _( "spread to %s mm at the vias" ),
+                                                   wxString::FromCDouble( m_bundle->Pitch() / 1e6, 3 ) );
+
+    lines.emplace_back( _( "Spacing" ), spacing );
 
     wxString layers = LayerPairText();
 
@@ -1160,6 +1207,8 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     params.m_viaDrill = m_viaDrill;
     params.m_frontLayer = layers.m_front;
     params.m_backLayer = layers.m_other;
+    params.m_uniformPitch = m_uniformPitch;
+    params.m_laneGap = m_laneGap;
 
     // The probes ask the live world, with the rule resolver's clearances.  A probe carrying a
     // bundle net lets that net's own copper through; without one (-1) every copper counts,
@@ -1825,6 +1874,7 @@ BRAID_PLACER::EDIT_STATE BRAID_PLACER::editState() const
     state.m_nudges = m_stageNudges;
     state.m_groups = m_groups;
     state.m_other = m_otherChosen;
+    state.m_laneGap = m_laneGap;
     state.m_shown = copyShown();
     return state;
 }
@@ -1843,7 +1893,8 @@ bool BRAID_PLACER::sameEdit( const EDIT_STATE& aState ) const
             };
 
     return aState.m_spine == m_spine && trimmed( aState.m_nudges ) == trimmed( m_stageNudges )
-           && aState.m_groups == m_groups && aState.m_other == m_otherChosen;
+           && aState.m_groups == m_groups && aState.m_other == m_otherChosen
+           && aState.m_laneGap == m_laneGap;
 }
 
 
@@ -1854,6 +1905,7 @@ void BRAID_PLACER::restoreEdit( const EDIT_STATE& aState )
     m_stageNudges = aState.m_nudges;
     m_groups = aState.m_groups;
     m_otherChosen = aState.m_other;
+    m_laneGap = aState.m_laneGap;
 
     // The very bundle it showed: no rebuild, so the same detours and the same vias
     putShown( aState.m_shown );

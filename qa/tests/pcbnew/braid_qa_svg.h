@@ -439,7 +439,14 @@ inline void DrawBundle( SVG& aSvg, const PNS::BRAID_BUNDLE& aBundle, int aFrontL
     caption << aBundle.Runs().size() << " nets, " << aBundle.ViaCount() << " vias, "
             << aBundle.Windows().size() << " stages, " << aBundle.Underpasses().size()
             << " underpasses, " << aBundle.Deflections().size() << " detours, pitch "
-            << aBundle.Pitch() / 1e6 << " mm" << ( aBundle.Fits() ? "" : ", DOES NOT FIT" );
+            << aBundle.TightPitch() / 1e6 << " mm";
+
+    if( aBundle.TightPitch() != aBundle.Pitch() )
+        caption << ", " << aBundle.Pitch() / 1e6 << " mm at vias (" << aBundle.Spreads().size()
+                << " spreads)";
+
+    caption << ( aBundle.UniformPitch() ? ", one pitch throughout" : "" )
+            << ( aBundle.Fits() ? "" : ", DOES NOT FIT" );
     aSvg.Caption( caption.str() );
 
     if( !aBundle.Deflections().empty() )

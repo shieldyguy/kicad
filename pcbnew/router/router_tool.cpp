@@ -3918,16 +3918,17 @@ PNS::BRAID_PLACER* ROUTER_TOOL::braidEditing() const
 }
 
 
-int ROUTER_TOOL::braidReach() const
+int ROUTER_TOOL::braidReach( const VECTOR2I& aPos ) const
 {
     PNS::BRAID_PLACER* placer = braidEditing();
 
     if( !placer || !placer->Bundle() )
         return 0;
 
-    // Within the bundle's width of the spine, or a handle's size when that is more
+    // Within the bundle's width of the spine where aPos is, or a handle's size when that is more
     const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
-    double                   width = bundle->HalfWidth() + bundle->Pitch() / 2.0;
+    const double             s = bundle->ArclengthAt( aPos );
+    double                   width = bundle->HalfWidthAt( s ) + bundle->PitchAt( s ) / 2.0;
 
     return KiROUND( std::max( width, getView()->ToWorld( EDIT_POINT::POINT_SIZE ) ) );
 }
@@ -4004,7 +4005,7 @@ int ROUTER_TOOL::braidHandleAt( const VECTOR2I& aPos ) const
     double dist = 0.0;
     double s = bundle->ArclengthAt( aPos, &dist );
 
-    if( dist <= braidReach() )
+    if( dist <= braidReach( aPos ) )
     {
         for( int k = 0; k < stages; k++ )
         {
@@ -4159,7 +4160,7 @@ void ROUTER_TOOL::braidRegroupTo( PNS::BRAID_PLACER* aPlacer, const VECTOR2I& aP
 {
     const int hoverBefore = aPlacer->RegroupHover();
     const int chosenBefore = aPlacer->ChosenRegroup();
-    const int chosen = aPlacer->DragRegroupTo( aPos, braidReach() );
+    const int chosen = aPlacer->DragRegroupTo( aPos, braidReach( aPos ) );
 
     m_braidCursor = aPos;
 
@@ -4227,7 +4228,7 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
                 int                     segment = -1;
                 VECTOR2I                foot;
 
-                if( hover < 0 && placer->SpineFootAt( aPos, braidReach(), segment, foot ) )
+                if( hover < 0 && placer->SpineFootAt( aPos, braidReach( aPos ), segment, foot ) )
                     addAt = foot;
 
                 if( hover != m_braidHover || addAt.has_value() != m_braidAddAt.has_value() )
@@ -4425,7 +4426,7 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         // Pressed on the bundle away from any handle: a new spine point there, dragged at once
         if( handle < 0 )
         {
-            handle = placer->InsertSpineVertex( origin, braidReach() );
+            handle = placer->InsertSpineVertex( origin, braidReach( origin ) );
             m_braidHover = -1;
 
             if( handle >= 0 )

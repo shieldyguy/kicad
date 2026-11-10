@@ -20,6 +20,7 @@
 #ifndef __PNS_BRAID_BUNDLE_H
 #define __PNS_BRAID_BUNDLE_H
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -56,7 +57,22 @@ namespace PNS {
  *           across (CORNER too).  So lanes, offsets of a spine whose curvature and reach both
  *           hold a half width plus a pitch, never fold or cross: no spine the user can drag to
  *           gives copper through itself.  The ends stay where the user put them.
- *   Lanes   are offsets from that spine by lane index times pitch, centred on it.
+ *   Lanes   are offsets from that spine by lane index times pitch, centred on it.  The pitch is
+ *           a function of arclength: the track pitch (width plus clearance) where no via is
+ *           near, the via pitch (via diameter plus clearance) around every place vias stand (a
+ *           stage window, an underpass's dive and surface rows), a via's reach either side of
+ *           them (Spreads()).  Between, on a straight, the lanes spread and close again by a
+ *           smoothstep long enough that no two neighbouring lanes come closer than the spacing
+ *           (the stage motion's slope rule).  Where a spread would not land on a straight it
+ *           stays spread further.  The spreads come from the windows and underpasses, which
+ *           come from the probes, which follow the lanes: they are laid out again until they
+ *           settle; a bundle that does not settle is built at the via pitch throughout
+ *           (PARAMS::m_uniformPitch, PARAMS::m_uniformIfItFits).  The body's ends are tight,
+ *           unless a fan leaves nets out there or has no room: then that end is spread, for
+ *           the fan's hops and its 45 degree turns (PARAMS::m_spreadEndsForFans).  The track pitch is the width plus the lane gap
+ *           (PARAMS::m_laneGap, the clearance by default).  Corners are rounded for the spread
+ *           width wherever they are, a corner may hold a spread; detours are found for the
+ *           tight width.
  *   Orders  the start lane order is the start pads' order across the first spine direction,
  *           the target order the end pads' order across the last one; BRAID_PLAN does the rest.
  *   Stages  one window per plan stage, one after another along the spine, on straight
@@ -218,6 +234,55 @@ public:
          * not built again.  Only read while building.
          */
         const BRAID_BUNDLE* m_previous = nullptr;
+
+        /**
+         * One pitch along the whole bundle, the widest it needs (the via pitch once a via may
+         * land anywhere): no spreads.  The bundle as it was before the pitch followed the vias;
+         * also what a bundle falls back to when its spreads do not settle or it fits only so.
+         */
+        bool m_uniformPitch = false;
+
+        /**
+         * The copper gap between neighbouring lanes where no via is near: the track pitch is
+         * the track width plus this.  Zero (the default) is the clearance; a gap below the
+         * clearance is raised to it (LaneGapRaised() says so).  Lanes spread at vias to what the
+         * vias need, never closer than this gap.
+         */
+        int m_laneGap = 0;
+
+        /**
+         * The steepest the outermost lane runs while the lanes spread or close (rise over run,
+         * 1 is 45 degrees).  The spacing may ask for a gentler ramp than this; never steeper.
+         */
+        double m_rampSlope = 1.0;
+
+        /**
+         * How much further than a via's clearance to a track (IU) the lanes hold the via
+         * pitch before they close.  Negative (the default) is half a track width.
+         */
+        int m_spreadMargin = -1;
+
+        /**
+         * Also build the bundle at one pitch throughout when it does not fit with spreads, and
+         * keep that when it fits.  Off by default: the switch changes the whole bundle (its
+         * detours too), so what it does at an obstacle would no longer depend only on the spine
+         * near it.  Spreads that do not settle always fall back to one pitch.
+         */
+        bool m_uniformIfItFits = false;
+
+        /**
+         * Lanes at the via pitch at the body's start ([0]) and end ([1]), the fans meeting them
+         * spread.  A fan's hop to the other layer puts a via out of a lane's end, which needs a
+         * via's room beside it.  Normally left to the bundle (m_spreadEndsForFans).
+         */
+        std::array<bool, 2> m_spreadEnds = { false, false };
+
+        /**
+         * When a fan leaves nets out, or an end is too close to its pads for a clean fan
+         * (FAN_ROOM), with the ends at the track pitch: build again with the lanes spread at
+         * those ends, and keep that when it does better.
+         */
+        bool m_spreadEndsForFans = true;
     };
 
     /// A stretch of the rounded spine, in arclength (IU).
@@ -319,6 +384,19 @@ public:
     };
 
     /**
+     * Where the lanes stand at the via pitch, in arclength: flat from m_s0 to m_s1, spreading
+     * from m_in and closing until m_out (each on one straight).  An infinite m_s0 (m_s1) runs
+     * the spread from the bundle's start (to its end).
+     */
+    struct SPREAD
+    {
+        double m_in;
+        double m_s0;
+        double m_s1;
+        double m_out;
+    };
+
+    /**
      * @param aStart start pads, one per net.
      * @param aEnd end pads, one per net, the same nets as aStart.
      * @param aSpine the spine polyline, start first.
@@ -326,6 +404,8 @@ public:
     BRAID_BUNDLE( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                   const std::vector<VECTOR2I>& aSpine, const PARAMS& aParams );
     ~BRAID_BUNDLE();
+
+    BRAID_BUNDLE& operator=( BRAID_BUNDLE&& aOther );
 
     /// False with no nets, start and end not the same distinct nets, or a spine with no length.
     bool IsValid() const { return m_valid; }
@@ -360,8 +440,41 @@ public:
 
     int ViaCount() const;
 
-    /// Distance between neighbouring lanes.
+    /// Distance between neighbouring lanes where they are spread for vias: the widest pitch.
     int Pitch() const { return m_pitch; }
+
+    /// Distance between neighbouring lanes where no via is near (Pitch() when uniform).
+    int TightPitch() const { return m_tight; }
+
+    /// Distance between neighbouring lanes at arclength aS.
+    double PitchAt( double aS ) const { return pitchAt( aS ); }
+
+    /// Distance from the spine to the outermost lanes at arclength aS.
+    double HalfWidthAt( double aS ) const { return ( m_lanes - 1 ) / 2.0 * pitchAt( aS ); }
+
+    /// The bundle's width at arclength aS: the outermost lanes' distance plus a pitch.
+    double WidthAt( double aS ) const { return 2.0 * HalfWidthAt( aS ) + pitchAt( aS ); }
+
+    /// The bundle's width where no via is near.
+    double TightWidth() const { return ( m_lanes - 1 ) * (double) m_tight + m_tight; }
+
+    /// Where the lanes are spread to the via pitch, in arclength order.
+    const std::vector<SPREAD>& Spreads() const { return m_spreads; }
+
+    /// The lanes spread at the body's start (aEnd 0) or end (1) for the fans' hops there.
+    bool EndSpread( int aEnd ) const { return m_params.m_spreadEnds[aEnd & 1]; }
+
+    /// Built at one pitch throughout: asked for (PARAMS::m_uniformPitch), or fallen back to.
+    bool UniformPitch() const { return m_uniform; }
+
+    /// How long a spread takes to open or close along a straight (IU).
+    double RampLength() const { return m_ramp; }
+
+    /// The copper gap between neighbouring lanes where no via is near.
+    int LaneGap() const { return m_laneGap; }
+
+    /// PARAMS::m_laneGap asked for less than the clearance: the clearance is used instead.
+    bool LaneGapRaised() const { return m_laneGapRaised; }
 
     /// The rounded spine, start first.
     const std::vector<VECTOR2I>& RoundedSpine() const { return m_roundedSpine; }
@@ -372,13 +485,14 @@ public:
      */
     const std::vector<VECTOR2I>& DeflectedSpine() const { return m_deflectedSpine; }
 
-    /// A bundle width: the outermost lanes' distance plus a pitch.
+    /// The widest bundle width: the outermost lanes' distance plus a pitch, spread for vias.
     double Width() const { return 2.0 * HalfWidth() + m_pitch; }
 
     /**
      * How far along the spine from an obstacle's blocked stretch its detour may reach: the
      * longest ramp at the largest shift, its lead and corners, and the joining distance.
-     * Nothing further away changes how the bundle passes the obstacle.
+     * Nothing further away changes how the bundle passes the obstacle.  Detours are found for
+     * the bundle where no via is near (TightWidth()); a spread over one later is probed as built.
      */
     double DetourReach() const;
 
@@ -433,7 +547,7 @@ public:
      */
     bool DiveAt( int aNet, VECTOR2I& aPos, double& aS ) const;
 
-    /// Distance from the spine to the outermost lanes.
+    /// Distance from the spine to the outermost lanes where they are spread: the widest.
     double HalfWidth() const { return ( m_lanes - 1 ) / 2.0 * m_pitch; }
 
     /// (milestone 8) Nets left out at an end: no clean fan piece reached the pad.
@@ -476,7 +590,20 @@ private:
 
     void   build( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                   const std::vector<VECTOR2I>& aSpine );
+    void   buildAt( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
+                    const std::vector<VECTOR2I>& aSpine );
     void   setPitch( int aPitch );
+    bool   settle( const std::vector<VECTOR2D>& aSpine, const std::vector<VECTOR2D>& aCuts,
+                   const std::vector<VECTOR2D>& aLoops );
+    std::vector<SPAN>   viaFlats() const;
+    std::vector<SPREAD> spreadsFor( std::vector<SPAN> aFlats ) const;
+    double rampEndRoom() const;
+    double rampBefore( double aS ) const;
+    double rampAfter( double aS ) const;
+    std::vector<double> rampSamples() const;
+    bool   inRamp( double aS ) const;
+    double windowsBegin() const;
+    double windowsEnd() const;
     void   roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
                       std::vector<std::pair<int, int>>* aSharpened ) const;
     void   geometry( const std::vector<VECTOR2D>& aSpine );
@@ -504,13 +631,20 @@ private:
                              const std::set<int>& aStayDown );
     double fanReach() const;
     double trimFor( const std::vector<VECTOR2D>& aSpine, const std::vector<PAD_END>& aPads,
-                    const std::vector<int>& aOrder, int aPitch, bool& aCramped ) const;
+                    const std::vector<int>& aOrder, int aPitch, double aRadius,
+                    bool& aCramped ) const;
     std::vector<SPAN> backSpansOf( int aNet ) const;
     bool   overlaps( const std::vector<SPAN>& aSpans, double aA, double aB ) const;
     void   addProblem( PROBLEM_KIND aKind, double aS0, double aS1 );
 
     double   laneAt( int aNet, double aS ) const;
-    double   offsetOf( double aLane ) const;
+    double   pitchAt( double aS ) const;
+
+    /// Lane aLane's offset from the spine at arclength aS, at the pitch there.
+    double   offsetOf( double aLane, double aS ) const;
+
+    /// Lane aLane's offset where the lanes are spread: where vias stand.
+    double   spreadOffsetOf( double aLane ) const;
     VECTOR2D pointAt( double aS, double aOffset ) const { return m_sp.PointAt( aS, aOffset ); }
 
     PARAMS                      m_params;
@@ -518,7 +652,16 @@ private:
     bool                        m_fits;
     std::unique_ptr<BRAID_PLAN> m_plan;
     int                         m_lanes;
-    int                         m_pitch;
+    int                         m_pitch;    ///< Spread (widest) pitch; the corners' too.
+    int                         m_tight;    ///< Pitch where no via is near.
+    bool                        m_uniform;  ///< One pitch throughout.
+    bool                        m_settled;  ///< The spreads settled (or no spreads asked).
+    int                         m_laneGap;
+    bool                        m_laneGapRaised;
+    double                      m_ramp;     ///< A spread's ramp length along a straight.
+    double                      m_viaReach; ///< A spread's flat reach past its vias.
+    std::vector<SPREAD>         m_spreads;
+    std::vector<SPAN>           m_spreadBlocked;   ///< Found blocked only once spread.
     double                      m_radius;
     double                      m_length;
     double                      m_runway;

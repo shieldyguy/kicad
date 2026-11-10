@@ -201,8 +201,9 @@ private:
      */
     int braidHandleAt( const VECTOR2I& aPos ) const;
 
-    /// How far from the bundle's spine a press still counts as on the bundle.
-    int braidReach() const;
+    /// How far from the bundle's spine a press at aPos still counts as on the bundle: its
+    /// width there, as the lanes stand spread or tight.
+    int braidReach( const VECTOR2I& aPos ) const;
 
     /// A regroup drag: show the regrouping whose drop target aPos is over.
     void braidRegroupTo( PNS::BRAID_PLACER* aPlacer, const VECTOR2I& aPos );

@@ -24,6 +24,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <tuple>
 
@@ -78,6 +79,13 @@ constexpr double MAX_RAMP_ANGLE = M_PI / 6.0;
 
 /// Below this a detour's ramp is too shallow to be worth it.
 constexpr double MIN_RAMP_ANGLE = M_PI / 90.0;
+
+/// Times the spreads are laid out again, at most, before the bundle goes to one pitch.
+constexpr int MAX_SETTLE_ROUNDS = 6;
+
+/// What a spread's ramp keeps beyond the spacing (IU): rounding to the grid and simplify()'s
+/// tolerance, on both lanes of a pair.
+constexpr double RAMP_MARGIN = 2.0 * ( SIMPLIFY_TOLERANCE + 1.0 );
 
 
 VECTOR2D unit( const VECTOR2D& aV )
@@ -175,6 +183,149 @@ SHAPE_LINE_CHAIN chainOf( const std::vector<VECTOR2I>& aPts )
     return chain;
 }
 
+
+/**
+ * Where a spread's ramp is sampled, from 0 at its tight end to 1 at its spread end: the copper
+ * and the probes are chords between these.  Fine near the tight end, where the lanes have next
+ * to no room to slope (the track pitch is the spacing and a rounding margin), coarser after.
+ */
+const std::vector<double>& rampGrid()
+{
+    static const std::vector<double> grid =
+            []()
+            {
+                // Doubling from 1/256 to a half, then quarters: few chords, so little copper
+                std::vector<double> u = { 0.0 };
+
+                for( double v = 1.0 / 256.0; v < 0.5; v *= 2.0 )
+                    u.push_back( v );
+
+                for( int k = 2; k <= 4; k++ )
+                    u.push_back( k / 4.0 );
+
+                return u;
+            }();
+
+    return grid;
+}
+
+
+/// Distance between segments aA0-aA1 and aB0-aB1, which do not cross.
+double segmentDistance( const VECTOR2D& aA0, const VECTOR2D& aA1, const VECTOR2D& aB0,
+                        const VECTOR2D& aB1 )
+{
+    auto toSeg =
+            []( const VECTOR2D& aP, const VECTOR2D& aS0, const VECTOR2D& aS1 )
+            {
+                const VECTOR2D d = aS1 - aS0;
+                const double   len2 = d.Dot( d );
+                const double   t = len2 > 0.0 ? std::clamp( ( aP - aS0 ).Dot( d ) / len2, 0.0, 1.0 )
+                                              : 0.0;
+
+                return ( aS0 + d * t - aP ).EuclideanNorm();
+            };
+
+    return std::min( { toSeg( aA0, aB0, aB1 ), toSeg( aA1, aB0, aB1 ), toSeg( aB0, aA0, aA1 ),
+                       toSeg( aB1, aA0, aA1 ) } );
+}
+
+
+/**
+ * How long a ramp from aTight to aSpread pitch must be for aLanes lanes: the shortest along
+ * which the chords the copper is made of (rampGrid()) keep every two neighbouring lanes the
+ * spacing aSpacing apart, and a margin, and the outermost lanes never slope more than
+ * aMaxSlope.  The stage motion's slope rule, checked on the copper itself: the worst pair is the
+ * outermost one, its inner lane sloping toward where its outer one was.  Worked out once per
+ * size.
+ */
+double rampLength( int aTight, int aSpread, int aSpacing, int aLanes, double aMaxSlope )
+{
+    if( aSpread <= aTight || aLanes < 2 )
+        return 0.0;
+
+    aMaxSlope = std::max( aMaxSlope, 1e-3 );
+
+    static std::mutex                                               lock;
+    static std::map<std::tuple<int, int, int, int, double>, double> memo;
+    const std::tuple<int, int, int, int, double>                    key( aTight, aSpread, aSpacing,
+                                                                         aLanes, aMaxSlope );
+
+    {
+        std::lock_guard<std::mutex> guard( lock );
+
+        if( auto it = memo.find( key ); it != memo.end() )
+            return it->second;
+    }
+
+    const double outer = ( aLanes - 1 ) / 2.0;
+    const double delta = aSpread - aTight;
+    const double need = aSpacing + RAMP_MARGIN;
+
+    // Lane aC across a ramp of length aT on a straight, with a stretch held at each end
+    auto lane =
+            [&]( double aC, double aT )
+            {
+                std::vector<VECTOR2D> pts = { VECTOR2D( -aT, aC * aTight ) };
+
+                for( double u : rampGrid() )
+                    pts.emplace_back( u * aT, aC * ( aTight + delta * smoothstep( u ) ) );
+
+                pts.emplace_back( 2.0 * aT, aC * aSpread );
+                return pts;
+            };
+
+    auto clear =
+            [&]( double aT )
+            {
+                const std::vector<VECTOR2D> a = lane( outer - 1.0, aT );
+                const std::vector<VECTOR2D> b = lane( outer, aT );
+
+                for( size_t i = 0; i + 1 < a.size(); i++ )
+                {
+                    for( size_t j = 0; j + 1 < b.size(); j++ )
+                    {
+                        if( segmentDistance( a[i], a[i + 1], b[j], b[j + 1] ) < need )
+                            return false;
+                    }
+                }
+
+                return true;
+            };
+
+    // Smoothstep's steepest slope is 1.5 times the average: no steeper than aMaxSlope
+    double lo = 1.5 * outer * delta / aMaxSlope;
+    double hi = std::max( lo, 1.0 );
+
+    for( int k = 0; k < 40 && !clear( hi ); k++ )
+    {
+        lo = hi;
+        hi *= 2.0;
+    }
+
+    if( clear( lo ) )
+    {
+        hi = lo;
+    }
+    else
+    {
+        while( hi - lo > 100.0 )
+        {
+            const double mid = ( lo + hi ) / 2.0;
+
+            if( clear( mid ) )
+                hi = mid;
+            else
+                lo = mid;
+        }
+    }
+
+    const double length = std::ceil( hi );
+
+    std::lock_guard<std::mutex> guard( lock );
+    memo.emplace( key, length );
+    return length;
+}
+
 } // namespace
 
 
@@ -185,6 +336,13 @@ BRAID_BUNDLE::BRAID_BUNDLE( const std::vector<PAD_END>& aStart, const std::vecto
         m_fits( false ),
         m_lanes( 0 ),
         m_pitch( 0 ),
+        m_tight( 0 ),
+        m_uniform( aParams.m_uniformPitch ),
+        m_settled( true ),
+        m_laneGap( 0 ),
+        m_laneGapRaised( false ),
+        m_ramp( 0.0 ),
+        m_viaReach( 0.0 ),
         m_radius( 0.0 ),
         m_length( 0.0 ),
         m_runway( 0.0 ),
@@ -199,6 +357,9 @@ BRAID_BUNDLE::BRAID_BUNDLE( const std::vector<PAD_END>& aStart, const std::vecto
 
 
 BRAID_BUNDLE::~BRAID_BUNDLE() = default;
+
+
+BRAID_BUNDLE& BRAID_BUNDLE::operator=( BRAID_BUNDLE&& aOther ) = default;
 
 
 const BRAID_BUNDLE::RUN* BRAID_BUNDLE::RunOf( int aNet ) const
@@ -254,12 +415,19 @@ SHAPE_LINE_CHAIN BRAID_BUNDLE::LaneLine( int aNet, double aS0, double aS1 ) cons
     auto lanePoint =
             [&]( double aS )
             {
-                return toGrid( pointAt( aS, offsetOf( laneAt( aNet, aS ) ) ) );
+                return toGrid( pointAt( aS, offsetOf( laneAt( aNet, aS ), aS ) ) );
             };
+
+    std::vector<double> samples = m_sp.m_cum;
+
+    for( double s : rampSamples() )
+        samples.push_back( s );
+
+    std::sort( samples.begin(), samples.end() );
 
     chain.Append( lanePoint( aS0 ) );
 
-    for( double s : m_sp.m_cum )
+    for( double s : samples )
     {
         if( s > aS0 + S_EPSILON && s < aS1 - S_EPSILON )
             chain.Append( lanePoint( s ) );
@@ -864,17 +1032,108 @@ void BRAID_BUNDLE::setPitch( int aPitch )
 
 double BRAID_BUNDLE::DetourReach() const
 {
-    const double width = Width();
+    // Detours are found for the bundle where no via is near
+    const double width = TightWidth();
 
     // The largest shift at the steepest base ramp, its lead, the corners at both ends of the
     // ramp, the margin the detour is checked over, and the joining distance
-    return MAX_DEFLECT_WIDTHS * width / std::tan( MAX_RAMP_ANGLE ) + m_pitch + 4.0 * m_radius
+    return MAX_DEFLECT_WIDTHS * width / std::tan( MAX_RAMP_ANGLE ) + m_tight + 4.0 * m_radius
            + JOIN_DETOUR_WIDTHS * width;
 }
 
 
 void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                           const std::vector<VECTOR2I>& aSpine )
+{
+    buildAt( aStart, aEnd, aSpine );
+
+    // A fan that left nets out at the track pitch, or an end too close to its pads for one, may
+    // come clean with the lanes spread at that end: a hop's via out of a lane needs a via's
+    // room beside it, and spread lanes need no staircase to fan out at 45 degrees.  Each end is
+    // judged on its own fan (what the other end does must not decide it): built again with the
+    // ends that did better spread, kept when it fits no worse.
+    if( !m_uniform && m_valid && m_settled && m_pitch != m_tight && m_params.m_spreadEndsForFans )
+    {
+        auto trouble =
+                []( const BRAID_BUNDLE& aBundle, int aEnd )
+                {
+                    int count = aBundle.m_cramped[aEnd] ? 1 : 0;
+
+                    for( const FAN_GAP& gap : aBundle.m_fanGaps )
+                        count += ( gap.m_atEnd ? 1 : 0 ) == aEnd;
+
+                    return count;
+                };
+
+        // The bundle built again does not try again itself
+        PARAMS params = m_params;
+        params.m_spreadEndsForFans = false;
+
+        for( int end = 0; end < 2; end++ )
+            params.m_spreadEnds[end] = params.m_spreadEnds[end] || trouble( *this, end ) > 0;
+
+        for( int tries = 0; tries < 2 && params.m_spreadEnds != m_params.m_spreadEnds; tries++ )
+        {
+            BRAID_BUNDLE spread( aStart, aEnd, aSpine, params );
+            const int    probes = m_probes;
+            bool         better = spread.IsValid() && !spread.UniformPitch()
+                                  && ( spread.Fits() || !m_fits );
+
+            // The ends asked to spread that did not do better stay tight
+            PARAMS kept = params;
+
+            for( int end = 0; end < 2; end++ )
+            {
+                if( params.m_spreadEnds[end] && !m_params.m_spreadEnds[end]
+                    && !( better && trouble( spread, end ) < trouble( *this, end ) ) )
+                {
+                    kept.m_spreadEnds[end] = m_params.m_spreadEnds[end];
+                }
+            }
+
+            if( better && kept.m_spreadEnds == params.m_spreadEnds )
+            {
+                *this = std::move( spread );
+                m_params.m_spreadEndsForFans = true;
+                m_probes += probes;
+                break;
+            }
+
+            m_probes += spread.ProbeCount();
+            params = kept;
+        }
+    }
+
+    if( m_uniform || !m_valid || ( m_settled && ( m_fits || !m_params.m_uniformIfItFits ) ) )
+        return;
+
+    // The spreads did not settle (or, when asked, the bundle does not fit with them): the
+    // bundle at one pitch, as it was before the pitch followed the vias, goes instead when that
+    // settles it (or fits).  A switch of the whole bundle, so not local: rare by design.
+    PARAMS params = m_params;
+    params.m_uniformPitch = true;
+
+    BRAID_BUNDLE uniform( aStart, aEnd, aSpine, params );
+
+    // Both were built: both count
+    const int tightProbes = m_probes;
+    const int uniformProbes = uniform.ProbeCount();
+
+    if( uniform.IsValid() && ( !m_settled || ( uniform.Fits() && !m_fits ) ) )
+    {
+        *this = std::move( uniform );
+        m_params.m_uniformPitch = false;
+        m_probes += tightProbes;
+    }
+    else
+    {
+        m_probes += uniformProbes;
+    }
+}
+
+
+void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
+                            const std::vector<VECTOR2I>& aSpine )
 {
     std::vector<VECTOR2D> spine;
 
@@ -889,12 +1148,17 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
     const int width = m_params.m_trackWidth;
     const int clearance = m_params.m_clearance;
 
-    // Every lane is wide enough for a via beside its neighbour's track or via whenever a via
-    // may land in it: with any stage, or once the front layer is blocked somewhere (an
-    // underpass puts a via in every lane).  Wasteful but safe; tightening the pitch and
-    // staggering vias is later work.
-    const int viaPitch = m_params.m_viaDiameter + clearance + PITCH_HEADROOM;
-    const int trackPitch = width + clearance + PITCH_HEADROOM;
+    // Lanes are a via's pitch apart where vias stand (a stage's dive and surface, an
+    // underpass's two rows), a track's pitch elsewhere; at one pitch, the via's whenever a via
+    // may land anywhere (any stage, or the front layer blocked somewhere), when uniform.  The
+    // corners are rounded for the via's pitch: a spread may stand on one.
+    // The lane gap the user chose, never below the clearance; the vias' pitch never below it
+    m_laneGap = std::max( m_params.m_laneGap, clearance );
+    m_laneGapRaised = m_params.m_laneGap > 0 && m_params.m_laneGap < clearance;
+
+    const int trackPitch = width + m_laneGap + PITCH_HEADROOM;
+    const int viaPitch = std::max( m_params.m_viaDiameter + clearance, width + m_laneGap )
+                         + PITCH_HEADROOM;
 
     // Lane orders: across the first direction of the spine as the bundle at its widest would
     // follow it at the start, the last one at the end
@@ -952,13 +1216,22 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
     // Milestone 8: the body stops short of the pads, with room for the fans.  The spine is cut
     // back at each end as far as that end's pads need; only the spine near an end decides it.
     {
-        const int             fanPitch = m_plan->StageCount() > 0 ? viaPitch : trackPitch;
+        // The ends are at the track pitch unless uniform; the corner there is rounded for
+        // the bundle at its widest
+        const int             widest = m_plan->StageCount() > 0 ? viaPitch : trackPitch;
+        auto fanPitch =
+                [&]( int aEnd )
+                {
+                    return ( m_uniform || m_params.m_spreadEnds[aEnd] ) ? widest : trackPitch;
+                };
+
+        const double          radius = ( m_lanes - 1 ) / 2.0 * widest + widest;
         std::vector<VECTOR2D> reversed( spine.rbegin(), spine.rend() );
         std::vector<int>      endAcross( targetOrder.rbegin(), targetOrder.rend() );
         const double          total = arclengths( spine ).back();
 
-        m_trim[0] = trimFor( spine, aStart, startOrder, fanPitch, m_cramped[0] );
-        m_trim[1] = trimFor( reversed, aEnd, endAcross, fanPitch, m_cramped[1] );
+        m_trim[0] = trimFor( spine, aStart, startOrder, fanPitch( 0 ), radius, m_cramped[0] );
+        m_trim[1] = trimFor( reversed, aEnd, endAcross, fanPitch( 1 ), radius, m_cramped[1] );
 
         // Never more than most of the spine between them
         const double most = 0.7 * total;
@@ -996,6 +1269,10 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
     m_lead = m_params.m_viaDiameter / 2.0 + width / 2.0 + clearance + PITCH_HEADROOM;
     m_step = std::max( 1.0, width / 2.0 );
 
+    // A spread holds the via pitch this far past its vias: along a straight, no copper of
+    // another net nearer than that comes nearer than a via's clearance
+    m_viaReach = m_lead + ( m_params.m_spreadMargin < 0 ? m_step : m_params.m_spreadMargin );
+
     // The spine at a pitch: fitted to the bundle's curvature, loops cut, the obstacles passed
     // one by one, then probed in full
     std::vector<VECTOR2D> cuts;
@@ -1006,6 +1283,11 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
             [&]( int aPitch )
             {
                 setPitch( aPitch );
+                m_tight = m_uniform ? aPitch : trackPitch;
+                m_ramp = rampLength( m_tight, m_pitch, width + clearance, m_lanes,
+                                     m_params.m_rampSlope );
+                m_spreads.clear();
+                m_spreadBlocked.clear();
                 cuts.clear();
                 loops.clear();
                 k = spine;
@@ -1028,7 +1310,7 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
     if( m_pitch != viaPitch && !m_blockedFront.empty() )
         shape( viaPitch );
 
-    layoutWindows();
+    m_settled = settle( k, cuts, loops );
 
     // The stages need more spine than there is: the body runs on straight past its end, as
     // far as they need
@@ -1040,7 +1322,7 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
         cleanSpine( k );
         geometry( k );
         flagCuts( cuts, loops );
-        layoutWindows();
+        m_settled = settle( k, cuts, loops );
         addProblem( PROBLEM_KIND::OVERRUN, before, m_length );
     }
 
@@ -1086,7 +1368,8 @@ double BRAID_BUNDLE::fanReach() const
 
 
 double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::vector<PAD_END>& aPads,
-                              const std::vector<int>& aOrder, int aPitch, bool& aCramped ) const
+                              const std::vector<int>& aOrder, int aPitch, double aRadius,
+                              bool& aCramped ) const
 {
     aCramped = false;
 
@@ -1110,7 +1393,7 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
     // Never past the user's first vertex, nor into the corner there: the cut is along the end
     // stretch only, so what the spine does beyond it stays the user's (and an edit there leaves
     // the cut as it was)
-    const double corner = aSpine.size() > 2 ? half + aPitch : 0.0;
+    const double corner = aSpine.size() > 2 ? aRadius : 0.0;
     const double most = std::max( 0.0, std::min( { reach, 0.35 * length, cum[1] - corner } ) );
 
     // Neighbouring diagonals closer than the spacing turn one after another: the staircase
@@ -1486,6 +1769,26 @@ void BRAID_BUNDLE::geometry( const std::vector<VECTOR2D>& aSpine )
     m_length = m_sp.Length();
     m_runway = std::max( 2.0 * m_pitch, HalfWidth() );
 
+    // Straight stretches of the rounded spine: a window or a spread's ramp on a straight keeps
+    // lane-space distances true distances
+    m_straights.clear();
+
+    for( size_t j = 0; j < m_sp.m_onArc.size(); j++ )
+    {
+        if( m_sp.m_onArc[j] )
+            continue;
+
+        if( !m_straights.empty()
+            && std::abs( m_straights.back().m_s1 - m_sp.m_cum[j] ) < S_EPSILON )
+        {
+            m_straights.back().m_s1 = m_sp.m_cum[j + 1];
+        }
+        else
+        {
+            m_straights.push_back( { m_sp.m_cum[j], m_sp.m_cum[j + 1] } );
+        }
+    }
+
     // The fit leaves room for every corner; this is only ever rounding's slack
     for( const auto& [a, b] : sharpened )
         addProblem( PROBLEM_KIND::CORNER, m_sp.m_cum[a], m_sp.m_cum[b] );
@@ -1617,6 +1920,50 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
     }
 
     append( aSpine.back(), false );
+
+    // A segment shorter than its two corners' inside offsets take (the outermost lane's, at its
+    // widest) would fold the lanes there: where two fillets meet a hair apart, say.  Its two
+    // ends become one point midway; the spine moves by a fraction of that hair.
+    const double half = HalfWidth();
+
+    auto turnTan =
+            [&]( size_t aI )
+            {
+                if( aI == 0 || aI + 1 >= aPath.m_pts.size() )
+                    return 0.0;
+
+                const VECTOR2D tin = unit( aPath.m_pts[aI] - aPath.m_pts[aI - 1] );
+                const VECTOR2D tout = unit( aPath.m_pts[aI + 1] - aPath.m_pts[aI] );
+                const double   theta = std::acos( std::clamp( tin.Dot( tout ), -1.0, 1.0 ) );
+
+                return std::tan( std::min( theta, M_PI - 1e-3 ) / 2.0 );
+            };
+
+    for( size_t j = 1; j + 2 < aPath.m_pts.size(); )
+    {
+        const double length = ( aPath.m_pts[j + 1] - aPath.m_pts[j] ).EuclideanNorm();
+
+        if( length >= half * ( turnTan( j ) + turnTan( j + 1 ) ) )
+        {
+            j++;
+            continue;
+        }
+
+        aPath.m_pts[j] = ( aPath.m_pts[j] + aPath.m_pts[j + 1] ) / 2.0;
+        aPath.m_pts.erase( aPath.m_pts.begin() + j + 1 );
+        aPath.m_onArc.erase( aPath.m_onArc.begin() + j );
+
+        if( aSharpened )
+        {
+            for( auto& [a, b] : *aSharpened )
+            {
+                a -= a > (int) j ? 1 : 0;
+                b -= b > (int) j ? 1 : 0;
+            }
+        }
+
+        j = std::max<size_t>( 1, j - 1 );
+    }
 
     aPath.m_cum = { 0.0 };
 
@@ -1763,7 +2110,7 @@ bool BRAID_BUNDLE::detourAll( std::vector<VECTOR2D>& aSpine )
                } );
 
     // Stretches closer than the joining distance are one obstacle
-    const double      join = JOIN_DETOUR_WIDTHS * Width();
+    const double      join = JOIN_DETOUR_WIDTHS * TightWidth();
     std::vector<SPAN> obstacles;
 
     for( const SPAN& span : both )
@@ -1805,11 +2152,14 @@ bool BRAID_BUNDLE::detourAll( std::vector<VECTOR2D>& aSpine )
 
 bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, double& aLo )
 {
+    // Detours are for the bundle where no via is near: its width and pitch there.  Corners are
+    // rounded for the widest bundle wherever they are.
     const std::vector<double> cum = arclengths( aSpine );
     const double              total = cum.back();
-    const double              width = Width();
+    const double              width = TightWidth();
+    const double              pitch = m_tight;
     const double              limit = MAX_DEFLECT_WIDTHS * width;
-    const double              step = m_pitch / 2.0;
+    const double              step = pitch / 2.0;
     const double              radius = m_radius;
     const VECTOR2D            middle = m_sp.PointAt( ( aSpan.m_s0 + aSpan.m_s1 ) / 2.0, 0.0 );
 
@@ -1832,7 +2182,7 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
         for( int side = 0; side < 2; side++ )
         {
             if( smallest[side] < 0.0
-                && !blockedBoth( m_sp, aSpan.m_s0 - m_pitch, aSpan.m_s1 + m_pitch,
+                && !blockedBoth( m_sp, aSpan.m_s0 - pitch, aSpan.m_s1 + pitch,
                                  side == 0 ? d : -d ) )
             {
                 smallest[side] = d;
@@ -1874,7 +2224,7 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
 
         for( int k = 0; k < 3; k++ )
         {
-            const double d = smallest[side] + k * m_pitch;
+            const double d = smallest[side] + k * pitch;
 
             if( d > limit + S_EPSILON )
                 break;
@@ -2038,7 +2388,7 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
 
         int checked = 0;
 
-        for( double lead : { (double) m_pitch, m_pitch / 2.0 } )
+        for( double lead : { pitch, pitch / 2.0 } )
         {
             for( size_t i = 0; i < angles.size() && checked < MAX_CHECKS_PER_SHIFT; i++ )
             {
@@ -2141,9 +2491,9 @@ bool BRAID_BUNDLE::blockedBoth( const PATH& aPath, double aS0, double aS1, doubl
 
         for( int half = 0; half <= 2 * ( m_lanes - 1 ); half++ )
         {
-            const double offset = offsetOf( half / 2.0 ) + aShift;
-            const SEG    seg( toGrid( aPath.PointAt( cuts[c], offset ) ),
-                              toGrid( aPath.PointAt( cuts[c + 1], offset ) ) );
+            const SEG seg( toGrid( aPath.PointAt( cuts[c], offsetOf( half / 2.0, cuts[c] ) + aShift ) ),
+                           toGrid( aPath.PointAt( cuts[c + 1],
+                                                  offsetOf( half / 2.0, cuts[c + 1] ) + aShift ) ) );
 
             if( !front )
             {
@@ -2186,6 +2536,13 @@ void BRAID_BUNDLE::probeObstacles()
 
     bounds.push_back( std::clamp( m_runway, 0.0, m_length ) );
     bounds.push_back( std::clamp( m_length - m_runway, 0.0, m_length ) );
+
+    // A ramp's cells are the copper's chords there
+    for( double s : rampSamples() )
+    {
+        if( s > 0.0 && s < m_length )
+            bounds.push_back( s );
+    }
 
     for( size_t j = 0; j + 1 < m_sp.m_cum.size(); j++ )
     {
@@ -2252,11 +2609,14 @@ void BRAID_BUNDLE::probeObstacles()
 
 bool BRAID_BUNDLE::cellBlocked( double aA, double aB, int aLayer )
 {
+    // Along the lane from its offset at the cell's start to its offset at the cell's end: on a
+    // ramp the cells are the copper's own chords
     auto probe =
-            [&]( double aOffset, int aNet )
+            [&]( double aLane, int aNet )
             {
                 m_probes++;
-                return m_params.m_trackBlocked( SEG( PointAt( aA, aOffset ), PointAt( aB, aOffset ) ),
+                return m_params.m_trackBlocked( SEG( PointAt( aA, offsetOf( aLane, aA ) ),
+                                                     PointAt( aB, offsetOf( aLane, aB ) ) ),
                                                 aLayer, aNet );
             };
 
@@ -2272,7 +2632,7 @@ bool BRAID_BUNDLE::cellBlocked( double aA, double aB, int aLayer )
     {
         for( int lane = 0; lane < m_lanes; lane++ )
         {
-            if( probe( offsetOf( lane ), ( *riders )[lane] ) )
+            if( probe( lane, ( *riders )[lane] ) )
                 return true;
         }
 
@@ -2280,10 +2640,12 @@ bool BRAID_BUNDLE::cellBlocked( double aA, double aB, int aLayer )
     }
 
     // In the body any net may ride any lane, and lanes move inside stage windows: every lane
-    // and half lane, every copper
-    for( int half = 0; half <= 2 * ( m_lanes - 1 ); half++ )
+    // and half lane, every copper.  On a ramp no lane moves across: the lanes only.
+    const int every = inRamp( ( aA + aB ) / 2.0 ) ? 2 : 1;
+
+    for( int half = 0; half <= 2 * ( m_lanes - 1 ); half += every )
     {
-        if( probe( offsetOf( half / 2.0 ), -1 ) )
+        if( probe( half / 2.0, -1 ) )
             return true;
     }
 
@@ -2317,7 +2679,7 @@ void BRAID_BUNDLE::findUnderpasses()
     std::vector<std::pair<double, int>> lanes;
 
     for( int lane = 0; lane < m_lanes; lane++ )
-        lanes.emplace_back( offsetOf( lane ), -1 );
+        lanes.emplace_back( spreadOffsetOf( lane ), -1 );
 
     // Walk from aFrom in aDir to the first spot where every lane's via is clear.  It must not
     // be blocked on either layer, and the run to it is on the back layer, so the walk gives up
@@ -2393,7 +2755,6 @@ void BRAID_BUNDLE::layoutWindows()
 {
     m_windows.clear();
     m_baseWindows.clear();
-    m_straights.clear();
     m_overrun = 0.0;
 
     const int stages = m_plan->StageCount();
@@ -2403,8 +2764,8 @@ void BRAID_BUNDLE::layoutWindows()
 
     const double pitch = m_pitch;
     const double spacing = m_params.m_trackWidth + m_params.m_clearance;
-    const double begin = m_runway + pitch;
-    const double end = m_length - m_runway - pitch;
+    const double begin = windowsBegin();
+    const double end = windowsEnd();
     const double gap = pitch;
 
     // Two lanes a pitch apart, both sloped at most m, stay pitch / sqrt( 1 + m^2 ) apart.  Keep
@@ -2424,24 +2785,6 @@ void BRAID_BUNDLE::layoutWindows()
                                                - m_plan->LaneAt( net, k ) ) );
 
         motion.push_back( std::max( pitch, 1.5 * shift * pitch / slope ) );
-    }
-
-    // Straight stretches of the rounded spine: a window on a straight keeps lane-space
-    // distances true distances
-    for( size_t j = 0; j < m_sp.m_onArc.size(); j++ )
-    {
-        if( m_sp.m_onArc[j] )
-            continue;
-
-        if( !m_straights.empty()
-            && std::abs( m_straights.back().m_s1 - m_sp.m_cum[j] ) < S_EPSILON )
-        {
-            m_straights.back().m_s1 = m_sp.m_cum[j + 1];
-        }
-        else
-        {
-            m_straights.push_back( { m_sp.m_cum[j], m_sp.m_cum[j + 1] } );
-        }
     }
 
     // Right before an underpass first, so diving groups stay down through it; then plain
@@ -2547,7 +2890,7 @@ bool BRAID_BUNDLE::nudgeWindows()
     const std::vector<WINDOW>& base = m_baseWindows;
     const int                  stages = (int) base.size();
     const double               gap = m_pitch;
-    const double               end = m_length - m_runway - m_pitch;
+    const double               end = windowsEnd();
 
     auto nudgeOf =
             [&]( int aStage )
@@ -2592,7 +2935,7 @@ bool BRAID_BUNDLE::nudgeWindows()
         after[k] = after[k + 1] + ( base[k].m_s1 - base[k].m_s0 ) + gap;
 
     std::vector<WINDOW> placed;
-    double              cursor = m_runway + m_pitch;
+    double              cursor = windowsBegin();
 
     for( int k = 0; k < stages; k++ )
     {
@@ -2676,6 +3019,28 @@ double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
             past = std::max( past, under.m_s1 + gap );
     }
 
+    // Its spread opens and closes on straights inside the body, and, ramps and all, keeps clear
+    // of what a spread found blocked before
+    if( !m_ignoreObstacles && !m_uniform && m_pitch != m_tight )
+    {
+        const double slack = m_viaReach + 2.0 * m_step;
+        const double in = rampBefore( aS0 - slack ) - m_ramp;
+        const double out = rampAfter( s1 + slack ) + m_ramp;
+
+        if( !std::isfinite( out ) && !m_params.m_spreadEnds[1] )
+            return never;
+
+        if( !std::isfinite( in ) && !m_params.m_spreadEnds[0] )
+            past = std::max( past, aS0 + m_step );
+
+        for( const SPAN& span : m_spreadBlocked )
+        {
+            // Past it; or, when only a ramp pushed back past a corner reaches it, a step on
+            if( span.m_s0 < out && span.m_s1 > in )
+                past = std::max( { past, span.m_s1 + m_viaReach + m_ramp, aS0 + m_step } );
+        }
+    }
+
     if( past > aS0 )
         return past;
 
@@ -2685,8 +3050,8 @@ double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
 
     for( int net : m_plan->StageNets( aStage ) )
     {
-        before.emplace_back( offsetOf( m_plan->LaneAt( net, aStage ) ), net );
-        after.emplace_back( offsetOf( m_plan->LaneAt( net, aStage + 1 ) ), net );
+        before.emplace_back( spreadOffsetOf( m_plan->LaneAt( net, aStage ) ), net );
+        after.emplace_back( spreadOffsetOf( m_plan->LaneAt( net, aStage + 1 ) ), net );
     }
 
     if( !m_ignoreObstacles && ( !viaSpotOk( aS0, before ) || !viaSpotOk( s1, after ) ) )
@@ -2700,10 +3065,10 @@ bool BRAID_BUNDLE::placeWindows( const std::vector<double>& aMotion, bool aBefor
 {
     m_windows.clear();
 
-    const double end = m_length - m_runway - m_pitch;
+    const double end = windowsEnd();
     const double gap = m_pitch;
     const double slide = ( MERGE_PITCHES - 1.0 ) * m_pitch;
-    double       cursor = m_runway + m_pitch;
+    double       cursor = windowsBegin();
 
     for( int k = 0; k < (int) aMotion.size(); k++ )
     {
@@ -2811,7 +3176,7 @@ VECTOR2I BRAID_BUNDLE::LanePoint( int aNet, double aS ) const
     if( !m_valid )
         return VECTOR2I();
 
-    return toGrid( pointAt( aS, offsetOf( laneAt( aNet, aS ) ) ) );
+    return toGrid( pointAt( aS, offsetOf( laneAt( aNet, aS ), aS ) ) );
 }
 
 
@@ -2847,9 +3212,324 @@ bool BRAID_BUNDLE::DiveAt( int aNet, VECTOR2I& aPos, double& aS ) const
 }
 
 
-double BRAID_BUNDLE::offsetOf( double aLane ) const
+double BRAID_BUNDLE::offsetOf( double aLane, double aS ) const
+{
+    return ( aLane - ( m_lanes - 1 ) / 2.0 ) * pitchAt( aS );
+}
+
+
+double BRAID_BUNDLE::spreadOffsetOf( double aLane ) const
 {
     return ( aLane - ( m_lanes - 1 ) / 2.0 ) * m_pitch;
+}
+
+
+double BRAID_BUNDLE::pitchAt( double aS ) const
+{
+    const double delta = m_pitch - m_tight;
+
+    for( const SPREAD& z : m_spreads )
+    {
+        if( aS >= z.m_s0 && aS <= z.m_s1 )
+            return m_pitch;
+
+        if( aS > z.m_in && aS < z.m_s0 )
+            return m_tight + delta * smoothstep( ( aS - z.m_in ) / ( z.m_s0 - z.m_in ) );
+
+        if( aS > z.m_s1 && aS < z.m_out )
+            return m_tight + delta * smoothstep( ( z.m_out - aS ) / ( z.m_out - z.m_s1 ) );
+    }
+
+    return m_tight;
+}
+
+
+bool BRAID_BUNDLE::inRamp( double aS ) const
+{
+    for( const SPREAD& z : m_spreads )
+    {
+        if( ( aS > z.m_in && aS < z.m_s0 ) || ( aS > z.m_s1 && aS < z.m_out ) )
+            return true;
+    }
+
+    return false;
+}
+
+
+std::vector<double> BRAID_BUNDLE::rampSamples() const
+{
+    std::vector<double> out;
+
+    for( const SPREAD& z : m_spreads )
+    {
+        for( double u : rampGrid() )
+        {
+            if( std::isfinite( z.m_in ) )
+                out.push_back( z.m_in + u * ( z.m_s0 - z.m_in ) );
+
+            if( std::isfinite( z.m_out ) )
+                out.push_back( z.m_out - u * ( z.m_out - z.m_s1 ) );
+        }
+    }
+
+    return out;
+}
+
+
+double BRAID_BUNDLE::windowsBegin() const
+{
+    // Clear of the runway; with spreads, far enough in that a window's spread closes before
+    // the body's start, so the fans meet tight lanes
+    const double runway = m_runway + m_pitch;
+
+    if( m_uniform )
+        return runway;
+
+    // (and the two steps a spread is rounded out by)
+    return std::max( runway, m_viaReach + m_ramp + 2.0 * m_step );
+}
+
+
+double BRAID_BUNDLE::windowsEnd() const
+{
+    return m_length - windowsBegin();
+}
+
+
+double BRAID_BUNDLE::rampEndRoom() const
+{
+    // An offset lane's corner on the inside of a turn is its miter, that much short of the
+    // spine's vertex: a ramp keeps that far from a straight's ends, so its samples stay in order
+    return HalfWidth() * std::tan( ARC_STEP / 2.0 ) + m_step;
+}
+
+
+double BRAID_BUNDLE::rampBefore( double aS ) const
+{
+    // The latest spot at or before aS a ramp of m_ramp ends on, the ramp on one straight
+    const double room = rampEndRoom();
+    double       best = -std::numeric_limits<double>::infinity();
+
+    for( const SPAN& straight : m_straights )
+    {
+        const double a = straight.m_s0 > S_EPSILON ? straight.m_s0 + room : straight.m_s0;
+        const double b = straight.m_s1 < m_length - S_EPSILON ? straight.m_s1 - room : straight.m_s1;
+        const double t = std::min( b, aS );
+
+        if( t - m_ramp >= a - S_EPSILON )
+            best = std::max( best, t );
+    }
+
+    return best;
+}
+
+
+double BRAID_BUNDLE::rampAfter( double aS ) const
+{
+    const double room = rampEndRoom();
+    double       best = std::numeric_limits<double>::infinity();
+
+    for( const SPAN& straight : m_straights )
+    {
+        const double a = straight.m_s0 > S_EPSILON ? straight.m_s0 + room : straight.m_s0;
+        const double b = straight.m_s1 < m_length - S_EPSILON ? straight.m_s1 - room : straight.m_s1;
+        const double t = std::max( a, aS );
+
+        if( t + m_ramp <= b + S_EPSILON )
+            best = std::min( best, t );
+    }
+
+    return best;
+}
+
+
+std::vector<BRAID_BUNDLE::SPAN> BRAID_BUNDLE::viaFlats() const
+{
+    // Flat at the via pitch a via's reach either side of every place vias stand
+    std::vector<SPAN> flats;
+    const double      reach = m_viaReach;
+
+    for( const WINDOW& w : m_windows )
+        flats.push_back( { w.m_s0 - reach, w.m_s1 + reach } );
+
+    for( const SPAN& under : m_underpasses )
+    {
+        flats.push_back( { under.m_s0 - reach, under.m_s0 + reach } );
+        flats.push_back( { under.m_s1 - reach, under.m_s1 + reach } );
+    }
+
+    // The ends spread for the fans' hop vias, when asked
+    if( m_params.m_spreadEnds[0] )
+        flats.push_back( { -std::numeric_limits<double>::infinity(), 0.0 } );
+
+    if( m_params.m_spreadEnds[1] )
+        flats.push_back( { m_length, std::numeric_limits<double>::infinity() } );
+
+    return flats;
+}
+
+
+std::vector<BRAID_BUNDLE::SPREAD> BRAID_BUNDLE::spreadsFor( std::vector<SPAN> aFlats ) const
+{
+    std::sort( aFlats.begin(), aFlats.end(),
+               []( const SPAN& aA, const SPAN& aB )
+               {
+                   return aA.m_s0 < aB.m_s0;
+               } );
+
+    // Each flat stretch spreads on the last straight before it with room for a ramp and closes
+    // on the first one after; flats whose ramps would meet are one
+    std::vector<SPREAD> out;
+
+    for( bool merged = true; merged; )
+    {
+        merged = false;
+        out.clear();
+
+        for( const SPAN& flat : aFlats )
+        {
+            const double s0 = rampBefore( flat.m_s0 );
+            const double s1 = rampAfter( flat.m_s1 );
+            const SPREAD z = { s0 - m_ramp, s0, s1, s1 + m_ramp };
+
+            if( !out.empty() && z.m_in < out.back().m_out + S_EPSILON )
+            {
+                out.back().m_s1 = std::max( out.back().m_s1, z.m_s1 );
+                out.back().m_out = std::max( out.back().m_out, z.m_out );
+                merged = true;
+                continue;
+            }
+
+            out.push_back( z );
+        }
+
+        aFlats.clear();
+
+        for( const SPREAD& z : out )
+            aFlats.push_back( { z.m_s0, z.m_s1 } );
+    }
+
+    return out;
+}
+
+
+bool BRAID_BUNDLE::settle( const std::vector<VECTOR2D>& aSpine, const std::vector<VECTOR2D>& aCuts,
+                           const std::vector<VECTOR2D>& aLoops )
+{
+    // The windows and underpasses decide the spreads, the spreads what the probes see, the
+    // probes the windows and underpasses: laid out again until the spreads cover every via.
+    // What a spread found blocked on both layers that the lanes were not before (a hole the
+    // tight bundle passed by) is remembered, and no window spreads over it again, so a window
+    // cannot chase its own spread round.  Copper on one layer only a spread may cross.
+    const std::vector<SPAN> before[2] = { m_blockedFront, m_blockedBack };
+
+    auto remember =
+            [&]()
+            {
+                const std::vector<SPAN>* now[2] = { &m_blockedFront, &m_blockedBack };
+
+                for( int layer = 0; layer < 2; layer++ )
+                {
+                    for( const SPAN& span : *now[layer] )
+                    {
+                        // The part of it not blocked before, cut by what was
+                        std::vector<SPAN> rest = { span };
+
+                        for( const SPAN& old : before[layer] )
+                        {
+                            std::vector<SPAN> cut;
+
+                            for( const SPAN& r : rest )
+                            {
+                                if( old.m_s1 <= r.m_s0 || old.m_s0 >= r.m_s1 )
+                                {
+                                    cut.push_back( r );
+                                    continue;
+                                }
+
+                                if( old.m_s0 > r.m_s0 )
+                                    cut.push_back( { r.m_s0, old.m_s0 } );
+
+                                if( old.m_s1 < r.m_s1 )
+                                    cut.push_back( { old.m_s1, r.m_s1 } );
+                            }
+
+                            rest = std::move( cut );
+                        }
+
+                        for( const SPAN& r : rest )
+                        {
+                            for( const SPAN& other : *now[1 - layer] )
+                            {
+                                const double a = std::max( r.m_s0, other.m_s0 );
+                                const double b = std::min( r.m_s1, other.m_s1 );
+
+                                if( a <= b )
+                                    m_spreadBlocked.push_back( { a, b } );
+                            }
+                        }
+                    }
+                }
+            };
+
+    for( int round = 0; round < MAX_SETTLE_ROUNDS; round++ )
+    {
+        layoutWindows();
+
+        if( m_uniform || m_pitch == m_tight )
+            return true;
+
+        // Settled when the lanes stand spread a via's reach round every via already: the
+        // probes saw the copper as it is, and it has the room the vias need
+        const std::vector<SPAN> flats = viaFlats();
+        bool                    covered = true;
+
+        for( const SPAN& want : flats )
+        {
+            bool inside = false;
+
+            for( const SPREAD& z : m_spreads )
+                inside |= z.m_s0 <= want.m_s0 + S_EPSILON && want.m_s1 <= z.m_s1 + S_EPSILON;
+
+            covered &= inside;
+        }
+
+        // A spread with no straight to close on before an end of the body would meet the fans
+        // spread, which the body was not cut back for: not settled, so one pitch throughout
+        if( covered )
+        {
+            for( const SPREAD& z : m_spreads )
+            {
+                if( ( !std::isfinite( z.m_s0 ) && !m_params.m_spreadEnds[0] )
+                    || ( !std::isfinite( z.m_s1 ) && !m_params.m_spreadEnds[1] ) )
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        // Out to the next step but one: a via that moves a hair as the probes follow the new
+        // spread (cells are cut at its ramps) is still covered, and the rounds end
+        std::vector<SPAN> snapped;
+
+        for( const SPAN& flat : flats )
+        {
+            snapped.push_back( { ( std::floor( flat.m_s0 / m_step ) - 1.0 ) * m_step,
+                                 ( std::ceil( flat.m_s1 / m_step ) + 1.0 ) * m_step } );
+        }
+
+        const std::vector<SPREAD> spreads = spreadsFor( snapped );
+
+        m_spreads = spreads;
+        geometry( aSpine );
+        flagCuts( aCuts, aLoops );
+        remember();
+    }
+
+    layoutWindows();
+    return false;
 }
 
 
@@ -2933,6 +3613,13 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
         samples.push_back( under.m_s1 );
     }
 
+    // Where the lanes spread and close: the chords the ramps were made for
+    for( double s : rampSamples() )
+    {
+        if( s > 0.0 && s < m_length )
+            samples.push_back( s );
+    }
+
     for( const WINDOW& w : m_windows )
     {
         double m0 = w.m_s0 + m_lead;
@@ -2980,7 +3667,7 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
         auto lanePoint =
                 [&]( double aS )
                 {
-                    return toGrid( pointAt( aS, offsetOf( laneAt( net, aS ) ) ) );
+                    return toGrid( pointAt( aS, offsetOf( laneAt( net, aS ), aS ) ) );
                 };
 
         auto stretch =

@@ -1277,14 +1277,15 @@ BOOST_AUTO_TEST_CASE( HoleOnCentrelineDeflects )
     BOOST_REQUIRE_EQUAL( bundle.Deflections().size(), 1 );
 
     // The hole sits 0.3 mm left of the centreline: right (negative) is the shorter way past.
-    // Either way it is no more than the half width plus the hole's reach plus a step.
+    // Either way it is no more than the half width plus the hole's reach plus a step, the
+    // bundle's half width where no via is near: detours are found for the tight bundle.
     const BUNDLE::DEFLECTION& d = bundle.Deflections().front();
-    const double reach = bundle.HalfWidth() + mm( 0.75 ) + params().m_trackWidth / 2.0
-                         + params().m_clearance;
+    const double half = ( bundle.TightWidth() - bundle.TightPitch() ) / 2.0;
+    const double reach = half + mm( 0.75 ) + params().m_trackWidth / 2.0 + params().m_clearance;
 
     BOOST_CHECK_LT( d.m_shift, 0.0 );
     BOOST_CHECK_GE( std::abs( d.m_shift ), reach - mm( 0.3 ) - 1.0 );
-    BOOST_CHECK_LE( std::abs( d.m_shift ), reach - mm( 0.3 ) + bundle.Pitch() / 2.0 + 1.0 );
+    BOOST_CHECK_LE( std::abs( d.m_shift ), reach - mm( 0.3 ) + bundle.TightPitch() / 2.0 + 1.0 );
 
     // The detour is around the hole, the stage happens somewhere
     BOOST_CHECK_LT( d.m_from.x, mm( 30 ) );
@@ -2043,8 +2044,10 @@ BOOST_FIXTURE_TEST_CASE( PlacerRefusesBlockedBundle, BRAID_BUNDLE_FIXTURE )
 
     BOOST_CHECK( said );
 
-    // The counted body collisions are marked too
-    BOOST_CHECK_GT( placer->Marks().size(), both * bundle->Runs().size() );
+    // The counted body collisions are marked too.  (The bundle on show may have been built
+    // again since: its lanes counted afresh.)
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_GT( placer->Marks().size(), both * placer->Bundle()->Runs().size() );
 
     bundle = placer->Bundle();
     BOOST_REQUIRE( bundle );
@@ -2117,6 +2120,354 @@ BOOST_FIXTURE_TEST_CASE( PlacerRefusesBlockedBundle, BRAID_BUNDLE_FIXTURE )
 
     BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
     BOOST_CHECK_EQUAL( m_iface.m_added, 0 );
+}
+
+
+/*
+ * Lane spacing: the lanes stand at the track pitch where no via is near, at the via pitch
+ * around every place vias stand, and spread and close on straights in between.
+ */
+
+/// The bundle's width at arclength aS, by its lanes there: the outermost two's distance plus a
+/// track width.
+double copperWidthAt( const BUNDLE& aBundle, double aS )
+{
+    double widest = 0.0;
+
+    for( const BUNDLE::RUN& a : aBundle.Runs() )
+    {
+        for( const BUNDLE::RUN& b : aBundle.Runs() )
+        {
+            const VECTOR2I d = aBundle.LanePoint( a.m_net, aS ) - aBundle.LanePoint( b.m_net, aS );
+            widest = std::max( widest, (double) d.EuclideanNorm() );
+        }
+    }
+
+    return widest + params().m_trackWidth;
+}
+
+
+/// The middle of the longest stretch of the body no spread reaches.
+double plainStretch( const BUNDLE& aBundle )
+{
+    double from = 0.0;
+    double best = -1.0;
+    double at = -1.0;
+
+    auto gap =
+            [&]( double aA, double aB )
+            {
+                aA = std::max( aA, 0.0 );
+                aB = std::min( aB, aBundle.Length() );
+
+                if( aB - aA > best )
+                {
+                    best = aB - aA;
+                    at = ( aA + aB ) / 2.0;
+                }
+            };
+
+    for( const BUNDLE::SPREAD& z : aBundle.Spreads() )
+    {
+        gap( from, z.m_in );
+        from = z.m_out;
+    }
+
+    gap( from, aBundle.Length() );
+    return at;
+}
+
+
+/**
+ * The widths the lane spacing promises: on a plain stretch, (N - 1) track pitches and a track
+ * width; at every window, (N - 1) via pitches and a track width.  Reported.
+ */
+void checkWidths( const BUNDLE& aBundle, int aGap = 0 )
+{
+    const int    gap = std::max( aGap, params().m_clearance );
+    const int    lanes = (int) aBundle.Runs().size();
+    const double trackPitch = params().m_trackWidth + gap + 10;
+    const double viaPitch = std::max( params().m_viaDiameter + params().m_clearance,
+                                      params().m_trackWidth + gap ) + 10;
+    const double plain = plainStretch( aBundle );
+
+    BOOST_REQUIRE_GE( plain, 0.0 );
+    BOOST_CHECK_EQUAL( aBundle.TightPitch(), trackPitch );
+    BOOST_CHECK_CLOSE_FRACTION( aBundle.PitchAt( plain ), trackPitch, 1e-9 );
+    BOOST_CHECK_LE( std::abs( copperWidthAt( aBundle, plain )
+                              - ( ( lanes - 1 ) * trackPitch + params().m_trackWidth ) ),
+                    2.0 );
+
+    BOOST_TEST_MESSAGE( "width on a plain stretch (s " << plain / 1e6 << " mm) "
+                        << copperWidthAt( aBundle, plain ) / 1e6 << " mm, "
+                        << aBundle.Spreads().size() << " spreads, ramp "
+                        << aBundle.RampLength() / 1e6 << " mm" );
+
+    for( const BUNDLE::WINDOW& w : aBundle.Windows() )
+    {
+        for( double s : { w.m_s0, ( w.m_s0 + w.m_s1 ) / 2.0, w.m_s1 } )
+            BOOST_CHECK_CLOSE_FRACTION( aBundle.PitchAt( s ), viaPitch, 1e-9 );
+
+        BOOST_TEST_MESSAGE( "width at stage " << w.m_stage << " ("
+                            << w.m_s0 / 1e6 << " .. " << w.m_s1 / 1e6 << " mm) "
+                            << copperWidthAt( aBundle, w.m_s0 ) / 1e6 << " mm" );
+    }
+
+    for( const BUNDLE::SPAN& under : aBundle.Underpasses() )
+    {
+        for( double s : { under.m_s0, under.m_s1 } )
+            BOOST_CHECK_CLOSE_FRACTION( aBundle.PitchAt( s ), viaPitch, 1e-9 );
+
+        BOOST_TEST_MESSAGE( "width at underpass rows " << under.m_s0 / 1e6 << ", "
+                            << under.m_s1 / 1e6 << " mm: "
+                            << copperWidthAt( aBundle, under.m_s0 ) / 1e6 << " mm" );
+    }
+
+    // Every via of the body stands where the lanes are spread
+    for( const BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        for( const BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind == BUNDLE::PIECE_KIND::VIA && !piece.m_fan )
+            {
+                BOOST_CHECK_CLOSE_FRACTION( aBundle.PitchAt( aBundle.ArclengthAt( piece.m_pos ) ),
+                                            viaPitch, 1e-9 );
+            }
+        }
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( PitchIdentityUnchanged )
+{
+    // No via anywhere: the track pitch throughout, the same copper as at one pitch
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 1, 2, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    BUNDLE::PARAMS uniformParams = params();
+    uniformParams.m_uniformPitch = true;
+
+    BUNDLE bundle( starts, ends, c.m_spine, params() );
+    BUNDLE uniform( starts, ends, c.m_spine, uniformParams );
+
+    checkBundle( bundle, starts, ends, params() );
+    checkWidths( bundle );
+    picture( bundle );
+
+    BOOST_CHECK( bundle.Spreads().empty() );
+    BOOST_CHECK_EQUAL( bundle.Pitch(), bundle.TightPitch() );
+    BOOST_REQUIRE_EQUAL( bundle.Runs().size(), uniform.Runs().size() );
+
+    for( size_t i = 0; i < bundle.Runs().size(); i++ )
+    {
+        const BUNDLE::RUN& a = bundle.Runs()[i];
+        const BUNDLE::RUN& b = uniform.Runs()[i];
+        BOOST_REQUIRE_EQUAL( a.m_pieces.size(), b.m_pieces.size() );
+
+        for( size_t k = 0; k < a.m_pieces.size(); k++ )
+            BOOST_CHECK( a.m_pieces[k].m_line.CPoints() == b.m_pieces[k].m_line.CPoints() );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( PitchSwapSpreadsAtTheWindow )
+{
+    // One swap: tight away from the window, a via's room at its vias
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 2, 1, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    std::unique_ptr<BUNDLE>      bundle = buildCase( c, starts, ends );
+
+    checkBundle( *bundle, starts, ends, params() );
+    checkWidths( *bundle );
+    picture( *bundle );
+
+    BOOST_CHECK( !bundle->UniformPitch() );
+    BOOST_REQUIRE_EQUAL( bundle->Spreads().size(), 1 );
+    BOOST_REQUIRE_EQUAL( bundle->Windows().size(), 1 );
+
+    // The spread covers the window and a via's reach past it, and closes on the straight
+    const BUNDLE::SPREAD& z = bundle->Spreads().front();
+    const BUNDLE::WINDOW& w = bundle->Windows().front();
+
+    BOOST_CHECK_LE( z.m_s0, w.m_s0 );
+    BOOST_CHECK_GE( z.m_s1, w.m_s1 );
+    BOOST_CHECK_GT( z.m_in, 0.0 );
+    BOOST_CHECK_LT( z.m_out, bundle->Length() );
+    BOOST_CHECK_CLOSE_FRACTION( z.m_s0 - z.m_in, bundle->RampLength(), 1e-9 );
+
+    // Both body ends at the track pitch: the fans meet tight lanes
+    for( double s : { 0.0, bundle->Length() } )
+        BOOST_CHECK_CLOSE_FRACTION( bundle->PitchAt( s ), bundle->TightPitch(), 1e-9 );
+}
+
+
+BOOST_AUTO_TEST_CASE( PitchFullReversal )
+{
+    CASE c{ straightSpine(), { 0, 1, 2, 3, 4, 5 }, { 5, 4, 3, 2, 1, 0 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    std::unique_ptr<BUNDLE>      bundle = buildCase( c, starts, ends );
+
+    checkBundle( *bundle, starts, ends, params() );
+    checkWidths( *bundle );
+    picture( *bundle );
+
+    BOOST_CHECK( !bundle->UniformPitch() );
+    BOOST_CHECK_EQUAL( bundle->Windows().size(), 5 );
+}
+
+
+BOOST_AUTO_TEST_CASE( PitchUnderpassRows )
+{
+    // An F.Cu crossing and no stage: spread at the two rows, tight before, between when there
+    // is room, and after
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 1, 2, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    OBSTACLES obstacles;
+    obstacles.m_tracks.push_back( across( 30, 5, 0.3, FRONT, 1.0 ) );
+
+    BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
+
+    checkBundle( bundle, starts, ends, params(), 2 * 4 );
+    checkObstacles( bundle, obstacles );
+    checkWidths( bundle );
+    picture( bundle, &obstacles );
+
+    BOOST_CHECK( !bundle.UniformPitch() );
+    BOOST_REQUIRE_EQUAL( bundle.Underpasses().size(), 1 );
+    BOOST_CHECK( !bundle.Spreads().empty() );
+}
+
+
+BOOST_AUTO_TEST_CASE( PitchDetourNextToWindow )
+{
+    // A swap, and a hole in the bundle's way just past where its stage goes: the bundle
+    // detours round it at the track pitch, and the stage's spread keeps clear of it
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 2, 1, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    BUNDLE plain( starts, ends, c.m_spine, params() );
+    BOOST_REQUIRE_EQUAL( plain.Windows().size(), 1 );
+
+    const double x = plain.Windows().front().m_s1 / 1e6 + 1.5;
+
+    OBSTACLES obstacles;
+    obstacles.m_holes.push_back( { VECTOR2I( mm( x ), mm( 0.3 ) ), mm( 1.2 ) } );
+
+    BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
+    reportDetours( bundle );
+
+    checkBundle( bundle, starts, ends, params() );
+    checkObstacles( bundle, obstacles );
+    checkUserVertices( bundle, c.m_spine );
+    checkWidths( bundle );
+    picture( bundle, &obstacles );
+
+    BOOST_CHECK( !bundle.UniformPitch() );
+    BOOST_CHECK_EQUAL( bundle.BlockedBothCount(), 0 );
+    BOOST_REQUIRE_EQUAL( bundle.Deflections().size(), 1 );
+    BOOST_REQUIRE_EQUAL( bundle.Windows().size(), 1 );
+
+    // Shifted for the tight bundle: no more than its half width, the hole's reach and a step
+    const double half = ( bundle.TightWidth() - bundle.TightPitch() ) / 2.0;
+    const double reach = half + mm( 0.6 ) + params().m_trackWidth / 2.0 + params().m_clearance;
+
+    BOOST_CHECK_LE( std::abs( bundle.Deflections().front().m_shift ),
+                    reach - mm( 0.3 ) + bundle.TightPitch() / 2.0 + 1.0 );
+
+    BOOST_TEST_MESSAGE( "hole at x " << x << " mm; window " << bundle.Windows().front().m_s0 / 1e6
+                        << " .. " << bundle.Windows().front().m_s1 / 1e6 << " mm" );
+}
+
+
+BOOST_AUTO_TEST_CASE( PitchRampKeepsSpacing )
+{
+    // Wide bundles spread and close over longer ramps; the spacing holds on the copper
+    for( int lanes : { 2, 3, 8, 12 } )
+    {
+        BOOST_TEST_CONTEXT( lanes << " lanes" )
+        {
+            std::vector<int> start, target;
+
+            for( int i = 0; i < lanes; i++ )
+            {
+                start.push_back( i );
+                target.push_back( i );
+            }
+
+            std::swap( target[0], target[1] );
+
+            CASE c{ { VECTOR2I( 0, 0 ), VECTOR2I( mm( 80 ), 0 ) }, start, target };
+
+            std::vector<BUNDLE::PAD_END> starts, ends;
+            std::unique_ptr<BUNDLE>      bundle = buildCase( c, starts, ends );
+
+            checkBundle( *bundle, starts, ends, params() );
+            checkWidths( *bundle );
+            BOOST_CHECK( !bundle->UniformPitch() );
+            BOOST_TEST_MESSAGE( lanes << " lanes: ramp " << bundle->RampLength() / 1e6 << " mm" );
+        }
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( PitchLaneGapAdjustable )
+{
+    // The lane gap is the user's: wider than the clearance, a wider bundle on plain stretches,
+    // every check as strict; below the clearance, raised to it and said so
+    CASE c{ straightSpine(), { 0, 1, 2, 3 }, { 0, 2, 1, 3 } };
+
+    std::vector<BUNDLE::PAD_END> starts, ends;
+    padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
+
+    BUNDLE narrow( starts, ends, c.m_spine, params() );
+
+    for( int gap : { mm( 0.3 ), mm( 0.5 ) } )
+    {
+        BOOST_TEST_CONTEXT( "gap " << gap )
+        {
+            BUNDLE::PARAMS p = params();
+            p.m_laneGap = gap;
+
+            BUNDLE wide( starts, ends, c.m_spine, p );
+
+            checkBundle( wide, starts, ends, params() );
+            checkWidths( wide, gap );
+
+            BOOST_CHECK_EQUAL( wide.LaneGap(), gap );
+            BOOST_CHECK( !wide.LaneGapRaised() );
+            BOOST_CHECK_GT( copperWidthAt( wide, plainStretch( wide ) ),
+                            copperWidthAt( narrow, plainStretch( narrow ) ) );
+        }
+    }
+
+    // As wide as the vias need: no spread at all
+    BUNDLE::PARAMS p = params();
+    p.m_laneGap = p.m_viaDiameter;
+
+    BUNDLE even( starts, ends, c.m_spine, p );
+
+    checkBundle( even, starts, ends, params() );
+    BOOST_CHECK_EQUAL( even.Pitch(), even.TightPitch() );
+    BOOST_CHECK( even.Spreads().empty() );
+
+    p.m_laneGap = mm( 0.1 );
+
+    BUNDLE raised( starts, ends, c.m_spine, p );
+
+    checkBundle( raised, starts, ends, params() );
+    checkWidths( raised );
+    BOOST_CHECK( raised.LaneGapRaised() );
+    BOOST_CHECK_EQUAL( raised.LaneGap(), params().m_clearance );
+    BOOST_CHECK_EQUAL( raised.TightPitch(), narrow.TightPitch() );
 }
 
 

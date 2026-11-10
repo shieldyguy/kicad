@@ -190,6 +190,16 @@ public:
     /// The other layer set by SetOtherLayer(), if any.
     std::optional<int> ChosenOtherLayer() const { return m_otherChosen; }
 
+    /**
+     * The copper gap between neighbouring lanes where no via is near (BRAID_BUNDLE::PARAMS::
+     * m_laneGap): 0 is the clearance, less is raised to it (the status says so).  Rebuilds; one
+     * edit step while editing.  False for no change.
+     */
+    bool SetLaneGap( int aGap );
+
+    /// The lane gap asked for (0: the clearance).  The bundle's LaneGap() is the one used.
+    int LaneGap() const { return m_laneGap; }
+
     /// A PNS layer's name, "F.Cu", "In2.Cu".
     wxString LayerName( int aLayer ) const;
 
@@ -272,6 +282,12 @@ public:
 
     /// Cache probe answers (the default).  Off, every probe asks the world: for timing.
     void SetProbeCaching( bool aEnable ) { m_probeCaching = aEnable; m_probeCache.clear(); }
+
+    /**
+     * Build bundles at one pitch throughout (BRAID_BUNDLE::PARAMS::m_uniformPitch), as before
+     * the pitch followed the vias: for comparisons.  Off by default.  Rebuilds; no edit step.
+     */
+    void SetUniformPitch( bool aUniform );
 
     /// Probe answers given by the cache and asked of the world, since the placement began.
     int ProbeCacheHits() const { return m_cacheHits; }
@@ -533,6 +549,7 @@ private:
         std::vector<double>                                 m_nudges;
         std::optional<std::vector<std::vector<NET_HANDLE>>> m_groups;
         std::optional<int>                                  m_other;
+        int                                                 m_laneGap = 0;
         SHOWN                                               m_shown;
     };
 
@@ -677,6 +694,8 @@ private:
     int                                                 m_cacheHits;
     int                                                 m_cacheMisses;
     bool                                                m_probeCaching;
+    bool                                                m_uniformPitch;
+    int                                                 m_laneGap;
 };
 
 }

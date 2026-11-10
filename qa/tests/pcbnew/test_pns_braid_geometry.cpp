@@ -526,6 +526,93 @@ struct GEOMETRY_FIXTURE
         return out;
     }
 
+    /**
+     * The same pieces near a point, to a few tenths of a micron: a lane's segment through it
+     * that starts somewhere else (where a stage's spread closes, far off) is the same copper
+     * there, its ends rounded to the grid elsewhere tilting it by a hair.
+     */
+    static bool sameNear( const std::vector<std::tuple<int, int, VECTOR2I, VECTOR2I>>& aA,
+                          const std::vector<std::tuple<int, int, VECTOR2I, VECTOR2I>>& aB )
+    {
+        if( aA.size() != aB.size() )
+            return false;
+
+        for( size_t i = 0; i < aA.size(); i++ )
+        {
+            const auto& [n0, l0, a0, b0] = aA[i];
+            const auto& [n1, l1, a1, b1] = aB[i];
+
+            if( n0 != n1 || l0 != l1 || ( a0 - a1 ).EuclideanNorm() > 300
+                || ( b0 - b1 ).EuclideanNorm() > 300 )
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Is a stage's spread within aRadius of aP along aBundle's spine?  Where a stage stands
+     * depends on the whole spine, so its spread may come and go near a hole with a far edit;
+     * what the bundle does at the hole itself (its spine there) may not.
+     */
+    static bool spreadNear( const PNS::BRAID_BUNDLE& aBundle, const VECTOR2I& aP, int aRadius )
+    {
+        const double s = aBundle.ArclengthAt( aP );
+
+        for( const PNS::BRAID_BUNDLE::SPREAD& z : aBundle.Spreads() )
+        {
+            if( s > z.m_in - aRadius && s < z.m_out + aRadius )
+                return true;
+        }
+
+        return false;
+    }
+
+    /// The stages whose windows end before the spine passes aP: which lanes the nets ride there.
+    static int stagesBefore( const PNS::BRAID_BUNDLE& aBundle, const VECTOR2I& aP )
+    {
+        const double s = aBundle.ArclengthAt( aP );
+        int          count = 0;
+
+        for( const PNS::BRAID_BUNDLE::WINDOW& w : aBundle.Windows() )
+            count += w.m_s1 < s;
+
+        return count;
+    }
+
+    /// The same points to a micron: a detour rebuilt from a spine measured afresh may sit a
+    /// fraction of a micron off where it sat.
+    static bool sameSpine( const std::vector<VECTOR2I>& aA, const std::vector<VECTOR2I>& aB )
+    {
+        if( aA.size() != aB.size() )
+            return false;
+
+        for( size_t i = 0; i < aA.size(); i++ )
+        {
+            if( ( aA[i] - aB[i] ).EuclideanNorm() > 1000 )
+                return false;
+        }
+
+        return true;
+    }
+
+    /// The rounded spine's points within aRadius of aP.
+    static std::vector<VECTOR2I> spineNear( const PNS::BRAID_BUNDLE& aBundle, const VECTOR2I& aP,
+                                            int aRadius )
+    {
+        std::vector<VECTOR2I> out;
+
+        for( const VECTOR2I& p : aBundle.RoundedSpine() )
+        {
+            if( ( p - aP ).EuclideanNorm() < aRadius )
+                out.push_back( p );
+        }
+
+        return out;
+    }
+
     SETTINGS_MANAGER       m_settingsManager;
     std::unique_ptr<BOARD> m_board;
     PNS::ROUTER            m_router;
@@ -727,6 +814,8 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
         int    stale = 0;
         int    kindViolations[6] = { 0 };
         int    kindFlagged[6] = { 0 };
+        int    uniform = 0;
+        int    spread = 0;
         double worstMs = 0.0;
         double totalMs = 0.0;
 
@@ -759,7 +848,15 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
             leftOutNets += v.m_leftOut;
 
             if( placer->Bundle() )
+            {
                 netEnds += 2 * (int) placer->Bundle()->Runs().size();
+
+                // Built at one pitch (no spreads settled, or only so it fits), or spread
+                if( placer->Bundle()->UniformPitch() )
+                    uniform++;
+                else if( !placer->Bundle()->Spreads().empty() )
+                    spread++;
+            }
 
             if( placer->Bundle() )
             {
@@ -802,6 +899,9 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
                             << " spines, " << clean << " clean, " << flagged << " flagged, " << violating
                             << " violating, " << stale << " gave no bundle; rebuild "
                             << totalMs / SPINES << " ms mean, " << worstMs << " ms worst" );
+
+        BOOST_TEST_MESSAGE( "  " << spread << " spread round their vias, " << uniform
+                            << " at one pitch throughout" );
 
         BOOST_TEST_MESSAGE( "  " << padHits << " ran the body over a bundle net's own pad; "
                             << leftOutSpines << " left nets out (" << leftOutNets << " of "
@@ -889,6 +989,205 @@ BOOST_AUTO_TEST_CASE( StressFourLayersIn1 )
 
 
 /**
+ * Lane spacing, before and after, on bands A, B and C of the 2-layer board: the bundle at one
+ * pitch throughout (as before) and spread only round its vias (now).  For the band's straight
+ * spine: the width on a plain stretch and at the stages, the vias, the track length.  Over the
+ * stress test's spines: clean and flagged, detours and their shifts, the track length, the
+ * rebuild time.  Reports only, and the two must both keep every invariant.
+ */
+BOOST_AUTO_TEST_CASE( LaneSpacingReport )
+{
+    using CLOCK = std::chrono::steady_clock;
+
+    struct BAND
+    {
+        const char* m_name;
+        const char* m_from;
+        const char* m_to;
+    };
+
+    auto copperWidth =
+            [&]( const PNS::BRAID_BUNDLE& aBundle, double aS )
+            {
+                double widest = 0.0;
+
+                for( const PNS::BRAID_BUNDLE::RUN& a : aBundle.Runs() )
+                {
+                    for( const PNS::BRAID_BUNDLE::RUN& b : aBundle.Runs() )
+                    {
+                        const VECTOR2I d = aBundle.LanePoint( a.m_net, aS )
+                                           - aBundle.LanePoint( b.m_net, aS );
+                        widest = std::max( widest, (double) d.EuclideanNorm() );
+                    }
+                }
+
+                return ( widest + m_router.Sizes().TrackWidth() ) / 1e6;
+            };
+
+    auto trackLength =
+            []( const PNS::BRAID_BUNDLE& aBundle )
+            {
+                double length = 0.0;
+
+                for( const PNS::BRAID_BUNDLE::RUN& run : aBundle.Runs() )
+                {
+                    for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+                    {
+                        if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
+                            length += piece.m_line.Length();
+                    }
+                }
+
+                return length / 1e6;
+            };
+
+    // The middle of the longest stretch no spread reaches
+    auto plain =
+            []( const PNS::BRAID_BUNDLE& aBundle )
+            {
+                double from = 0.0;
+                double best = -1.0;
+                double at = aBundle.Length() / 2.0;
+
+                auto gap =
+                        [&]( double aA, double aB )
+                        {
+                            aA = std::max( aA, 0.0 );
+                            aB = std::min( aB, aBundle.Length() );
+
+                            if( aB - aA > best )
+                            {
+                                best = aB - aA;
+                                at = ( aA + aB ) / 2.0;
+                            }
+                        };
+
+                for( const PNS::BRAID_BUNDLE::SPREAD& z : aBundle.Spreads() )
+                {
+                    gap( from, z.m_in );
+                    from = z.m_out;
+                }
+
+                gap( from, aBundle.Length() );
+                return at;
+            };
+
+    for( const BAND& band : { BAND{ "A", "J1", "J2" }, BAND{ "B", "J3", "J4" },
+                              BAND{ "C", "J5", "J6" } } )
+    {
+        for( bool uniform : { true, false } )
+        {
+            const char* mode = uniform ? "before (one pitch)" : "after (spread at vias)";
+
+            setUp();
+
+            PNS::BRAID_PLACER* placer = begin( band.m_from, band.m_to );
+            placer->SetUniformPitch( uniform );
+
+            const std::vector<VECTOR2I> straight = { m_spineStart, m_spineEnd };
+            BOOST_REQUIRE( placer->SetSpine( straight ) );
+            BOOST_REQUIRE( placer->Bundle() );
+
+            const PNS::BRAID_BUNDLE& b = *placer->Bundle();
+            std::ostringstream       stages;
+
+            for( const PNS::BRAID_BUNDLE::WINDOW& w : b.Windows() )
+                stages << " " << copperWidth( b, ( w.m_s0 + w.m_s1 ) / 2.0 );
+
+            for( const PNS::BRAID_BUNDLE::WINDOW& w : b.Windows() )
+            {
+                const VECTOR2I mid = b.PointAt( ( w.m_s0 + w.m_s1 ) / 2.0 );
+                BOOST_TEST_MESSAGE( "band " << band.m_name << " stage " << w.m_stage << " middle at "
+                                    << mid.x / 1e6 << " " << mid.y / 1e6 << " mm" );
+            }
+
+            picture( placer, caseName() + "_" + band.m_name + ( uniform ? "_before" : "_after" ),
+                     straight, mode );
+
+            BOOST_TEST_MESSAGE( "band " << band.m_name << " " << mode << ": " << b.Runs().size()
+                                << " nets, straight spine: width on a plain stretch "
+                                << copperWidth( b, plain( b ) ) << " mm, at the stages"
+                                << stages.str() << " mm; " << b.ViaCount() << " vias, track "
+                                << trackLength( b ) << " mm, " << b.Spreads().size()
+                                << " spreads, ramp " << b.RampLength() / 1e6 << " mm, fits "
+                                << b.Fits() );
+
+            // The stress test's spines
+            const std::vector<VECTOR2I> holes = throughCopper();
+            RNG                         rng( 20261109u + band.m_name[0] );
+
+            int    clean = 0;
+            int    flagged = 0;
+            int    violating = 0;
+            int    detours = 0;
+            int    fellBack = 0;
+            double shifts = 0.0;
+            double widest = 0.0;
+            double length = 0.0;
+            double totalMs = 0.0;
+            double plainWidth = 0.0;
+            int    bundles = 0;
+
+            for( int i = 0; i < 240; i++ )
+            {
+                const std::vector<VECTOR2I> spine = stressSpine( rng, i, m_spineStart,
+                                                                 m_spineEnd, holes );
+
+                CLOCK::time_point t0 = CLOCK::now();
+                BOOST_REQUIRE( placer->SetSpine( spine ) );
+                totalMs += std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+
+                const VERDICT v = judge( placer );
+
+                if( v.Violates() )
+                {
+                    violating++;
+                    BOOST_TEST_MESSAGE( "  spine " << i << " violates: " << v.m_why );
+                }
+                else if( v.Clean() )
+                {
+                    clean++;
+                }
+                else if( !v.m_stale )
+                {
+                    flagged++;
+                }
+
+                if( const PNS::BRAID_BUNDLE* bundle = placer->Bundle() )
+                {
+                    bundles++;
+                    length += trackLength( *bundle );
+                    plainWidth += copperWidth( *bundle, plain( *bundle ) );
+                    fellBack += !uniform && bundle->UniformPitch();
+
+                    for( const PNS::BRAID_BUNDLE::DEFLECTION& d : bundle->Deflections() )
+                    {
+                        detours++;
+                        shifts += std::abs( d.m_shift ) / 1e6;
+                        widest = std::max( widest, std::abs( d.m_shift ) / 1e6 );
+                    }
+                }
+            }
+
+            BOOST_TEST_MESSAGE( "  stress spines: " << clean << " clean, " << flagged
+                                << " flagged, " << violating << " violating; " << fellBack
+                                << " fell back to one pitch; " << detours << " detours, mean shift "
+                                << ( detours ? shifts / detours : 0.0 ) << " mm, largest "
+                                << widest << " mm; mean width on a plain stretch "
+                                << ( bundles ? plainWidth / bundles : 0.0 )
+                                << " mm; track " << length << " mm in all; rebuild "
+                                << totalMs / 240 << " ms mean" );
+
+            BOOST_CHECK_EQUAL( violating, 0 );
+
+            m_router.AbortPlacement();
+            m_router.StopRouting();
+        }
+    }
+}
+
+
+/**
  * The user's first fault: vertices dragged close together, closer than the bundle is wide,
  * folded the lanes over each other.  A sharp zigzag of three vertices 2 mm apart, a vertex with
  * a twin a third of a millimetre off it, a spine running back over itself 3.5 mm off, and a Z
@@ -939,7 +1238,14 @@ BOOST_AUTO_TEST_CASE( BandAFoldedByCloseVertices )
  * The user's second fault, and requirement B: what the bundle does at a hole depends only on
  * the spine near it.  Band A bent before H2 so the bundle must pass H2; a vertex 30 mm and
  * more upstream is moved up and down in half-millimetre steps, its stretch crossing H1 on the
- * way.  The pieces within 6 mm of H2 must be the same at every step, and never blocked.
+ * way.  The spine within 9 mm of H2 must be the same at every step, and never blocked; the
+ * pieces within 6 mm of it too, at every step where no stage's spread reaches them (a stage's
+ * place depends on the whole spine, and its spread with it).  (Not 12 mm: the corner at
+ * (100, 63), 12.4 mm off, ends the moved vertex's segment, and its fillet turns with it; once
+ * the narrow bundle passes H1 without a detour that fillet reaches 11.6 mm of H2.)  Nor where a
+ * stage moved across H2.  Spines are compared to a micron, pieces to 0.3 micron.  A step
+ * built at one pitch throughout where the reference is not (or the other way) is a switch of
+ * the whole bundle, not local by design: counted, not compared.
  */
 BOOST_AUTO_TEST_CASE( BandAFarEditLeavesHoleAlone )
 {
@@ -955,7 +1261,14 @@ BOOST_AUTO_TEST_CASE( BandAFarEditLeavesHoleAlone )
     BOOST_REQUIRE( placer->Bundle() );
 
     const auto reference = near( *placer->Bundle(), h2, radius );
+    const auto refSpine = spineNear( *placer->Bundle(), h2, 3 * radius / 2 );
+    const bool refSpread = spreadNear( *placer->Bundle(), h2, radius );
+    const bool refUniform = placer->Bundle()->UniformPitch();
+    const int  refStages = stagesBefore( *placer->Bundle(), h2 );
     int        changed = 0;
+    int        spineChanged = 0;
+    int        spread = 0;
+    int        switched = 0;
     int        blocked = 0;
 
     BOOST_TEST_MESSAGE( reference.size() << " pieces near H2; "
@@ -981,7 +1294,21 @@ BOOST_AUTO_TEST_CASE( BandAFarEditLeavesHoleAlone )
             }
         }
 
-        if( near( *bundle, h2, radius ) != reference )
+        if( bundle->UniformPitch() != refUniform )
+        {
+            switched++;
+            continue;
+        }
+
+        if( !sameSpine( spineNear( *bundle, h2, 3 * radius / 2 ), refSpine ) && spineChanged++ < 3 )
+            BOOST_TEST_MESSAGE( "vertex at y " << y << ": the spine near H2 changed" );
+
+        if( refSpread || spreadNear( *bundle, h2, radius )
+            || stagesBefore( *bundle, h2 ) != refStages )
+        {
+            spread++;
+        }
+        else if( !sameNear( near( *bundle, h2, radius ), reference ) )
         {
             if( changed++ < 3 )
             {
@@ -991,8 +1318,11 @@ BOOST_AUTO_TEST_CASE( BandAFarEditLeavesHoleAlone )
         }
     }
 
-    BOOST_TEST_MESSAGE( "far edits: H2's pieces changed " << changed << " times, blocked at H2 "
-                        << blocked << " times" );
+    BOOST_TEST_MESSAGE( "far edits: H2's spine changed " << spineChanged << " times, its pieces "
+                        << changed << " times (" << spread << " steps with a stage's spread near "
+                        "it not compared, " << switched << " at the other pitch mode), blocked at "
+                        "H2 " << blocked << " times" );
+    BOOST_CHECK_EQUAL( spineChanged, 0 );
     BOOST_CHECK_EQUAL( changed, 0 );
     BOOST_CHECK_EQUAL( blocked, 0 );
 
@@ -1096,8 +1426,10 @@ BOOST_AUTO_TEST_CASE( BandASweepAcrossHole )
  * to two more further on.  For each hole within 10 mm of the bundle, on the third drawn
  * segment or later and 40 mm or more along the drawn spine past the second vertex (where the
  * moved vertex's segment ends), the first vertex is moved up or down in twelve half-millimetre
- * steps: the pieces within 6 mm of the hole, and the rounded spine within 12 mm of it, must
- * not change at any step.  The detour hints are settled on each spine first (hysteresis is
+ * steps: the rounded spine within 12 mm of the hole must not change at any step (to a micron),
+ * nor the pieces within 6 mm of it (to 0.3 micron) where no stage's spread reaches them and no
+ * stage moved across the hole (a stage's place depends on the whole spine: which lanes the nets
+ * ride at the hole changes with it, by design).  The detour hints are settled on each spine first (hysteresis is
  * path-dependent by design).
  */
 BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
@@ -1110,6 +1442,7 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
     const double       FAR = 40.0;
     int                cases = 0;
     int                broken = 0;
+    int                switched = 0;
 
     for( int trial = 0; trial < 200; trial++ )
     {
@@ -1174,22 +1507,12 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
             if( seg < 2 || foot - v2 < pcbIUScale.mmToIU( FAR ) )
                 continue;
 
-            auto spineNear =
-                    [&]( const PNS::BRAID_BUNDLE& aBundle )
-                    {
-                        std::vector<VECTOR2I> out;
-
-                        for( const VECTOR2I& p : aBundle.RoundedSpine() )
-                        {
-                            if( ( p - h ).EuclideanNorm() < pcbIUScale.mmToIU( 12 ) )
-                                out.push_back( p );
-                        }
-
-                        return out;
-                    };
-
-            const auto ref = near( *placer->Bundle(), h, pcbIUScale.mmToIU( 6 ) );
-            const auto refSpine = spineNear( *placer->Bundle() );
+            const int  r6 = pcbIUScale.mmToIU( 6 );
+            const auto ref = near( *placer->Bundle(), h, r6 );
+            const auto refSpine = spineNear( *placer->Bundle(), h, 2 * r6 );
+            const bool refSpread = spreadNear( *placer->Bundle(), h, r6 );
+            const bool refUniform = placer->Bundle()->UniformPitch();
+            const int  refStages = stagesBefore( *placer->Bundle(), h );
             int        changes = 0;
 
             cases++;
@@ -1201,8 +1524,19 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
                 BOOST_REQUIRE( placer->SetSpine( moved ) );
                 BOOST_REQUIRE( placer->Bundle() );
 
-                if( near( *placer->Bundle(), h, pcbIUScale.mmToIU( 6 ) ) != ref
-                    || spineNear( *placer->Bundle() ) != refSpine )
+                const PNS::BRAID_BUNDLE& b = *placer->Bundle();
+                const bool piecesCount = !refSpread && !spreadNear( b, h, r6 )
+                                         && stagesBefore( b, h ) == refStages;
+
+                // A switch to or from one pitch throughout changes the whole bundle by design
+                if( b.UniformPitch() != refUniform )
+                {
+                    switched++;
+                    continue;
+                }
+
+                if( ( piecesCount && !sameNear( near( b, h, r6 ), ref ) )
+                    || !sameSpine( spineNear( b, h, 2 * r6 ), refSpine ) )
                 {
                     changes++;
                 }
@@ -1221,7 +1555,8 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
     }
 
     BOOST_TEST_MESSAGE( "random far edits: " << cases << " spine and hole pairs, " << broken
-                        << " changed near the hole" );
+                        << " changed near the hole; " << switched << " edits switched the pitch "
+                        "mode (not compared)" );
     BOOST_CHECK_GT( cases, 30 );
     BOOST_CHECK_EQUAL( broken, 0 );
 

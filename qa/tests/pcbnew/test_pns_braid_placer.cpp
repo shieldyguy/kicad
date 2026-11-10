@@ -962,10 +962,21 @@ BOOST_AUTO_TEST_CASE( BandAAroundHoles )
     picture( placer );
 
     BOOST_CHECK_GT( bundle->Plan()->StageCount(), 0 );
-    BOOST_CHECK_GE( bundle->Deflections().size(), 1 );
     BOOST_CHECK_EQUAL( bundle->BlockedBothCount(), 0 );
     BOOST_CHECK( bundle->Fits() );
     BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    // At the track pitch away from its stages the bundle is narrow enough to pass between the
+    // holes as drawn (no detour, or a small one); at one via pitch throughout it swings round
+    BOOST_TEST_MESSAGE( "detours at the track pitch: " << bundle->Deflections().size() );
+
+    placer->SetUniformPitch( true );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_GE( placer->Bundle()->Deflections().size(), 1 );
+    BOOST_CHECK_EQUAL( placer->Bundle()->BlockedBothCount(), 0 );
+    placer->SetUniformPitch( false );
+    bundle = placer->Bundle();
+    BOOST_REQUIRE( bundle );
 
     // Milestone 8: the straight pieces to the pads collided 8 times; the fans not at all
     BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
@@ -1746,6 +1757,66 @@ BOOST_AUTO_TEST_CASE( BandBReversalAroundHole )
  * began with, redo forward to the last, each step showing the very bundle it showed before; a
  * new edit after undo drops what could have been redone.
  */
+/**
+ * The lane gap, set while editing: the bundle rebuilds at once, wider on plain stretches, and
+ * the change is one step in the edit history.
+ */
+BOOST_AUTO_TEST_CASE( BandBLaneGapIsOneEditStep )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_REQUIRE( placer->Bundle() );
+
+    const PNS::BRAID_BUNDLE* before = placer->Bundle();
+    const int                tight = before->TightPitch();
+    const int                steps = placer->UndoSteps();
+    const int                gap = pcbIUScale.mmToIU( 0.4 );
+
+    BOOST_CHECK_EQUAL( placer->LaneGap(), 0 );
+    BOOST_REQUIRE( placer->SetLaneGap( gap ) );
+    BOOST_CHECK( !placer->SetLaneGap( gap ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_EQUAL( placer->Bundle()->LaneGap(), gap );
+    BOOST_CHECK_GT( placer->Bundle()->TightPitch(), tight );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+
+    bool said = false;
+
+    for( const auto& [label, text] : placer->Status() )
+        said |= label == wxT( "Spacing" ) && text.Contains( wxT( "0.400" ) );
+
+    BOOST_CHECK( said );
+
+    // Undone: the gap and the very bundle it showed come back
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK_EQUAL( placer->LaneGap(), 0 );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_EQUAL( placer->Bundle()->TightPitch(), tight );
+
+    BOOST_REQUIRE( placer->RedoEdit() );
+    BOOST_CHECK_EQUAL( placer->LaneGap(), gap );
+    BOOST_CHECK_EQUAL( placer->Bundle()->LaneGap(), gap );
+
+    // Below the clearance: raised, and the status says so
+    BOOST_REQUIRE( placer->SetLaneGap( pcbIUScale.mmToIU( 0.05 ) ) );
+    BOOST_CHECK( placer->Bundle()->LaneGapRaised() );
+
+    said = false;
+
+    for( const auto& [label, text] : placer->Status() )
+        said |= label == wxT( "Spacing" ) && text.Contains( wxT( "below the clearance" ) );
+
+    BOOST_CHECK( said );
+
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
 BOOST_AUTO_TEST_CASE( BandBEditHistory )
 {
     setUp();
@@ -2562,9 +2633,49 @@ BOOST_AUTO_TEST_CASE( FanAroundTrackInTheWay )
 {
     setUp();
 
-    // A1 leaves J1 pad 1 (52, 52) and turns down to its lane; this crosses that diagonal
-    addTrack( *this, VECTOR2D( 56.6, 54.6 ), VECTOR2D( 57.6, 55.6 ), 0.25, F_Cu, wxT( "C1" ) );
-    addTrack( *this, VECTOR2D( 56.6, 55.6 ), VECTOR2D( 57.6, 54.6 ), 0.25, F_Cu, wxT( "C1" ) );
+    // A1 leaves J1 pad 1 (52, 52) and turns down to its lane: find that diagonal as the fan
+    // makes it (it moved when the lanes went to the track pitch), then cross it
+    VECTOR2D cross;
+
+    {
+        PNS::BRAID_PLACER*       first = band( wxT( "J1" ), wxT( "J2" ) );
+        const PNS::BRAID_BUNDLE* plain = first->Bundle();
+        const VECTOR2I           pad( pcbIUScale.mmToIU( 52 ), pcbIUScale.mmToIU( 52 ) );
+        bool                     found = false;
+
+        BOOST_REQUIRE( plain );
+
+        for( const PNS::BRAID_BUNDLE::RUN& run : plain->Runs() )
+        {
+            if( run.m_startPad != pad )
+                continue;
+
+            for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+            {
+                if( !piece.m_fan || piece.m_kind != PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
+                    continue;
+
+                for( int k = 0; k < piece.m_line.SegmentCount() && !found; k++ )
+                {
+                    const SEG seg = piece.m_line.CSegment( k );
+
+                    if( seg.A.x != seg.B.x && seg.A.y != seg.B.y )
+                    {
+                        cross = VECTOR2D( seg.Center() ) / 1e6;
+                        found = true;
+                    }
+                }
+            }
+        }
+
+        BOOST_REQUIRE_MESSAGE( found, "A1's start fan has a diagonal" );
+        m_router.StopRouting();
+    }
+
+    addTrack( *this, cross + VECTOR2D( -0.5, -0.5 ), cross + VECTOR2D( 0.5, 0.5 ), 0.25, F_Cu,
+              wxT( "C1" ) );
+    addTrack( *this, cross + VECTOR2D( -0.5, 0.5 ), cross + VECTOR2D( 0.5, -0.5 ), 0.25, F_Cu,
+              wxT( "C1" ) );
     resync( *this );
 
     PNS::BRAID_PLACER*       placer = band( wxT( "J1" ), wxT( "J2" ) );

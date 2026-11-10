@@ -68,16 +68,18 @@ void BRAID_OVERLAY::SetMarks( const PNS::BRAID_PLACER& aPlacer )
     for( const PNS::BRAID_BUNDLE::FAN_GAP& gap : bundle->FanGaps() )
         m_gaps.push_back( { gap.m_lane, gap.m_pad } );
 
-    const int width = KiROUND( 2.0 * bundle->HalfWidth() + bundle->Pitch() );
-
     for( const PNS::BRAID_BUNDLE::PROBLEM& problem : bundle->Problems() )
     {
         if( problem.m_kind != PNS::BRAID_BUNDLE::PROBLEM_KIND::BLOCKED_BOTH )
             continue;
 
-        // A little past both ends, so even a short stretch shows
+        // A little past both ends, so even a short stretch shows; as wide as the bundle is
+        // there, spread or tight
         const double s0 = std::max( 0.0, problem.m_s0 - bundle->Pitch() );
         const double s1 = std::min( bundle->Length(), problem.m_s1 + bundle->Pitch() );
+        const int    width = KiROUND( std::max( bundle->WidthAt( s0 ),
+                                                std::max( bundle->WidthAt( s1 ),
+                                                          bundle->WidthAt( ( s0 + s1 ) / 2.0 ) ) ) );
         BAND         band;
 
         band.m_width = width;
@@ -120,7 +122,8 @@ BRAID_OVERLAY::BAND BRAID_OVERLAY::StageBand( const PNS::BRAID_BUNDLE& aBundle, 
 
     const PNS::BRAID_BUNDLE::WINDOW& w = aBundle.Windows()[aStage];
 
-    band.m_width = KiROUND( aBundle.Width() );
+    // A window stands where the lanes are spread
+    band.m_width = KiROUND( aBundle.WidthAt( ( w.m_s0 + w.m_s1 ) / 2.0 ) );
 
     for( int k = 0; k <= 16; k++ )
         band.m_spine.push_back( aBundle.PointAt( w.m_s0 + ( w.m_s1 - w.m_s0 ) * k / 16.0 ) );
@@ -168,7 +171,7 @@ void BRAID_OVERLAY::SetRegroupTarget( const PNS::BRAID_PLACER& aPlacer )
     {
         // Its lane, the whole way on the front layer
         BAND band;
-        band.m_width = KiROUND( shown->Pitch() * 0.6 );
+        band.m_width = KiROUND( shown->TightPitch() * 0.6 );
 
         for( int k = 0; k <= 64; k++ )
             band.m_spine.push_back( shown->LanePoint( net, shown->Length() * k / 64.0 ) );
