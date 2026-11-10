@@ -967,6 +967,11 @@ private:
         std::vector<bool>     m_onArc;
         std::vector<ARC>      m_arcs;    ///< In arclength order; empty without arcs.
 
+        /// (hero finding 4) The ramps' measure of length (rampU()) at arclengths m_us (the
+        /// vertices): arclength on the straights, less on the corners.  Empty: the arclength.
+        std::vector<double>   m_us;
+        std::vector<double>   m_ucum;
+
         /// The corner arc aS lies on (its ends included), or null.
         const ARC* ArcAt( double aS ) const;
 
@@ -991,6 +996,30 @@ private:
     double rampEndRoom() const;
     double rampBefore( double aS ) const;
     double rampAfter( double aS ) const;
+
+    /**
+     * (hero finding 4) A ramp's measure of length along the spine at arclength aS: on a
+     * straight the arclength, on a corner of radius R the arclength times 1 - H / R (H the
+     * bundle's half width spread), so a ramp over a corner keeps every lane, the inside one
+     * too, no steeper along its own length than on a straight (spacing kept by construction).
+     * Ramps cross corners only with arcs (BRAID_FAN_PARAMS::m_arcs), else they stay on one
+     * straight as before.
+     */
+    double rampU( double aS ) const;
+
+    /// The arclength where rampU() is aU.
+    double rampS( double aU ) const;
+
+    /// Where a ramp ending at aS starts (aS itself when not finite), and where one starting
+    /// at aS ends.
+    double rampIn( double aS ) const;
+    double rampOut( double aS ) const;
+
+    /// Is arclength aS on a corner of the rounded spine?
+    bool   onArcAt( double aS ) const;
+
+    /// (hero finding 4) Corners left as chords: no ramp crosses them.
+    std::vector<SPAN> m_rampBarriers;
     std::vector<double> rampSamples() const;
     bool   inRamp( double aS ) const;
     double windowsBegin() const;

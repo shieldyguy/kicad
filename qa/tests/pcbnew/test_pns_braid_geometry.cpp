@@ -235,6 +235,9 @@ struct GEOMETRY_FIXTURE
         return out;
     }
 
+    /// Nanometres two tracks may come short of the spacing by the grid alone (judge()).
+    static constexpr int ARC_GRID_SLACK = 20;
+
     int spacing()
     {
         const PNS::SIZES_SETTINGS& sizes = m_router.Sizes();
@@ -308,7 +311,10 @@ struct GEOMETRY_FIXTURE
                 const int d = KiROUND( BRAID_QA::Distance( segs[i].m_stroke, segs[j].m_stroke ) );
                 v.m_minGap = std::min( v.m_minGap, d );
 
-                if( d < trackGap )
+                // (hero finding 4) Short by less than ARC_GRID_SLACK is the grid: lanes moving over
+                // a corner are fitted as arcs through points rounded to the nanometre, and two
+                // such neighbours' roundings need not agree (KiCad's own DRC lets 500 nm by)
+                if( d < trackGap - ARC_GRID_SLACK )
                 {
                     if( v.m_selfViolations++ == 0 )
                     {

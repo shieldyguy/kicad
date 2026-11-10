@@ -100,6 +100,21 @@ constexpr double RAMP_MARGIN = 2.0 * ( SIMPLIFY_TOLERANCE + 1.0 );
 /// Peel-offs: same-side exits this many track pitches apart, unless the params say otherwise.
 constexpr double PEEL_PITCHES = 3.0;
 
+/// (hero finding 8) A corner's arc is at least this many bundle widths long where the straights
+/// either side have the room (roundPath()): no gentle bend shows as a corner.
+constexpr double GENTLE_ARC_WIDTHS = 1.0;
+
+/// (hero finding 4) A corner counts for at least this share of its arclength in a ramp's
+/// length (rampU()); a tighter one is crossed by a ramp that much longer.
+constexpr double MIN_RAMP_WEIGHT = 0.05;
+
+/// (hero finding 4) ... and at most this share of 1 - H / R: the lanes' arcs are fitted to their
+/// chords within the chord error, and a ramp over a corner keeps a margin for that.
+constexpr double CORNER_RAMP_SHARE = 0.3;
+
+/// (hero finding 4) A moving lane on a corner is fitted to this fraction of the chord error.
+constexpr int CORNER_FIT_SHARE = 64;
+
 /// The spine handed to BRAID_EXITS is sampled every this many track pitches, at fixed
 /// arclengths from its start (an edit near the end moves no sample before it)...
 constexpr double EXIT_SAMPLE_PITCHES = 0.5;
@@ -3099,6 +3114,48 @@ void BRAID_BUNDLE::geometry( const std::vector<VECTOR2D>& aSpine )
         }
     }
 
+    // (hero finding 4) The ramps' measure of length: a corner counts for as much of its
+    // arclength as its inside lane at the widest keeps of the radius
+    m_sp.m_us.clear();
+    m_sp.m_ucum.clear();
+    m_rampBarriers.clear();
+
+    if( m_params.m_fan.m_arcs && !m_uniform && m_pitch != m_tight && m_length > 0.0 )
+    {
+        // Per segment its weight: 1 on a straight, on a corner the share its inside lane at the
+        // widest keeps of the radius
+        std::vector<double> segW( m_sp.m_onArc.size(), 1.0 );
+
+        for( size_t j = 0; j < m_sp.m_onArc.size(); j++ )
+        {
+            if( !m_sp.m_onArc[j] )
+                continue;
+
+            const PATH::ARC* arc = m_sp.ArcAt( ( m_sp.m_cum[j] + m_sp.m_cum[j + 1] ) / 2.0 );
+
+            // A corner left as chords (sharpened) has miters, not one radius: no ramp crosses it
+            if( !arc )
+            {
+                m_rampBarriers.push_back( { m_sp.m_cum[j], m_sp.m_cum[j + 1] } );
+                segW[j] = MIN_RAMP_WEIGHT;
+                continue;
+            }
+
+            const double keep = 1.0 - HalfWidth() / std::max( 1.0, arc->m_radius );
+
+            segW[j] = std::clamp( CORNER_RAMP_SHARE * keep * keep, MIN_RAMP_WEIGHT, 1.0 );
+        }
+
+        m_sp.m_us = m_sp.m_cum;
+        m_sp.m_ucum = { 0.0 };
+
+        for( size_t j = 0; j < segW.size(); j++ )
+        {
+            m_sp.m_ucum.push_back( m_sp.m_ucum.back()
+                                   + segW[j] * ( m_sp.m_cum[j + 1] - m_sp.m_cum[j] ) );
+        }
+    }
+
     // The fit leaves room for every corner; this is only ever rounding's slack
     for( const auto& [a, b] : sharpened )
         addProblem( PROBLEM_KIND::CORNER, m_sp.m_cum[a], m_sp.m_cum[b] );
@@ -4936,8 +4993,8 @@ double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength, NUDGE_S
     if( !m_ignoreObstacles && !m_uniform && m_pitch != m_tight )
     {
         const double slack = m_viaReach + 2.0 * m_step;
-        const double in = rampBefore( aS0 - slack ) - m_ramp;
-        const double out = rampAfter( s1 + slack ) + m_ramp;
+        const double in = rampIn( rampBefore( aS0 - slack ) );
+        const double out = rampOut( rampAfter( s1 + slack ) );
 
         if( !std::isfinite( out ) && !m_params.m_spreadEnds[1] )
         {
@@ -5157,11 +5214,20 @@ double BRAID_BUNDLE::pitchAt( double aS ) const
         if( aS >= z.m_s0 && aS <= z.m_s1 )
             return m_pitch;
 
+        // (hero finding 4) Along the ramps' measure: on a straight the arclength itself
         if( aS > z.m_in && aS < z.m_s0 )
-            return m_tight + delta * smoothstep( ( aS - z.m_in ) / ( z.m_s0 - z.m_in ) );
+        {
+            const double u = rampU( aS );
+            const double u0 = rampU( z.m_in );
+            return m_tight + delta * smoothstep( ( u - u0 ) / ( rampU( z.m_s0 ) - u0 ) );
+        }
 
         if( aS > z.m_s1 && aS < z.m_out )
-            return m_tight + delta * smoothstep( ( z.m_out - aS ) / ( z.m_out - z.m_s1 ) );
+        {
+            const double u = rampU( aS );
+            const double u1 = rampU( z.m_out );
+            return m_tight + delta * smoothstep( ( u1 - u ) / ( u1 - rampU( z.m_s1 ) ) );
+        }
     }
 
     return m_tight;
@@ -5195,10 +5261,16 @@ std::vector<double> BRAID_BUNDLE::rampSamples() const
         for( double u : grid )
         {
             if( std::isfinite( z.m_in ) )
-                out.push_back( z.m_in + u * ( z.m_s0 - z.m_in ) );
+            {
+                const double a = rampU( z.m_in );
+                out.push_back( rampS( a + u * ( rampU( z.m_s0 ) - a ) ) );
+            }
 
             if( std::isfinite( z.m_out ) )
-                out.push_back( z.m_out - u * ( z.m_out - z.m_s1 ) );
+            {
+                const double b = rampU( z.m_out );
+                out.push_back( rampS( b - u * ( b - rampU( z.m_s1 ) ) ) );
+            }
         }
     }
 
@@ -5250,6 +5322,25 @@ double BRAID_BUNDLE::rampBefore( double aS ) const
             best = std::max( best, t );
     }
 
+    // (hero finding 4) With arcs a ramp may cross corners (rampU()): where no straight before aS
+    // has room for it at all (a curling spine: the spread ran from the body's start), it ends
+    // near aS when the spine before has room
+    if( m_sp.m_ucum.empty() || std::isfinite( best ) )
+        return best;
+
+    // ... its tight end on a straight (the lanes a track pitch apart there have nanometres to
+    // spare, which a corner's arcs take), so as late as that allows within a ramp of aS
+    for( double t = std::min( aS, m_length ); t >= aS - m_ramp && t > best; t -= m_step )
+    {
+        const double in = rampIn( t );
+
+        if( rampU( t ) - m_ramp >= -S_EPSILON && in >= -S_EPSILON && !onArcAt( in )
+            && !overlaps( m_rampBarriers, in, t ) )
+        {
+            return t;
+        }
+    }
+
     return best;
 }
 
@@ -5269,7 +5360,92 @@ double BRAID_BUNDLE::rampAfter( double aS ) const
             best = std::min( best, t );
     }
 
+    // (hero finding 4) As rampBefore(): across corners where no straight after aS has room
+    if( m_sp.m_ucum.empty() || std::isfinite( best ) )
+        return best;
+
+    for( double t = std::max( aS, 0.0 ); t <= aS + m_ramp && t < best; t += m_step )
+    {
+        const double out = rampOut( t );
+
+        if( rampU( m_length ) - rampU( t ) - m_ramp >= -S_EPSILON && out <= m_length + S_EPSILON
+            && !onArcAt( out ) && !overlaps( m_rampBarriers, t, out ) )
+        {
+            return t;
+        }
+    }
+
     return best;
+}
+
+
+double BRAID_BUNDLE::rampU( double aS ) const
+{
+    const std::vector<double>& u = m_sp.m_ucum;
+    const std::vector<double>& s = m_sp.m_us;
+
+    if( u.empty() || u.size() != s.size() || !std::isfinite( aS ) )
+        return aS;
+
+    if( aS <= 0.0 )
+        return aS;
+
+    if( aS >= s.back() )
+        return u.back() + ( aS - s.back() );
+
+    const size_t j = std::upper_bound( s.begin(), s.end(), aS ) - s.begin() - 1;
+    const double ds = s[j + 1] - s[j];
+
+    return ds > 0.0 ? u[j] + ( u[j + 1] - u[j] ) * ( aS - s[j] ) / ds : u[j];
+}
+
+
+double BRAID_BUNDLE::rampS( double aU ) const
+{
+    const std::vector<double>& u = m_sp.m_ucum;
+    const std::vector<double>& s = m_sp.m_us;
+
+    if( u.empty() || u.size() != s.size() || !std::isfinite( aU ) )
+        return aU;
+
+    if( aU <= 0.0 )
+        return aU;
+
+    if( aU >= u.back() )
+        return s.back() + ( aU - u.back() );
+
+    const size_t j = std::upper_bound( u.begin(), u.end(), aU ) - u.begin() - 1;
+    const double du = u[j + 1] - u[j];
+
+    return du > 0.0 ? s[j] + ( s[j + 1] - s[j] ) * ( aU - u[j] ) / du : s[j];
+}
+
+
+bool BRAID_BUNDLE::onArcAt( double aS ) const
+{
+    return onArc( m_sp.m_cum, m_sp.m_onArc, aS );
+}
+
+
+double BRAID_BUNDLE::rampIn( double aS ) const
+{
+    if( !std::isfinite( aS ) )
+        return aS;
+
+    const double in = rampS( rampU( aS ) - m_ramp );
+
+    return in;
+}
+
+
+double BRAID_BUNDLE::rampOut( double aS ) const
+{
+    if( !std::isfinite( aS ) )
+        return aS;
+
+    const double out = rampS( rampU( aS ) + m_ramp );
+
+    return out;
 }
 
 
@@ -5323,7 +5499,7 @@ std::vector<BRAID_BUNDLE::SPREAD> BRAID_BUNDLE::spreadsFor( std::vector<SPAN> aF
         {
             const double s0 = rampBefore( flat.m_s0 );
             const double s1 = rampAfter( flat.m_s1 );
-            const SPREAD z = { s0 - m_ramp, s0, s1, s1 + m_ramp };
+            const SPREAD z = { rampIn( s0 ), s0, s1, rampOut( s1 ) };
 
             if( !out.empty() && z.m_in < out.back().m_out + S_EPSILON )
             {
@@ -5914,8 +6090,22 @@ SHAPE_LINE_CHAIN BRAID_BUNDLE::laneArcs( int aNet, double aS0, double aS1,
 
         if( const SPAN* span = movingAt( mid ) )
         {
-            BRAID_ARCS::AppendCurve( chain, lane, a, b, end, m_params.m_fan.m_chordError, aNodes,
-                                     span->m_s0, span->m_s1 );
+            // (hero finding 4) A ramp over a corner: neighbouring lanes there are not scaled
+            // copies of one another, so their fits' errors do not agree; the whole motion
+            // fitted that much closer
+            bool crossing = false;
+
+            for( size_t j = 0; j < m_sp.m_onArc.size() && j + 1 < m_sp.m_cum.size(); j++ )
+            {
+                crossing |= m_sp.m_onArc[j] && m_sp.m_cum[j] < span->m_s1
+                            && m_sp.m_cum[j + 1] > span->m_s0;
+            }
+
+            const int error = crossing ? std::max( 1, m_params.m_fan.m_chordError / CORNER_FIT_SHARE )
+                                       : m_params.m_fan.m_chordError;
+
+            BRAID_ARCS::AppendCurve( chain, lane, a, b, end, error, aNodes, span->m_s0,
+                                     span->m_s1 );
         }
         else if( arc )
         {
