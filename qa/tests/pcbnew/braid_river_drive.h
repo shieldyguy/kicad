@@ -204,10 +204,44 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
     std::shared_ptr<NETCLASS> nc = aBoard->GetDesignSettings().m_NetSettings->GetDefaultNetclass();
 
     BUILD::PARAMS params;
+
+    // Power nets riding the river: "power": ["+5V", "GND"], each as wide as its net class's
+    // track ("power_width" mm overrides), taps at every pad
+    if( aRiver.contains( "power" ) )
+    {
+        const double over = aRiver.value( "power_width", 0.0 );
+
+        for( const json& n : aRiver["power"] )
+        {
+            NETINFO_ITEM* ni = aBoard->FindNet( wxString::FromUTF8( n.get<std::string>() ) );
+
+            if( !ni )
+                continue;
+
+            int w = over > 0 ? pcbIUScale.mmToIU( over ) : 0;
+
+            if( !w )
+            {
+                NETCLASS* cls = ni->GetNetClass();
+                w = cls && cls->HasTrackWidth() ? cls->GetTrackWidth() : nc->GetTrackWidth();
+            }
+
+            params.m_netWidth[ni->GetNetCode()] = w;
+            exclude.erase( n.get<std::string>() );
+
+            if( !only.empty() )
+                only.insert( n.get<std::string>() );
+        }
+    }
+    // A size in mm, or the default when absent (0 asks for 0 where 0 means something: a
+    // local_length of 0 takes every net into the river, an end_room of 0 none)
     auto mmOr = [&]( const char* aKey, int aDefault ) -> int
     {
+        if( !aRiver.contains( aKey ) )
+            return aDefault;
+
         const double v = aRiver.value( aKey, 0.0 );
-        return v > 0 ? pcbIUScale.mmToIU( v ) : aDefault;
+        return v >= 0 ? pcbIUScale.mmToIU( v ) : aDefault;
     };
 
     params.m_trackWidth = mmOr( "track_width", nc->GetTrackWidth() );
@@ -231,6 +265,10 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
     params.m_rounds = aRiver.value( "rounds", params.m_rounds );
     params.m_fanRoom = aRiver.value( "fan_room", true );
     params.m_drawDirty = aRiver.value( "draw_dirty", false );
+    params.m_laneProbe = aRiver.value( "lane_probe", true );
+    params.m_detours = aRiver.value( "detours", true );
+    params.m_orders = aRiver.value( "orders", params.m_orders );
+    params.m_maxExtraLanes = aRiver.value( "max_extra_lanes", params.m_maxExtraLanes );
 
     params.m_netName =
             [aBoard]( int aCode )
@@ -250,6 +288,13 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
         const int frontL = iface->GetPNSLayerFromBoardLayer( F_Cu );
         const int backL = iface->GetPNSLayerFromBoardLayer( B_Cu );
         const int width = params.m_trackWidth + 2 * params.m_margin;
+        int       widest = params.m_trackWidth;
+
+        for( const auto& [code, w] : params.m_netWidth )
+            widest = std::max( widest, w );
+
+        const std::map<int, int> netWidth = params.m_netWidth;
+        const int                margin2 = 2 * params.m_margin;
         const int viaD = params.m_viaDiameter + 2 * params.m_margin;
         const int viaDrill = params.m_viaDrill;
 
@@ -260,7 +305,9 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
                 [=]( const SEG& aSeg, int aLayer, int aNet, std::string* aWhat )
                 {
                     PNS::SEGMENT probe( aSeg, aNet > 0 ? aBoard->FindNet( aNet ) : nullptr );
-                    probe.SetWidth( width );
+                    auto         nw = netWidth.find( aNet );
+                    probe.SetWidth( aNet <= 0 ? widest + margin2
+                                              : nw != netWidth.end() ? nw->second + margin2 : width );
                     probe.SetLayer( aLayer == 0 ? frontL : backL );
                     auto hit = aRouter->GetWorld()->CheckColliding( &probe, opts );
 
@@ -552,6 +599,8 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
     for( const BUILD::NET_RESULT& r : build.Nets() )
     {
         NETINFO_ITEM* net = aBoard->FindNet( r.m_net );
+        auto          nwIt = params.m_netWidth.find( r.m_net );
+        const int     trackW = nwIt != params.m_netWidth.end() ? nwIt->second : params.m_trackWidth;
 
         for( const BUILD::PIECE& piece : r.m_pieces )
         {
@@ -588,7 +637,7 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
                 PCB_TRACK* t = new PCB_TRACK( aBoard );
                 t->SetStart( seg.A );
                 t->SetEnd( seg.B );
-                t->SetWidth( params.m_trackWidth );
+                t->SetWidth( trackW );
                 t->SetLayer( layer );
                 t->SetNet( net );
                 aBoard->Add( t, ADD_MODE::APPEND, true );
@@ -599,7 +648,7 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
             for( size_t k = 0; k < line.ArcCount(); k++ )
             {
                 PCB_ARC* a = new PCB_ARC( aBoard, &line.Arc( k ) );
-                a->SetWidth( params.m_trackWidth );
+                a->SetWidth( trackW );
                 a->SetLayer( layer );
                 a->SetNet( net );
                 aBoard->Add( a, ADD_MODE::APPEND, true );
@@ -691,6 +740,8 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
     json   profile = json::array();
     double widest = 0.0;
     int    mostLanes = 0, mostNets = 0;
+    int    narrowest = -1, askedThere = 0, mostShort = 0;
+    double narrowestAt = 0.0;
 
     for( double s = 0.0; s <= build.Length(); s += 1e6 )
     {
@@ -698,7 +749,7 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
 
         for( const PNS::BRAID_RIVER::RUN& r : plan.Runs() )
         {
-            if( r.m_s0 <= s && s <= r.m_s1 )
+            if( r.m_lane >= 0 && r.m_s0 <= s && s <= r.m_s1 )
             {
                 count++;
                 lo = lo < 0 ? r.m_lane : std::min( lo, r.m_lane );
@@ -710,7 +761,27 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
         widest = std::max( widest, w );
         mostLanes = std::max( mostLanes, lo < 0 ? 0 : hi - lo + 1 );
         mostNets = std::max( mostNets, count );
-        profile.push_back( { { "s_mm", mm( s ) }, { "nets", count },
+
+        // Against what the board leaves: the nets the plan asked for here (drawn or not)
+        int asked = 0;
+
+        for( const PNS::BRAID_RIVER::RUN& r : plan.Runs() )
+            asked += r.m_s0 <= s && s <= r.m_s1;
+
+        const int room = build.RoomAt( s );
+
+        if( room >= 0 && ( narrowest < 0 || room < narrowest ) )
+        {
+            narrowest = room;
+            narrowestAt = s;
+            askedThere = asked;
+        }
+
+        if( room >= 0 )
+            mostShort = std::max( mostShort, asked - room );
+
+        profile.push_back( { { "s_mm", mm( s ) }, { "nets", count }, { "nets_planned", asked },
+                             { "room_lanes", room },
                              { "lanes", lo < 0 ? 0 : hi - lo + 1 }, { "width_mm", mm( w ) } } );
     }
 
@@ -746,6 +817,11 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
         { "vias", vias },
         { "dives", plan.DiveCount() },
         { "unresolved", plan.UnresolvedCount() },
+        { "unplaced", plan.UnplacedCount() },
+        { "room", { { "narrowest_lanes", narrowest }, { "at_s_mm", mm( narrowestAt ) },
+                    { "at", pt( VECTOR2I( build.PointAt( narrowestAt ) ) ) },
+                    { "nets_planned_there", askedThere },
+                    { "most_short", mostShort } } },
         { "tracks", tracks },
         { "arcs", arcs },
         { "pieces", byWhat },

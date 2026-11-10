@@ -372,25 +372,55 @@ BRAID_RIVER::BRAID_RIVER( const std::vector<NET>& aNets, double aLength, const P
 
     m_density = density( raw );
     m_gappedDensity = density( gapped );
-    m_width = m_gappedDensity + std::max( 0, m_params.m_extraLanes );
+    // Two starts: the START nets in their order across the start, and free.  The better wins.
+    // With lanes the board blocks, each width from the least to m_maxExtraLanes more is tried
+    // (a wider river stands its lanes elsewhere), the one leaving fewest nets without a lane,
+    // then fewest vias, wins
+    const int        least = m_gappedDensity + std::max( 0, m_params.m_extraLanes );
+    const int        most = m_params.m_laneBlocked ? least + std::max( 0, m_params.m_maxExtraLanes )
+                                                   : least;
+    std::vector<int> lane;
+    int              best = 0;
+    int              bestWidth = least;
 
-    // Two starts: the START nets in their order across the start, and free.  The better wins
-    std::vector<int> lane = solve( true );
-    int              best = cost( lane, false );
-    m_greedyCost = m_lastGreedy;
-
-    if( m_params.m_freeStartOrder )
+    for( int w = least; w <= most; w++ )
     {
-        std::vector<int> other = solve( false );
-        const int        c = cost( other, false );
+        m_width = w;
 
-        if( c < best )
+        std::vector<int> cand = solve( true );
+        int              c = cost( cand, false );
+        int              greedy = m_lastGreedy;
+
+        if( m_params.m_freeStartOrder )
         {
-            lane = other;
+            std::vector<int> other = solve( false );
+            const int        c2 = cost( other, false );
+
+            if( c2 < c )
+            {
+                cand = other;
+                c = c2;
+                greedy = m_lastGreedy;
+            }
+        }
+
+        if( lane.empty() || c < best )
+        {
+            lane = cand;
             best = c;
-            m_greedyCost = m_lastGreedy;
+            bestWidth = m_width;
+            m_greedyCost = greedy;
+        }
+
+        // Every net has a lane: wider only costs room
+        if( std::count( lane.begin(), lane.end(), -1 ) == 0 && !lane.empty() && w >= least
+            && c < m_params.m_unplacedCost )
+        {
+            break;
         }
     }
+
+    m_width = bestWidth;
 
     // ---- The result
     cost( lane, true );
@@ -428,7 +458,7 @@ BRAID_RIVER::BRAID_RIVER( const std::vector<NET>& aNets, double aLength, const P
 
         for( size_t i = 0; i < m_items.size(); i++ )
         {
-            if( m_items[i].m_s0 <= mid && mid <= m_items[i].m_s1 )
+            if( lane[i] >= 0 && m_items[i].m_s0 <= mid && mid <= m_items[i].m_s1 )
             {
                 sec.m_count++;
                 sec.m_lo = sec.m_lo < 0 ? lane[i] : std::min( sec.m_lo, lane[i] );
@@ -525,7 +555,8 @@ std::vector<int> BRAID_RIVER::solve( bool aMonotoneStart )
         }
 
         // The left-edge colouring always finds one (START nets all overlap at 0, so they fit
-        // in order); a safety net all the same
+        // in order); a safety net all the same.  With lanes the board blocks there may be
+        // none: the net stays without a lane (unplaced, costly)
         if( best < 0 )
         {
             for( int l = 0; l < m_width && best < 0; l++ )
@@ -534,13 +565,13 @@ std::vector<int> BRAID_RIVER::solve( bool aMonotoneStart )
                     best = l;
             }
 
-            if( best < 0 )
+            if( best < 0 && !m_params.m_laneBlocked )
                 best = m_width++;
         }
 
         lane[i] = best;
 
-        if( start )
+        if( start && best >= 0 )
         {
             lastStart = best;
             startsLeft--;
@@ -586,7 +617,7 @@ std::vector<int> BRAID_RIVER::solve( bool aMonotoneStart )
                 const int li = lane[i];
                 const int lj = lane[j];
 
-                if( li == lj )
+                if( li == lj || li < 0 || lj < 0 )
                     continue;
 
                 lane[i] = -1;
@@ -655,6 +686,12 @@ bool BRAID_RIVER::fits( const std::vector<int>& aLane, int aItem, int aLaneNo, i
 
         if( me.m_s0 <= o.m_s1 + gap && o.m_s0 <= me.m_s1 + gap )
             return false;
+    }
+
+    if( m_params.m_laneBlocked
+        && m_params.m_laneBlocked( 2 * aLaneNo - ( m_width - 1 ), me.m_s0, me.m_s1 ) )
+    {
+        return false;
     }
 
     return true;
@@ -771,7 +808,10 @@ int BRAID_RIVER::cost( const std::vector<int>& aLane, bool aDetail )
     for( size_t i = 0; i < m_items.size(); i++ )
     {
         if( aLane[i] < 0 )
+        {
+            total += m_params.m_unplacedCost;
             continue;
+        }
 
         const ITEM& it = m_items[i];
         const int   n = (int) it.m_contacts.size();
@@ -902,13 +942,24 @@ int BRAID_RIVER::UnresolvedCount() const
 }
 
 
+int BRAID_RIVER::UnplacedCount() const
+{
+    int n = 0;
+
+    for( const RUN& r : m_runs )
+        n += r.m_lane < 0;
+
+    return n;
+}
+
+
 std::vector<int> BRAID_RIVER::NetsAt( double aS ) const
 {
     std::vector<std::pair<int, int>> here;
 
     for( const RUN& r : m_runs )
     {
-        if( r.m_s0 - EPS <= aS && aS <= r.m_s1 + EPS )
+        if( r.m_lane >= 0 && r.m_s0 - EPS <= aS && aS <= r.m_s1 + EPS )
             here.emplace_back( r.m_lane, r.m_net );
     }
 
@@ -930,6 +981,9 @@ std::string BRAID_RIVER::Text() const
     o << m_width << " lanes (density " << m_density << ", " << m_gappedDensity
       << " with the reuse gap), " << ViaCount() << " vias (" << m_greedyCost
       << " greedy), " << DiveCount() << " dives, " << UnresolvedCount() << " unresolved";
+
+    if( UnplacedCount() )
+        o << ", " << UnplacedCount() << " without a lane free of the board";
     return o.str();
 }
 
@@ -948,10 +1002,16 @@ BRAID_RIVER_BUILD::BRAID_RIVER_BUILD( const std::vector<VECTOR2I>& aSpine,
     // A hair over the clearance: where bubbles move lanes together their spacing across the
     // slope is a little less than along the normal, and the arcs stand within a few um of
     // their chords
-    m_pitch = m_params.m_trackWidth + m_params.m_clearance + LANE_MARGIN;
+    // Lanes a pitch apart for the widest net in the river (each net drawn at its own width)
+    m_widest = m_params.m_trackWidth;
+
+    for( const auto& [net, w] : m_params.m_netWidth )
+        m_widest = std::max( m_widest, w );
+
+    m_pitch = m_widest + m_params.m_clearance + LANE_MARGIN;
 
     const double viaR = m_params.m_viaDiameter / 2.0;
-    const double tw2 = m_params.m_trackWidth / 2.0;
+    const double tw2 = m_widest / 2.0;
 
     // A via in a lane: its neighbours step out until they keep the clearance to it, and two
     // vias side by side keep it to each other
@@ -982,7 +1042,6 @@ BRAID_RIVER_BUILD::BRAID_RIVER_BUILD( const std::vector<VECTOR2I>& aSpine,
     // Planning again without the nets left out moves every lane, and some that were clean are
     // not any more: the rounds do not always get better.  The best round is kept (most nets
     // drawn, then fewest vias), made again from what it left out
-    std::vector<std::map<int, std::string>> tried;
     std::vector<std::pair<int, int>>        scores;
 
     auto score =
@@ -1032,32 +1091,76 @@ BRAID_RIVER_BUILD::BRAID_RIVER_BUILD( const std::vector<VECTOR2I>& aSpine,
                 return true;
             };
 
+    // Each round tries the event orders (which curves get the room first), the best kept
+    struct TRY
+    {
+        std::map<int, std::string> m_leftOut;
+        std::vector<LANE_BLOCK>    m_blocks;
+        int                        m_order;
+    };
+
+    std::vector<TRY> tries;
+    const int        orders = std::max( 1, std::min( 3, m_params.m_orders ) );
+
     for( m_rounds = 1; m_rounds <= std::max( 1, m_params.m_rounds ); m_rounds++ )
     {
-        tried.push_back( m_leftOut );
+        const std::vector<LANE_BLOCK> blocksBefore = m_laneBlocks;
+        std::pair<int, int>           roundBest( -2, 0 );
+        std::map<int, std::string>    bestFailed;
+        std::set<int>                 bestLaneFailed;
+        std::vector<LANE_BLOCK>       bestBlocks;
+        bool                          any = false;
 
-        if( !planAndRound() )
+        for( int order = 0; order < orders; order++ )
         {
-            scores.emplace_back( -1, 0 );
+            m_order = order;
+            m_laneBlocks = blocksBefore;
+            tries.push_back( { m_leftOut, blocksBefore, order } );
 
+            if( !planAndRound() )
+            {
+                scores.emplace_back( -1, 0 );
+                continue;
+            }
+
+            any = true;
+            scores.push_back( score() );
+
+            if( scores.back() > roundBest )
+            {
+                roundBest = scores.back();
+                bestFailed = m_failed;
+                bestLaneFailed = m_laneFailed;
+                bestBlocks = m_laneBlocks;
+            }
+        }
+
+        if( !any )
+        {
             if( m_rounds == 1 )
                 return;
 
             break;
         }
 
-        scores.push_back( score() );
+        m_failed = bestFailed;
+        m_laneFailed = bestLaneFailed;
+        m_laneBlocks = bestBlocks;
 
         if( m_failed.empty() || m_rounds == m_params.m_rounds || m_params.m_drawDirty )
             break;
 
+        // A net whose lane the board blocked is planned again around the block, kept
         for( const auto& [net, why] : m_failed )
-            m_leftOut[net] = why;
+        {
+            if( !m_laneFailed.count( net ) || !m_params.m_laneProbe || !m_params.m_trackBlocked )
+                m_leftOut[net] = why;
+        }
     }
 
     m_rounds = std::min( m_rounds, std::max( 1, m_params.m_rounds ) );
 
-    // On a tie the later round: it plans only what it draws, so its river is no wider
+    // On a tie the later try: it plans only what it draws, so its river is no wider
     size_t best = 0;
 
     for( size_t i = 1; i < scores.size(); i++ )
@@ -1066,15 +1169,14 @@ BRAID_RIVER_BUILD::BRAID_RIVER_BUILD( const std::vector<VECTOR2I>& aSpine,
             best = i;
     }
 
+    m_bestRound = (int) best / orders + 1;
+
     if( best + 1 != scores.size() || scores.back().first < 0 )
     {
-        m_leftOut = tried[best];
-        m_bestRound = (int) best + 1;
+        m_leftOut = tries[best].m_leftOut;
+        m_laneBlocks = tries[best].m_blocks;
+        m_order = tries[best].m_order;
         planAndRound();
-    }
-    else
-    {
-        m_bestRound = (int) scores.size();
     }
 
     m_radius = radius;
@@ -1523,7 +1625,7 @@ double BRAID_RIVER_BUILD::WidthAt( double aS ) const
 
     for( const BRAID_RIVER::RUN& r : m_plan->Runs() )
     {
-        if( r.m_s0 <= aS && aS <= r.m_s1 )
+        if( r.m_lane >= 0 && r.m_s0 <= aS && aS <= r.m_s1 )
         {
             lo = lo < 0 ? r.m_lane : std::min( lo, r.m_lane );
             hi = std::max( hi, r.m_lane );
@@ -1534,6 +1636,23 @@ double BRAID_RIVER_BUILD::WidthAt( double aS ) const
         return 0.0;
 
     return Offset( hi, aS ) - Offset( lo, aS ) + m_pitch;
+}
+
+
+int BRAID_RIVER_BUILD::RoomAt( double aS ) const
+{
+    if( m_room.empty() )
+        return -1;
+
+    size_t best = 0;
+
+    for( size_t i = 1; i < m_room.size(); i++ )
+    {
+        if( std::abs( m_room[i].first - aS ) < std::abs( m_room[best].first - aS ) )
+            best = i;
+    }
+
+    return m_room[best].second;
 }
 
 
@@ -1560,6 +1679,7 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
     m_table.clear();
     m_plan.reset();
     m_failed.clear();
+    m_laneFailed.clear();
     m_problems.erase( std::remove_if( m_problems.begin(), m_problems.end(),
                                       []( const PROBLEM& p ) { return p.m_kind != "corner"; } ),
                       m_problems.end() );
@@ -1914,6 +2034,128 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
     pp.m_extraLanes = m_params.m_extraLanes;
     pp.m_freeStartOrder = m_params.m_freeStartOrder;
 
+    // ---- Lanes the board blocks: every lane position, half a pitch apart across the spine,
+    // probed along it.  The plan puts nets only in lanes clear over their intervals
+    if( m_params.m_trackBlocked && m_params.m_laneProbe && !planNets.empty() )
+    {
+        const int       Q = 2 * ( (int) planNets.size() + m_params.m_extraLanes + 8 );
+        const long long key = std::llround( m_length ) ^ ( (long long) m_pts.size() << 40 );
+        auto            it = m_slotCache.find( key );
+
+        if( it == m_slotCache.end() )
+        {
+            auto slots = std::make_shared<std::vector<std::vector<std::pair<double, double>>>>( 2 * Q + 1 );
+            const double step = 200000.0;
+            const int    n = std::max( 1, (int) std::ceil( m_length / step ) );
+
+            for( int q = -Q; q <= Q; q++ )
+            {
+                std::vector<std::pair<double, double>>& out = ( *slots )[q + Q];
+                const double off = q * m_pitch / 2.0;
+                VECTOR2D     prev;
+
+                for( int k = 0; k <= n; k++ )
+                {
+                    const double   sk = m_length * k / n;
+                    const VECTOR2D t = TangentAt( sk );
+                    const VECTOR2D p = PointAt( sk ) + VECTOR2D( -t.y, t.x ) * off;
+
+                    if( k > 0 )
+                    {
+                        const SEG seg{ VECTOR2I( prev ), VECTOR2I( p ) };
+
+                        if( m_params.m_trackBlocked( seg, 0, -1, nullptr ) )
+                        {
+                            const double a = m_length * ( k - 1 ) / n - m_pitch;
+                            const double b = sk + m_pitch;
+
+                            if( !out.empty() && out.back().second >= a )
+                                out.back().second = b;
+                            else
+                                out.emplace_back( a, b );
+                        }
+                    }
+
+                    prev = p;
+                }
+            }
+
+            if( getenv( "RIVER_DEBUG" ) )
+            {
+                int count = 0;
+
+                for( const auto& v : *slots )
+                    count += (int) v.size();
+
+                fprintf( stderr, "river: %d lane positions, %d blocked stretches\n", 2 * Q + 1, count );
+            }
+
+            it = m_slotCache.emplace( key, std::make_pair( Q, slots ) ).first;
+        }
+
+        const int   Qc = it->second.first;
+        auto        slots = it->second.second;
+
+        // The room: lanes the board leaves about the spine, every half mm along it
+        m_room.clear();
+
+        for( double sr = 0.0; sr <= m_length; sr += 500000.0 )
+        {
+            auto blocked = [&]( int q )
+            {
+                for( const auto& [a, b] : ( *slots )[q + Qc] )
+                {
+                    if( a + m_pitch <= sr + 250000.0 && sr - 250000.0 <= b - m_pitch )
+                        return true;
+                }
+
+                return false;
+            };
+
+            int lanes = 0;
+
+            if( !blocked( 0 ) )
+            {
+                int lo = 0, hi = 0;
+
+                while( lo - 1 >= -Qc && !blocked( lo - 1 ) )
+                    lo--;
+
+                while( hi + 1 <= Qc && !blocked( hi + 1 ) )
+                    hi++;
+
+                lanes = ( hi - lo ) / 2 + 1;
+            }
+
+            m_room.emplace_back( sr, lanes );
+        }
+
+        auto extra = std::make_shared<std::vector<LANE_BLOCK>>( m_laneBlocks );
+
+        pp.m_laneBlocked =
+                [Qc, slots, extra]( int aSlot, double aS0, double aS1 )
+                {
+                    if( aSlot < -Qc || aSlot > Qc )
+                        return true;
+
+                    for( const LANE_BLOCK& b : *extra )
+                    {
+                        if( b.m_slot == aSlot && b.m_s0 <= aS1 && aS0 <= b.m_s1 )
+                            return true;
+                    }
+
+                    for( const auto& [a, b] : ( *slots )[aSlot + Qc] )
+                    {
+                        if( a <= aS1 && aS0 <= b )
+                            return true;
+                    }
+
+                    return false;
+                };
+
+        pp.m_maxExtraLanes = m_params.m_maxExtraLanes;
+    }
+
     const std::vector<BRAID_RIVER::NET> startNets = planNets;
 
     auto makePlan =
@@ -2139,8 +2381,15 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
 
     const double viaR = m_params.m_viaDiameter / 2.0;
     const double clr = m_params.m_clearance;
-    const double tw2 = m_params.m_trackWidth / 2.0;
+    const double tw2 = m_widest / 2.0;      // for where things stand
     const double margin = m_params.m_margin;
+
+    auto halfWidth =
+            [&]( int aNet ) -> int
+            {
+                auto it = m_params.m_netWidth.find( aNet );
+                return ( it == m_params.m_netWidth.end() ? m_params.m_trackWidth : it->second ) / 2;
+            };
 
     using CAND = std::vector<PIECE>;
 
@@ -2242,7 +2491,56 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                 return pts;
             };
 
+    // A curve's end directions without hooks: the way it leaves (arrives) is kept only while
+    // it points somewhat toward the other end; else it turns toward it, blended
+    auto noHook =
+            []( const VECTOR2D& aDir, const VECTOR2D& aFrom, const VECTOR2D& aTo,
+                const VECTOR2D& aFallback )
+            {
+                const VECTOR2D d = aTo - aFrom;
+                const double   len = d.EuclideanNorm();
+
+                if( len < 1.0 || aDir.EuclideanNorm() < 0.5 )
+                    return aDir;
+
+                const VECTOR2D u = d / len;
+                const double   along = aDir.Dot( u );
+
+                if( along >= 0.25 )
+                    return aDir;
+
+                VECTOR2D v = aDir * std::max( 0.0, along ) + aFallback;
+                const double l = v.EuclideanNorm();
+                return l > 1e-6 ? v / l : u;
+            };
+
+    // Curves bent aside to pass what is in the way: through a point beside the middle of the
+    // straight way, aD across it, two cubics meeting there smoothly.  Offsets both ways, near
+    // first
+    const std::vector<double> bends = m_params.m_detours
+                                              ? std::vector<double>{ 6e5, -6e5, 1.2e6, -1.2e6, 2e6, -2e6, 3e6, -3e6 }
+                                              : std::vector<double>{};
+
+    auto bent =
+            [&]( const VECTOR2D& aA, const VECTOR2D& aLeave, const VECTOR2D& aP,
+                 const VECTOR2D& aArrive, double aD )
+            {
+                const VECTOR2D d = aP - aA;
+                const double   len = std::max( 1.0, d.EuclideanNorm() );
+                const VECTOR2D u = d / len;
+                const VECTOR2D nn( -u.y, u.x );
+                const VECTOR2D M = aA + d * 0.5 + nn * aD;
+                const double   h = 0.3 * len;
+                const VECTOR2D arrive = noHook( aArrive, aP, M, ( M - aP ) / std::max( 1.0, ( M - aP ).EuclideanNorm() ) );
+                std::vector<VECTOR2D> pts = bezier( aA, aA + aLeave * h, M - u * h * 0.8, M );
+                std::vector<VECTOR2D> two = bezier( M, M + u * h * 0.8, aP + arrive * h, aP );
+                pts.insert( pts.end(), two.begin() + 1, two.end() );
+                return pts;
+            };
+
     // Is every piece clear of the board and of the river's other nets?  aWhy: why not
+    VECTOR2I failedAt;   // where the last check that failed did
+
     auto clean =
             [&]( const CAND& aCand, int aNet, std::string& aWhy ) -> bool
             {
@@ -2279,16 +2577,18 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                         if( m_params.m_trackBlocked
                             && m_params.m_trackBlocked( seg, p.m_layer, aNet, &what ) )
                         {
+                            failedAt = seg.A;
                             aWhy = p.m_what + std::string( p.m_layer ? " (back)" : " (front)" )
                                    + " at " + at( seg.A ) + " meets " + what;
                             return false;
                         }
 
                         std::string how;
-                        const int   o = copper.Clash( { aNet, p.m_layer, seg, (int) tw2 }, &how );
+                        const int   o = copper.Clash( { aNet, p.m_layer, seg, halfWidth( aNet ) }, &how );
 
                         if( o >= 0 )
                         {
+                            failedAt = seg.A;
                             aWhy = p.m_what + std::string( p.m_layer ? " (back)" : " (front)" )
                                    + " at " + at( seg.A ) + " meets " + nameOf( o ) + "'s "
                                    + how;
@@ -2314,7 +2614,7 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                         for( size_t k = 0; k + 1 < p.m_chords.size(); k++ )
                         {
                             copper.Add( { aNet, p.m_layer, SEG( p.m_chords[k], p.m_chords[k + 1] ),
-                                          (int) tw2 } );
+                                          halfWidth( aNet ) } );
                         }
                     }
 
@@ -2422,20 +2722,39 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                             const double dist = ( aTo - aQ ).EuclideanNorm();
                             const double hq = aHandle * dist;
                             const double hp = std::min( hq, std::abs( ( aTo - aQ ).Dot( aNormal ) ) * 0.6 + 1e5 );
-                            return bezier( aQ, aQ + aOut * hq, aTo + aArrive * hp, aTo );
+                            const VECTOR2D arrive = noHook( aArrive, aTo, aQ, ( aQ - aTo ) / std::max( 1.0, dist ) );
+                            return bezier( aQ, aQ + aOut * hq, aTo + arrive * hp, aTo );
                         };
 
                 if( aPad.m_eitherLayer )
                 {
                     out.push_back( { track( curveTo( P, aWay ), 1, aWhat, aOut ) } );
+
+                    for( double d : bends )
+                        out.push_back( { track( bent( aQ, aOut, P, aWay, d ), 1, aWhat, aOut ) } );
+
                     return out;
                 }
 
-                for( const VECTOR2D& V : viaSpots( aPad, aWay ) )
+                const std::vector<VECTOR2D> spots = viaSpots( aPad, aWay );
+
+                for( const VECTOR2D& V : spots )
                 {
                     const VECTOR2D up = ( V - P ) / std::max( 1.0, ( V - P ).EuclideanNorm() );
                     out.push_back( { track( curveTo( V, up ), 1, aWhat, aOut ), via( V, "via up" ),
                                      track( { V, P }, 0, aWhat ) } );
+                }
+
+                for( size_t k = 0; k < std::min<size_t>( 3, spots.size() ); k++ )
+                {
+                    const VECTOR2D& V = spots[k];
+                    const VECTOR2D  up = ( V - P ) / std::max( 1.0, ( V - P ).EuclideanNorm() );
+
+                    for( double d : bends )
+                    {
+                        out.push_back( { track( bent( aQ, aOut, V, up, d ), 1, aWhat, aOut ),
+                                         via( V, "via up" ), track( { V, P }, 0, aWhat ) } );
+                    }
                 }
 
                 return out;
@@ -2449,7 +2768,7 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
 
                 for( const BRAID_RIVER::RUN& r : plan.Runs() )
                 {
-                    if( r.m_net == aNet || r.m_s0 > aS || aS > r.m_s1 )
+                    if( r.m_net == aNet || r.m_lane < 0 || r.m_s0 > aS || aS > r.m_s1 )
                         continue;
 
                     if( best < 0 || ( aLeft ? r.m_lane < best : r.m_lane > best ) )
@@ -2491,6 +2810,14 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
     {
         if( m_failed.count( run.m_net ) )
             continue;
+
+        if( run.m_lane < 0 )
+        {
+            fail( run.m_net, "no lane free of the board along its run "
+                             + at( VECTOR2I( PointAt( run.m_s0 ) ) ) + " to "
+                             + at( VECTOR2I( PointAt( run.m_s1 ) ) ) );
+            continue;
+        }
 
         NET_RESULT& res = *resultOf[run.m_net];
 
@@ -2539,9 +2866,19 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
         std::string why;
 
         if( clean( lane, run.m_net, why ) || m_params.m_drawDirty )
+        {
             commit( lane, run.m_net, res );
+        }
         else
+        {
+            // Its lane's position is blocked there: the next round plans around it, the net
+            // kept (it is left out only when a round finds nothing else wrong with it)
+            const double sAt = Project( VECTOR2D( failedAt ), nullptr );
+            const int    slot = 2 * run.m_lane - ( plan.Width() - 1 );
+            m_laneBlocks.push_back( { slot, sAt - 1.5 * m_pitch, sAt + 1.5 * m_pitch } );
+            m_laneFailed.insert( run.m_net );
             fail( run.m_net, "its lane: " + why );
+        }
     }
 
     // ---- The events: those with a via in a lane, the fans, then the side events, each
@@ -2575,13 +2912,19 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
         }
     }
 
+    // Order 0: nearest the river first; 1: farthest first; 2: along the river
+    const int order = m_order;
+
     std::stable_sort( jobs.begin(), jobs.end(),
-                      []( const JOB& a, const JOB& b )
+                      [&]( const JOB& a, const JOB& b )
                       {
                           if( a.m_class != b.m_class )
                               return a.m_class < b.m_class;
 
-                          return a.m_key < b.m_key;
+                          if( order == 2 )
+                              return events[a.m_event].m_s < events[b.m_event].m_s;
+
+                          return order == 1 ? a.m_key > b.m_key : a.m_key < b.m_key;
                       } );
 
     for( const JOB& job : jobs )
@@ -2669,7 +3012,12 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
         const double   sp = Project( P, &dPad );
         const VECTOR2D b = departure( pad, e.m_side, sp );
         const VECTOR2D lt = laneTangent( run.m_lane, e.m_s );
-        const VECTOR2D away = join ? -lt : lt;
+
+        // Along the lane while the pad is ahead that way, else turning out of the river (a pad
+        // behind a peel-off, a tap's pad either way)
+        const VECTOR2D away = noHook( tap && ( P - A ).Dot( lt ) < 0 ? -lt : join ? -lt : lt, A, P,
+                                      left ? VECTOR2D( t.y, -t.x ) : VECTOR2D( -t.y, t.x ) );
+        const VECTOR2D awayRaw = join ? -lt : lt;   // the old way, hooks and all: a last resort
         const std::string what = join ? "peel-in" : tap ? "tap" : "peel-off";
 
         // Beyond the river's edge here: past the outermost lane in use on this side
@@ -2679,18 +3027,25 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
         const VECTOR2D Q = PointAt( e.m_s ) + n * qOff;
 
         auto curveFrom =
-                [&]( const VECTOR2D& aFrom, const VECTOR2D& aLeave, double aHf )
+                [&]( const VECTOR2D& aFrom, const VECTOR2D& aLeave, double aHf, bool aRaw = false )
                 {
                     const double dist = ( P - aFrom ).EuclideanNorm();
                     const double h1 = aHf * dist;
                     const double h2 = std::min( aHf * dist, std::abs( ( P - aFrom ).Dot( n ) ) * 0.6 + 1e5 );
-                    return bezier( aFrom, aFrom + aLeave * h1, P + b * h2, P );
+                    const VECTOR2D arrive = aRaw ? b : noHook( b, P, aFrom, ( aFrom - P ) / std::max( 1.0, dist ) );
+                    return bezier( aFrom, aFrom + aLeave * h1, P + arrive * h2, P );
                 };
 
         if( !e.m_dives )
         {
             for( double hf : handles )
                 cands.push_back( { track( curveFrom( A, away, hf ), 0, what, away ) } );
+
+            for( double d : bends )
+                cands.push_back( { track( bent( A, away, P, b, d ), 0, what, away ) } );
+
+            for( double hf : handles )
+                cands.push_back( { track( curveFrom( A, awayRaw, hf, true ), 0, what, awayRaw ) } );
 
             // Else out of the river by a stub, down beyond its edge, the back layer to the pad
             for( double hf : { m_params.m_peelHandle, 0.3 } )
@@ -2720,6 +3075,20 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                     cands.push_back( { via( A, "dive via" ), track( { A, Q }, 1, what ),
                                        via( Q, "dive via" ),
                                        track( curveFrom( Q, out, hf ), 0, what, out ) } );
+                }
+            }
+
+            for( double d : bends )
+            {
+                if( pad.m_eitherLayer )
+                {
+                    cands.push_back( { via( A, "dive via" ), track( { A, Q }, 1, what ),
+                                       track( bent( Q, out, P, b, d ), 1, what, out ) } );
+                }
+                else
+                {
+                    cands.push_back( { via( A, "dive via" ), track( { A, Q }, 1, what ),
+                                       via( Q, "dive via" ), track( bent( Q, out, P, b, d ), 0, what, out ) } );
                 }
             }
 

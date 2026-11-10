@@ -127,6 +127,17 @@ public:
                                           ///< across the start (end): their fan costs vias then.
         int    m_improveRounds = 30;
         int    m_unresolvedCost = 20;     ///< In vias, of an event no two layers can draw.
+
+        /**
+         * Lanes the board blocks: is the lane standing aSlot half pitches from the spine (lane
+         * k of W stands at 2 k - ( W - 1 )) blocked anywhere in [ aS0, aS1 ]?  Optional.  With
+         * it, a net goes only into lanes clear over its interval, widths up to
+         * m_maxExtraLanes over the least are tried, and a net no lane takes is unplaced (RUN
+         * m_lane -1, m_unplacedCost in the plan's cost).
+         */
+        std::function<bool( int aSlot, double aS0, double aS1 )> m_laneBlocked;
+        int m_maxExtraLanes = 6;
+        int m_unplacedCost = 1000;
     };
 
     enum class EVENT_KIND
@@ -156,7 +167,7 @@ public:
     struct RUN
     {
         int              m_net = -1;
-        int              m_lane = -1;
+        int              m_lane = -1;      ///< -1: unplaced (no lane free of the board).
         double           m_s0 = 0.0;
         double           m_s1 = 0.0;
         std::vector<int> m_events;           ///< Into Events(), join first, leave last.
@@ -198,6 +209,9 @@ public:
     int ViaCount() const;
     int DiveCount() const;
     int UnresolvedCount() const;
+
+    /// Nets no lane free of the board takes (RUN::m_lane -1).
+    int UnplacedCount() const;
 
     /// Vias of the greedy colouring alone, before the improving moves.
     int GreedyVias() const { return m_greedyCost; }
@@ -361,7 +375,13 @@ public:
         int    m_rounds = 12;         ///< Rounds of leaving nets out and planning again, at most.
         bool   m_fanRoom = true;      ///< Move a short end fan into the river (else report it).
         std::set<int> m_exclude;      ///< Nets kept out of the river from the start.
+        std::map<int, int> m_netWidth;   ///< Nets drawn wider than m_trackWidth (power); the
+                                         ///< lanes are a pitch apart for the widest.
         bool   m_drawDirty = false;   ///< Diagnosis only: draw what is not clean (and say so).
+        bool   m_laneProbe = true;    ///< Probe the lane positions and plan around what blocks.
+        bool   m_detours = true;      ///< Curves outside the river may bend aside (two cubics).
+        int    m_orders = 3;          ///< Event orders tried each round (1 to 3), the best kept.
+        int    m_maxExtraLanes = 6;   ///< With lanes blocked, widths up to this many over the least.
 
         /**
          * Would a track of the river's width along aSeg on aLayer (0 front, 1 back) of net aNet
@@ -443,6 +463,14 @@ public:
 
     int ViaCount() const;
 
+    /**
+     * Lanes the board leaves about the spine at aS: the lane positions (half pitches apart)
+     * clear of the board each side of the spine, contiguous with it, as lanes a pitch apart;
+     * 0 where the spine itself is blocked, -1 when the lanes were not probed.  The blocks are
+     * grown by a pitch along the spine; here they are taken at their own length.
+     */
+    int RoomAt( double aS ) const;
+
     /// Rounds the river was made in (leaving nets out between them).
     int Rounds() const { return m_rounds; }
 
@@ -492,6 +520,8 @@ private:
     bool                         m_valid = false;
     PARAMS                       m_params;
     int                          m_pitch = 0;
+    int                          m_widest = 0;
+    std::vector<std::pair<double, int>> m_room;   ///< Lanes the board leaves, along the spine.
     int                          m_radius = 0;
     double                       m_bubble = 0.0;
     double                       m_bubbleFlat = 0.0;
@@ -506,11 +536,23 @@ private:
     std::vector<NET_RESULT>      m_nets;
     std::vector<PROBLEM>         m_problems;
     std::map<int, std::string>   m_leftOut;   ///< Nets out of the plan, why.
+    struct LANE_BLOCK
+    {
+        int    m_slot;      ///< Half pitches from the spine.
+        double m_s0;
+        double m_s1;
+    };
+
+    std::vector<LANE_BLOCK>      m_laneBlocks;   ///< Lane positions the checks found blocked.
+    std::set<int>                m_laneFailed;   ///< Nets whose lane was blocked this build.
     std::vector<BRAID_RIVER::NET> m_planInput;   ///< What the plan was made from.
+    std::map<long long, std::pair<int, std::shared_ptr<std::vector<std::vector<std::pair<double, double>>>>>>
+                                 m_slotCache;   ///< Blocked lane positions per rounded spine.
     BRAID_RIVER::PARAMS          m_planParams;
     std::map<int, std::string>   m_failed;    ///< Nets this build could not draw clean, why.
     int                          m_rounds = 0;
     int                          m_bestRound = 0;
+    int                          m_order = 0;
     double                       m_fanS0 = 0.0;
     double                       m_fanS1 = 0.0;
 };
