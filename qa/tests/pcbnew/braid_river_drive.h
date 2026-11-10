@@ -268,6 +268,16 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
     params.m_laneProbe = aRiver.value( "lane_probe", true );
     params.m_detours = aRiver.value( "detours", true );
     params.m_orders = aRiver.value( "orders", params.m_orders );
+    params.m_bank = aRiver.value( "bank", false );
+
+    if( params.m_bank )
+    {
+        // Banks only: the knobs the four rules do not need are off unless asked for
+        params.m_detours = aRiver.value( "detours", false );
+        params.m_orders = aRiver.value( "orders", 1 );
+        params.m_fanRoom = false;
+        params.m_localLength = mmOr( "local_length", 0 );
+    }
     params.m_maxExtraLanes = aRiver.value( "max_extra_lanes", params.m_maxExtraLanes );
 
     params.m_netName =

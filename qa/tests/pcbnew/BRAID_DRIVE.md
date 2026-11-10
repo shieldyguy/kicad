@@ -289,6 +289,11 @@ ends nearer its connector than its fan needs has the fan moved into the river ("
         // probes (true: see the board), rounds (12), fan_room (true: move a short fan into
         // the river; false: only say so), leave_out (net names kept out), draw_dirty (false;
         // diagnosis: draw what is not clean, one round, and list it in problems)
+        // lane_probe (true: plan round blocked lanes, report the room), detours (true), orders (3),
+        // max_extra_lanes (6), power (nets riding at their class width), power_width,
+        // skip_connected (true: nets an earlier river connected are not taken again),
+        // bank (false; true: a trunk river, banks only: every pad a terminal where it stands,
+        // straight feet, no fans, crossings, detours or planning round blocks)
         "swaps": {"parts": ["J1", "J2"],  // pin-swap advice: these parts' pads swap freely
                   "free": {"U1": ["3", "4", "5"]},   // a part's equivalent pins ("all")
                   "steps": 10,           // the best single swaps (ranked), and a sequence

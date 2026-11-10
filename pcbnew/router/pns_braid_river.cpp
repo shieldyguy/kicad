@@ -1153,8 +1153,11 @@ BRAID_RIVER_BUILD::BRAID_RIVER_BUILD( const std::vector<VECTOR2I>& aSpine,
         // A net whose lane the board blocked is planned again around the block, kept
         for( const auto& [net, why] : m_failed )
         {
-            if( !m_laneFailed.count( net ) || !m_params.m_laneProbe || !m_params.m_trackBlocked )
+            if( !m_laneFailed.count( net ) || !m_params.m_laneProbe || !m_params.m_trackBlocked
+                || m_params.m_bank )
+            {
                 m_leftOut[net] = why;
+            }
         }
     }
 
@@ -1868,8 +1871,10 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
             if( pad.m_outward.EuclideanNorm() > 0.5 && pad.m_outward.Dot( toRiver ) > -0.2 )
                 way = pad.m_outward;
 
+            // On banks (m_bank) a pad meets the river where it stands: its foot goes straight across
             double       dq = 0.0;
-            const double sq = Project( VECTOR2D( pad.m_pos ) + way * APPROACH, &dq );
+            const double sq = Project( VECTOR2D( pad.m_pos ) + ( m_params.m_bank ? VECTOR2D() : way * APPROACH ),
+                                       &dq );
 
             SIDE_CONTACT sc{ net, pi, side, sq, dq, sq };
             sides.push_back( sc );
@@ -1906,7 +1911,8 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
         // vias whatever the lanes (a lane would cost about the same at its ends, and widen
         // the river for its length).  Pads far apart along it ride a lane: a crossing would
         // leave long curves outside the river, blind to what is there
-        if( pn.m_contacts.empty() && sides.size() == 2 && sides[0].m_side != sides[1].m_side
+        if( !m_params.m_bank && pn.m_contacts.empty() && sides.size() == 2
+            && sides[0].m_side != sides[1].m_side
             && std::abs( sides[1].m_sp - sides[0].m_sp ) < m_params.m_crossLength )
         {
             const double sc = std::clamp( ( sides[0].m_sp + sides[1].m_sp ) / 2.0,
@@ -1931,7 +1937,7 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
         {
             SIDE_CONTACT& sc = sides[k];
             const bool    join = k == 0 && !hasStart;
-            const double  lead = m_params.m_lead * std::abs( sc.m_d );
+            const double  lead = m_params.m_bank ? 0.0 : m_params.m_lead * std::abs( sc.m_d );
 
             sc.m_s = join ? sc.m_sp + lead : sc.m_sp - lead;
             sc.m_s = std::clamp( sc.m_s, roomS0, roomS1 );
@@ -2132,6 +2138,7 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
 
         auto extra = std::make_shared<std::vector<LANE_BLOCK>>( m_laneBlocks );
 
+        if( !m_params.m_bank )
         pp.m_laneBlocked =
                 [Qc, slots, extra]( int aSlot, double aS0, double aS1 )
                 {
@@ -2805,6 +2812,17 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
             fail( net, why );
     }
 
+    // The corner where a bank foot turns into its lane's end: as round as the foot is long
+    // allows, no more than half a millimetre
+    auto bankCorner =
+            [&]( const BRAID_RIVER::EVENT& aE ) -> double
+            {
+                const BRAID_RIVER::RUN* r = plan.RunOf( aE.m_net );
+                const VECTOR2D          A = lanePoint( r ? std::max( 0, r->m_lane ) : 0, aE.m_s );
+                const double      len = ( VECTOR2D( aPads[aE.m_contact].m_pos ) - A ).EuclideanNorm();
+                return std::max( 0.0, std::min( 5e5, 0.45 * len ) );
+            };
+
     // ---- Lanes first: the river itself
     for( const BRAID_RIVER::RUN& run : plan.Runs() )
     {
@@ -2837,6 +2855,16 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                 laneS1 = e.m_dives ? fanViaS1 : m_fanS1;
             else if( e.m_kind == BRAID_RIVER::EVENT_KIND::TAP )
                 cuts.push_back( e.m_s );
+            else if( m_params.m_bank && !e.m_dives )
+            {
+                // A bank foot meets its lane's end round a small corner: the lane stops short
+                const double r = bankCorner( e );
+
+                if( e.m_kind == BRAID_RIVER::EVENT_KIND::JOIN )
+                    laneS0 = e.m_s + r;
+                else
+                    laneS1 = e.m_s - r;
+            }
         }
 
         cuts.push_back( laneS0 );
@@ -3036,7 +3064,54 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                     return bezier( aFrom, aFrom + aLeave * h1, P + arrive * h2, P );
                 };
 
-        if( !e.m_dives )
+        if( m_params.m_bank )
+        {
+            // On banks: a straight foot from the lane to the pad, round a small corner into a
+            // lane's end; under occupied lanes a straight strip on the back.  A foot the board
+            // blocks: a via beside the pad, the back layer straight to the river
+            const VECTOR2D u = ( P - A ) / std::max( 1.0, ( P - A ).EuclideanNorm() );
+            VECTOR2D       anchor = A;
+
+            if( !e.m_dives )
+            {
+                if( tap )
+                {
+                    cands.push_back( { track( { A, P }, 0, what ) } );
+                }
+                else
+                {
+                    const double   r = bankCorner( e );
+                    const VECTOR2D L = lanePoint( run.m_lane, join ? e.m_s + r : e.m_s - r );
+                    const VECTOR2D F = A + u * r;
+                    std::vector<VECTOR2D> pts = bezier( L, L + ( A - L ) * 0.55, F + ( A - F ) * 0.55, F );
+                    pts.push_back( P );
+                    cands.push_back( { track( pts, 0, what ) } );
+                    anchor = L;
+                }
+
+                for( const VECTOR2D& V : viaSpots( pad, b ) )
+                {
+                    cands.push_back( { track( { anchor, Q }, 0, what ), via( Q, "via down" ),
+                                       track( { Q, V }, 1, what ), via( V, "via up" ),
+                                       track( { V, P }, 0, what ) } );
+                }
+            }
+            else
+            {
+                if( pad.m_eitherLayer )
+                    cands.push_back( { via( A, "dive via" ), track( { A, P }, 1, what ) } );
+                else
+                    cands.push_back( { via( A, "dive via" ), track( { A, Q }, 1, what ), via( Q, "dive via" ),
+                                       track( { Q, P }, 0, what ) } );
+
+                for( const VECTOR2D& V : viaSpots( pad, b ) )
+                {
+                    cands.push_back( { via( A, "dive via" ), track( { A, V }, 1, what ), via( V, "via up" ),
+                                       track( { V, P }, 0, what ) } );
+                }
+            }
+        }
+        else if( !e.m_dives )
         {
             for( double hf : handles )
                 cands.push_back( { track( curveFrom( A, away, hf ), 0, what, away ) } );

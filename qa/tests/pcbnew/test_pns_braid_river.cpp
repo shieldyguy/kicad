@@ -517,4 +517,60 @@ BOOST_AUTO_TEST_CASE( SwapAdvice )
 }
 
 
+BOOST_AUTO_TEST_CASE( BuildBanks )
+{
+    // A trunk river: a row of pins above the spine (a chip's side) to a row below (another's),
+    // three nets.  On banks every pad is a terminal where it stands and its foot is straight
+    using BUILD = PNS::BRAID_RIVER_BUILD;
+
+    std::vector<BUILD::PAD> pads;
+
+    auto pad = [&]( int aNet, double x, double y )
+    {
+        BUILD::PAD p;
+        p.m_id = (int) pads.size();
+        p.m_net = aNet;
+        p.m_pos = VECTOR2I( x * 1e6, y * 1e6 );
+        p.m_size = VECTOR2I( 0.3e6, 1.2e6 );
+        pads.push_back( p );
+    };
+
+    // Above at x 1, 2, 3; below at 7, 8, 9 (a pitch wider than the events' gap), in the same
+    // order: no net crosses another
+    pad( 1, 1.0, -2.0 );
+    pad( 2, 2.0, -2.0 );
+    pad( 3, 3.0, -2.0 );
+    pad( 1, 7.0, 2.0 );
+    pad( 2, 8.0, 2.0 );
+    pad( 3, 9.0, 2.0 );
+
+    BUILD::PARAMS params;
+    params.m_bank = true;
+    params.m_localLength = 0.0;
+    params.m_endRoom = 2e5;
+    params.m_orders = 1;
+    params.m_detours = false;
+
+    BUILD b( { VECTOR2I( 0, 0 ), VECTOR2I( 10e6, 0 ) }, pads, params );
+    BOOST_REQUIRE( b.IsValid() );
+    BOOST_CHECK_EQUAL( b.Plan()->Width(), 3 );
+
+    for( const BUILD::NET_RESULT& r : b.Nets() )
+    {
+        BOOST_CHECK_MESSAGE( r.m_status == "river", r.m_status + ": " + r.m_why );
+
+        // Each event's foot ends on its pad's own position along the spine: the event at the
+        // pad's s, no lead
+        const PNS::BRAID_RIVER::RUN* run = b.Plan()->RunOf( r.m_net );
+        BOOST_REQUIRE( run );
+
+        for( int ei : run->m_events )
+        {
+            const PNS::BRAID_RIVER::EVENT& e = b.Plan()->Events()[ei];
+            BOOST_CHECK_SMALL( e.m_s - pads[e.m_contact].m_pos.x, 1e4 );
+        }
+    }
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -381,6 +381,17 @@ public:
         bool   m_laneProbe = true;    ///< Probe the lane positions and plan around what blocks.
         bool   m_detours = true;      ///< Curves outside the river may bend aside (two cubics).
         int    m_orders = 3;          ///< Event orders tried each round (1 to 3), the best kept.
+
+        /**
+         * Banks only (trunk rivers): the spine runs alongside the pin rows it serves, every pad a
+         * bank terminal standing where it is (no lead, no fans, no crossings: a net from bank
+         * to bank rides a lane like any other).  A pad's foot is straight across to its lane, on
+         * the front when no occupied lane is in the way, else a straight strip on the back with
+         * a via in the lane (through-hole pads take it themselves); a foot the board blocks gets
+         * a via beside its pad.  Lanes are not planned round what blocks them (the room is only
+         * reported), curves do not bend aside.  The model's four rules and nothing more.
+         */
+        bool   m_bank = false;
         int    m_maxExtraLanes = 6;   ///< With lanes blocked, widths up to this many over the least.
 
         /**
