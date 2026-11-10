@@ -1406,7 +1406,8 @@ BOOST_AUTO_TEST_CASE( WallCannotBePassed )
  * check as strict as on a straight.  The user's vertices may move when the detour moves a
  * corner; the drawn spine itself is not the bundle's to change.
  */
-void detourCase( const std::vector<VECTOR2D>& aSpine, const VECTOR2D& aHole, double aDiameter )
+void detourCase( const std::vector<VECTOR2D>& aSpine, const std::vector<VECTOR2D>& aHoles,
+                 double aDiameter )
 {
     std::vector<VECTOR2I> spine;
 
@@ -1419,7 +1420,9 @@ void detourCase( const std::vector<VECTOR2D>& aSpine, const VECTOR2D& aHole, dou
     padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
 
     OBSTACLES obstacles;
-    obstacles.m_holes.push_back( { VECTOR2I( mm( aHole.x ), mm( aHole.y ) ), mm( aDiameter ) } );
+
+    for( const VECTOR2D& hole : aHoles )
+        obstacles.m_holes.push_back( { VECTOR2I( mm( hole.x ), mm( hole.y ) ), mm( aDiameter ) } );
 
     BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
     picture( bundle, &obstacles );
@@ -1431,6 +1434,12 @@ void detourCase( const std::vector<VECTOR2D>& aSpine, const VECTOR2D& aHole, dou
     BOOST_CHECK_EQUAL( bundle.BlockedBothCount(), 0 );
     BOOST_CHECK_GE( bundle.Deflections().size(), 1 );
     BOOST_CHECK_EQUAL( bundle.Windows().size(), 1 );
+}
+
+
+void detourCase( const std::vector<VECTOR2D>& aSpine, const VECTOR2D& aHole, double aDiameter )
+{
+    detourCase( aSpine, std::vector<VECTOR2D>{ aHole }, aDiameter );
 }
 
 
@@ -1472,6 +1481,31 @@ BOOST_AUTO_TEST_CASE( HoleNearStart )
 BOOST_AUTO_TEST_CASE( HoleNearEnd )
 {
     detourCase( { VECTOR2D( 0, 0 ), VECTOR2D( 60, 0 ) }, VECTOR2D( 55, 0.3 ), 1.5 );
+}
+
+
+/**
+ * Obstacles closer to an end than a detour's ramp back (problem 2 of the robustness round): the
+ * body runs shifted to that end and the fan starts from there, instead of the obstacle staying
+ * blocked on both layers.  At the very end, at the very start, and the gauntlet's case: two
+ * vias side by side on the last leg of a bent spine, a few millimetres from its end.
+ */
+BOOST_AUTO_TEST_CASE( HoleAtTheVeryEnd )
+{
+    detourCase( { VECTOR2D( 0, 0 ), VECTOR2D( 60, 0 ) }, VECTOR2D( 58.8, 0.3 ), 1.5 );
+}
+
+
+BOOST_AUTO_TEST_CASE( HoleAtTheVeryStart )
+{
+    detourCase( { VECTOR2D( 0, 0 ), VECTOR2D( 60, 0 ) }, VECTOR2D( 1.2, -0.3 ), 1.5 );
+}
+
+
+BOOST_AUTO_TEST_CASE( ViaPairNearBentEnd )
+{
+    detourCase( { VECTOR2D( 0, 0 ), VECTOR2D( 40, 0 ), VECTOR2D( 40, 30 ) },
+                { VECTOR2D( 39.3, 27.5 ), VECTOR2D( 41.8, 27.5 ) }, 0.6 );
 }
 
 

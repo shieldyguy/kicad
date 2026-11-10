@@ -2598,9 +2598,14 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
     // aRun1 (each corner on that stretch moved out or in by its miter), a ramp back to the
     // spine at aB, and the rest of the spine.  Vertices under a ramp go.  Empty when the
     // shifted stretch would fold.
+    // A detour with no room to ramp back before the spine's end (aB past it) runs shifted to
+    // the end, and the fan starts from there; so at the start (aA before it)
     auto detour =
             [&]( double aA, double aRun0, double aRun1, double aB, double aShift )
             {
+                const bool openStart = aA <= 0.0 && aRun0 <= 0.0;
+                const bool openEnd = aB >= total && aRun1 >= total;
+
                 std::vector<VECTOR2D> pts;
 
                 auto push =
@@ -2647,20 +2652,26 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
                     }
                 }
 
-                for( size_t i = 0; i < aSpine.size() && cum[i] <= aA + 1.0; i++ )
-                    push( aSpine[i] );
+                if( !openStart )
+                {
+                    for( size_t i = 0; i < aSpine.size() && cum[i] <= aA + 1.0; i++ )
+                        push( aSpine[i] );
 
-                push( pointOn( aA, nullptr ) );
+                    push( pointOn( aA, nullptr ) );
+                }
 
                 for( const VECTOR2D& p : shifted )
                     push( p );
 
-                push( pointOn( aB, nullptr ) );
-
-                for( size_t i = 0; i < aSpine.size(); i++ )
+                if( !openEnd )
                 {
-                    if( cum[i] >= aB - 1.0 )
-                        push( aSpine[i] );
+                    push( pointOn( aB, nullptr ) );
+
+                    for( size_t i = 0; i < aSpine.size(); i++ )
+                    {
+                        if( cum[i] >= aB - 1.0 )
+                            push( aSpine[i] );
+                    }
                 }
 
                 return pts;
@@ -2704,17 +2715,28 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
                 {
                     // The rounded corner at each end of the shifted stretch takes this much of
                     // it, so it starts that much early to be at full shift by the stretch probed
-                    const double run0 = c0 - lead - radius * std::tan( angles[i] / 2.0 );
-                    const double run1 = c1 + lead + radius * std::tan( angles[o] / 2.0 );
+                    double run0 = c0 - lead - radius * std::tan( angles[i] / 2.0 );
+                    double run1 = c1 + lead + radius * std::tan( angles[o] / 2.0 );
+                    double a = run0 <= 0.0 ? -1.0 : rampEnd( run0, shift, angles[i], -1.0 );
+                    double b = run1 >= total ? -1.0 : rampEnd( run1, shift, angles[o], 1.0 );
 
-                    if( run0 <= 0.0 || run1 >= total )
-                        continue;
+                    // No room for a ramp before an end: the body runs shifted to that end, and
+                    // its fan starts from the shifted end (only the ramp's angle tried, once)
+                    if( a < 0.0 )
+                    {
+                        if( i > 0 )
+                            continue;
 
-                    const double a = rampEnd( run0, shift, angles[i], -1.0 );
-                    const double b = rampEnd( run1, shift, angles[o], 1.0 );
+                        a = run0 = 0.0;
+                    }
 
-                    if( a < 0.0 || b < 0.0 )
-                        continue;
+                    if( b < 0.0 )
+                    {
+                        if( o > 0 )
+                            continue;
+
+                        b = run1 = total;
+                    }
 
                     std::vector<VECTOR2D> pts = detour( a, run0, run1, b, shift );
 
@@ -2727,8 +2749,8 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
                     PATH trial;
                     roundPath( pts, trial, nullptr );
 
-                    const VECTOR2D from = pointOn( a, nullptr );
-                    const VECTOR2D to = pointOn( b, nullptr );
+                    const VECTOR2D from = a <= 0.0 ? pts.front() : pointOn( a, nullptr );
+                    const VECTOR2D to = b >= total ? pts.back() : pointOn( b, nullptr );
                     const double   lo = std::max( 0.0, trial.ArclengthAt( from ) - 2.0 * radius );
                     const double   hi = std::min( trial.Length(),
                                                   trial.ArclengthAt( to ) + 2.0 * radius );
