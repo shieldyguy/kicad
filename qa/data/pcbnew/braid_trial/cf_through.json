@@ -1,0 +1,63 @@
+{
+ "board": "cf_leak.kicad_pcb",
+ "bundles": [
+  {
+   "name": "PAIR",
+   "pads": [
+    "MCU_PORT201.18",
+    "MCU_PORT201.20",
+    "MCU_PORT201.22",
+    "MCU_PORT201.24"
+   ],
+   "layer_pair": [
+    "F.Cu",
+    "In2.Cu"
+   ],
+   "steps": [
+    {
+     "spine": [
+      [
+       160.2,
+       134.4
+      ],
+      [
+       160.2,
+       130
+      ],
+      [
+       156,
+       127.5
+      ],
+      [
+       138,
+       127.5
+      ],
+      [
+       131,
+       121
+      ],
+      [
+       130.1,
+       113
+      ]
+     ]
+    },
+    {
+     "snapshot": "board"
+    },
+    {
+     "through_vias_only": false
+    },
+    {
+     "snapshot": "allowed"
+    },
+    {
+     "through_vias_only": "board"
+    },
+    {
+     "snapshot": "again"
+    }
+   ]
+  }
+ ]
+}

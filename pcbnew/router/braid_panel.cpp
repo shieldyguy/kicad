@@ -170,6 +170,18 @@ const std::vector<BRAID_PARAM>& BraidParams()
           nullptr,
           []( PLACER& p, double v ) { return p.SetUniformPitch( v != 0.0 ); } },
 
+        { "through_vias_only", _( "Through vias only" ), wxEmptyString, KIND::CHECK, 0.0, 1.0,
+          1.0, -1.0, _( "as the board (on when it has no blind or buried via)" ), wxEmptyString,
+          wxEmptyString,
+          _( "Vias through the whole board, never blind or buried, whatever the layer pair." ),
+          []( const PLACER& p ) { return p.ThroughViasOnly() ? 1.0 : 0.0; },
+          nullptr,
+          []( PLACER& p, double v )
+          {
+              return p.SetThroughViasOnly( v < 0.0 ? std::nullopt
+                                                   : std::optional<bool>( v != 0.0 ) );
+          } },
+
         { "fan_style", _( "Fan style" ), wxEmptyString, KIND::CHOICE, 0.0, 1.0, 1.0, 0.0,
           _( "curved" ), wxEmptyString, wxEmptyString,
           _( "How each net turns from its lane into its pad: on a smooth curve, or once at 45 "

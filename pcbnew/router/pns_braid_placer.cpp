@@ -39,6 +39,7 @@
 #include <lset.h>
 #include <netinfo.h>
 #include <pad.h>
+#include <pcb_track.h>
 
 #include "braid_trace.h"
 
@@ -583,7 +584,15 @@ BRAID_PLACER::LAYERS BRAID_PLACER::workOutLayers() const
                                                                     : VIATYPE::BURIED;
         const NET_HANDLE net = m_bundlePads.empty() ? nullptr : m_bundlePads.front().m_net;
 
-        if( Router()->GetInterface()->IsViaTypeAllowed( type, top, bottom, net ) )
+        const bool allowed = Router()->GetInterface()->IsViaTypeAllowed( type, top, bottom, net );
+
+        if( allowed && ThroughViasOnly() )
+        {
+            layers.m_viaType = VIATYPE::THROUGH;
+            layers.m_viaLayers = PNS_LAYER_RANGE( 0, count - 1 );
+            layers.m_throughOnly = true;
+        }
+        else if( allowed )
         {
             layers.m_viaType = type;
             layers.m_viaLayers = PNS_LAYER_RANGE( top, bottom );
@@ -620,6 +629,11 @@ wxString BRAID_PLACER::LayerPairText() const
 
         if( layers.m_blindRefused )
             text += wxT( " " ) + _( "(the board's rules forbid blind and buried vias)" );
+        else if( layers.m_throughOnly && !m_throughOnlyAsked )
+            text += wxT( " " ) + _( "(through vias only: the board has no blind or buried via; "
+                                    "untick to allow them)" );
+        else if( layers.m_throughOnly )
+            text += wxT( " " ) + _( "(through vias only, as asked)" );
 
         break;
     }
@@ -665,6 +679,24 @@ bool BRAID_PLACER::ResetOtherLayer()
 }
 
 
+bool BRAID_PLACER::SetThroughViasOnly( std::optional<bool> aOnly )
+{
+    if( aOnly == m_throughOnlyAsked )
+        return false;
+
+    m_throughOnlyAsked = aOnly;
+
+    BRAID_TRACE( wxT( "through vias only: %s" ),
+                 !aOnly ? wxT( "as the board" ) : *aOnly ? wxT( "on" ) : wxT( "off" ) );
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+    return true;
+}
+
+
 bool BRAID_PLACER::SetUniformPitch( bool aUniform )
 {
     if( aUniform == m_uniformPitch )
@@ -702,6 +734,19 @@ void BRAID_PLACER::applySizes()
     if( board )
     {
         const BOARD_DESIGN_SETTINGS& bds = board->GetDesignSettings();
+
+        // (trial finding 17) What vias the board uses
+        m_boardHasBlind = false;
+
+        for( const PCB_TRACK* track : board->Tracks() )
+        {
+            if( track->Type() == PCB_VIA_T
+                && static_cast<const PCB_VIA*>( track )->GetViaType() != VIATYPE::THROUGH )
+            {
+                m_boardHasBlind = true;
+                break;
+            }
+        }
 
         m_minWidth = std::max( m_minWidth, bds.m_TrackMinWidth );
         m_minViaDiameter = bds.m_ViasMinSize;
@@ -3192,6 +3237,7 @@ BRAID_PLACER::EDIT_STATE BRAID_PLACER::editState() const
     state.m_minBendRadius = m_minBendRadius;
     state.m_crossingSlope = m_crossingSlopeAsked;
     state.m_crossingLead = m_crossingLead;
+    state.m_throughOnly = m_throughOnlyAsked;
     state.m_shown = copyShown();
     return state;
 }
@@ -3216,7 +3262,8 @@ bool BRAID_PLACER::sameEdit( const EDIT_STATE& aState ) const
            && aState.m_rampSlope == m_rampSlopeAsked && aState.m_uniform == m_uniformPitch
            && sameFan( aState.m_fan, m_fanParams ) && aState.m_minBendRadius == m_minBendRadius
            && aState.m_crossingSlope == m_crossingSlopeAsked
-           && aState.m_crossingLead == m_crossingLead;
+           && aState.m_crossingLead == m_crossingLead
+           && aState.m_throughOnly == m_throughOnlyAsked;
 }
 
 
@@ -3237,6 +3284,7 @@ void BRAID_PLACER::restoreEdit( const EDIT_STATE& aState )
     m_minBendRadius = aState.m_minBendRadius;
     m_crossingSlopeAsked = aState.m_crossingSlope;
     m_crossingLead = aState.m_crossingLead;
+    m_throughOnlyAsked = aState.m_throughOnly;
     applySizes();
 
     // The very bundle it showed: no rebuild, so the same detours and the same vias

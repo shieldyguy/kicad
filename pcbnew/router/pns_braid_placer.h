@@ -172,6 +172,8 @@ public:
         PNS_LAYER_RANGE       m_viaLayers;      ///< What every bundle via spans.
         bool                  m_blindRefused = false;   ///< Through vias only because the rules
                                                         ///< forbid the blind/buried ones.
+        bool                  m_throughOnly = false;    ///< Through vias only, as asked or as
+                                                        ///< the board has no other (finding 17).
         std::vector<wxString> m_problems;       ///< Pads neither layer reaches, in words.
         std::vector<wxString> m_otherLayerPads; ///< End pads on the other layer only, reached
                                                 ///< through a via by the fan, in words.
@@ -383,6 +385,22 @@ public:
     bool SetUniformPitch( bool aUniform );
 
     bool UniformPitch() const { return m_uniformPitch; }
+
+    /**
+     * (trial finding 17) Vias through the whole board only, never blind or buried, whatever the
+     * layer pair.  Unset (the default) follows the board: through vias only when it has no
+     * blind or buried via anywhere, and the layers' status says so.  Rebuilds; one edit step
+     * while editing.  False for no change.
+     */
+    bool SetThroughViasOnly( std::optional<bool> aOnly );
+
+    std::optional<bool> ThroughViasOnlyAsked() const { return m_throughOnlyAsked; }
+
+    /// Through vias only, as asked or as the board has it.
+    bool ThroughViasOnly() const
+    {
+        return m_throughOnlyAsked ? *m_throughOnlyAsked : !m_boardHasBlind;
+    }
 
     /**
      * The fans' shape (BRAID_BUNDLE::PARAMS::m_fan): curved by default.  Rebuilds; one edit
@@ -764,6 +782,7 @@ private:
         int                                                 m_minBendRadius = 0;
         double                                              m_crossingSlope = 0.9;  ///< Asked.
         int                                                 m_crossingLead = 0;
+        std::optional<bool>                                 m_throughOnly;
         SHOWN                                               m_shown;
     };
 
@@ -951,6 +970,10 @@ private:
     std::map<NET_HANDLE, int>                           m_netWidths;
     std::vector<intptr_t>                               m_rulesKey;
 
+    // (trial finding 17) Through vias only: as asked (unset: as the board), and whether the
+    // board has a blind or buried via anywhere
+    std::optional<bool>                                 m_throughOnlyAsked;
+    bool                                                m_boardHasBlind = false;
     double                                              m_rampSlope = 1.0;
     double                                              m_rampSlopeAsked = 1.0;
     int                                                 m_minBendRadius = 0;

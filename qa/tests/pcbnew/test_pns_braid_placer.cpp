@@ -904,6 +904,9 @@ struct BRAID_TEST_BOARD_FIXTURE
         PNS::BRAID_PLACER* placer = dynamic_cast<PNS::BRAID_PLACER*>( m_router.Placer() );
         BOOST_REQUIRE( placer );
 
+        // Blind and buried vias as the layer pair asks, though the test boards have none
+        // (trial finding 17: by default, the board's way)
+        placer->SetThroughViasOnly( m_throughOnly );
         placer->SetBundlePads( items );
         BOOST_REQUIRE( placer->IsBundle() );
 
@@ -1073,6 +1076,7 @@ struct BRAID_TEST_BOARD_FIXTURE
 
     /// The routing layer pair band() sets, as the tool does from the frame's; none by default.
     std::optional<std::pair<PCB_LAYER_ID, PCB_LAYER_ID>> m_pair;
+    std::optional<bool>                                  m_throughOnly = false;
 };
 
 
