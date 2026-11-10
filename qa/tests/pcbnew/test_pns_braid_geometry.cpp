@@ -56,7 +56,8 @@
  *              (a bundle pad included) unless the bundle reports a problem there and refuses to
  *              commit; no fan piece through copper at all.  Rates are printed, the nets the
  *              fans left out among them; violations must be zero.  With BRAID_QA_SVG_DIR set,
- *              pictures of the worst.
+ *              pictures of the worst (and of the spines BRAID_QA_STRESS_PICTURES names).  The
+ *              fans are curved; BRAID_QA_FAN_STYLE=staircase runs it with the staircase.
  *   Locality   a vertex far from a hole moved in steps: the pieces near the hole never change.
  *   Continuity a vertex swept across a hole and back: the side the bundle passes it on flips
  *              at most once per pass.
@@ -778,6 +779,26 @@ std::string spineText( const std::vector<VECTOR2I>& aSpine )
 }
 
 /**
+ * The fans' style for aPlacer: curved (the default), or the staircase with BRAID_QA_FAN_STYLE
+ * set to "staircase", for comparing the two.  Returns its name.
+ */
+std::string fanStyleAsked( PNS::BRAID_PLACER* aPlacer )
+{
+    const char* asked = std::getenv( "BRAID_QA_FAN_STYLE" );
+
+    if( asked && std::string( asked ) == "staircase" )
+    {
+        PNS::BRAID_FAN_PARAMS fan;
+        fan.m_style = PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE;
+        aPlacer->SetFanParams( fan );
+        return "staircase";
+    }
+
+    return "curved";
+}
+
+
+/**
  * The stress test on board aBoard (under qa/data/pcbnew), the fixture's layer pair as set.  Per
  * band, SPINES seeded spines through the real placer; every one judged.  Prints the rates per
  * band and per kind (tagged aTag); any violation fails.
@@ -803,12 +824,16 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
         PNS::BRAID_PLACER*          placer = aF.begin( band.m_from, band.m_to );
         const std::vector<VECTOR2I> holes = aF.throughCopper();
         RNG                         rng( 20261109u + band.m_name[0] );
+        const std::string           style = fanStyleAsked( placer );
 
         int    clean = 0;
         int    padHits = 0;
         int    leftOutSpines = 0;
         int    leftOutNets = 0;
         int    netEnds = 0;
+        int    fanHops = 0;
+        int    fanWalks = 0;
+        int    fanCorners = 0;
         int    flagged = 0;
         int    violating = 0;
         int    stale = 0;
@@ -843,13 +868,71 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
 
             const VERDICT v = aF.judge( placer );
 
+            // Pictures of the spines asked for by BRAID_QA_STRESS_PICTURES (band:index, each
+            // followed by a comma: "A:43,B:156,"), with the SVG directory set
+            if( const char* want = std::getenv( "BRAID_QA_STRESS_PICTURES" ) )
+            {
+                std::string key = std::string( band.m_name ) + ":" + std::to_string( i ) + ",";
+
+                if( std::string( want ).find( key ) != std::string::npos )
+                {
+                    aF.picture( placer, caseName() + "_spine_" + band.m_name + "_"
+                                                + std::to_string( i ) + "_" + style,
+                                        spine, v.m_why );
+                }
+            }
+
             padHits += v.m_padHits > 0 ? 1 : 0;
             leftOutSpines += v.m_leftOut > 0 ? 1 : 0;
             leftOutNets += v.m_leftOut;
 
+            if( v.m_leftOut > 0 )
+            {
+                BOOST_TEST_MESSAGE( "  band " << band.m_name << " spine " << i << " ("
+                                    << KIND_NAMES[i % 6] << "): " << v.m_leftOut
+                                    << " net ends left out" );
+            }
+
             if( placer->Bundle() )
             {
                 netEnds += 2 * (int) placer->Bundle()->Runs().size();
+                fanHops += placer->Bundle()->FanHops();
+
+                // Fan pieces with a corner: a vertex turning more than one and a half arc
+                // steps (curved fans turn at most one at each)
+                for( const PNS::BRAID_BUNDLE::RUN& run : placer->Bundle()->Runs() )
+                {
+                    for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+                    {
+                        if( !piece.m_fan || piece.m_kind != PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
+                            continue;
+
+                        const SHAPE_LINE_CHAIN& line = piece.m_line;
+                        bool                    corner = false;
+
+                        for( int k = 1; k + 1 < line.PointCount() && !corner; k++ )
+                        {
+                            const VECTOR2D in( line.CPoint( k ) - line.CPoint( k - 1 ) );
+                            const VECTOR2D out( line.CPoint( k + 1 ) - line.CPoint( k ) );
+                            const double   turn = std::abs( std::atan2( in.x * out.y - in.y * out.x,
+                                                                        in.Dot( out ) ) );
+
+                            corner = turn > 1.5 * placer->FanParams().m_arcStep;
+                        }
+
+                        fanCorners += corner;
+                    }
+                }
+                fanWalks += placer->Bundle()->FanWalks();
+
+                if( placer->Bundle()->FanWalks() > 0 )
+                {
+                    BOOST_TEST_MESSAGE( "  band " << band.m_name << " spine " << i << ": "
+                                        << placer->Bundle()->FanWalks() << " walked, spine (IU)" );
+
+                    for( const VECTOR2I& p : spine )
+                        BOOST_TEST_MESSAGE( "    " << p.x << " " << p.y );
+                }
 
                 // Built at one pitch (no spreads settled, or only so it fits), or spread
                 if( placer->Bundle()->UniformPitch() )
@@ -895,7 +978,8 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
                 worst.push_back( { score, i, spine } );
         }
 
-        BOOST_TEST_MESSAGE( "stress " << aTag << " band " << band.m_name << ": " << SPINES
+        BOOST_TEST_MESSAGE( "stress " << aTag << " (" << style << " fans) band " << band.m_name
+                            << ": " << SPINES
                             << " spines, " << clean << " clean, " << flagged << " flagged, " << violating
                             << " violating, " << stale << " gave no bundle; rebuild "
                             << totalMs / SPINES << " ms mean, " << worstMs << " ms worst" );
@@ -906,7 +990,9 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
         BOOST_TEST_MESSAGE( "  " << padHits << " ran the body over a bundle net's own pad; "
                             << leftOutSpines << " left nets out (" << leftOutNets << " of "
                             << netEnds << " net ends, "
-                            << ( netEnds ? 100.0 * leftOutNets / netEnds : 0.0 ) << "%)" );
+                            << ( netEnds ? 100.0 * leftOutNets / netEnds : 0.0 ) << "%); "
+                            << fanHops << " fan hops, " << fanWalks << " fan walks, "
+                            << fanCorners << " fan pieces with a corner" );
 
         for( int k = 0; k < 6; k++ )
         {
@@ -985,6 +1071,72 @@ BOOST_AUTO_TEST_CASE( StressFourLayersIn1 )
 {
     m_pair = std::make_pair( F_Cu, In1_Cu );
     stress( *this, wxT( "braid_test4/braid_test4" ), "4 layers F.Cu + In1.Cu" );
+}
+
+
+/**
+ * The fan's walk (PNS walkaround) earns its keep: band A's stress spine 60 ends with one net
+ * whose pad no shape and no hop reaches clean, and the walk does, in both fan styles.  Without
+ * the walk (and, curved, without the staircase's shapes to fall back on) that net is left out.
+ * Nothing drawn collides either way.
+ */
+BOOST_AUTO_TEST_CASE( FanWalkReachesWhatNothingElseDoes )
+{
+    using CLOCK = std::chrono::steady_clock;
+
+    const std::vector<VECTOR2I> spine = { VECTOR2I( 55000000, 60890000 ),
+                                          VECTOR2I( 58667084, 50576206 ),
+                                          VECTOR2I( 90153344, 70288288 ),
+                                          VECTOR2I( 145000000, 60890000 ) };
+
+    for( PNS::BRAID_FAN_PARAMS::STYLE style : { PNS::BRAID_FAN_PARAMS::STYLE::CURVED,
+                                                PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE } )
+    {
+        const bool curved = style == PNS::BRAID_FAN_PARAMS::STYLE::CURVED;
+
+        BOOST_TEST_CONTEXT( ( curved ? "curved" : "staircase" ) )
+        {
+            setUp();
+
+            PNS::BRAID_PLACER*    placer = begin( wxT( "J1" ), wxT( "J2" ) );
+            PNS::BRAID_FAN_PARAMS fan;
+
+            fan.m_style = style;
+            placer->SetFanParams( fan );
+
+            CLOCK::time_point t0 = CLOCK::now();
+            BOOST_REQUIRE( placer->SetSpine( spine ) );
+            const double ms =
+                    std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+
+            BOOST_REQUIRE( placer->Bundle() );
+
+            const VERDICT walked = judge( placer );
+            const int     gaps = (int) placer->Bundle()->FanGaps().size();
+
+            picture( placer, caseName() + ( curved ? "_curved" : "_staircase" ), spine );
+            BOOST_CHECK_MESSAGE( !walked.Violates(), walked.m_why );
+            BOOST_CHECK_GE( placer->Bundle()->FanWalks(), 1 );
+
+            fan.m_walk = false;
+            fan.m_sharpFallback = false;
+            placer->SetFanParams( fan );
+            BOOST_REQUIRE( placer->Bundle() );
+
+            const VERDICT without = judge( placer );
+
+            BOOST_CHECK_MESSAGE( !without.Violates(), without.m_why );
+            BOOST_CHECK_EQUAL( placer->Bundle()->FanWalks(), 0 );
+            BOOST_CHECK_GT( (int) placer->Bundle()->FanGaps().size(), gaps );
+
+            BOOST_TEST_MESSAGE( ( curved ? "curved" : "staircase" ) << ": " << gaps
+                                << " left out with the walk (rebuild " << ms << " ms), "
+                                << placer->Bundle()->FanGaps().size() << " without" );
+
+            m_router.AbortPlacement();
+            m_router.StopRouting();
+        }
+    }
 }
 
 

@@ -360,6 +360,10 @@ public:
 
     bool UniformPitch() const { return m_uniformPitch; }
 
+    /// The fans' shape (BRAID_BUNDLE::PARAMS::m_fan): curved by default.  Rebuilds; no edit step.
+    void SetFanParams( const BRAID_FAN_PARAMS& aParams );
+    const BRAID_FAN_PARAMS& FanParams() const { return m_fanParams; }
+
     /// Probe answers given by the cache and asked of the world, since the placement began.
     int ProbeCacheHits() const { return m_cacheHits; }
     int ProbeCacheMisses() const { return m_cacheMisses; }
@@ -780,6 +784,7 @@ private:
     int                                                 m_cacheMisses;
     bool                                                m_probeCaching;
     bool                                                m_uniformPitch;
+    BRAID_FAN_PARAMS                                    m_fanParams;
     int                                                 m_laneGap;
 
     // Sizes: what the sizes give, what is asked for (0: the sizes'), the rules' minimums for

@@ -842,6 +842,15 @@ bool BRAID_PLACER::SetRampSlope( double aSlope )
 }
 
 
+void BRAID_PLACER::SetFanParams( const BRAID_FAN_PARAMS& aParams )
+{
+    m_fanParams = aParams;
+
+    if( !m_idle )
+        rebuildBranch();
+}
+
+
 bool BRAID_PLACER::SetLaneGap( int aGap )
 {
     aGap = std::max( aGap, 0 );
@@ -1442,6 +1451,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     params.m_uniformPitch = m_uniformPitch;
     params.m_laneGap = m_laneGap;
     params.m_rampSlope = m_rampSlope;
+    params.m_fan = m_fanParams;
 
     // The probes ask the live world, with the rule resolver's clearances.  A probe carrying a
     // bundle net lets that net's own copper through; without one (-1) every copper counts,

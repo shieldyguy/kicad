@@ -46,6 +46,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <vector>
 
 
@@ -530,14 +531,15 @@ struct OBSTACLES
 };
 
 
-/// The case's picture, when BRAID_QA_SVG_DIR is set.
-void picture( const BUNDLE& aBundle, const OBSTACLES* aObstacles = nullptr )
+/// The case's picture, when BRAID_QA_SVG_DIR is set; aSuffix tells apart several of one case.
+void picture( const BUNDLE& aBundle, const OBSTACLES* aObstacles = nullptr,
+              const std::string& aSuffix = "" )
 {
     if( !BRAID_QA::SVG::Enabled() )
         return;
 
     std::string name = "PnsBraidBundle_"
-                       + boost::unit_test::framework::current_test_case().p_name.get();
+                       + boost::unit_test::framework::current_test_case().p_name.get() + aSuffix;
     BRAID_QA::SVG svg( name );
 
     if( aObstacles )
@@ -1559,13 +1561,208 @@ std::vector<BUNDLE::PAD_END> padRow( const VECTOR2D& aFirst, const VECTOR2D& aRo
 }
 
 
+using STYLE = PNS::BRAID_FAN_PARAMS::STYLE;
+
+/// Both fan styles, the default first.
+const STYLE STYLES[] = { STYLE::CURVED, STYLE::STAIRCASE };
+
+
+const char* styleName( STYLE aStyle )
+{
+    return aStyle == STYLE::CURVED ? "curved" : "staircase";
+}
+
+
+/// The test parameters, the fans in aStyle.
+BUNDLE::PARAMS styleParams( STYLE aStyle )
+{
+    BUNDLE::PARAMS p = params();
+    p.m_fan.m_style = aStyle;
+    return p;
+}
+
+
+/// The direction a run leaves the body at its start (aAtEnd false) or end, out toward its pads.
+VECTOR2D outOf( const BUNDLE& aBundle, bool aAtEnd )
+{
+    const std::vector<VECTOR2I>& spine = aBundle.RoundedSpine();
+    const size_t                 n = spine.size();
+
+    return aAtEnd ? unitOf( spine[n - 1] - spine[n - 2] ) : unitOf( spine[0] - spine[1] );
+}
+
+
+double turnAt( const SHAPE_LINE_CHAIN& aLine, int aK )
+{
+    const VECTOR2D in = unitOf( aLine.CPoint( aK ) - aLine.CPoint( aK - 1 ) );
+    const VECTOR2D out = unitOf( aLine.CPoint( aK + 1 ) - aLine.CPoint( aK ) );
+
+    return std::abs( std::atan2( in.x * out.y - in.y * out.x, in.Dot( out ) ) );
+}
+
+
+double angleBetween( const VECTOR2D& aA, const VECTOR2D& aB )
+{
+    return std::abs( std::atan2( aA.x * aB.y - aA.y * aB.x, aA.Dot( aB ) ) );
+}
+
+
 /**
- * The fans' own promises: aGaps nets left out in all (each one stopping at its lane's end), and
- * every piece made by the construction (STRAIGHT) along a board axis or a diagonal, as KiCad
- * boards look, when the spine's ends and the pads are on the axes.  Returns how many ends were
- * made by the construction.
+ * The curved fans' own promises, on every fan track: no corner (each vertex turns at most about
+ * the arc step, as the body's chords do), no bend tighter than the minimum radius (the circle
+ * through every three vertices), and, where the construction made it, tangent at both ends: to
+ * its lane where it meets the body, to its pad's way out where it meets the pad.  Neighbours
+ * never closer than the spacing is checkBundle()'s.
  */
-int checkFans( const BUNDLE& aBundle, int aGaps = 0 )
+void checkCurves( const BUNDLE& aBundle, const BUNDLE::PARAMS& aParams,
+                  const std::vector<BUNDLE::PAD_END>& aStarts,
+                  const std::vector<BUNDLE::PAD_END>& aEnds )
+{
+    const double radius = PNS::BRAID_FAN::MinRadius( aParams );
+    const double step = aParams.m_fan.m_arcStep;
+    double       tightest = std::numeric_limits<double>::max();
+    double       sharpest = 0.0;
+    double       worstJoin = 0.0;
+    int          problems = 0;
+
+    auto padOf =
+            []( const std::vector<BUNDLE::PAD_END>& aPads, int aNet ) -> const BUNDLE::PAD_END*
+            {
+                for( const BUNDLE::PAD_END& pad : aPads )
+                {
+                    if( pad.m_net == aNet )
+                        return &pad;
+                }
+
+                return nullptr;
+            };
+
+    for( const BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        const std::vector<BUNDLE::PIECE>& pieces = run.m_pieces;
+
+        for( size_t i = 0; i < pieces.size(); i++ )
+        {
+            const BUNDLE::PIECE& piece = pieces[i];
+
+            if( !piece.m_fan || piece.m_kind != BUNDLE::PIECE_KIND::TRACK )
+                continue;
+
+            // Before the body: the start's fan
+            const bool atStart = std::none_of( pieces.begin(), pieces.begin() + i,
+                                               []( const BUNDLE::PIECE& aP )
+                                               {
+                                                   return !aP.m_fan;
+                                               } );
+            const BUNDLE::FAN_HOW how = atStart ? run.m_startFan : run.m_endFan;
+
+            if( how == BUNDLE::FAN_HOW::WALKED )
+                continue;
+
+            const SHAPE_LINE_CHAIN& line = piece.m_line;
+
+            for( int k = 1; k + 1 < line.PointCount(); k++ )
+            {
+                const VECTOR2D a( line.CPoint( k - 1 ) );
+                const VECTOR2D b( line.CPoint( k ) );
+                const VECTOR2D c( line.CPoint( k + 1 ) );
+                const double   twiceArea = std::abs( ( b - a ).x * ( c - a ).y
+                                                 - ( b - a ).y * ( c - a ).x );
+                const double   lengths = ( b - a ).EuclideanNorm() * ( c - b ).EuclideanNorm()
+                                         * ( c - a ).EuclideanNorm();
+                const double   through = twiceArea < 1e-9 ? std::numeric_limits<double>::max()
+                                                          : lengths / ( 2.0 * twiceArea );
+                const double   turn = turnAt( line, k );
+
+                tightest = std::min( tightest, through );
+                sharpest = std::max( sharpest, turn );
+
+                if( ( through < 0.95 * radius || turn > 1.3 * step ) && problems++ < 5 )
+                {
+                    BOOST_ERROR( "net " << run.m_net << " fan bends at " << line.CPoint( k )
+                                        << ": radius " << through << " (least " << radius
+                                        << "), turn " << turn * 180.0 / M_PI << " degrees" );
+
+                    std::ostringstream pts;
+
+                    for( int q = 0; q < line.PointCount(); q++ )
+                        pts << line.CPoint( q ) << " ";
+
+                    BOOST_TEST_MESSAGE( "  its line: " << pts.str() );
+                }
+            }
+
+            if( how != BUNDLE::FAN_HOW::STRAIGHT )
+                continue;
+
+            // Tangent where it meets the body: the body's track on the same layer next to it
+            const bool                    bodyAfter = atStart;
+            const size_t                  j = bodyAfter ? i + 1 : i - 1;
+            const BUNDLE::PIECE*          body = j < pieces.size() ? &pieces[j] : nullptr;
+            const BUNDLE::PAD_END*        pad = padOf( atStart ? aStarts : aEnds, run.m_net );
+
+            if( body && body->m_kind == BUNDLE::PIECE_KIND::TRACK && !body->m_fan )
+            {
+                const SHAPE_LINE_CHAIN& b = body->m_line;
+                const VECTOR2D fanDir = bodyAfter
+                                ? unitOf( line.CLastPoint() - line.CPoint( line.PointCount() - 2 ) )
+                                : unitOf( line.CPoint( 1 ) - line.CPoint( 0 ) );
+                const VECTOR2D bodyDir = bodyAfter ? unitOf( b.CPoint( 1 ) - b.CPoint( 0 ) )
+                                                   : unitOf( b.CLastPoint()
+                                                             - b.CPoint( b.PointCount() - 2 ) );
+                const double join = angleBetween( fanDir, bodyDir );
+
+                worstJoin = std::max( worstJoin, join );
+
+                if( join > step && problems++ < 5 )
+                {
+                    BOOST_ERROR( "net " << run.m_net << " fan meets its lane at "
+                                        << join * 180.0 / M_PI << " degrees" );
+                }
+            }
+
+            // Tangent where it meets the pad: along the pad's way out
+            if( pad )
+            {
+                const VECTOR2D out = outOf( aBundle, !atStart );
+                const VECTOR2I end = atStart ? line.CPoint( 0 ) : line.CLastPoint();
+                const VECTOR2I before = atStart ? line.CPoint( 1 )
+                                                : line.CPoint( line.PointCount() - 2 );
+                const VECTOR2D exit = PNS::BRAID_FAN::ExitOf(
+                        *pad, VECTOR2D( atStart ? aBundle.RoundedSpine().front()
+                                                : aBundle.RoundedSpine().back() )
+                                      - VECTOR2D( pad->m_pos ),
+                        out );
+                const double join = angleBetween( unitOf( before - end ), exit );
+
+                BOOST_CHECK( end == pad->m_pos );
+                worstJoin = std::max( worstJoin, join );
+
+                if( join > step && problems++ < 5 )
+                {
+                    BOOST_ERROR( "net " << run.m_net << " fan leaves its pad at "
+                                        << join * 180.0 / M_PI << " degrees to its way out" );
+                }
+            }
+        }
+    }
+
+    BOOST_CHECK_EQUAL( problems, 0 );
+    BOOST_TEST_MESSAGE( "curves: tightest bend " << tightest / 1e6 << " mm (least " << radius / 1e6
+                        << "), sharpest vertex " << sharpest * 180.0 / M_PI
+                        << " degrees, worst join " << worstJoin * 180.0 / M_PI << " degrees" );
+}
+
+
+/**
+ * The fans' own promises: aGaps nets left out in all (each one stopping at its lane's end); in
+ * the staircase style every piece made by the construction (STRAIGHT) along a board axis or a
+ * diagonal, as KiCad boards look, when the spine's ends and the pads are on the axes; in the
+ * curved style checkCurves().  Returns how many ends were made by the construction.
+ */
+int checkFans( const BUNDLE& aBundle, int aGaps = 0, STYLE aStyle = STYLE::STAIRCASE,
+               const std::vector<BUNDLE::PAD_END>* aStarts = nullptr,
+               const std::vector<BUNDLE::PAD_END>* aEnds = nullptr )
 {
     BOOST_CHECK_EQUAL( (int) aBundle.FanGaps().size(), aGaps );
 
@@ -1582,6 +1779,9 @@ int checkFans( const BUNDLE& aBundle, int aGaps = 0 )
         straight += ( run.m_startFan == BUNDLE::FAN_HOW::STRAIGHT )
                     + ( run.m_endFan == BUNDLE::FAN_HOW::STRAIGHT );
 
+        if( aStyle == STYLE::CURVED )
+            continue;
+
         for( size_t i = 0; i < run.m_pieces.size(); i++ )
         {
             const BUNDLE::PIECE& piece = run.m_pieces[i];
@@ -1589,7 +1789,11 @@ int checkFans( const BUNDLE& aBundle, int aGaps = 0 )
             if( !piece.m_fan || piece.m_kind != BUNDLE::PIECE_KIND::TRACK )
                 continue;
 
-            const bool atStart = i == 0 || !run.m_pieces[i - 1].m_fan;
+            const bool atStart = std::none_of( run.m_pieces.begin(), run.m_pieces.begin() + i,
+                                               []( const BUNDLE::PIECE& aP )
+                                               {
+                                                   return !aP.m_fan;
+                                               } );
             const bool built = ( atStart ? run.m_startFan : run.m_endFan )
                                == BUNDLE::FAN_HOW::STRAIGHT;
 
@@ -1609,10 +1813,14 @@ int checkFans( const BUNDLE& aBundle, int aGaps = 0 )
         }
     }
 
-    BOOST_TEST_MESSAGE( "fans: " << straight << " of " << 2 * aBundle.Runs().size()
-                        << " ends by the construction, " << aBundle.FanHops() << " hops, "
-                        << aBundle.ViasSaved() << " vias saved; body cut back "
-                        << aBundle.TrimStart() / 1e6 << " / " << aBundle.TrimEnd() / 1e6 << " mm" );
+    if( aStyle == STYLE::CURVED && aStarts && aEnds )
+        checkCurves( aBundle, styleParams( aStyle ), *aStarts, *aEnds );
+
+    BOOST_TEST_MESSAGE( styleName( aStyle ) << " fans: " << straight << " of "
+                        << 2 * aBundle.Runs().size() << " ends by the construction, "
+                        << aBundle.FanHops() << " hops, " << aBundle.ViasSaved()
+                        << " vias saved; body cut back " << aBundle.TrimStart() / 1e6 << " / "
+                        << aBundle.TrimEnd() / 1e6 << " mm" );
     return straight;
 }
 
@@ -1641,89 +1849,128 @@ struct ROW_CASE
 
 /**
  * Milestone 8: a pad row straight on to the bundle at both ends, the pads 2.54 mm apart, wider
- * than the lanes.  The spine ends 3 mm from the pads, too close for a 45 degree fan: the body
- * is cut back.  Every net leaves its pad along its long axis, turns 45 degrees once and runs
- * into its lane; nothing comes closer than the spacing, to each other or to the pads.
+ * than the lanes.  The spine ends 3 mm from the pads, too close for a fan: the body is cut
+ * back.  Every net leaves its pad along its long axis and runs into its lane: curved, the lanes
+ * opening toward the pads as a delta; staircase, one 45 degree turn each.  Nothing comes closer
+ * than the spacing, to each other or to the pads.  Both styles, as every fan case.
  */
 BOOST_AUTO_TEST_CASE( FanStraightOnPadRow )
 {
-    ROW_CASE c( { 0, 1, 2, 3, 4, 5, 6, 7 }, { 2, 0, 1, 5, 7, 3, 6, 4 } );
-    BUNDLE   bundle( c.m_starts, c.m_ends, c.m_spine, params() );
+    for( STYLE style : STYLES )
+    {
+        BOOST_TEST_CONTEXT( styleName( style ) )
+        {
+            ROW_CASE c( { 0, 1, 2, 3, 4, 5, 6, 7 }, { 2, 0, 1, 5, 7, 3, 6, 4 } );
+            BUNDLE   bundle( c.m_starts, c.m_ends, c.m_spine, styleParams( style ) );
 
-    checkBundle( bundle, c.m_starts, c.m_ends, params() );
-    picture( bundle );
+            checkBundle( bundle, c.m_starts, c.m_ends, styleParams( style ) );
+            picture( bundle, nullptr, std::string( "_" ) + styleName( style ) );
 
-    BOOST_CHECK_GT( bundle.TrimStart(), 0.0 );
-    BOOST_CHECK_GT( bundle.TrimEnd(), 0.0 );
-    BOOST_CHECK_EQUAL( checkFans( bundle ), 16 );
+            BOOST_CHECK_GT( bundle.TrimStart(), 0.0 );
+            BOOST_CHECK_GT( bundle.TrimEnd(), 0.0 );
+            BOOST_CHECK_EQUAL( checkFans( bundle, 0, style, &c.m_starts, &c.m_ends ), 16 );
 
-    // The body starts clear of the pads' faces by more than the outermost net's way across
-    BOOST_CHECK_GT( bundle.RoundedSpine().front().x, mm( -3 + 1.2 ) + mm( 2.54 * 3.5 ) - bundle.HalfWidth() );
+            // The body starts clear of the pads' faces by more than the outermost net's way
+            // across
+            BOOST_CHECK_GT( bundle.RoundedSpine().front().x,
+                            mm( -3 + 1.2 ) + mm( 2.54 * 3.5 ) - bundle.HalfWidth() );
+        }
+    }
 }
 
 
-/// The pad row off to one side of the spine: every net turns the same way, in a staircase.
+/**
+ * The pad row off to one side of the spine: every net turns the same way.  Curved, they turn
+ * together on concentric curves and spread to the pads' pitch; staircase, in a staircase.
+ */
 BOOST_AUTO_TEST_CASE( FanOffsetPadRow )
 {
-    ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 0, 1, 2, 3, 4, 5 }, 2.54, 9.0 );
-    BUNDLE   bundle( c.m_starts, c.m_ends, c.m_spine, params() );
+    for( STYLE style : STYLES )
+    {
+        BOOST_TEST_CONTEXT( styleName( style ) )
+        {
+            ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 0, 1, 2, 3, 4, 5 }, 2.54, 9.0 );
+            BUNDLE   bundle( c.m_starts, c.m_ends, c.m_spine, styleParams( style ) );
 
-    checkBundle( bundle, c.m_starts, c.m_ends, params() );
-    picture( bundle );
-    BOOST_CHECK_EQUAL( checkFans( bundle ), 12 );
+            checkBundle( bundle, c.m_starts, c.m_ends, styleParams( style ) );
+            picture( bundle, nullptr, std::string( "_" ) + styleName( style ) );
+            BOOST_CHECK_EQUAL( checkFans( bundle, 0, style, &c.m_starts, &c.m_ends ), 12 );
+        }
+    }
 }
 
 
 /// Pads denser than the lanes (the lanes at via pitch, a reversal): the nets fan out to them.
 BOOST_AUTO_TEST_CASE( FanDensePads )
 {
-    ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 5, 4, 3, 2, 1, 0 }, 0.5 );
+    for( STYLE style : STYLES )
+    {
+        BOOST_TEST_CONTEXT( styleName( style ) )
+        {
+            ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 5, 4, 3, 2, 1, 0 }, 0.5 );
 
-    for( BUNDLE::PAD_END& pad : c.m_starts )
-        pad.m_size = VECTOR2I( mm( 1.0 ), mm( 0.25 ) );
+            for( BUNDLE::PAD_END& pad : c.m_starts )
+                pad.m_size = VECTOR2I( mm( 1.0 ), mm( 0.25 ) );
 
-    for( BUNDLE::PAD_END& pad : c.m_ends )
-        pad.m_size = VECTOR2I( mm( 1.0 ), mm( 0.25 ) );
+            for( BUNDLE::PAD_END& pad : c.m_ends )
+                pad.m_size = VECTOR2I( mm( 1.0 ), mm( 0.25 ) );
 
-    BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, params() );
+            BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, styleParams( style ) );
 
-    BOOST_CHECK_GT( bundle.Pitch(), mm( 0.5 ) );
-    checkBundle( bundle, c.m_starts, c.m_ends, params(), bundle.Plan()->ViaCount() );
-    picture( bundle );
-    BOOST_CHECK_EQUAL( checkFans( bundle ), 12 );
+            BOOST_CHECK_GT( bundle.Pitch(), mm( 0.5 ) );
+            checkBundle( bundle, c.m_starts, c.m_ends, styleParams( style ),
+                         bundle.Plan()->ViaCount() );
+            picture( bundle, nullptr, std::string( "_" ) + styleName( style ) );
+            BOOST_CHECK_EQUAL( checkFans( bundle, 0, style, &c.m_starts, &c.m_ends ), 12 );
+        }
+    }
 }
 
 
-/// Pads far sparser than the lanes: long diagonals, still one turn each.
+/// Pads far sparser than the lanes: a wide delta (curved), long diagonals (staircase).
 BOOST_AUTO_TEST_CASE( FanSparsePads )
 {
-    ROW_CASE c( { 0, 1, 2, 3 }, { 0, 1, 2, 3 }, 5.0 );
-    BUNDLE   bundle( c.m_starts, c.m_ends, c.m_spine, params() );
+    for( STYLE style : STYLES )
+    {
+        BOOST_TEST_CONTEXT( styleName( style ) )
+        {
+            ROW_CASE c( { 0, 1, 2, 3 }, { 0, 1, 2, 3 }, 5.0 );
+            BUNDLE   bundle( c.m_starts, c.m_ends, c.m_spine, styleParams( style ) );
 
-    checkBundle( bundle, c.m_starts, c.m_ends, params() );
-    picture( bundle );
-    BOOST_CHECK_EQUAL( checkFans( bundle ), 8 );
+            checkBundle( bundle, c.m_starts, c.m_ends, styleParams( style ) );
+            picture( bundle, nullptr, std::string( "_" ) + styleName( style ) );
+            BOOST_CHECK_EQUAL( checkFans( bundle, 0, style, &c.m_starts, &c.m_ends ), 8 );
+        }
+    }
 }
 
 
 /**
  * An oblique approach: the spine leaves the start row at 45 degrees.  The fans still reach every
- * pad, clear of each other and of the pads.
+ * pad, clear of each other and of the pads; curved, the nets turn together from the body's way
+ * into the pads' and spread as they go.
  */
 BOOST_AUTO_TEST_CASE( FanObliqueApproach )
 {
-    ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 0, 1, 2, 3, 4, 5 } );
+    for( STYLE style : STYLES )
+    {
+        BOOST_TEST_CONTEXT( styleName( style ) )
+        {
+            ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 0, 1, 2, 3, 4, 5 } );
 
-    c.m_spine = { VECTOR2I( 0, 0 ), VECTOR2I( mm( 20 ), mm( 20 ) ), VECTOR2I( mm( 60 ), mm( 20 ) ) };
+            c.m_spine = { VECTOR2I( 0, 0 ), VECTOR2I( mm( 20 ), mm( 20 ) ),
+                          VECTOR2I( mm( 60 ), mm( 20 ) ) };
 
-    for( BUNDLE::PAD_END& pad : c.m_ends )
-        pad.m_pos.y += mm( 20 );
+            for( BUNDLE::PAD_END& pad : c.m_ends )
+                pad.m_pos.y += mm( 20 );
 
-    BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, params() );
+            BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, styleParams( style ) );
 
-    checkBundle( bundle, c.m_starts, c.m_ends, params() );
-    picture( bundle );
-    checkFans( bundle );
+            checkBundle( bundle, c.m_starts, c.m_ends, styleParams( style ) );
+            picture( bundle, nullptr, std::string( "_" ) + styleName( style ) );
+            checkFans( bundle, 0, style, &c.m_starts, &c.m_ends );
+        }
+    }
 }
 
 
@@ -1733,49 +1980,81 @@ BOOST_AUTO_TEST_CASE( FanObliqueApproach )
  */
 BOOST_AUTO_TEST_CASE( FanSpineEndAmongPads )
 {
-    ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 0, 1, 2, 3, 4, 5 } );
+    for( STYLE style : STYLES )
+    {
+        BOOST_TEST_CONTEXT( styleName( style ) )
+        {
+            ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 0, 1, 2, 3, 4, 5 } );
 
-    c.m_spine.back() = VECTOR2I( mm( 63 ), 0 );
+            c.m_spine.back() = VECTOR2I( mm( 63 ), 0 );
 
-    BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, params() );
+            BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, styleParams( style ) );
 
-    checkBundle( bundle, c.m_starts, c.m_ends, params() );
-    picture( bundle );
-    BOOST_CHECK_GT( bundle.TrimEnd(), mm( 3 ) );
-    checkFans( bundle );
+            checkBundle( bundle, c.m_starts, c.m_ends, styleParams( style ) );
+            picture( bundle, nullptr, std::string( "_" ) + styleName( style ) );
+            BOOST_CHECK_GT( bundle.TrimEnd(), mm( 3 ) );
+            checkFans( bundle, 0, style, &c.m_starts, &c.m_ends );
+        }
+    }
+}
+
+
+/// The point half way along a chain.
+static VECTOR2I halfWay( const SHAPE_LINE_CHAIN& aLine )
+{
+    const double half = aLine.Length() / 2.0;
+    double       run = 0.0;
+
+    for( int k = 0; k < aLine.SegmentCount(); k++ )
+    {
+        const SEG    seg = aLine.CSegment( k );
+        const double len = seg.Length();
+
+        if( run + len >= half && len > 0 )
+            return seg.A + ( seg.B - seg.A ) * ( ( half - run ) / len );
+
+        run += len;
+    }
+
+    return aLine.CLastPoint();
 }
 
 
 /**
- * Something in a fan's way: a hole (copper on both layers) on one net's 45 degree piece.  That
- * piece takes another shape (or stagger) around it; the rest keep theirs.
+ * Something in a fan's way: a hole (copper on both layers) half way along one net's piece (the
+ * outermost start net's).  That piece takes another shape (or stagger) around it; the rest keep
+ * theirs.
  */
 BOOST_AUTO_TEST_CASE( FanAroundObstacle )
 {
-    ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 0, 1, 2, 3, 4, 5 } );
-    BUNDLE   clear( c.m_starts, c.m_ends, c.m_spine, params() );
+    for( STYLE style : STYLES )
+    {
+        BOOST_TEST_CONTEXT( styleName( style ) )
+        {
+            ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 0, 1, 2, 3, 4, 5 } );
+            BUNDLE   clear( c.m_starts, c.m_ends, c.m_spine, styleParams( style ) );
 
-    // The outermost start net's diagonal, half way along
-    const BUNDLE::RUN* run = clear.RunOf( 0 );
-    BOOST_REQUIRE( run && run->m_pieces.front().m_fan );
+            const BUNDLE::RUN* run = clear.RunOf( 0 );
+            BOOST_REQUIRE( run && run->m_pieces.front().m_fan );
 
-    const SHAPE_LINE_CHAIN& line = run->m_pieces.front().m_line;
-    BOOST_REQUIRE_GE( line.SegmentCount(), 2 );
+            const SHAPE_LINE_CHAIN& line = run->m_pieces.front().m_line;
+            BOOST_REQUIRE_GE( line.SegmentCount(), 2 );
 
-    const SEG diagonal = line.CSegment( 1 );
+            OBSTACLES obstacles;
+            obstacles.m_params = styleParams( style );
+            obstacles.m_holes.push_back( { halfWay( line ), mm( 0.4 ) } );
 
-    OBSTACLES obstacles;
-    obstacles.m_holes.push_back( { ( diagonal.A + diagonal.B ) / 2, mm( 0.4 ) } );
+            BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, obstacles.Params() );
 
-    BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, obstacles.Params() );
+            checkBundle( bundle, c.m_starts, c.m_ends, styleParams( style ) );
+            checkObstacles( bundle, obstacles );
+            picture( bundle, &obstacles, std::string( "_" ) + styleName( style ) );
+            checkFans( bundle, 0, style, &c.m_starts, &c.m_ends );
 
-    checkBundle( bundle, c.m_starts, c.m_ends, params() );
-    checkObstacles( bundle, obstacles );
-    picture( bundle, &obstacles );
-    checkFans( bundle );
-
-    BOOST_CHECK( bundle.RunOf( 0 )->m_startFan != BUNDLE::FAN_HOW::NONE );
-    BOOST_CHECK( bundle.RunOf( 0 )->m_pieces.front().m_line.CPoints() != line.CPoints() );
+            BOOST_CHECK( bundle.RunOf( 0 )->m_startFan != BUNDLE::FAN_HOW::NONE );
+            BOOST_CHECK( bundle.RunOf( 0 )->m_pieces.front().m_line.CPoints() != line.CPoints() );
+        }
+    }
 }
 
 
@@ -1785,32 +2064,41 @@ BOOST_AUTO_TEST_CASE( FanAroundObstacle )
  */
 BOOST_AUTO_TEST_CASE( FanLeftOutWhenWalledIn )
 {
-    ROW_CASE c( { 0, 1, 2, 3 }, { 0, 1, 2, 3 } );
-
-    // A ring of holes around the start pad of net 0, too tight for a track between them
-    OBSTACLES      obstacles;
-    const VECTOR2I centre = c.m_starts.front().m_pos;
-
-    for( int k = 0; k < 24; k++ )
+    for( STYLE style : STYLES )
     {
-        const double a = 2.0 * M_PI * k / 24;
-        obstacles.m_holes.push_back( { centre + VECTOR2I( KiROUND( mm( 1.8 ) * std::cos( a ) ),
-                                                          KiROUND( mm( 1.0 ) * std::sin( a ) ) ),
-                                       mm( 0.4 ) } );
+        BOOST_TEST_CONTEXT( styleName( style ) )
+        {
+            ROW_CASE c( { 0, 1, 2, 3 }, { 0, 1, 2, 3 } );
+
+            // A ring of holes around the start pad of net 0, too tight for a track between them
+            OBSTACLES      obstacles;
+            const VECTOR2I centre = c.m_starts.front().m_pos;
+
+            obstacles.m_params = styleParams( style );
+
+            for( int k = 0; k < 24; k++ )
+            {
+                const double a = 2.0 * M_PI * k / 24;
+                obstacles.m_holes.push_back(
+                        { centre + VECTOR2I( KiROUND( mm( 1.8 ) * std::cos( a ) ),
+                                             KiROUND( mm( 1.0 ) * std::sin( a ) ) ),
+                          mm( 0.4 ) } );
+            }
+
+            BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, obstacles.Params() );
+
+            checkBundle( bundle, c.m_starts, c.m_ends, styleParams( style ) );
+            checkObstacles( bundle, obstacles );
+            picture( bundle, &obstacles, std::string( "_" ) + styleName( style ) );
+            checkFans( bundle, 1, style, &c.m_starts, &c.m_ends );
+
+            BOOST_REQUIRE_EQUAL( bundle.FanGaps().size(), 1 );
+            BOOST_CHECK_EQUAL( bundle.FanGaps().front().m_net, 0 );
+            BOOST_CHECK( !bundle.FanGaps().front().m_atEnd );
+            BOOST_CHECK( bundle.RunOf( 0 )->m_pieces.front().m_line.CPoint( 0 )
+                         == bundle.RunOf( 0 )->m_bodyStart );
+        }
     }
-
-    BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, obstacles.Params() );
-
-    checkBundle( bundle, c.m_starts, c.m_ends, params() );
-    checkObstacles( bundle, obstacles );
-    picture( bundle, &obstacles );
-    checkFans( bundle, 1 );
-
-    BOOST_REQUIRE_EQUAL( bundle.FanGaps().size(), 1 );
-    BOOST_CHECK_EQUAL( bundle.FanGaps().front().m_net, 0 );
-    BOOST_CHECK( !bundle.FanGaps().front().m_atEnd );
-    BOOST_CHECK( bundle.RunOf( 0 )->m_pieces.front().m_line.CPoint( 0 )
-                 == bundle.RunOf( 0 )->m_bodyStart );
 }
 
 
@@ -1820,26 +2108,33 @@ BOOST_AUTO_TEST_CASE( FanLeftOutWhenWalledIn )
  */
 BOOST_AUTO_TEST_CASE( FanStaysDownOnThroughHole )
 {
-    ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 5, 4, 3, 2, 1, 0 } );
-
-    std::set<int> all;
-
-    for( BUNDLE::PAD_END& pad : c.m_ends )
+    for( STYLE style : STYLES )
     {
-        pad.m_size = VECTOR2I( mm( 1.7 ), mm( 1.7 ) );
-        pad.m_round = true;
-        pad.m_onBack = true;
-        all.insert( pad.m_net );
+        BOOST_TEST_CONTEXT( styleName( style ) )
+        {
+            ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 5, 4, 3, 2, 1, 0 } );
+
+            std::set<int> all;
+
+            for( BUNDLE::PAD_END& pad : c.m_ends )
+            {
+                pad.m_size = VECTOR2I( mm( 1.7 ), mm( 1.7 ) );
+                pad.m_round = true;
+                pad.m_onBack = true;
+                all.insert( pad.m_net );
+            }
+
+            BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, styleParams( style ) );
+
+            checkBundle( bundle, c.m_starts, c.m_ends, styleParams( style ),
+                         bundle.Plan()->ViaCount( all ) );
+            picture( bundle, nullptr, std::string( "_" ) + styleName( style ) );
+            checkFans( bundle, 0, style, &c.m_starts, &c.m_ends );
+
+            BOOST_CHECK_EQUAL( bundle.ViasSaved(), 1 );
+            BOOST_CHECK_EQUAL( bundle.ViaCount(), bundle.Plan()->ViaCount() - 1 );
+        }
     }
-
-    BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, params() );
-
-    checkBundle( bundle, c.m_starts, c.m_ends, params(), bundle.Plan()->ViaCount( all ) );
-    picture( bundle );
-    checkFans( bundle );
-
-    BOOST_CHECK_EQUAL( bundle.ViasSaved(), 1 );
-    BOOST_CHECK_EQUAL( bundle.ViaCount(), bundle.Plan()->ViaCount() - 1 );
 }
 
 
@@ -1849,30 +2144,36 @@ BOOST_AUTO_TEST_CASE( FanStaysDownOnThroughHole )
  */
 BOOST_AUTO_TEST_CASE( FanHopsToBackOnlyPads )
 {
-    ROW_CASE c( { 0, 1, 2 }, { 0, 1, 2 } );
-
-    for( BUNDLE::PAD_END& pad : c.m_ends )
+    for( STYLE style : STYLES )
     {
-        pad.m_onFront = false;
-        pad.m_onBack = true;
-    }
+        BOOST_TEST_CONTEXT( styleName( style ) )
+        {
+            ROW_CASE c( { 0, 1, 2 }, { 0, 1, 2 } );
 
-    BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, params() );
+            for( BUNDLE::PAD_END& pad : c.m_ends )
+            {
+                pad.m_onFront = false;
+                pad.m_onBack = true;
+            }
 
-    checkBundle( bundle, c.m_starts, c.m_ends, params(), 3 );
-    picture( bundle );
-    checkFans( bundle );
+            BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, styleParams( style ) );
 
-    BOOST_CHECK_EQUAL( bundle.FanHops(), 3 );
+            checkBundle( bundle, c.m_starts, c.m_ends, styleParams( style ), 3 );
+            picture( bundle, nullptr, std::string( "_" ) + styleName( style ) );
+            checkFans( bundle, 0, style, &c.m_starts, &c.m_ends );
 
-    for( const BUNDLE::RUN& run : bundle.Runs() )
-    {
-        BOOST_CHECK( run.m_endFan == BUNDLE::FAN_HOW::HOP );
+            BOOST_CHECK_EQUAL( bundle.FanHops(), 3 );
 
-        // The via near the pad: within a via and a track of its edge
-        const BUNDLE::PIECE& via = run.m_pieces[run.m_pieces.size() - 2];
-        BOOST_REQUIRE( via.m_kind == BUNDLE::PIECE_KIND::VIA );
-        BOOST_CHECK_LT( ( via.m_pos - run.m_endPad ).EuclideanNorm(), mm( 1.2 + 1.0 ) );
+            for( const BUNDLE::RUN& run : bundle.Runs() )
+            {
+                BOOST_CHECK( run.m_endFan == BUNDLE::FAN_HOW::HOP );
+
+                // The via near the pad: within a via and a track of its edge
+                const BUNDLE::PIECE& via = run.m_pieces[run.m_pieces.size() - 2];
+                BOOST_REQUIRE( via.m_kind == BUNDLE::PIECE_KIND::VIA );
+                BOOST_CHECK_LT( ( via.m_pos - run.m_endPad ).EuclideanNorm(), mm( 1.2 + 1.0 ) );
+            }
+        }
     }
 }
 

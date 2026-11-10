@@ -31,6 +31,7 @@
 #include <geometry/shape_line_chain.h>
 #include <math/vector2d.h>
 
+#include "pns_braid_fan_params.h"
 #include "pns_braid_plan.h"
 
 namespace PNS {
@@ -91,10 +92,11 @@ namespace PNS {
  *   Fans   (milestone 8) the pieces between the pads and the lanes' ends, at both ends; see
  *           BRAID_FAN.  The body stops short of the pads: the spine is cut back at each end
  *           until the body keeps clear of that end's pads and, when the pads lie ahead of it,
- *           far enough for a 45 degree fan (TrimStart(), TrimEnd()); where the spine is too
+ *           far enough for the fan (TrimStart(), TrimEnd()); where the spine is too
  *           short for that the fan is cramped (FAN_ROOM).  Each fan piece leaves its pad along
- *           the pad's long axis, turns 45 degrees and runs into its lane's end, the turns
- *           staggered so neighbouring pieces keep the spacing; a piece that cannot be made clean
+ *           the pad's long axis and sweeps into its lane's end on a curve, the lanes opening
+ *           toward the pads as a delta (or, PARAMS::m_fan, turns 45 degrees once, the turns
+ *           staggered), neighbouring pieces keeping the spacing; a piece that cannot be made clean
  *           on its layer tries another shape, then a hop to the other layer, then a walk around
  *           (PARAMS::m_fanWalk); failing all of those the net is left out (FanGaps()), its
  *           copper stopping at its lane's end.  A net of the last stage landing on a pad of the
@@ -283,6 +285,9 @@ public:
          * those ends, and keep that when it does better.
          */
         bool m_spreadEndsForFans = true;
+
+        /// (milestone 8) The fans' shape: curved by default (BRAID_FAN_PARAMS).
+        BRAID_FAN_PARAMS m_fan;
     };
 
     /// A stretch of the rounded spine, in arclength (IU).
@@ -332,7 +337,8 @@ public:
     enum class FAN_HOW
     {
         NONE,       ///< It did not: the net is left out at that end.
-        STRAIGHT,   ///< Out of the pad, one 45 degree turn, into the lane.
+        STRAIGHT,   ///< By the construction: the curve (the delta's or its own), or (staircase)
+                    ///< out of the pad, one 45 degree turn, into the lane.
         SHAPED,     ///< Another shape on the layer it arrives on.
         HOP,        ///< Through a via and a run on the other layer.
         DOWN,       ///< On the other layer the whole way, the net staying down to its pad.
