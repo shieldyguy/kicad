@@ -626,4 +626,66 @@ BOOST_AUTO_TEST_CASE( RegroupPrototypeBoards )
 }
 
 
+/**
+ * Peel-offs: scheduling exits on a plan changes none of the plan.  Every net here rides to
+ * the end of a straight spine, its pad ahead of the end in target order, so the stretches are
+ * just the stage windows and the gaps between them, each with every net in the plan's order.
+ */
+BOOST_AUTO_TEST_CASE( ScheduleAllToEndKeepsThePlan )
+{
+    for( const PROTOTYPE_BOARD& b : BOARDS )
+    {
+        BOOST_TEST_CONTEXT( b.name )
+        {
+            PNS::BRAID_EXITS::SPINE spine;
+
+            for( int y = 0; y <= 400; y += 4 )
+                spine.m_points.emplace_back( 0.0, y );
+
+            std::vector<PNS::BRAID_EXITS::NET> nets;
+
+            for( int net : b.start )
+            {
+                int rank = (int) ( std::find( b.target.begin(), b.target.end(), net )
+                                   - b.target.begin() );
+
+                PNS::BRAID_EXITS::NET n;
+                n.m_net = net;
+                n.m_dest = VECTOR2D( 10.0 * rank, 500.0 );
+                nets.push_back( n );
+            }
+
+            PNS::BRAID_EXITS exits( spine, nets );
+            BOOST_REQUIRE( exits.IsValid() );
+            checkRows( { exits.TargetOrder() }, { b.target } );
+
+            PNS::BRAID_PLAN plan( b.start, b.target, dueMap( b.due ) );
+            PNS::BRAID_PLAN before = plan;
+
+            std::vector<PNS::BRAID_PLAN::STAGE_WINDOW> windows = plan.LayoutStages( 400.0 );
+            BOOST_REQUIRE( plan.Schedule( exits, windows ) );
+            BOOST_CHECK( plan.Problems().empty() );
+
+            checkRows( plan.Groups(), before.Groups() );
+            checkRows( stagesOf( plan ), b.stages );
+            checkRows( plan.Orders(), before.Orders() );
+            BOOST_CHECK_EQUAL( plan.ViaCount(), before.ViaCount() );
+            BOOST_CHECK_EQUAL( plan.Regroupings( b.start.front() ).size(),
+                               before.Regroupings( b.start.front() ).size() );
+
+            BOOST_REQUIRE_EQUAL( plan.Stretches().size(), 2 * windows.size() + 1 );
+
+            for( int k = 0; k < (int) plan.Stretches().size(); k++ )
+            {
+                const PNS::BRAID_EXITS::STRETCH& st = plan.Stretches()[k];
+
+                BOOST_CHECK_EQUAL( st.m_stage, k % 2 ? k / 2 : -1 );
+                checkRows( { st.m_from }, { plan.Orders()[k / 2] } );
+                checkRows( { st.m_to }, { plan.Orders()[( k + 1 ) / 2] } );
+            }
+        }
+    }
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

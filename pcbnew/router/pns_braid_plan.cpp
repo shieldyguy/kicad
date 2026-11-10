@@ -20,6 +20,8 @@
 #include "pns_braid_plan.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <limits>
 
 namespace PNS {
@@ -444,6 +446,220 @@ std::vector<BRAID_PLAN::REGROUP> BRAID_PLAN::Regroupings( int aNet,
     }
 
     return out;
+}
+
+
+BRAID_PLAN::STAGE_LAYOUT BRAID_PLAN::STAGE_LAYOUT::ForPitch( double aPitch )
+{
+    STAGE_LAYOUT l;
+    double       k = aPitch / 11.0;
+
+    l.m_start *= k;
+    l.m_endReserve *= k;
+    l.m_gap *= k;
+    l.m_minLength *= k;
+    l.m_perShift *= k;
+    l.m_base *= k;
+    l.m_minSqueezed *= k;
+    return l;
+}
+
+
+std::vector<BRAID_PLAN::STAGE_WINDOW>
+BRAID_PLAN::LayoutStages( double aLength, const STAGE_LAYOUT& aLayout,
+                          const std::vector<double>& aNudges ) const
+{
+    std::vector<STAGE_WINDOW> out;
+    std::vector<double>       lengths;
+
+    for( int k = 0; k < StageCount(); k++ )
+    {
+        int shift = 0;
+
+        for( int net : m_start )
+            shift = std::max( shift, std::abs( LaneAt( net, k + 1 ) - LaneAt( net, k ) ) );
+
+        lengths.push_back( std::max( aLayout.m_minLength,
+                                     aLayout.m_perShift * shift + aLayout.m_base ) );
+    }
+
+    if( lengths.empty() )
+        return out;
+
+    // Fit every stage into the bundle; squeeze them if they don't.
+    double room = aLength - aLayout.m_endReserve - aLayout.m_start
+                  - aLayout.m_gap * std::max( 0, StageCount() - 1 );
+    double total = 0.0;
+    double longest = 0.0;
+
+    for( double l : lengths )
+    {
+        total += l;
+        longest = std::max( longest, l );
+    }
+
+    double squeeze = total > room ? std::max( aLayout.m_minSqueezed / longest, room / total )
+                                  : 1.0;
+    double cursor = aLayout.m_start;
+
+    for( int k = 0; k < StageCount(); k++ )
+    {
+        double nudge = k < (int) aNudges.size() ? aNudges[k] : 0.0;
+        double length = lengths[k] * squeeze;
+        double s0 = std::max( cursor, cursor + nudge );
+
+        out.push_back( { s0, s0 + length } );
+        cursor = s0 + length + aLayout.m_gap;
+    }
+
+    return out;
+}
+
+
+std::vector<BRAID_PLAN::STAGE_WINDOW> BRAID_PLAN::LayoutStages( double aLength ) const
+{
+    return LayoutStages( aLength, STAGE_LAYOUT() );
+}
+
+
+bool BRAID_PLAN::Schedule( const BRAID_EXITS& aExits, const std::vector<STAGE_WINDOW>& aWindows )
+{
+    m_scheduled = false;
+    m_windows.clear();
+    m_need.clear();
+    m_exits.clear();
+    m_problems.clear();
+    m_stretches.clear();
+
+    if( !m_valid || !aExits.IsValid() || (int) aWindows.size() != StageCount() )
+        return false;
+
+    std::vector<int> theirs = aExits.StartOrder();
+    std::vector<int> ours = m_start;
+    std::sort( theirs.begin(), theirs.end() );
+    std::sort( ours.begin(), ours.end() );
+
+    if( theirs != ours )
+        return false;
+
+    const BRAID_EXITS::PARAMS& params = aExits.Params();
+
+    m_length = aExits.Length();
+    m_windows = aWindows;
+
+    // A net can only peel off once no stage moves it any more.
+    for( int net : m_start )
+        m_need[net] = 0.0;
+
+    for( int k = 0; k < StageCount(); k++ )
+    {
+        const std::vector<int>& g = StageNets( k );
+
+        for( int net : m_start )
+        {
+            bool moves = std::find( g.begin(), g.end(), net ) != g.end()
+                         || LaneAt( net, k ) != LaneAt( net, k + 1 );
+
+            if( moves )
+                m_need[net] = std::max( m_need[net], aWindows[k].m_s1 + params.m_exitMargin );
+        }
+    }
+
+    m_exits = aExits.Place( m_need );
+
+    for( const BRAID_EXITS::EXIT& e : m_exits )
+    {
+        double need = Need( e.m_net );
+
+        if( e.m_side != BRAID_EXITS::SIDE::END && need > e.m_s + 1e-6 )
+        {
+            BRAID_EXITS::PROBLEM p;
+            p.m_kind = BRAID_EXITS::PROBLEM_KIND::LATE;
+            p.m_net = e.m_net;
+            p.m_s = e.m_s;
+            p.m_by = need - e.m_s;
+            m_problems.push_back( std::move( p ) );
+        }
+    }
+
+    if( !aWindows.empty() && aWindows.back().m_s1 > m_length - params.m_exitMargin )
+    {
+        BRAID_EXITS::PROBLEM p;
+        p.m_kind = BRAID_EXITS::PROBLEM_KIND::PAST_END;
+        p.m_stage = StageCount() - 1;
+        p.m_s = aWindows.back().m_s1;
+        p.m_by = aWindows.back().m_s1 - ( m_length - params.m_exitMargin );
+        m_problems.push_back( std::move( p ) );
+    }
+
+    for( BRAID_EXITS::PROBLEM& p : BRAID_EXITS::CheckCrowded( m_exits, params.m_peelLength ) )
+        m_problems.push_back( std::move( p ) );
+
+    m_stretches = BRAID_EXITS::BuildStretches( m_length, m_orders, m_windows, m_exits );
+
+    for( BRAID_EXITS::PROBLEM& p : BRAID_EXITS::CheckOutside( m_stretches, m_exits ) )
+        m_problems.push_back( std::move( p ) );
+
+    m_scheduled = true;
+    return true;
+}
+
+
+double BRAID_PLAN::Need( int aNet ) const
+{
+    auto it = m_need.find( aNet );
+    return it == m_need.end() ? 0.0 : it->second;
+}
+
+
+const BRAID_EXITS::EXIT* BRAID_PLAN::ExitOf( int aNet ) const
+{
+    for( const BRAID_EXITS::EXIT& e : m_exits )
+    {
+        if( e.m_net == aNet )
+            return &e;
+    }
+
+    return nullptr;
+}
+
+
+int BRAID_PLAN::LateCount() const
+{
+    int late = 0;
+
+    for( const BRAID_EXITS::PROBLEM& p : m_problems )
+    {
+        if( p.m_kind == BRAID_EXITS::PROBLEM_KIND::LATE
+            || p.m_kind == BRAID_EXITS::PROBLEM_KIND::PAST_END )
+        {
+            late++;
+        }
+    }
+
+    return late;
+}
+
+
+const BRAID_EXITS::STRETCH* BRAID_PLAN::StretchAt( double aS ) const
+{
+    return BRAID_EXITS::StretchAt( m_stretches, aS );
+}
+
+
+std::vector<int> BRAID_PLAN::NetsAt( double aS ) const
+{
+    const BRAID_EXITS::STRETCH* st = StretchAt( aS );
+    return st ? st->m_from : std::vector<int>();
+}
+
+
+int BRAID_PLAN::LaneAtArc( int aNet, double aS ) const
+{
+    std::vector<int> nets = NetsAt( aS );
+    auto             it = std::find( nets.begin(), nets.end(), aNet );
+
+    return it == nets.end() ? -1 : (int) ( it - nets.begin() );
 }
 
 
