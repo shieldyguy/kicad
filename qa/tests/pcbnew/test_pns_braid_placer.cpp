@@ -45,6 +45,7 @@
 #include <router/pns_sizes_settings.h>
 #include <router/pns_via.h>
 
+#include "braid_qa_shapes.h"
 #include "braid_qa_svg.h"
 
 #include <algorithm>
@@ -2037,9 +2038,9 @@ static int braidSpacingViolations( const PNS::BRAID_PLACER* aPlacer, std::string
 
     struct LAID
     {
-        int m_net;
-        int m_layer;
-        SEG m_seg;
+        int              m_net;
+        int              m_layer;
+        BRAID_QA::STROKE m_stroke;   ///< A segment or an arc, as committed.
     };
 
     std::vector<LAID>                     segs;
@@ -2052,8 +2053,8 @@ static int braidSpacingViolations( const PNS::BRAID_PLACER* aPlacer, std::string
             if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA )
                 vias.emplace_back( run.m_net, piece.m_pos );
             else
-                for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
-                    segs.push_back( { run.m_net, piece.m_layer, piece.m_line.CSegment( k ) } );
+                for( const BRAID_QA::STROKE& stroke : BRAID_QA::Strokes( piece.m_line ) )
+                    segs.push_back( { run.m_net, piece.m_layer, stroke } );
         }
     }
 
@@ -2067,7 +2068,8 @@ static int braidSpacingViolations( const PNS::BRAID_PLACER* aPlacer, std::string
             if( segs[i].m_net == segs[j].m_net || segs[i].m_layer != segs[j].m_layer )
                 continue;
 
-            if( int d = segs[i].m_seg.Distance( segs[j].m_seg ); d < trackGap && count++ == 0 )
+            if( int d = KiROUND( BRAID_QA::Distance( segs[i].m_stroke, segs[j].m_stroke ) );
+                d < trackGap && count++ == 0 )
                 why << "nets " << segs[i].m_net << "/" << segs[j].m_net << " " << d << " apart";
         }
     }
@@ -2076,7 +2078,8 @@ static int braidSpacingViolations( const PNS::BRAID_PLACER* aPlacer, std::string
     {
         for( const LAID& seg : segs )
         {
-            if( seg.m_net != net && seg.m_seg.Distance( pos ) < viaTrackGap && count++ == 0 )
+            if( seg.m_net != net && BRAID_QA::Distance( seg.m_stroke, pos ) < viaTrackGap
+                && count++ == 0 )
                 why << "via of net " << net << " at " << pos << " near net " << seg.m_net;
         }
     }
@@ -3621,8 +3624,8 @@ BOOST_AUTO_TEST_CASE( ThroughViasAvoidIn1Track )
             if( piece.m_kind != PNS::BRAID_BUNDLE::PIECE_KIND::TRACK || piece.m_layer != m_front )
                 continue;
 
-            for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
-                over += piece.m_line.CSegment( k ).Intersects( line ) ? 1 : 0;
+            for( const BRAID_QA::STROKE& stroke : BRAID_QA::Strokes( piece.m_line ) )
+                over += stroke.m_seg.Intersects( line ) ? 1 : 0;
         }
     }
 
@@ -3915,9 +3918,13 @@ BOOST_AUTO_TEST_CASE( FanAroundTrackInTheWay )
                 if( !piece.m_fan || piece.m_kind != PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
                     continue;
 
-                for( int k = 0; k < piece.m_line.SegmentCount() && !found; k++ )
+                // The diagonal as the fan drew it: its chords (the arcs stand for them)
+                const SHAPE_LINE_CHAIN& line = piece.m_chords.PointCount() > 0 ? piece.m_chords
+                                                                                : piece.m_line;
+
+                for( int k = 0; k < line.SegmentCount() && !found; k++ )
                 {
-                    const SEG seg = piece.m_line.CSegment( k );
+                    const SEG seg = line.CSegment( k );
 
                     if( seg.A.x != seg.B.x && seg.A.y != seg.B.y )
                     {
