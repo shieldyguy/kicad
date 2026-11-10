@@ -341,7 +341,7 @@ BOOST_AUTO_TEST_CASE( BuildStraight )
 
     for( const BUILD::NET_RESULT& r : b.Nets() )
     {
-        BOOST_CHECK_EQUAL( r.m_status, "river" );
+        BOOST_CHECK_MESSAGE( r.m_status == "river", r.m_status + ": " + r.m_why );
         BOOST_CHECK_GE( r.m_pieces.size(), 2u );
 
         // Pieces meet end to end from pad to pad
@@ -370,7 +370,7 @@ BOOST_AUTO_TEST_CASE( BuildStraight )
         if( r.m_net != 4 )
             continue;
 
-        BOOST_CHECK_EQUAL( r.m_status, "crossing" );
+        BOOST_CHECK_MESSAGE( r.m_status == "crossing", r.m_status + ": " + r.m_why );
         int back = 0;
 
         for( const BUILD::PIECE& p : r.m_pieces )
@@ -378,6 +378,142 @@ BOOST_AUTO_TEST_CASE( BuildStraight )
 
         BOOST_CHECK_EQUAL( back, 1 );
     }
+}
+
+
+BOOST_AUTO_TEST_CASE( BuildHonest )
+{
+    // The board's probes: what they block is never drawn.  A wall on the front layer across
+    // the way of the peel-off to the pad below sends it to the back layer (a via out of the
+    // river, a via beside the pad); a wall on both layers leaves the net out, with the reason
+    using BUILD = PNS::BRAID_RIVER_BUILD;
+
+    std::vector<BUILD::PAD> pads;
+
+    auto pad = [&]( int aNet, double x, double y, bool aStart, bool aEnd )
+    {
+        BUILD::PAD p;
+        p.m_id = (int) pads.size();
+        p.m_net = aNet;
+        p.m_pos = VECTOR2I( x * 1e6, y * 1e6 );
+        p.m_size = VECTOR2I( 1e6, 1e6 );
+        p.m_eitherLayer = aStart || aEnd;
+        p.m_atStart = aStart;
+        p.m_atEnd = aEnd;
+        p.m_name = "P" + std::to_string( p.m_id );
+        pads.push_back( p );
+    };
+
+    pad( 1, 0, -2, true, false );
+    pad( 2, 0, 0, true, false );
+    pad( 3, 0, 2, true, false );
+    pad( 1, 40, -8, false, false );
+    pad( 3, 50, 8, false, false );
+    pad( 2, 80, 0, false, true );
+
+    auto wall = [&]( bool aBoth )
+    {
+        BUILD::PARAMS params;
+        params.m_trackBlocked = [aBoth]( const SEG& aSeg, int aLayer, int aNet, std::string* aWhat )
+        {
+            // A band 3.5 .. 5.5 mm below the spine, from x 30 to 60 mm
+            auto in = []( const VECTOR2I& p )
+            {
+                return p.x > 30e6 && p.x < 60e6 && p.y > 3.5e6 && p.y < 5.5e6;
+            };
+
+            const bool hit = ( aLayer == 0 || aBoth ) && ( in( aSeg.A ) || in( aSeg.B ) );
+
+            if( hit && aWhat )
+                *aWhat = "a test wall";
+
+            return hit;
+        };
+
+        return params;
+    };
+
+    BUILD front( { VECTOR2I( 5e6, 0 ), VECTOR2I( 75e6, 0 ) }, pads, wall( false ) );
+    BOOST_REQUIRE( front.IsValid() );
+
+    for( const BUILD::NET_RESULT& r : front.Nets() )
+    {
+        BOOST_CHECK_MESSAGE( r.m_status == "river", r.m_status + ": " + r.m_why );
+
+        if( r.m_net != 3 )
+            continue;
+
+        int back = 0, vias = 0;
+
+        for( const BUILD::PIECE& p : r.m_pieces )
+        {
+            back += p.m_kind == BUILD::PIECE_KIND::TRACK && p.m_layer == 1;
+            vias += p.m_kind == BUILD::PIECE_KIND::VIA;
+        }
+
+        BOOST_CHECK_GE( back, 1 );
+        BOOST_CHECK_EQUAL( vias, 2 );
+    }
+
+    BUILD both( { VECTOR2I( 5e6, 0 ), VECTOR2I( 75e6, 0 ) }, pads, wall( true ) );
+    BOOST_REQUIRE( both.IsValid() );
+
+    for( const BUILD::NET_RESULT& r : both.Nets() )
+    {
+        if( r.m_net == 3 )
+        {
+            BOOST_CHECK_EQUAL( r.m_status, "left out" );
+            BOOST_CHECK_MESSAGE( r.m_why.find( "a test wall" ) != std::string::npos, r.m_why );
+            BOOST_CHECK( r.m_pieces.empty() );
+        }
+        else
+        {
+            BOOST_CHECK_MESSAGE( r.m_status == "river", r.m_status + ": " + r.m_why );
+        }
+    }
+
+    // Net 3 out, the river is planned again without it: two lanes
+    BOOST_CHECK_EQUAL( both.Plan()->Width(), 2 );
+}
+
+
+BOOST_AUTO_TEST_CASE( SwapAdvice )
+{
+    // Two nets crossed between the connectors: one swap at the end takes the dive away
+    using BUILD = PNS::BRAID_RIVER_BUILD;
+
+    std::vector<BUILD::PAD> pads;
+
+    auto pad = [&]( int aNet, double x, double y, bool aStart, bool aEnd )
+    {
+        BUILD::PAD p;
+        p.m_id = (int) pads.size();
+        p.m_net = aNet;
+        p.m_pos = VECTOR2I( x * 1e6, y * 1e6 );
+        p.m_size = VECTOR2I( 1e6, 1e6 );
+        p.m_eitherLayer = true;
+        p.m_atStart = aStart;
+        p.m_atEnd = aEnd;
+        pads.push_back( p );
+    };
+
+    pad( 1, 0, -1.27, true, false );
+    pad( 2, 0, 1.27, true, false );
+    pad( 1, 80, 1.27, false, true );
+    pad( 2, 80, -1.27, false, true );
+
+    BUILD b( { VECTOR2I( 20e6, 0 ), VECTOR2I( 60e6, 0 ) }, pads, BUILD::PARAMS() );
+    BOOST_REQUIRE( b.IsValid() );
+    BOOST_CHECK_GT( b.Plan()->ViaCount(), 0 );
+
+    std::vector<BUILD::SWAP> ranked = b.SwapAdvice( { { 2, 3 } }, false, 5 );
+    BOOST_REQUIRE_EQUAL( ranked.size(), 1u );
+    BOOST_CHECK_EQUAL( ranked[0].m_after, 0 );
+    BOOST_CHECK_EQUAL( ranked[0].m_before, b.Plan()->ViaCount() );
+
+    std::vector<BUILD::SWAP> seq = b.SwapAdvice( { { 0, 1 }, { 2, 3 } }, true, 5 );
+    BOOST_REQUIRE_EQUAL( seq.size(), 1u );
+    BOOST_CHECK_EQUAL( seq[0].m_after, 0 );
 }
 
 

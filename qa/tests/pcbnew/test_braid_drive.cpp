@@ -844,7 +844,7 @@ private:
             CLOCK::time_point t0 = CLOCK::now();
 
             const bool ok = BRAID_RIVER_DRIVE::Run( m_board.get(), aBundle.at( "river" ), result,
-                                                    m_accepted, why );
+                                                    m_accepted, why, &m_router );
 
             result["ok"] = ok;
             result["ms"] = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();

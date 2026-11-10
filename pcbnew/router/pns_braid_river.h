@@ -20,12 +20,14 @@
 #ifndef __PNS_BRAID_RIVER_H
 #define __PNS_BRAID_RIVER_H
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
+#include <geometry/seg.h>
 #include <geometry/shape_line_chain.h>
 #include <math/vector2d.h>
 
@@ -288,8 +290,34 @@ private:
  *           the back layer to a via at their lane's start.  END the same.  A fan net the two
  *           layers cannot order is left out at that end (a problem, "unresolved").
  *
- * Not here: obstacles.  Nothing is probed: the spine is drawn clear of holes by hand, and the
- * peels, dives and fans do not see parts, pads or holes in their way (the DRC does).
+ * Honest copper: nothing is drawn dirty.  Every piece is checked before it is kept, against the
+ * board (the caller's probes, m_trackBlocked and m_viaBlocked: pads, holes, other copper,
+ * keepouts, the edge, as the existing braid's are) and against the river's own copper of other
+ * nets (by geometry, the clearance and the hole-to-hole gap).  Lanes are checked first; then
+ * the fans, then the side events nearest the river first, crossings last.  Each event has
+ * candidates in order of cost, and the first clean one is kept:
+ *
+ *   peel / tap   on the front layer, the curve's handles as asked, then shorter, then longer;
+ *                else a stub out of the river to a via beyond its edge, the back layer to a via
+ *                beside the pad (or to a through-hole pad itself), a stub up into the pad.
+ *   dive         the strip under the lanes, the via up and the front curve (handles varied);
+ *                else the strip and the back layer on to beside the pad, as above.
+ *   fan          the front curve, handles varied; a back fan net on the back layer to a via
+ *                beside its pad (or the pad).
+ *   crossing     the strip and a curve each side, front then back.
+ *
+ * Two curves of one side that would cross outside the river are a crossing the plan cannot
+ * see: the second to be checked finds the first in its way and takes the back layer (a dive
+ * outside the river).  An event none of whose candidates is clean is left out: a tap alone
+ * (the net keeps its other pads), a join or a leave with its whole net, its reason recorded
+ * (NET_RESULT::m_why).  Nets left out are taken out of the plan and the river is made again
+ * without them (their lanes freed), until a round leaves nothing more out; planning again
+ * moves every lane, so a later round can be worse, and the best round is kept.
+ *
+ * The end fans need length: nested curves m pad gaps apart reaching across by D need about
+ * 2 D / tan( acos( pitch / g ) ) along the spine (g the mean of a pad gap and a lane gap).  A
+ * spine that ends nearer its last pads than that gets its fan moved into the river (the lanes
+ * of the fan nets start there, side events keep off it) and a problem ("fan room") says so.
  */
 class BRAID_RIVER_BUILD
 {
@@ -328,6 +356,26 @@ public:
         double m_step = 250000;       ///< Lane sampling along the spine (IU).
         bool   m_arcs = true;
         double m_peelHandle = 0.45;   ///< The curves' handles, of the distance they span.
+        int    m_holeToHole = 250000; ///< The least gap between two of the river's holes.
+        int    m_margin = 5000;       ///< Over the clearance in every check (arcs bow off chords).
+        int    m_rounds = 12;         ///< Rounds of leaving nets out and planning again, at most.
+        bool   m_fanRoom = true;      ///< Move a short end fan into the river (else report it).
+        std::set<int> m_exclude;      ///< Nets kept out of the river from the start.
+        bool   m_drawDirty = false;   ///< Diagnosis only: draw what is not clean (and say so).
+
+        /**
+         * Would a track of the river's width along aSeg on aLayer (0 front, 1 back) of net aNet
+         * collide with something on the board?  aWhat gets what, in words.  Optional: without
+         * it the board is not seen.
+         */
+        std::function<bool( const SEG& aSeg, int aLayer, int aNet, std::string* aWhat )>
+                m_trackBlocked;
+
+        /// The same for a through via of aNet at aPos.
+        std::function<bool( const VECTOR2I& aPos, int aNet, std::string* aWhat )> m_viaBlocked;
+
+        /// A net's name for the reasons in words (else "net N").
+        std::function<std::string( int aNet )> m_netName;
     };
 
     enum class PIECE_KIND
@@ -341,6 +389,7 @@ public:
         PIECE_KIND       m_kind = PIECE_KIND::TRACK;
         int              m_layer = 0;     ///< 0 front, 1 back.
         SHAPE_LINE_CHAIN m_line;
+        std::vector<VECTOR2I> m_chords;   ///< The track's points before the arcs (checked).
         VECTOR2I         m_pos;
         std::string      m_what;          ///< lane, peel, tap, fan, dive.
     };
@@ -348,7 +397,9 @@ public:
     struct NET_RESULT
     {
         int                m_net = -1;
-        std::string        m_status;      ///< river, local, unreached, dropped.
+        std::string        m_status;      ///< river, crossing, local, unreached, dropped,
+                                          ///< left out.
+        std::string        m_why;         ///< Left out: why (also a tap left out).
         std::vector<PIECE> m_pieces;
     };
 
@@ -392,6 +443,39 @@ public:
 
     int ViaCount() const;
 
+    /// Rounds the river was made in (leaving nets out between them).
+    int Rounds() const { return m_rounds; }
+
+    /// The round kept (the best: most nets drawn, then fewest vias).
+    int BestRound() const { return m_bestRound; }
+
+    /// One pin swap: the nets of two pads exchanged, and the plan's vias before and after.
+    struct SWAP
+    {
+        int m_padA = -1;      ///< PAD::m_id.
+        int m_padB = -1;
+        int m_netA = -1;      ///< The nets on them before the swap.
+        int m_netB = -1;
+        int m_before = 0;
+        int m_after = 0;
+    };
+
+    /**
+     * Pin-swap advice: which exchanges of nets between two pads of one group (aGroups: pad
+     * ids that may swap among themselves, a connector's pads, a part's equivalent pins) take
+     * the most vias out of the plan.  Each is planned again in full (BRAID_RIVER, the pads'
+     * contacts where they are), not guessed.  aSequence false: the best single swaps from this
+     * plan, ranked, aMax at most.  True: a sequence, each the best after the ones before it (a
+     * pad swaps once), while the vias drop, aMax at most.  Copper is not built: the numbers
+     * are the plan's (dives and fan vias); build again with the swaps made to see the board.
+     */
+    std::vector<SWAP> SwapAdvice( const std::vector<std::vector<int>>& aGroups, bool aSequence,
+                                  int aMax ) const;
+
+    /// Where the start and end fans meet the lanes (0 and Length() unless moved in).
+    double FanS0() const { return m_fanS0; }
+    double FanS1() const { return m_fanS1; }
+
 private:
     struct BUBBLE
     {
@@ -421,6 +505,14 @@ private:
     std::vector<std::vector<double>> m_table;   ///< Offsets per TABLE_STEP, per lane.
     std::vector<NET_RESULT>      m_nets;
     std::vector<PROBLEM>         m_problems;
+    std::map<int, std::string>   m_leftOut;   ///< Nets out of the plan, why.
+    std::vector<BRAID_RIVER::NET> m_planInput;   ///< What the plan was made from.
+    BRAID_RIVER::PARAMS          m_planParams;
+    std::map<int, std::string>   m_failed;    ///< Nets this build could not draw clean, why.
+    int                          m_rounds = 0;
+    int                          m_bestRound = 0;
+    double                       m_fanS0 = 0.0;
+    double                       m_fanS1 = 0.0;
 };
 
 } // namespace PNS

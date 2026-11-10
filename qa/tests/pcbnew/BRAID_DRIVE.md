@@ -261,8 +261,16 @@ A bundle entry with `"river"` instead of `"pads"` builds a **river** (`PNS::BRAI
 `pcbnew/router/pns_braid_river.h`; the model is in its header): one spine across the board, and
 every signal net with pads within reach of it routed along it, each net in the river only between
 where it joins and where it leaves. It is an experiment beside the braid, not through the placer:
-no editing steps, no obstacle probes, no detours; the copper goes into the board at once as loose
-tracks, arcs and vias, and the entry's `steps` are the board's (`drc`, ...).
+no editing steps, no detours; the copper goes into the board at once as loose tracks, arcs and
+vias, and the entry's `steps` are the board's (`drc`, ...).
+
+Nothing is drawn dirty. Every piece is probed against the board as the placer's probes do (the
+router's world: pads, holes, other copper, keepouts, the edge, by the board's rules) and checked
+against the river's other nets; each event tries its candidates (front curve with other handles,
+then the back layer with a via beside the pad) and a net none of whose joins or leaves comes
+clean is left out with its reason (`nets[].why`, `problems` "left out"). The river is planned
+again without the nets left out, round after round, and the best round is kept. A spine that
+ends nearer its connector than its fan needs has the fan moved into the river ("fan room").
 
     { "name": "R",
       "river": {
@@ -277,7 +285,14 @@ tracks, arcs and vias, and the entry's `steps` are the board's (`drc`, ...).
         // local_length (6: a net all on one side within this is local, not the river's),
         // cross_length (10: a net from one side to the other with its pads nearer than this
         // along the river crosses under it), event_gap, reuse_gap, end_room, extra_lanes,
-        // free_start_order (true), arcs (true), handle (0.45)
+        // free_start_order (true), arcs (true), handle (0.45), hole_to_hole (the board's),
+        // probes (true: see the board), rounds (12), fan_room (true: move a short fan into
+        // the river; false: only say so), leave_out (net names kept out), draw_dirty (false;
+        // diagnosis: draw what is not clean, one round, and list it in problems)
+        "swaps": {"parts": ["J1", "J2"],  // pin-swap advice: these parts' pads swap freely
+                  "free": {"U1": ["3", "4", "5"]},   // a part's equivalent pins ("all")
+                  "steps": 10,           // the best single swaps (ranked), and a sequence
+                  "apply": 0}            // make the sequence's first N on the board, build again
       },
       "steps": [ {"drc": {"refill_zones": true}} ] }
 
@@ -286,9 +301,11 @@ The result is the entry's first step (`status.json`) and `<name>-river.json` in 
 connectivity, `by_status` river / crossing / local / unreached, `lanes` against `density` (the
 least any lane assignment can have), `widest_mm` against `least_width_mm`, `planned_vias`,
 `greedy_vias` (before the improving moves), `vias`, `dives`, `unresolved`, `tracks`, `arcs`,
-`pieces`, `build_ms`), `problems`, `nets` (per net its lane, interval and events: kind, side,
-`s_mm`, pad, `dives`, `vias`, `crossed`) and `profile` (per mm along the spine: nets in the
-river, lanes in use, width).
+`pieces`, `build_ms`, `rounds`, `best_round`, `fan_s_mm`), `problems`, `nets` (per net its
+status, `why` when left out, lane, interval and events: kind, side, `s_mm`, pad, `dives`, `vias`,
+`crossed`), `profile` (per mm along the spine: nets in the river, lanes in use, width) and with
+`swaps` a `swap_advice` (`ranked` and `sequence`: pads, nets, planned vias before and after;
+with `apply`, `before` and `applied`, the summary then being the river after the swaps).
 
 Worked example: `qa/data/pcbnew/braid_river/drive_river.json` on the board
 `make_river_board.py` writes (47 signal nets, an LQFP-48 and three SOICs about a 100 x 70 mm

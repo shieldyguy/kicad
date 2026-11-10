@@ -39,6 +39,14 @@
 #include <netclass.h>
 
 #include <router/pns_braid_river.h>
+#include <router/pns_router.h>
+#include <router/pns_node.h>
+#include <router/pns_segment.h>
+#include <router/pns_via.h>
+#include <router/pns_hole.h>
+#include <router/pns_solid.h>
+#include <pcb_shape.h>
+#include <zone.h>
 
 #include <nlohmann/json.hpp>
 
@@ -100,13 +108,68 @@ inline VECTOR2D outward( const PAD* aPad )
 }
 
 
+/// What a probe met, in words.
+inline std::string describe( const PNS::ITEM* aItem )
+{
+    if( !aItem )
+        return "something";
+
+    const PNS::ITEM* owner = aItem;
+    std::string      prefix;
+
+    if( aItem->OfKind( PNS::ITEM::HOLE_T ) )
+    {
+        prefix = "the hole of ";
+
+        if( const PNS::ITEM* pv = aItem->ParentPadVia() )
+            owner = pv;
+    }
+
+    const BOARD_ITEM* parent = owner->Parent();
+    auto netOf = []( const BOARD_CONNECTED_ITEM* aC )
+    {
+        return aC->GetNetCode() > 0 ? " (" + std::string( aC->GetNetname().ToUTF8() ) + ")"
+                                    : std::string( " (no net)" );
+    };
+
+    if( !parent )
+        return prefix + ( owner->OfKind( PNS::ITEM::HOLE_T ) ? "a hole" : "an item" );
+
+    if( const PAD* pad = dynamic_cast<const PAD*>( parent ) )
+    {
+        const FOOTPRINT* fp = pad->GetParentFootprint();
+        return prefix + "pad " + ( fp ? std::string( fp->GetReference().ToUTF8() ) : "?" ) + "."
+               + std::string( pad->GetNumber().ToUTF8() ) + netOf( pad );
+    }
+
+    if( const PCB_VIA* v = dynamic_cast<const PCB_VIA*>( parent ) )
+        return prefix + "a via" + netOf( v );
+
+    if( const PCB_TRACK* t = dynamic_cast<const PCB_TRACK*>( parent ) )
+        return "a track" + netOf( t );
+
+    if( const ZONE* z = dynamic_cast<const ZONE*>( parent ) )
+        return z->GetIsRuleArea() ? "a keepout" : "a zone" + netOf( z );
+
+    if( const PCB_SHAPE* g = dynamic_cast<const PCB_SHAPE*>( parent ) )
+    {
+        if( g->GetLayer() == Edge_Cuts )
+            return "the board edge";
+
+        return "a drawing on " + std::string( g->GetLayerName().ToUTF8() );
+    }
+
+    return prefix + std::string( parent->GetClass().ToUTF8() );
+}
+
+
 /**
  * Build the river aJob["river"] describes on aBoard and add its copper.  aMade gets every item
  * added (for the DRC's "accepted_copper").  The result has the plan, the measures, and why
  * not when it did not build.
  */
 inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<const PCB_TRACK*>& aMade,
-                 std::string& aWhy )
+                 std::string& aWhy, PNS::ROUTER* aRouter = nullptr )
 {
     using BUILD = PNS::BRAID_RIVER_BUILD;
     using CLOCK = std::chrono::steady_clock;
@@ -163,62 +226,321 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
     params.m_freeStartOrder = aRiver.value( "free_start_order", true );
     params.m_arcs = aRiver.value( "arcs", true );
     params.m_peelHandle = aRiver.value( "handle", params.m_peelHandle );
+    params.m_holeToHole = mmOr( "hole_to_hole",
+                                std::max( aBoard->GetDesignSettings().m_HoleToHoleMin, 1 ) );
+    params.m_rounds = aRiver.value( "rounds", params.m_rounds );
+    params.m_fanRoom = aRiver.value( "fan_room", true );
+    params.m_drawDirty = aRiver.value( "draw_dirty", false );
 
-    // ---- The board's pads
+    params.m_netName =
+            [aBoard]( int aCode )
+            {
+                NETINFO_ITEM* n = aBoard->FindNet( aCode );
+                return n ? std::string( n->GetNetname().ToUTF8() ) : "net " + std::to_string( aCode );
+            };
+
+    // ---- The board's probes, as the braid placer's: the live world, every copper but the
+    // net's own, the rule resolver's clearances.  Off with "probes": false
+    PNS::NODE*         world = aRouter ? aRouter->GetWorld() : nullptr;
+    PNS::ROUTER_IFACE* iface = aRouter ? aRouter->GetInterface() : nullptr;
+    const bool         probes = world && iface && aRiver.value( "probes", true );
+
+    if( probes )
+    {
+        const int frontL = iface->GetPNSLayerFromBoardLayer( F_Cu );
+        const int backL = iface->GetPNSLayerFromBoardLayer( B_Cu );
+        const int width = params.m_trackWidth + 2 * params.m_margin;
+        const int viaD = params.m_viaDiameter + 2 * params.m_margin;
+        const int viaDrill = params.m_viaDrill;
+
+        PNS::COLLISION_SEARCH_OPTIONS opts;
+        opts.m_limitCount = 1;
+
+        params.m_trackBlocked =
+                [=]( const SEG& aSeg, int aLayer, int aNet, std::string* aWhat )
+                {
+                    PNS::SEGMENT probe( aSeg, aNet > 0 ? aBoard->FindNet( aNet ) : nullptr );
+                    probe.SetWidth( width );
+                    probe.SetLayer( aLayer == 0 ? frontL : backL );
+                    auto hit = aRouter->GetWorld()->CheckColliding( &probe, opts );
+
+                    if( hit && aWhat )
+                        *aWhat = describe( hit->m_item );
+
+                    return hit.has_value();
+                };
+
+        params.m_viaBlocked =
+                [=]( const VECTOR2I& aPos, int aNet, std::string* aWhat )
+                {
+                    PNS::VIA probe( aPos, PNS_LAYER_RANGE( frontL, backL ), viaD, viaDrill,
+                                    aNet > 0 ? aBoard->FindNet( aNet ) : nullptr, VIATYPE::THROUGH );
+                    auto hit = aRouter->GetWorld()->CheckColliding( &probe, opts );
+
+                    if( hit && aWhat )
+                        *aWhat = describe( hit->m_item );
+
+                    return hit.has_value();
+                };
+    }
+
+    aResult["probes"] = probes;
+
+    // ---- The board's pads (again after pin swaps)
     std::vector<BUILD::PAD> pads;
     std::vector<PAD*>       padOf;
     std::set<int>           signalNets;
-    std::map<int, int>      padCount;
 
-    for( FOOTPRINT* fp : aBoard->Footprints() )
+    // Nets the board has connected already (an earlier river's) are not the river's
+    const bool skipConnected = aRiver.value( "skip_connected", true );
+    std::set<int> already;
+
+    if( skipConnected )
     {
-        const std::string ref = std::string( fp->GetReference().ToUTF8() );
+        aBoard->BuildConnectivity();
+        std::shared_ptr<CONNECTIVITY_DATA> conn0 = aBoard->GetConnectivity();
 
-        for( PAD* pad : fp->Pads() )
+        for( NETINFO_ITEM* ni : aBoard->GetNetInfo() )
         {
-            if( pad->GetAttribute() == PAD_ATTRIB::NPTH || pad->GetNetCode() <= 0 )
+            if( ni->GetNetCode() <= 0 )
                 continue;
 
-            const std::string name = std::string( pad->GetNetname().ToUTF8() );
+            RN_NET* rn = conn0->GetRatsnestForNet( ni->GetNetCode() );
+            bool    done = rn != nullptr;
+            int     pads0 = 0;
 
-            if( exclude.count( name ) || ( !only.empty() && !only.count( name ) ) )
-                continue;
+            for( FOOTPRINT* fp : aBoard->Footprints() )
+            {
+                for( PAD* pad : fp->Pads() )
+                    pads0 += pad->GetNetCode() == ni->GetNetCode();
+            }
 
-            padCount[pad->GetNetCode()]++;
+            if( rn )
+            {
+                for( const CN_EDGE& e : rn->GetUnsortedEdges() )
+                {
+                    if( e.IsVisible() )
+                        done = false;
+                }
+            }
 
-            BUILD::PAD p;
-            p.m_id = (int) pads.size();
-            p.m_net = pad->GetNetCode();
-            p.m_pos = pad->GetPosition();
-            p.m_size = pad->GetSize( PADSTACK::ALL_LAYERS );
-            p.m_orient = pad->GetOrientation().AsRadians();
-            p.m_eitherLayer = pad->GetAttribute() == PAD_ATTRIB::PTH;
-            p.m_outward = outward( pad );
-            p.m_atStart = ref == startRef;
-            p.m_atEnd = ref == endRef;
-            p.m_name = ref + "." + std::string( pad->GetNumber().ToUTF8() );
-            pads.push_back( p );
-            padOf.push_back( pad );
+            if( done && pads0 >= 2 )
+                already.insert( ni->GetNetCode() );
         }
     }
 
-    for( const auto& [code, count] : padCount )
+    auto collect =
+            [&]()
+            {
+                std::map<int, int> padCount;
+
+                pads.clear();
+                padOf.clear();
+                signalNets.clear();
+
+                for( FOOTPRINT* fp : aBoard->Footprints() )
+                {
+                    const std::string ref = std::string( fp->GetReference().ToUTF8() );
+
+                    for( PAD* pad : fp->Pads() )
+                    {
+                        if( pad->GetAttribute() == PAD_ATTRIB::NPTH || pad->GetNetCode() <= 0 )
+                            continue;
+
+                        const std::string name = std::string( pad->GetNetname().ToUTF8() );
+
+                        if( exclude.count( name ) || ( !only.empty() && !only.count( name ) )
+                            || already.count( pad->GetNetCode() ) )
+                        {
+                            continue;
+                        }
+
+                        padCount[pad->GetNetCode()]++;
+
+                        BUILD::PAD p;
+                        p.m_id = (int) pads.size();
+                        p.m_net = pad->GetNetCode();
+                        p.m_pos = pad->GetPosition();
+                        p.m_size = pad->GetSize( PADSTACK::ALL_LAYERS );
+                        p.m_orient = pad->GetOrientation().AsRadians();
+                        p.m_eitherLayer = pad->GetAttribute() == PAD_ATTRIB::PTH;
+                        p.m_outward = outward( pad );
+                        p.m_atStart = ref == startRef;
+                        p.m_atEnd = ref == endRef;
+                        p.m_name = ref + "." + std::string( pad->GetNumber().ToUTF8() );
+                        pads.push_back( p );
+                        padOf.push_back( pad );
+                    }
+                }
+
+                for( const auto& [code, count] : padCount )
+                {
+                    if( count >= 2 )
+                        signalNets.insert( code );
+                }
+            };
+
+    collect();
+
+    if( aRiver.contains( "leave_out" ) )
     {
-        if( count >= 2 )
-            signalNets.insert( code );
+        for( const json& n : aRiver["leave_out"] )
+        {
+            if( NETINFO_ITEM* ni = aBoard->FindNet( wxString::FromUTF8( n.get<std::string>() ) ) )
+                params.m_exclude.insert( ni->GetNetCode() );
+        }
     }
 
-    const CLOCK::time_point t0 = CLOCK::now();
-    BUILD                   build( spine, pads, params );
-    const double            ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+    CLOCK::time_point      t0 = CLOCK::now();
+    std::unique_ptr<BUILD> made = std::make_unique<BUILD>( spine, pads, params );
+    double                 ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
 
     aResult["build_ms"] = ms;
 
-    if( !build.IsValid() || !build.Plan() )
+    if( !made->IsValid() || !made->Plan() )
     {
         aWhy = "the river did not build (no nets, or no spine)";
         return false;
     }
+
+    // ---- Pin-swap advice: {"swaps": {"parts": ["J1", "J2"], "free": {"U1": ["3", "4"]},
+    // "steps": 10, "apply": 0}}.  The parts' pads swap among themselves (a connector's: any
+    // two; "free" lists a part's equivalent pins, or "all"); "apply": the first so many of the
+    // sequence are made on the board (the pads' nets exchanged) and the river built again
+    if( aRiver.contains( "swaps" ) )
+    {
+        const json&              sw = aRiver["swaps"];
+        std::vector<std::string> parts;
+
+        if( sw.contains( "parts" ) )
+            parts = sw["parts"].get<std::vector<std::string>>();
+        else
+            parts = { startRef, endRef };
+
+        std::vector<std::vector<int>> groups;
+
+        auto groupOf =
+                [&]( const std::string& aRef, const std::set<std::string>* aPins )
+                {
+                    std::vector<int> g;
+
+                    for( const BUILD::PAD& p : pads )
+                    {
+                        const std::string pref = p.m_name.substr( 0, p.m_name.find( '.' ) );
+                        const std::string pin = p.m_name.substr( p.m_name.find( '.' ) + 1 );
+
+                        if( pref == aRef && ( !aPins || aPins->count( pin ) ) )
+                            g.push_back( p.m_id );
+                    }
+
+                    if( g.size() >= 2 )
+                        groups.push_back( g );
+                };
+
+        for( const std::string& ref : parts )
+        {
+            if( !ref.empty() )
+                groupOf( ref, nullptr );
+        }
+
+        if( sw.contains( "free" ) )
+        {
+            for( const auto& [ref, pins] : sw["free"].items() )
+            {
+                if( pins.is_string() )
+                {
+                    groupOf( ref, nullptr );
+                    continue;
+                }
+
+                std::set<std::string> set;
+
+                for( const json& pin : pins )
+                    set.insert( pin.is_string() ? pin.get<std::string>() : std::to_string( pin.get<int>() ) );
+
+                groupOf( ref, &set );
+            }
+        }
+
+        const int steps = sw.value( "steps", 10 );
+        auto      text = [&]( const BUILD::SWAP& w )
+        {
+            return json{ { "pads", json::array( { pads[w.m_padA].m_name, pads[w.m_padB].m_name } ) },
+                         { "nets", json::array( { params.m_netName( w.m_netA ), params.m_netName( w.m_netB ) } ) },
+                         { "vias_before", w.m_before },
+                         { "vias_after", w.m_after },
+                         { "saved", w.m_before - w.m_after } };
+        };
+
+        t0 = CLOCK::now();
+        std::vector<BUILD::SWAP> ranked = made->SwapAdvice( groups, false, steps );
+        std::vector<BUILD::SWAP> sequence = made->SwapAdvice( groups, true, steps );
+        json                     advice = { { "planned_vias", made->Plan()->ViaCount() },
+                                            { "ranked", json::array() },
+                                            { "sequence", json::array() } };
+
+        for( const BUILD::SWAP& w : ranked )
+            advice["ranked"].push_back( text( w ) );
+
+        for( const BUILD::SWAP& w : sequence )
+            advice["sequence"].push_back( text( w ) );
+
+        advice["ms"] = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+
+        const int apply = std::min( (int) sequence.size(), sw.value( "apply", 0 ) );
+
+        if( apply > 0 )
+        {
+            // The river as it was, for the comparison
+            int before = 0, viasBefore = 0;
+
+            for( const BUILD::NET_RESULT& r : made->Nets() )
+                before += r.m_status == "river" || r.m_status == "crossing";
+
+            viasBefore = made->ViaCount();
+            advice["before"] = { { "nets_drawn", before }, { "vias", viasBefore },
+                                 { "planned_vias", made->Plan()->ViaCount() },
+                                 { "plan", made->Plan()->Text() } };
+
+            json applied = json::array();
+
+            for( int k = 0; k < apply; k++ )
+            {
+                PAD*          a = padOf[sequence[k].m_padA];
+                PAD*          b = padOf[sequence[k].m_padB];
+                NETINFO_ITEM* na = a->GetNet();
+                NETINFO_ITEM* nb = b->GetNet();
+
+                a->SetNet( nb );
+                b->SetNet( na );
+                applied.push_back( { { "pad", pads[sequence[k].m_padA].m_name }, { "net", std::string( nb->GetNetname().ToUTF8() ) } } );
+                applied.push_back( { { "pad", pads[sequence[k].m_padB].m_name }, { "net", std::string( na->GetNetname().ToUTF8() ) } } );
+            }
+
+            advice["applied"] = applied;
+
+            aBoard->BuildConnectivity();
+
+            if( aRouter )
+                aRouter->SyncWorld();
+
+            collect();
+            t0 = CLOCK::now();
+            made = std::make_unique<BUILD>( spine, pads, params );
+            ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+            aResult["build_ms"] = ms;
+
+            if( !made->IsValid() || !made->Plan() )
+            {
+                aWhy = "the river did not build after the pin swaps";
+                return false;
+            }
+        }
+
+        aResult["swap_advice"] = advice;
+    }
+
+    const BUILD& build = *made;
 
     const PNS::BRAID_RIVER& plan = *build.Plan();
     auto netName = [&]( int aCode ) { return std::string( aBoard->FindNet( aCode )->GetNetname().ToUTF8() ); };
@@ -322,6 +644,9 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
         json                         j = { { "net", netName( r.m_net ) }, { "status", r.m_status },
                                            { "connected", ok } };
 
+        if( !r.m_why.empty() )
+            j["why"] = r.m_why;
+
         if( run )
         {
             riverNets++;
@@ -424,7 +749,10 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
         { "tracks", tracks },
         { "arcs", arcs },
         { "pieces", byWhat },
-        { "build_ms", ms } };
+        { "build_ms", ms },
+        { "rounds", build.Rounds() },
+        { "best_round", build.BestRound() },
+        { "fan_s_mm", json::array( { mm( build.FanS0() ), mm( build.FanS1() ) } ) } };
     aResult["problems"] = problems;
     aResult["nets"] = nets;
     aResult["profile"] = profile;
