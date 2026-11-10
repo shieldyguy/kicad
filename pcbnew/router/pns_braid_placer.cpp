@@ -632,10 +632,25 @@ BRAID_BUNDLE::PAD_END BRAID_PLACER::padEnd( const ITEM* aPad, int aIndex,
     end.m_onFront = aPad->Layers().Overlaps( aLayers.m_front );
     end.m_onBack = aPad->Layers().Overlaps( aLayers.m_other );
 
+    // On neither of the bundle's layers: a layer of the pad the bundle's vias reach, the one
+    // nearest the front layer, for a via beside the pad (an LGA under a bundle on inner layers)
+    if( !end.m_onFront && !end.m_onBack )
+    {
+        const int lo = std::max( aPad->Layers().Start(), aLayers.m_viaLayers.Start() );
+        const int hi = std::min( aPad->Layers().End(), aLayers.m_viaLayers.End() );
+
+        if( lo <= hi )
+            end.m_ownLayer = std::abs( lo - aLayers.m_front ) <= std::abs( hi - aLayers.m_front ) ? lo
+                                                                                                   : hi;
+    }
+
     if( aPad->Parent() && aPad->Parent()->Type() == PCB_PAD_T )
     {
         const PAD*         pad = static_cast<const PAD*>( aPad->Parent() );
-        const int          layer = end.m_onFront ? aLayers.m_front : aLayers.m_other;
+        const int          layer = end.m_onFront  ? aLayers.m_front
+                                   : end.m_onBack ? aLayers.m_other
+                                   : end.m_ownLayer >= 0 ? end.m_ownLayer
+                                                         : aLayers.m_front;
         const PCB_LAYER_ID board = Router()->GetInterface()->GetBoardLayerFromPNSLayer( layer );
 
         end.m_size = pad->GetSize( board );
@@ -886,6 +901,7 @@ void BRAID_PLACER::applySizes()
         m_minViaDiameter = bds.m_ViasMinSize;
         m_minViaDrill = bds.m_MinThroughDrill;
         m_minAnnular = bds.m_ViasMinAnnularWidth;
+        m_holeClearance = bds.m_HoleToHoleMin;
     }
 
     if( RULE_RESOLVER* resolver = Router() ? Router()->GetRuleResolver() : nullptr )
@@ -1072,7 +1088,11 @@ static bool sameFan( const BRAID_FAN_PARAMS& aA, const BRAID_FAN_PARAMS& aB )
            && aA.m_handle == aB.m_handle && aA.m_delta == aB.m_delta
            && aA.m_deltaStagger == aB.m_deltaStagger && aA.m_spacingMargin == aB.m_spacingMargin
            && aA.m_padRun == aB.m_padRun && aA.m_cornerRadii == aB.m_cornerRadii
-           && aA.m_sharpFallback == aB.m_sharpFallback && aA.m_walk == aB.m_walk;
+           && aA.m_sharpFallback == aB.m_sharpFallback && aA.m_walk == aB.m_walk
+           && aA.m_viaFan == aB.m_viaFan && aA.m_viaFanRows == aB.m_viaFanRows
+           && aA.m_viaFanShifts == aB.m_viaFanShifts && aA.m_viaFanMargin == aB.m_viaFanMargin
+           && aA.m_viaFanCandidates == aB.m_viaFanCandidates
+           && aA.m_escapeSpots == aB.m_escapeSpots && aA.m_viaInPad == aB.m_viaInPad;
 }
 
 
@@ -1560,6 +1580,14 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
             add( wxString::Format( _( "%d end pads on %s only, reached by a via" ),
                                    (int) m_bundleLayers.m_otherLayerPads.size(),
                                    LayerName( m_bundleLayers.m_other ) ) );
+
+        if( !m_bundleLayers.m_ownLayerPads.empty() )
+            add( wxString::Format( _( "%d end pads on neither layer, reached by a via beside each" ),
+                                   (int) m_bundleLayers.m_ownLayerPads.size() ) );
+
+        if( m_bundle->ViaFanVias() > 0 )
+            add( wxString::Format( _( "%d vias near the pads in %d staggered rows" ),
+                                   m_bundle->ViaFanVias(), m_bundle->ViaFanRows() ) );
 
         const std::vector<wxString> gaps = FanGapText();
 
@@ -2217,6 +2245,11 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
             {
                 layers.m_otherLayerPads.push_back( padText( endItem ) );
             }
+            else if( padEnd( endItem, 0, layers ).m_ownLayer >= 0 )
+            {
+                // Reached by a via beside it, the last track on its own layer
+                layers.m_ownLayerPads.push_back( padText( endItem ) );
+            }
             else
             {
                 layers.m_problems.push_back(
@@ -2258,6 +2291,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     params.m_clearance = m_clearance;
     params.m_viaDiameter = m_viaDiameter;
     params.m_viaDrill = m_viaDrill;
+    params.m_holeClearance = m_holeClearance;
     params.m_frontLayer = layers.m_front;
     params.m_backLayer = layers.m_other;
     params.m_uniformPitch = m_uniformPitch;

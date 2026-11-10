@@ -173,6 +173,8 @@ public:
         std::vector<wxString> m_problems;       ///< Pads neither layer reaches, in words.
         std::vector<wxString> m_otherLayerPads; ///< End pads on the other layer only, reached
                                                 ///< through a via by the fan, in words.
+        std::vector<wxString> m_ownLayerPads;   ///< End pads on neither layer but one the vias
+                                                ///< reach: a via beside each, in words.
     };
 
     /// The layers of the bundle on show (or, before there is one, as they would be now).
@@ -1064,6 +1066,8 @@ private:
     int                                                 m_minViaDiameter = 0;
     int                                                 m_minViaDrill = 0;
     int                                                 m_minAnnular = 0;
+    int                                                 m_holeClearance = 0;   ///< The board's
+                                                                               ///< hole to hole.
     double                                              m_rampSlope = 1.0;
     double                                              m_rampSlopeAsked = 1.0;
     int                                                 m_minBendRadius = 0;

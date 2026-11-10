@@ -793,6 +793,23 @@ int BRAID_BUNDLE::FanHops() const
 }
 
 
+int BRAID_BUNDLE::ViaFanVias() const
+{
+    int count = 0;
+
+    for( int end = 0; end < 2; end++ )
+    {
+        for( const auto& [net, pieces] : m_fanPieces[end] )
+        {
+            for( const PIECE& piece : pieces )
+                count += piece.m_kind == PIECE_KIND::VIA;
+        }
+    }
+
+    return count;
+}
+
+
 int BRAID_BUNDLE::FanWalks() const
 {
     int count = 0;
@@ -1361,6 +1378,7 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
                             aTo.m_altFanExact[end] = aFrom.m_fanExact[end];
                             aTo.m_altFanPieces[end] = std::move( aFrom.m_fanPieces[end] );
                             aTo.m_altFanHow[end] = std::move( aFrom.m_fanHow[end] );
+                            aTo.m_altViaFanRows[end] = aFrom.m_viaFanRows[end];
                         }
                     };
 
@@ -1788,6 +1806,17 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
     // The body's copper keeps a clearance and a fan track's room from the pads
     const double keep = half + gap / 2.0 + m_params.m_clearance + gap;
 
+    // The via fan's depth: the lanes' stubs, two rows of vias a via pitch apart with their
+    // clearances either side, and a curve's run into the first
+    // ... and the curves spreading the lanes to the zig-zag's half channel (a via, a track and
+    // their clearances), at the fans' least radius
+    const double viaR = m_params.m_viaDiameter / 2.0;
+    const double halfChannel = viaR + track / 2.0 + m_params.m_clearance;
+    const double spreadBy = std::max( 0.0, lanes / 2.0 * ( halfChannel - aPitch ) );
+    const double viaRoom = gap + 2.0 * ( viaR + m_params.m_clearance ) + track / 2.0
+                           + ( m_params.m_viaDiameter + m_params.m_clearance ) + 2.0 * gap
+                           + std::sqrt( 6.0 * spreadBy * BRAID_FAN::MinRadius( m_params ) );
+
     // Pads further off than this are a long way to go, not a fan: they do not move the body
     const double reach = 4.0 * width + 20.0 * gap;
 
@@ -1915,6 +1944,12 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
 
             need = std::max( need, std::abs( rel.Dot( across ) - offset ) + escape + extent + gap
                                            + stair - depth );
+
+            // A pad off the front layer is reached through a via: room for the via fan's two
+            // staggered rows, clear of the lanes' ends and of the pads (BRAID_FAN::PlanVias())
+            if( !pad->m_onFront && m_params.m_fan.m_viaFan )
+                need = std::max( need, std::abs( rel.Dot( across ) - offset ) + extent + viaRoom
+                                               - depth );
         }
 
         // Curved: room for the delta (BRAID_FAN::DeltaDepth(), the same all along a straight)
@@ -1960,6 +1995,13 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
             }
 
             deltaFits = deltaDepth <= nearest;
+
+            // ... but the delta is for pads on the front layer; one through a via needs its room
+            for( const PAD_END* pad : near )
+            {
+                if( !pad->m_onFront && m_params.m_fan.m_viaFan )
+                    deltaFits = false;
+            }
         }
 
         if( ahead && ( need <= 0.0 || deltaFits ) )
@@ -2149,6 +2191,14 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
         key.Add( shape.m_walkMargin );
         key.Add( shape.m_walkShortcuts );
         key.Add( shape.m_walkTolerance );
+        key.Add( shape.m_viaFan * 2 + shape.m_viaInPad );
+        key.Add( shape.m_viaFanRows );
+        key.Add( shape.m_viaFanCandidates );
+        key.Add( shape.m_viaFanShifts );
+        key.Add( shape.m_viaFanMargin );
+        key.Add( shape.m_escapeSpots );
+        key.Add( m_params.m_holeClearance );
+        key.Add( m_params.m_viaDrill );
 
         for( const BRAID_FAN::NET_END& net : nets )
         {
@@ -2159,6 +2209,7 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
             key.Add( net.m_pad.m_size );
             key.Add( KiROUND( net.m_pad.m_orient * 1e6 ) );
             key.Add( net.m_pad.m_round * 4 + net.m_pad.m_onFront * 2 + net.m_pad.m_onBack );
+            key.Add( net.m_pad.m_ownLayer );
         }
 
         for( const std::vector<PAD_END>* list : { &aStart, &aEnd } )
@@ -2203,6 +2254,7 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
             m_fanPieces[end] = previous->m_fanPieces[end];
             m_fanHow[end] = previous->m_fanHow[end];
             m_fanExact[end] = previous->m_fanExact[end];
+            m_viaFanRows[end] = previous->m_viaFanRows[end];
             m_fanReused[end] = true;
         }
         else if( ( m_fanKey[end] != key.m_h || m_fanHow[end].empty() ) && previous
@@ -2210,6 +2262,7 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
         {
             m_fanPieces[end] = previous->m_altFanPieces[end];
             m_fanHow[end] = previous->m_altFanHow[end];
+            m_viaFanRows[end] = previous->m_altViaFanRows[end];
             m_fanExact[end] = exact.m_h;
             m_fanReused[end] = true;
         }
@@ -2241,6 +2294,8 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
                 m_fanHow[end].emplace_back( result.m_net, result.m_how );
                 m_fanPieces[end].emplace_back( result.m_net, std::move( result.m_pieces ) );
             }
+
+            m_viaFanRows[end] = fan.ViaFanRows();
 
             m_fanProbes += fan.Probes();
             m_probes += fan.Probes();

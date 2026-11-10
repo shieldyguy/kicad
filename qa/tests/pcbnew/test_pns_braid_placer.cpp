@@ -4323,3 +4323,41 @@ BOOST_AUTO_TEST_CASE( PeelOffsOffIsToday )
 
 
 BOOST_AUTO_TEST_SUITE_END()
+
+
+/**
+ * The trial on real boards, cut down to the footprints involved (qa/data/pcbnew/braid_trial,
+ * made by make_pads_board.py): getting into the pads at the ends.
+ */
+BOOST_FIXTURE_TEST_SUITE( PnsBraidPadsBoard, BRAID_TEST_BOARD_FIXTURE )
+
+
+/**
+ * (Trial 12) Band V: ten nets onto an FPC-like row on B.Cu only, 0.5 mm apart, other copper
+ * either side of the way in.  Every net changes layer near the pads; one row of vias a via pitch
+ * apart would not fit between the walls, so the via fan staggers them in two rows.  Every net is
+ * connected, nothing collides.
+ */
+BOOST_AUTO_TEST_CASE( ViaFanOntoBackPads )
+{
+    setUp( wxT( "braid_trial/pads_board" ) );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    picture( placer );
+
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    BOOST_REQUIRE( bundle );
+    BOOST_CHECK_EQUAL( bundle->FanGaps().size(), 0 );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK_EQUAL( placer->ConnectedNets(), 10 );
+    BOOST_CHECK_GE( bundle->ViaFanRows(), 2 );
+    BOOST_CHECK_EQUAL( bundle->ViaFanVias(), 10 );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
+BOOST_AUTO_TEST_SUITE_END()

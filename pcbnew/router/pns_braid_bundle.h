@@ -174,6 +174,13 @@ public:
         bool     m_round = false;
         bool     m_onFront = true;   ///< On the bundle's front layer.
         bool     m_onBack = false;   ///< On its back (other) layer.
+
+        /**
+         * A pad on neither of the bundle's layers (an LGA on F.Cu under a bundle on inner
+         * layers): a layer it is on that the bundle's vias reach, the fan's last track then
+         * running there from a via beside the pad; -1 (the default) for none.
+         */
+        int      m_ownLayer = -1;
     };
 
     /**
@@ -193,6 +200,11 @@ public:
         int m_clearance = 0;
         int m_viaDiameter = 0;
         int m_viaDrill = 0;
+
+        /// The least gap between two holes (IU): the fans' vias keep it from each other as well
+        /// as their copper's clearance.  0 (the default): the copper's clearance only.
+        int m_holeClearance = 0;
+
         int m_frontLayer = 0;   ///< The layer every net starts and ends on (PNS layer).
         int m_backLayer = 0;    ///< The layer the diving groups run on (PNS layer).
 
@@ -733,6 +745,12 @@ public:
     /// Fan pieces at both ends walked around something (WALKED).
     int FanWalks() const;
 
+    /// Vias of the fans at both ends (the via fans' and the hops'), peels not counted.
+    int ViaFanVias() const;
+
+    /// The most rows of the via fans at the two ends (BRAID_FAN::PlanVias()); 0 for none.
+    int ViaFanRows() const { return std::max( m_viaFanRows[0], m_viaFanRows[1] ); }
+
     /// Vias saved by nets staying on the other layer down to their end pad (DOWN).
     int ViasSaved() const;
 
@@ -909,6 +927,8 @@ private:
     bool                        m_cramped[2] = { false, false };
     std::vector<FAN_GAP>        m_fanGaps;
     bool                        m_fanReused[2] = { false, false };
+    int                         m_viaFanRows[2] = { 0, 0 };
+    int                         m_altViaFanRows[2] = { 0, 0 };
     int                         m_fanProbes = 0;
 
     /// What each end's fan was built from, and what it gave: for PARAMS::m_previous.

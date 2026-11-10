@@ -1294,7 +1294,10 @@ BOOST_AUTO_TEST_CASE( FanWalkReachesWhatNothingElseDoes )
             PNS::BRAID_PLACER*    placer = begin( wxT( "J1" ), wxT( "J2" ) );
             PNS::BRAID_FAN_PARAMS fan;
 
+            // The walk alone: no escape vias beside the pad, which reach it too
             fan.m_style = style;
+            fan.m_viaFan = false;
+            fan.m_escapeSpots = 0;
             placer->SetFanParams( fan );
 
             CLOCK::time_point t0 = CLOCK::now();
