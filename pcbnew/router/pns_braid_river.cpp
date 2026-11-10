@@ -856,8 +856,17 @@ BRAID_RIVER_BUILD::BRAID_RIVER_BUILD( const std::vector<VECTOR2I>& aSpine,
         if( !m_plan || !m_plan->IsValid() )
             return;
 
-        const int need = (int) std::ceil( ( m_plan->Width() - 1 ) / 2.0 * m_pitch + m_pitch
-                                          + 2.0 * m_bubble );
+        // The widest the lanes stand from the spine anywhere (bubbles and openings in), and a
+        // pitch inside the innermost
+        double half = ( m_plan->Width() - 1 ) / 2.0 * m_pitch + 2.0 * m_bubble;
+
+        for( const std::vector<double>& row : m_table )
+        {
+            if( !row.empty() )
+                half = std::max( { half, -row.front(), row.back() } );
+        }
+
+        const int need = (int) std::ceil( half + m_pitch );
 
         if( need <= radius )
             break;
@@ -1371,6 +1380,7 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
 
     std::vector<BRAID_RIVER::NET>        planNets;
     std::map<int, std::vector<SIDE_CONTACT>> sideContacts;
+    std::map<int, std::vector<SIDE_CONTACT>> crossings;
 
     for( const auto& [net, pads] : byNet )
     {
@@ -1467,6 +1477,26 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
             }
         }
 
+        // From one side to the other and nowhere else, its pads near each other along the
+        // river: not a lane but a crossing, straight under the river on the back layer, two
+        // vias whatever the lanes (a lane would cost about the same at its ends, and widen
+        // the river for its length).  Pads far apart along it ride a lane: a crossing would
+        // leave long curves outside the river, blind to what is there
+        if( pn.m_contacts.empty() && sides.size() == 2 && sides[0].m_side != sides[1].m_side
+            && std::abs( sides[1].m_sp - sides[0].m_sp ) < m_params.m_crossLength )
+        {
+            const double sc = std::clamp( ( sides[0].m_sp + sides[1].m_sp ) / 2.0,
+                                          m_params.m_endRoom, m_length - m_params.m_endRoom );
+
+            for( SIDE_CONTACT& c : sides )
+                c.m_s = sc;
+
+            result.m_status = "crossing";
+            m_nets.push_back( result );
+            crossings[net] = sides;
+            continue;
+        }
+
         bool hasStart = false;
 
         for( const BRAID_RIVER::CONTACT& c : pn.m_contacts )
@@ -1511,26 +1541,49 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
         {
             std::vector<SIDE_CONTACT*> evs;
 
-            for( auto& [net, sides] : sideContacts )
+            for( auto* group : { &sideContacts, &crossings } )
             {
-                for( SIDE_CONTACT& sc : sides )
+                for( auto& [net, sides] : *group )
                 {
-                    if( sc.m_side == side )
-                        evs.push_back( &sc );
+                    for( SIDE_CONTACT& sc : sides )
+                    {
+                        if( sc.m_side == side )
+                            evs.push_back( &sc );
+                    }
                 }
             }
 
-            std::sort( evs.begin(), evs.end(),
-                       []( const SIDE_CONTACT* a, const SIDE_CONTACT* b )
-                       {
-                           return a->m_s < b->m_s || ( a->m_s == b->m_s && a->m_sp < b->m_sp );
-                       } );
+            // In the order of the pads' approaches along the river, not of where the leads put
+            // the events: curves on one side outside the river cross unless their ends along
+            // the edge come in the order of their pads.  (A join leading forward and a leave
+            // leading back would otherwise swap, and their curves cross on the front layer
+            // where the plan cannot see it.)  Pads level along the river (a column) keep the
+            // leads' order: the farther leaves first, outside
+            std::stable_sort( evs.begin(), evs.end(),
+                              []( const SIDE_CONTACT* a, const SIDE_CONTACT* b )
+                              {
+                                  const long ka = std::lround( a->m_sp / 2e5 );
+                                  const long kb = std::lround( b->m_sp / 2e5 );
+
+                                  if( ka != kb )
+                                      return ka < kb;
+
+                                  return a->m_s < b->m_s;
+                              } );
 
             for( size_t k = 1; k < evs.size(); k++ )
             {
                 if( evs[k]->m_s < evs[k - 1]->m_s + m_params.m_eventGap )
                     evs[k]->m_s = evs[k - 1]->m_s + m_params.m_eventGap;
             }
+        }
+
+        for( auto& [net, sides] : crossings )
+        {
+            const double at = std::max( sides[0].m_s, sides[1].m_s );
+
+            for( SIDE_CONTACT& sc : sides )
+                sc.m_s = at;
         }
     }
 
@@ -1551,28 +1604,130 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
         }
     }
 
-    for( BRAID_RIVER::NET& pn : planNets )
-    {
-        for( const SIDE_CONTACT& sc : sideContacts[pn.m_net] )
-        {
-            BRAID_RIVER::CONTACT c;
-            c.m_side = sc.m_side;
-            c.m_s = sc.m_s;
-            c.m_id = sc.m_pad;
-            c.m_eitherLayer = aPads[sc.m_pad].m_eitherLayer;
-            pn.m_contacts.push_back( c );
-        }
-    }
-
     BRAID_RIVER::PARAMS pp;
     pp.m_reuseGap = m_params.m_reuseGap;
     pp.m_extraLanes = m_params.m_extraLanes;
     pp.m_freeStartOrder = m_params.m_freeStartOrder;
 
-    m_plan = std::make_unique<BRAID_RIVER>( planNets, m_length, pp );
+    const std::vector<BRAID_RIVER::NET> startNets = planNets;
+
+    auto makePlan =
+            [&]()
+            {
+                std::vector<BRAID_RIVER::NET> nets = startNets;
+
+                for( BRAID_RIVER::NET& pn : nets )
+                {
+                    for( const SIDE_CONTACT& sc : sideContacts[pn.m_net] )
+                    {
+                        BRAID_RIVER::CONTACT c;
+                        c.m_side = sc.m_side;
+                        c.m_s = sc.m_s;
+                        c.m_id = sc.m_pad;
+                        c.m_eitherLayer = aPads[sc.m_pad].m_eitherLayer;
+                        pn.m_contacts.push_back( c );
+                    }
+                }
+
+                m_plan = std::make_unique<BRAID_RIVER>( nets, m_length, pp );
+            };
+
+    makePlan();
 
     if( !m_plan->IsValid() )
         return;
+
+    // A dive crosses under the river straight across, a strip of the back layer at its s with a
+    // via at each end: dives stand a via pitch from each other (either side: their strips
+    // would meet) and from the events beside them on their side (the via up at the edge).  The
+    // plan says which events dive, the spacing moves them a little, the plan is made again
+    // until the dives stay the dives
+    const double divePitch = m_params.m_viaDiameter + m_params.m_clearance + 50000.0;
+
+    for( int round = 0; round < 4; round++ )
+    {
+        std::set<int> diving;   // pad ids of diving side events
+
+        for( const BRAID_RIVER::EVENT& e : m_plan->Events() )
+        {
+            if( e.m_dives && ( e.m_side == SIDE::LEFT || e.m_side == SIDE::RIGHT ) )
+                diving.insert( e.m_contact );
+        }
+
+        std::vector<SIDE_CONTACT*> all;
+
+        for( auto& [net, sides] : sideContacts )
+        {
+            for( SIDE_CONTACT& sc : sides )
+                all.push_back( &sc );
+        }
+
+        for( auto& [net, sides] : crossings )
+        {
+            for( SIDE_CONTACT& sc : sides )
+            {
+                all.push_back( &sc );
+                diving.insert( sc.m_pad );
+            }
+        }
+
+        std::sort( all.begin(), all.end(),
+                   []( const SIDE_CONTACT* a, const SIDE_CONTACT* b ) { return a->m_s < b->m_s; } );
+
+        bool   moved = false;
+        double lastDive = -1e18;
+        std::map<SIDE, double> lastSame = { { SIDE::LEFT, -1e18 }, { SIDE::RIGHT, -1e18 } };
+        std::map<SIDE, double> lastSameDive = lastSame;
+
+        for( SIDE_CONTACT* sc : all )
+        {
+            const bool dives = diving.count( sc->m_pad );
+            double     lo = lastSame[sc->m_side] + m_params.m_eventGap;
+
+            lo = std::max( lo, lastSameDive[sc->m_side] + divePitch );
+
+            if( dives )
+            {
+                lo = std::max( lo, lastDive + divePitch );
+                lo = std::max( lo, lastSame[sc->m_side] + divePitch );
+            }
+
+            if( sc->m_s < lo - 1.0 )
+            {
+                sc->m_s = std::min( lo, m_length - m_params.m_endRoom );
+                moved = true;
+            }
+
+            lastSame[sc->m_side] = sc->m_s;
+
+            if( dives )
+            {
+                lastDive = sc->m_s;
+                lastSameDive[sc->m_side] = sc->m_s;
+            }
+        }
+
+        // A crossing's two ends stand at one s
+        for( auto& [net, sides] : crossings )
+        {
+            const double at = std::max( sides[0].m_s, sides[1].m_s );
+
+            for( SIDE_CONTACT& sc : sides )
+            {
+                if( sc.m_s < at - 1.0 )
+                {
+                    sc.m_s = at;
+                    moved = true;
+                }
+            }
+        }
+
+        if( !moved )
+            break;
+
+        keepOrder();
+        makePlan();
+    }
 
     const BRAID_RIVER&         plan = *m_plan;
     const std::vector<BRAID_RIVER::EVENT>& events = plan.Events();
@@ -1844,57 +1999,87 @@ void BRAID_RIVER_BUILD::build( const std::vector<PAD>& aPads )
                 continue;
             }
 
-            via( res, A, "dive via" );
+            // A dive: straight across under the lanes outside it, a strip of the back layer at
+            // its own s (the channel router's vertical layer), up by a via beyond the edge,
+            // and from there a curve out to the pad
+            const VECTOR2D n( -t.y, t.x );
+            const VECTOR2D out = left ? -n : n;
+            const int      o = outermost( e.m_s, left, run.m_net );
+            const double   edge = o < 0 ? Offset( run.m_lane, e.m_s ) : Offset( o, e.m_s );
+            const double   qOff = edge + ( left ? -1.0 : 1.0 ) * ( viaR + clr + tw2 + 30000.0 );
+            const VECTOR2D Q = PointAt( e.m_s ) + n * qOff;
+            const double   qDist = ( P - Q ).EuclideanNorm();
+            const double   hq = m_params.m_peelHandle * qDist;
+            const double   hp = std::min( hq, std::abs( ( P - Q ).Dot( n ) ) * 0.6 + 1e5 );
+            std::vector<VECTOR2D> curve = bezier( Q, Q + out * hq, P + b * hp, P );
 
-            if( pad.m_eitherLayer )
-            {
-                track( res, pts, 1, what, away, VECTOR2D() );
-                continue;
-            }
-
-            // Up beyond the river's edge, clear of the outermost lane in use there
-            size_t q = 0;
-            bool   found = false;
-
-            for( size_t k = 1; k < pts.size(); k++ )
-            {
-                double       dq = 0.0;
-                const double sq = Project( pts[k], &dq );
-                const int    out = outermost( sq, left, run.m_net );
-                const double edge = out < 0 ? Offset( run.m_lane, sq ) : Offset( out, sq );
-                const double beyond = left ? edge - dq : dq - edge;
-
-                bool apart = true;
-
-                for( const VECTOR2D& v : placedVias )
-                    apart &= ( pts[k] - v ).EuclideanNorm() >= 2.0 * viaR + clr + 20000.0;
-
-                if( apart && beyond >= viaR + clr + tw2 + 20000.0
-                    && ( pts[k] - P ).EuclideanNorm() >= padExtent( pad ) + viaR + clr )
-                {
-                    q = k;
-                    found = true;
-                    break;
-                }
-            }
-
-            if( !found )
+            if( qDist < padExtent( pad ) + viaR + clr )
             {
                 PROBLEM p;
                 p.m_kind = "dive room";
                 p.m_net = run.m_net;
                 p.m_at = pad.m_pos;
-                p.m_words = "no room for the via up between the river's edge and the pad";
+                p.m_words = "the pad is too close to the river's edge for the via up";
                 m_problems.push_back( p );
-                q = pts.size() / 2;
             }
 
-            std::vector<VECTOR2D> back( pts.begin(), pts.begin() + q + 1 );
-            std::vector<VECTOR2D> front( pts.begin() + q, pts.end() );
-            track( res, back, 1, what, away, VECTOR2D() );
-            via( res, pts[q], "dive via" );
-            track( res, front, 0, what );
+            via( res, A, "dive via" );
+            track( res, { A, Q }, 1, what );
+
+            if( pad.m_eitherLayer )
+            {
+                track( res, curve, 1, what, out, VECTOR2D() );
+                continue;
+            }
+
+            via( res, Q, "dive via" );
+            track( res, curve, 0, what, out, VECTOR2D() );
         }
+    }
+
+    // ---- Crossings: a strip straight under the river at their s, a via each side beyond
+    // the outermost lane in use there, curves out to the pads
+    for( const auto& [net, sides] : crossings )
+    {
+        NET_RESULT&    res = *resultOf[net];
+        const double   sc = sides[0].m_s;
+        const VECTOR2D t = TangentAt( sc );
+        const VECTOR2D n( -t.y, t.x );
+        const int      lo = outermost( sc, true, -1 );
+        const double   margin = viaR + clr + tw2 + 30000.0;
+        const double   offL = ( lo < 0 ? 0.0 : Offset( lo, sc ) ) - margin;
+        const int      hi = outermost( sc, false, -1 );
+        const double   offR = ( hi < 0 ? 0.0 : Offset( hi, sc ) ) + margin;
+
+        std::vector<VECTOR2D> ends;
+
+        for( const SIDE_CONTACT& c : sides )
+        {
+            const bool     left = c.m_side == SIDE::LEFT;
+            const PAD&     pad = aPads[c.m_pad];
+            const VECTOR2D P( pad.m_pos );
+            const VECTOR2D Q = PointAt( sc ) + n * ( left ? offL : offR );
+            const VECTOR2D out = left ? -n : n;
+            double         dPad = 0.0;
+            const double   sp = Project( P, &dPad );
+            const VECTOR2D b = departure( pad, c.m_side, sp );
+            const double   dist = ( P - Q ).EuclideanNorm();
+            const double   hq = m_params.m_peelHandle * dist;
+            const double   hp = std::min( hq, std::abs( ( P - Q ).Dot( n ) ) * 0.6 + 1e5 );
+
+            ends.push_back( Q );
+
+            if( pad.m_eitherLayer )
+            {
+                track( res, bezier( Q, Q + out * hq, P + b * hp, P ), 1, "crossing", out );
+                continue;
+            }
+
+            via( res, Q, "crossing via" );
+            track( res, bezier( Q, Q + out * hq, P + b * hp, P ), 0, "crossing", out );
+        }
+
+        track( res, ends, 1, "crossing" );
     }
 }
 

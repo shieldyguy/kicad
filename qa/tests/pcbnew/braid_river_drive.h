@@ -155,6 +155,7 @@ inline bool Run( BOARD* aBoard, const json& aRiver, json& aResult, std::set<cons
     params.m_lead = aRiver.value( "lead", params.m_lead );
     params.m_reach = mmOr( "reach", (int) params.m_reach );
     params.m_localLength = mmOr( "local_length", (int) params.m_localLength );
+    params.m_crossLength = mmOr( "cross_length", (int) params.m_crossLength );
     params.m_eventGap = mmOr( "event_gap", 0 );
     params.m_reuseGap = mmOr( "reuse_gap", 0 );
     params.m_endRoom = mmOr( "end_room", (int) params.m_endRoom );

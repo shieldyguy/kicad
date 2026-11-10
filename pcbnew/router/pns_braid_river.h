@@ -255,27 +255,41 @@ private:
  *   Spine   the user's vertices, each corner rounded on a circle of m_cornerRadius (at least
  *           half the river's width plus a pitch, so the innermost lane keeps a radius).  The
  *           lanes are offsets of it: on its arcs concentric arcs.
- *   Contacts each pad is projected on the rounded spine: s and its signed distance d.  The
- *           start footprint's pads are START, the end's END; any other pad within m_reach is
- *           beside, LEFT for d < 0.  A peel-off (a leave or a tap) starts m_lead * |d| before
- *           its pad's s so its curve has room to turn; a peel-in lands as far past it.  Events
- *           on one side stand at least m_eventGap apart (the later moved on).  A net whose
- *           pads are all on one side within m_localLength of each other is LOCAL: not the
- *           river's (the ordinary router's), and so is a net with a pad out of reach.
+ *   Contacts each pad is projected on the rounded spine: s and its signed distance d, taken
+ *           at its approach (2 mm out along the way a trace leaves it).  The start footprint's
+ *           pads are START, the end's END; any other pad within m_reach is beside, LEFT for
+ *           d < 0.  A peel-off (a leave or a tap) starts m_lead * |d| before its pad's s so its
+ *           curve has room to turn; a peel-in lands as far past it.  Events on one side then
+ *           stand in the order of their pads along the river (curves outside the river cross
+ *           unless their ends on its edge keep their pads' order), at least m_eventGap apart.
+ *           A net whose pads are all on one side within m_localLength of each other is LOCAL
+ *           (not the river's), so is a net with a pad out of reach.  A net from one side to
+ *           the other, its pads within m_crossLength along the river, is a CROSSING: no lane.
+ *   Spacing dives stand a via pitch from each other and from their neighbours on their side;
+ *           the plan says which events dive, the spacing moves them a little, and the plan is
+ *           made again until the dives stay the same (a few rounds).
  *   Lanes   each net's lane from its s0 to its s1, its curve's chords through BRAID_ARCS.  At
- *           every via standing in a lane (a dive's, a back fan's) the lanes either side of it
- *           step out by m_viaBubble on a smoothstep and back: a bubble, the rest of the river
- *           still.  Bubbles add, so lanes never come closer than the pitch.
+ *           every via standing in a lane (a dive's, a back fan's) the gaps either side of it
+ *           open by a bubble on a smoothstep and close again; two vias side by side open their
+ *           gap twice.  The offsets are tabulated along the spine and opened further where the
+ *           lanes slope (two lanes a pitch apart across the spine, sloping, are closer across
+ *           themselves), so lanes keep the clearance everywhere.  The corners are rounded for
+ *           the widest the table gets.
  *   Peels   a cubic from the lane point leaving along the lane to the pad, arriving along the
  *           pad's own axis (its outward direction) when that faces the river, else coming
  *           straight from the river.  Peel-ins the same reversed, taps the same as a peel-off
- *           with the lane going on through.  A dive runs the same curve on the back layer from
- *           its lane's via to a via up beyond the river's edge (at the via's clearance from the
- *           outermost lane in use there), the front layer from there to the pad; to a
- *           through-hole pad it stays down.
- *   Fans    START pads to the lanes' first points, curves leaving the pad along the spine's
- *           first direction; the back fan nets on the back layer to a via at their lane's
- *           start.  END the same.
+ *           with the lane going on through.
+ *   Dives   the channel router's vertical layer: a via in the lane, a straight strip of the
+ *           back layer across under the lanes outside it to beyond the river's edge, a via up,
+ *           and a curve out to the pad leaving the edge square; to a through-hole pad it stays
+ *           down.  Crossings the same from edge to edge, a via at each.
+ *   Fans    START pads to the lanes' first points, curves with handles along the spine only
+ *           (so fans in order stay nested whatever their reach across); the back fan nets on
+ *           the back layer to a via at their lane's start.  END the same.  A fan net the two
+ *           layers cannot order is left out at that end (a problem, "unresolved").
+ *
+ * Not here: obstacles.  Nothing is probed: the spine is drawn clear of holes by hand, and the
+ * peels, dives and fans do not see parts, pads or holes in their way (the DRC does).
  */
 class BRAID_RIVER_BUILD
 {
@@ -304,6 +318,8 @@ public:
         double m_lead = 0.6;
         double m_reach = 25e6;
         double m_localLength = 6e6;
+        double m_crossLength = 10e6;  ///< A net from one side to the other with its pads nearer
+                                      ///< than this along the river crosses under it.
         double m_eventGap = 0.0;      ///< 0: one and a half track pitches.
         double m_reuseGap = 0.0;      ///< 0: two via pitches.
         double m_endRoom = 2e6;       ///< No side event nearer the ends than this.

@@ -170,16 +170,16 @@ soic("U3", 70.0, 14.0, top=["+3V3", "", "", "GND"], bottom=["M1", "M2", "Y1", "Y
 soic("U2", 34.0, 55.0, top=B + ["N1", "N2"] + E, bottom=["GND"] + [""] * 8 + ["+3V3"], e=4.65)
 
 # U4 below the far half: top row X1 X2 Y1 Y2 N1 N2 Z1
-soic("U4", 76.0, 53.0, top=["X1", "X2", "Y1", "Y2", "N1", "N2", "Z1"],
+soic("U4", 73.0, 56.0, top=["X1", "X2", "Y1", "Y2", "N1", "N2", "Z1"],
      bottom=["GND"] + [""] * 5 + ["+3V3"], e=2.7)
 
 # Series resistors below the river, in a column, along it
 for k in range(4):
-    r0603(f"R{k + 1}", 64.0, 45.5 + 2.4 * k, S[k], So[k])
+    r0603(f"R{k + 1}", 58.0, 48.0 + 2.4 * k, S[k], So[k])
 
 # I2C pull-ups above the river's start
-r0603("R5", 21.5, 22.0, "SDA", "+3V3")
-r0603("R6", 21.5, 24.5, "SCL", "+3V3")
+r0603("R5", 21.0, 26.5, "SDA", "+3V3", a=90)
+r0603("R6", 23.0, 26.5, "SCL", "+3V3", a=90)
 
 # Decoupling, out of the river's way
 r0603("C1", 27.0, 8.0, "+3V3", "GND", a=90)

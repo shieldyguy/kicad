@@ -255,6 +255,49 @@ and keeps the property. Worked examples: `qa/data/pcbnew/braid_test/drive_braid.
 regenerate, reopen and bend, a pin swap at J1) and `drive_braid_attention.json` (J2 moved, a
 start pad deleted: needs attention).
 
+## Rivers: one braid for most of a board
+
+A bundle entry with `"river"` instead of `"pads"` builds a **river** (`PNS::BRAID_RIVER_BUILD`,
+`pcbnew/router/pns_braid_river.h`; the model is in its header): one spine across the board, and
+every signal net with pads within reach of it routed along it, each net in the river only between
+where it joins and where it leaves. It is an experiment beside the braid, not through the placer:
+no editing steps, no obstacle probes, no detours; the copper goes into the board at once as loose
+tracks, arcs and vias, and the entry's `steps` are the board's (`drc`, ...).
+
+    { "name": "R",
+      "river": {
+        "start": "J1",                   // the start footprint: its pads fan into the river
+        "end": "J2",                     // the end footprint
+        "exclude": ["GND", "+3V3"],      // nets left to pours (default ["GND"])
+        "nets": ["A1", "A2"],            // optional: only these
+        "spine": [[66, 85], [95, 85], [110, 83], [139, 85]],
+        // optional, mm unless said: track_width, clearance, via_diameter, via_drill (0: the
+        // Default net class), corner_radius, lead (0.6: a peel starts this many pad distances
+        // before its pad), reach (25: pads further from the spine are not the river's),
+        // local_length (6: a net all on one side within this is local, not the river's),
+        // cross_length (10: a net from one side to the other with its pads nearer than this
+        // along the river crosses under it), event_gap, reuse_gap, end_room, extra_lanes,
+        // free_start_order (true), arcs (true), handle (0.45)
+      },
+      "steps": [ {"drc": {"refill_zones": true}} ] }
+
+The result is the entry's first step (`status.json`) and `<name>-river.json` in the out folder:
+`plan` in words, `summary` (`signal_nets`, `river_nets`, `nets_connected` by the board's own
+connectivity, `by_status` river / crossing / local / unreached, `lanes` against `density` (the
+least any lane assignment can have), `widest_mm` against `least_width_mm`, `planned_vias`,
+`greedy_vias` (before the improving moves), `vias`, `dives`, `unresolved`, `tracks`, `arcs`,
+`pieces`, `build_ms`), `problems`, `nets` (per net its lane, interval and events: kind, side,
+`s_mm`, pad, `dives`, `vias`, `crossed`) and `profile` (per mm along the spine: nets in the
+river, lanes in use, width).
+
+Worked example: `qa/data/pcbnew/braid_river/drive_river.json` on the board
+`make_river_board.py` writes (47 signal nets, an LQFP-48 and three SOICs about a 100 x 70 mm
+two-layer board, a GND pour on the back):
+
+    BRAID_OUT=/abs/out BRAID_JOB=$PWD/../qa/data/pcbnew/braid_river/drive_river.json \
+        ./qa/tests/pcbnew/qa_pcbnew --run_test=BraidDrive/Job --log_level=message
+
+
 ## What the driver cannot do that the GUI can
 
 - Drag in between: a drag is many frames; the driver makes each edit at once (the end state

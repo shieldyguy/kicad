@@ -352,6 +352,32 @@ BOOST_AUTO_TEST_CASE( BuildStraight )
     const PNS::BRAID_RIVER::RUN* run = b.Plan()->RunOf( 1 );
     BOOST_REQUIRE( run );
     BOOST_CHECK_EQUAL( run->m_lane, 0 );
+
+    // A net from a pad above to a pad below, near each other along the river: a crossing,
+    // no lane, two vias and a strip under the river on the back layer
+    pad( 4, 30, -8, false, false );
+    pad( 4, 33, 8, false, false );
+
+    BUILD c( { VECTOR2I( 5e6, 0 ), VECTOR2I( 75e6, 0 ) }, pads, BUILD::PARAMS() );
+
+    BOOST_REQUIRE( c.IsValid() );
+    BOOST_CHECK( !c.Plan()->RunOf( 4 ) );
+    BOOST_CHECK_EQUAL( c.Plan()->Width(), 3 );
+    BOOST_CHECK_EQUAL( c.ViaCount(), 2 );
+
+    for( const BUILD::NET_RESULT& r : c.Nets() )
+    {
+        if( r.m_net != 4 )
+            continue;
+
+        BOOST_CHECK_EQUAL( r.m_status, "crossing" );
+        int back = 0;
+
+        for( const BUILD::PIECE& p : r.m_pieces )
+            back += p.m_kind == BUILD::PIECE_KIND::TRACK && p.m_layer == 1;
+
+        BOOST_CHECK_EQUAL( back, 1 );
+    }
 }
 
 
