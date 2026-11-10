@@ -1311,7 +1311,10 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         spacing += wxT( " " ) + wxString::Format( _( "(%s mm asked: below the clearance)" ),
                                                   wxString::FromCDouble( m_laneGap / 1e6, 3 ) );
 
-    if( m_bundle->UniformPitch() )
+    if( m_bundle->UniformFallback() )
+        spacing += wxT( "; " ) + _( "one pitch throughout (shown: the spreads did not settle, "
+                                    "and this has fewer problems)" );
+    else if( m_bundle->UniformPitch() )
         spacing += wxT( "; " ) + _( "one pitch throughout" );
     else if( !m_bundle->Spreads().empty() )
         spacing += wxT( "; " ) + wxString::Format( _( "spread to %s mm at the vias" ),
@@ -1451,6 +1454,14 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
         case BRAID_BUNDLE::PROBLEM_KIND::FAN_ROOM:
             phrase = _( "the spine ends too close to the pads for a clean fan" );
+            break;
+
+        case BRAID_BUNDLE::PROBLEM_KIND::UNSETTLED:
+            phrase = count == 1 ? _( "the lanes did not spread at 1 via spot (one pitch "
+                                     "throughout did worse)" )
+                                : wxString::Format( _( "the lanes did not spread at %d via spots "
+                                                       "(one pitch throughout did worse)" ),
+                                                    count );
             break;
         }
 

@@ -342,8 +342,10 @@ public:
         NO_VIA_SPOT,    ///< An underpass found no clear spot for its vias on one side.
         OVERRUN,        ///< The stages need more spine than there is: the body runs on
                         ///< straight past the spine's end (and may not be committed).
-        FAN_ROOM        ///< (milestone 8) The spine ends too close to the pads for a clean
+        FAN_ROOM,       ///< (milestone 8) The spine ends too close to the pads for a clean
                         ///< fan, and is too short to be cut back far enough.
+        UNSETTLED       ///< (trial finding 7) The lanes did not spread to a via's pitch here
+                        ///< (the spreads did not settle), and one pitch throughout did worse.
     };
 
     struct PROBLEM
@@ -510,6 +512,10 @@ public:
     /// Built at one pitch throughout: asked for (PARAMS::m_uniformPitch), or fallen back to.
     bool UniformPitch() const { return m_uniform; }
 
+    /// (trial finding 7) One pitch throughout, fallen back to: the spreads did not settle and
+    /// that had fewer problems.  Unsettled spreads kept instead are UNSETTLED problems.
+    bool UniformFallback() const { return m_uniform && !m_params.m_uniformPitch; }
+
     /// How long a spread takes to open or close along a straight (IU).
     double RampLength() const { return m_ramp; }
 
@@ -666,6 +672,8 @@ private:
     bool   blockedBoth( const PATH& aPath, double aS0, double aS1, double aShift );
     void   flagCuts( const std::vector<VECTOR2D>& aCuts, const std::vector<VECTOR2D>& aLoops );
     int    countProblems( PROBLEM_KIND aKind ) const;
+    void   spreadUnsettled( const std::vector<VECTOR2D>& aSpine, const std::vector<VECTOR2D>& aCuts,
+                            const std::vector<VECTOR2D>& aLoops );
     void   probeObstacles();
     bool   cellBlocked( double aA, double aB, int aLayer );
     void   findUnderpasses();

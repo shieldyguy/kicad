@@ -612,6 +612,7 @@ const char* BRAID_BUNDLE::ProblemName( PROBLEM_KIND aKind )
     case PROBLEM_KIND::NO_VIA_SPOT:  return "no via spot for an underpass";
     case PROBLEM_KIND::OVERRUN:      return "stages run past the spine's end";
     case PROBLEM_KIND::FAN_ROOM:     return "too close to the pads for a clean fan";
+    case PROBLEM_KIND::UNSETTLED:    return "lanes not spread at the vias";
     }
 
     return "";
@@ -1367,7 +1368,9 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
 
     // The spreads did not settle (or, when asked, the bundle does not fit with them): the
     // bundle at one pitch, as it was before the pitch followed the vias, goes instead when that
-    // settles it (or fits).  A switch of the whole bundle, so not local: rare by design.
+    // has fewer problems (or fits).  A switch of the whole bundle, so not local: rare by design.
+    // (Trial finding 7: one pitch can be twice as wide and fit no better.)  Where the spreads
+    // did not settle is a problem of the bundle kept (spreadUnsettled()).
     PARAMS params = m_params;
     params.m_uniformPitch = true;
 
@@ -1378,7 +1381,9 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
     const int tightProbes = m_probes;
     const int uniformProbes = uniform.ProbeCount();
 
-    if( uniform.IsValid() && ( !m_settled || ( uniform.Fits() && !m_fits ) ) )
+    const bool fewer = uniform.Problems().size() < m_problems.size();
+
+    if( uniform.IsValid() && ( !m_settled ? fewer : ( uniform.Fits() && !m_fits ) ) )
     {
         *this = std::move( uniform );
         m_params.m_uniformPitch = false;
@@ -1655,6 +1660,9 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
         m_settled = settle( k, cuts, loops );
         addProblem( PROBLEM_KIND::OVERRUN, before, m_length );
     }
+
+    if( !m_settled && !m_uniform )
+        spreadUnsettled( k, cuts, loops );
 
     m_deflectedSpine.clear();
 
@@ -2569,6 +2577,75 @@ void BRAID_BUNDLE::cutLoops( std::vector<VECTOR2D>& aSpine, std::vector<VECTOR2D
         aLoops.push_back( aSpine[aSpine.size() / 2] );
         aSpine = { aSpine.front(), aSpine.back() };
     }
+}
+
+
+void BRAID_BUNDLE::spreadUnsettled( const std::vector<VECTOR2D>& aSpine,
+                                    const std::vector<VECTOR2D>& aCuts,
+                                    const std::vector<VECTOR2D>& aLoops )
+{
+    // (trial finding 7) The spreads did not settle: the lanes spread where the vias stand now
+    // all the same, the windows kept where they are, so the lanes keep their spacing at every
+    // via.  What those spreads run into is the probes' to report; the vias they were not made
+    // for in the rounds, and spreads running into an end the body was not cut for, are
+    // UNSETTLED problems.  build() keeps this or one pitch throughout, whichever has fewer.
+    std::vector<SPAN> uncovered;
+    std::vector<SPAN> snapped;
+
+    for( const SPAN& want : viaFlats() )
+    {
+        bool inside = false;
+
+        for( const SPREAD& z : m_spreads )
+            inside |= z.m_s0 <= want.m_s0 + S_EPSILON && want.m_s1 <= z.m_s1 + S_EPSILON;
+
+        if( !inside )
+            uncovered.push_back( want );
+
+        snapped.push_back( { ( std::floor( want.m_s0 / m_step ) - 1.0 ) * m_step,
+                             ( std::ceil( want.m_s1 / m_step ) + 1.0 ) * m_step } );
+    }
+
+    if( !uncovered.empty() )
+    {
+        const std::vector<WINDOW> windows = m_windows;
+        const std::vector<WINDOW> base = m_baseWindows;
+        const double              overrun = m_overrun;
+        std::vector<PROBLEM>      overruns;
+
+        for( const PROBLEM& problem : m_problems )
+        {
+            if( problem.m_kind == PROBLEM_KIND::OVERRUN )
+                overruns.push_back( problem );
+        }
+
+        m_spreads = spreadsFor( snapped );
+        geometry( aSpine );
+        flagCuts( aCuts, aLoops );
+        layoutWindows();
+        m_windows = windows;
+        m_baseWindows = base;
+        m_overrun = overrun;
+
+        for( const PROBLEM& problem : overruns )
+            addProblem( problem.m_kind, problem.m_s0, problem.m_s1 );
+    }
+
+    for( const SPAN& want : uncovered )
+        addProblem( PROBLEM_KIND::UNSETTLED, want.m_s0, want.m_s1 );
+
+    for( const SPREAD& z : m_spreads )
+    {
+        if( !std::isfinite( z.m_s0 ) && !m_params.m_spreadEnds[0] )
+            addProblem( PROBLEM_KIND::UNSETTLED, 0.0, std::min( z.m_s1, m_length ) );
+
+        if( !std::isfinite( z.m_s1 ) && !m_params.m_spreadEnds[1] )
+            addProblem( PROBLEM_KIND::UNSETTLED, std::max( z.m_s0, 0.0 ), m_length );
+    }
+
+    // Unsettled with nothing to point at: the whole body
+    if( countProblems( PROBLEM_KIND::UNSETTLED ) == 0 )
+        addProblem( PROBLEM_KIND::UNSETTLED, 0.0, m_length );
 }
 
 
