@@ -3615,7 +3615,8 @@ bool BRAID_BUNDLE::detourAll( std::vector<VECTOR2D>& aSpine )
 }
 
 
-bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, double& aLo )
+bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, double& aLo,
+                            bool aCombined )
 {
     // Detours are for the bundle where no via is near: its width and pitch there.  Corners are
     // rounded for the widest bundle wherever they are.
@@ -3646,9 +3647,13 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
     {
         for( int side = 0; side < 2; side++ )
         {
+            // (hero finding 3) Around both: the front layer open too over the widened obstacle
             if( smallest[side] < 0.0
                 && !blockedBoth( m_sp, aSpan.m_s0 - pitch, aSpan.m_s1 + pitch,
-                                 side == 0 ? d : -d ) )
+                                 side == 0 ? d : -d )
+                && ( !aCombined
+                     || frontBlocked( m_sp, aSpan.m_s0 - pitch, aSpan.m_s1 + pitch, nullptr,
+                                      side == 0 ? d : -d ) <= 0.0 ) )
             {
                 smallest[side] = d;
             }
@@ -3834,6 +3839,12 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
                 return pts;
             };
 
+    // (hero finding 3) The front layer blocked near the obstacle on the spine as it is, besides
+    // the obstacle (found once, when a detour is first checked), and the least worse detour
+    std::optional<double> before;
+    double                worseCost = std::numeric_limits<double>::max();
+    std::vector<double>   worseHits;
+
     for( const SHIFT_TRY& candidate : candidates )
     {
         const double shift = candidate.m_shift;
@@ -3917,6 +3928,38 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
                     if( blockedBoth( trial, lo, hi, 0.0 ) )
                         continue;
 
+                    // (hero finding 3) ... and when it runs into nothing on the front layer that
+                    // the spine did not (another hole, a part): else an underpass, two vias a
+                    // net, is the price.  The least such is kept for a combined try.
+                    if( !before )
+                    {
+                        const double s0 = m_sp.ArclengthAt( from ) - 2.0 * radius;
+                        const double s1 = m_sp.ArclengthAt( to ) + 2.0 * radius;
+
+                        before = std::max( 0.0, frontBlocked( m_sp, s0, s1 )
+                                                        - ( aSpan.m_s1 - aSpan.m_s0 ) );
+                    }
+
+                    std::vector<SPAN> hits;
+                    const double      cost = frontBlocked( trial, lo, hi, &hits );
+
+                    if( cost > *before + 2.0 * m_step )
+                    {
+                        if( cost < worseCost )
+                        {
+                            worseCost = cost;
+                            worseHits.clear();
+
+                            for( const SPAN& hit : hits )
+                            {
+                                worseHits.push_back( m_sp.ArclengthAt( trial.PointAt( hit.m_s0, 0.0 ) ) );
+                                worseHits.push_back( m_sp.ArclengthAt( trial.PointAt( hit.m_s1, 0.0 ) ) );
+                            }
+                        }
+
+                        continue;
+                    }
+
                     aSpine = std::move( pts );
                     m_sp = std::move( trial );
                     m_length = m_sp.Length();
@@ -3927,6 +3970,27 @@ bool BRAID_BUNDLE::deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, do
                 }
             }
         }
+    }
+
+    // (hero finding 3) Every detour ran into something on the front layer the spine did not:
+    // once, one detour around both, the obstacle widened over what the least worse one hit
+    // (only what lies near it on the spine).  Else the spot stays blocked (reported), not a
+    // detour into worse trouble.
+    if( !aCombined && !worseHits.empty() )
+    {
+        SPAN wide = aSpan;
+
+        for( double s : worseHits )
+        {
+            if( std::abs( s - ( aSpan.m_s0 + aSpan.m_s1 ) / 2.0 ) < DetourReach() )
+            {
+                wide.m_s0 = std::min( wide.m_s0, s );
+                wide.m_s1 = std::max( wide.m_s1, s );
+            }
+        }
+
+        if( wide.m_s0 < aSpan.m_s0 - S_EPSILON || wide.m_s1 > aSpan.m_s1 + S_EPSILON )
+            return deflect( aSpine, wide, aLo, true );
     }
 
     return false;
@@ -4006,6 +4070,76 @@ bool BRAID_BUNDLE::blockedBoth( const PATH& aPath, double aS0, double aS1, doubl
     }
 
     return false;
+}
+
+
+double BRAID_BUNDLE::frontBlocked( const PATH& aPath, double aS0, double aS1,
+                                   std::vector<SPAN>* aSpans, double aShift )
+{
+    const double coarse = std::max( m_step, PROBE_CELL_PITCHES * m_pitch );
+
+    aS0 = std::max( 0.0, aS0 );
+    aS1 = std::min( aPath.Length(), aS1 );
+
+    if( !m_params.m_trackBlocked || aS1 <= aS0 )
+        return 0.0;
+
+    std::vector<double> cuts = { aS0, aS1 };
+    std::vector<double> line;
+
+    for( size_t j = 0; j + 1 < aPath.m_cum.size(); j++ )
+    {
+        if( aPath.m_cum[j + 1] <= aS0 || aPath.m_cum[j] >= aS1 )
+            continue;
+
+        if( aPath.m_cum[j] > aS0 )
+            cuts.push_back( aPath.m_cum[j] );
+
+        line.clear();
+        lineBounds( aPath.m_pts[j], aPath.m_tangent[j], aPath.m_cum[j + 1] - aPath.m_cum[j],
+                    coarse, line );
+
+        for( double d : line )
+        {
+            if( aPath.m_cum[j] + d > aS0 && aPath.m_cum[j] + d < aS1 )
+                cuts.push_back( aPath.m_cum[j] + d );
+        }
+    }
+
+    std::sort( cuts.begin(), cuts.end() );
+
+    double total = 0.0;
+
+    for( size_t c = 0; c + 1 < cuts.size(); c++ )
+    {
+        if( cuts[c + 1] - cuts[c] < S_EPSILON )
+            continue;
+
+        const int every =
+                onArc( aPath.m_cum, aPath.m_onArc, ( cuts[c] + cuts[c + 1] ) / 2.0 ) ? 2 : 1;
+
+        for( int half = 0; half <= 2 * ( m_lanes - 1 ); half += every )
+        {
+            const SEG seg( toGrid( aPath.PointAt( cuts[c], offsetOf( half / 2.0, cuts[c] ) + aShift ) ),
+                           toGrid( aPath.PointAt( cuts[c + 1],
+                                                  offsetOf( half / 2.0, cuts[c + 1] ) + aShift ) ) );
+
+            m_probes++;
+
+            if( m_params.m_trackBlocked( seg, m_params.m_frontLayer, -1 )
+                || sidePadBlocked( seg, m_params.m_frontLayer, -1 ) )
+            {
+                total += cuts[c + 1] - cuts[c];
+
+                if( aSpans )
+                    aSpans->push_back( { cuts[c], cuts[c + 1] } );
+
+                break;
+            }
+        }
+    }
+
+    return total;
 }
 
 

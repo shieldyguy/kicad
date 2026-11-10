@@ -1001,8 +1001,19 @@ private:
     void   cutLoops( std::vector<VECTOR2D>& aSpine, std::vector<VECTOR2D>& aCuts,
                      std::vector<VECTOR2D>& aLoops ) const;
     bool   detourAll( std::vector<VECTOR2D>& aSpine );
-    bool   deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, double& aLo );
+    /// aCombined: a second try, the obstacle widened over what the first try's best detour
+    /// ran into (no further tries).
+    bool   deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, double& aLo,
+                    bool aCombined = false );
     bool   blockedBoth( const PATH& aPath, double aS0, double aS1, double aShift );
+
+    /**
+     * (hero finding 3) How much of aPath from aS0 to aS1 the bundle (every lane and half lane,
+     * every copper) finds blocked on the front layer: what an underpass would have to pass.
+     * aSpans, when given, gets the blocked cells.
+     */
+    double frontBlocked( const PATH& aPath, double aS0, double aS1,
+                         std::vector<SPAN>* aSpans = nullptr, double aShift = 0.0 );
     void   flagCuts( const std::vector<VECTOR2D>& aCuts, const std::vector<VECTOR2D>& aLoops );
     int    countProblems( PROBLEM_KIND aKind ) const;
     void   spreadUnsettled( const std::vector<VECTOR2D>& aSpine, const std::vector<VECTOR2D>& aCuts,

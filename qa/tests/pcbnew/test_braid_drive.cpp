@@ -3556,6 +3556,28 @@ BOOST_AUTO_TEST_CASE( HeroFanRoomBounded )
 
 
 /**
+ * Hero finding 3 (run r5): a hole a little too close to the spine got a 6.8 mm detour that ran
+ * the bundle into the next hole and a part: an underpass more, 42 vias.  A detour is now checked
+ * for the front layer blocked where the spine was not; such a detour is not taken (a combined
+ * one around both is tried), and the spot is reported blocked instead.
+ */
+BOOST_AUTO_TEST_CASE( HeroDetourNoWorse )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_detour" );
+    const json                  snap = loadJson( out / "d-1.json" );
+
+    BOOST_TEST_MESSAGE( "detour: " << snap["counts"].dump() << ", detours "
+                        << snap["detours"].dump() );
+    BOOST_CHECK_LE( snap["counts"]["vias"].get<int>(), 30 );
+    BOOST_CHECK_LE( snap["counts"]["underpasses"].get<int>(), 1 );
+
+    for( const json& d : snap["detours"] )
+        BOOST_CHECK_LT( std::abs( d["shift_mm"].get<double>() ), 3.0 );
+}
+
+
+/**
  * Hero finding 1 (run r11): a stage nudge that could not move reported ok, nudged 0.0 mm, no
  * word why: the stages stood squeezed on what is blocked, and squeezed windows took no nudges.
  * Now they go as far as the straights allow, and a nudge landing short of the spot asked for
