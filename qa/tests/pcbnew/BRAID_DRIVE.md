@@ -74,7 +74,7 @@ Each step is an object with one key.
 | `{"through_vias_only": true}` | Through vias only, whatever the layer pair; `false` allows blind and buried; `"board"` (the default) follows the board: through only when it has no blind or buried via. `used` says which. |
 | `{"unfill_zones": true}` | Drop every copper zone's fill (before the bundle's `spine` step, or after an accept). `zones`: how many. |
 | `{"delete": {"via_at": [x, y]}}`, `{"delete": {"track_at": [x, y]}}`, `{"delete": {"net": "GND", "within": [x0, y0, x1, y1]}}` | Delete the via over the point, the tracks over it, or a net's vias standing in the box and tracks lying in it, as a designer clears a corridor (before the bundle's `spine` step). `deleted` lists them; nothing there fails the step. |
-| `{"drc": true}` | KiCad's DRC on the board as it is, in process (tens of ms on a cut-down board): `errors`, `by_kind`, `warnings`, and `accepted_copper` (errors touching accepted bundles). A bundle in hand is not in the board. `{"drc": {"refill_zones": true}}` fills every copper zone again first (`refilled_zones`): stale fills give false errors. After an `accept` the board's steps (`drc`, `unfill_zones`, `delete`) still run; any other step is recorded with `skipped`. |
+| `{"drc": true}` | KiCad's DRC on the board as it is, in process (tens of ms on a cut-down board): `errors`, `by_kind`, `warnings`, and `accepted_copper` (errors touching accepted bundles). A bundle in hand is not in the board. `{"drc": {"refill_zones": true}}` fills every copper zone again first (`refilled_zones`): stale fills give false errors. After an `accept` the board's steps (`drc`, `unfill_zones`, `delete`, and the braid steps `regenerate`, `pad_net`, `move_footprint`) still run; any other step is recorded with `skipped`. |
 | `{"min_bend_radius": mm}` | The least radius the bundle's corners turn on; 0 (the default) is the bundle's own (half its width plus a pitch), and less than that is raised to it. The result's `used_mm` is the corner radius used. |
 | `{"crossing_slope": x}` | How quickly nets swap lanes in a stage: the crossing's steepest slope as a fraction of what the spacing allows, 0.9 (the default, the shortest crossing) down to 0.15; beyond is clamped (`used`). Less is a longer crossing. |
 | `{"crossing_lead": mm}` | A straight lead before and after a stage's vias, beyond what keeps the crossing clear of them; 0 (the default) adds none. |
@@ -91,7 +91,7 @@ Each step is an object with one key.
 | `{"peel_length": mm}` | Same-side exits at least this far apart; 0 (the default) is three track pitches. `used_mm` says what is used. |
 | `{"layer_change": {"at": mm, "to": "B.Cu"}}` | The whole bundle changes layer at `mm` along its rounded spine: every net vias to the bundle's other layer there (the lanes spread for the row) and carries on there to its pads, the end fan arriving on that layer. `to` must be the other layer (set `other_layer` first). Stages stand before it. `"none"` takes it back. The result's `s_mm` is where it stands (clamped to the body). One edit step: undo takes it back, a move or `"none"` is a step of its own (the GUI: V over the bundle, a pill on the spine dragged along it, double-clicked away; the panel's "Change layer" puts it half way). |
 | `{"undo": n}`, `{"redo": n}` | Step back or forward through the edits made while editing. The result's `layer_change_mm` is the layer change asked for after the step (null: none). |
-| `{"accept": true}` | Commit. Refused bundles record why and stop. Accepted copper goes into the board as real tracks and vias, and the router's world is synced again, so later bundles see it as obstacles. |
+| `{"accept": true}` | Commit. Refused bundles record why and stop. Accepted copper goes into the board as real tracks and vias, members of a braid named as the bundle (see "Braids"; `{"accept": {"generator": false}}` for loose copper), and the router's world is synced again, so later bundles see it as obstacles. `braid`: the braid as accepted. |
 
 ### Failed steps
 
@@ -207,6 +207,52 @@ Result: `p-drawn` has six exits (three a side, the outermost first), "10 of 10 n
 no collisions and no exit problems; the saved board `braid_peel_bus.kicad_pcb` loads in
 `kicad-cli pcb drc`.
 
+## Braids: an accepted bundle as a living object
+
+`{"accept": true}` makes the bundle a **braid** (`PCB_BRAID`, a generator named as the bundle):
+its tracks and vias are its members, and it keeps what shaped them (start pads, spine, stages and
+regroupings, peel exits, the layer change, the chosen other layer, every panel value, detour
+hints), so it can be edited again and built again. `{"accept": {"generator": false}}` leaves
+loose copper, as before.
+
+A bundle entry may edit an accepted braid again instead of drawing one:
+
+    { "name": "A2", "reopen": "A",        // a braid by name, or its index from 0
+      "steps": [ {"insert": [130, 60.89]}, {"move": [1, 130, 61.89]}, {"accept": true} ] }
+
+Editing begins at once on the braid's definition, its own copper out of the way of the checks
+(as the GUI's double-click on a braid does); the steps are the editing steps above; the accept
+replaces the braid's copper in place (the same braid, the same UUID). A reopened braid not
+accepted keeps its copper.
+
+Board steps on braids (run with no bundle in hand, before a spine or after an accept):
+
+| step | does |
+|---|---|
+| `{"regenerate": "A" \| 0 \| "all"}` | Update: build the braid again from its definition against the board as it is. The same copper is a no-op (`changed: false`); a bundle not clean or worse than before (a net left out that was connected, a collision, refused) keeps the old copper and the braid **needs attention**, the reason with it |
+| `{"pad_net": {"pad": "J1.3", "net": "A5"}}` or a list | change pads' nets, all at once (a pin swap, as Update PCB from schematic does), then the braids check themselves |
+| `{"move_footprint": {"ref": "J2", "by": [dx, dy]}}` | move a footprint, then the braids check themselves |
+| `{"delete": {"pad": "J1.3"}}` | delete a pad, then the braids check themselves |
+
+"Check themselves" is what pcbnew does after every change (`GENERATOR_TOOL::CheckBraids`): a
+braid whose pads changed (a start or destination pad's net or place, or a pad gone) is built
+again when the new bundle is clean and no worse, in the same undo step as the change; else it
+keeps its copper and needs attention. The same change is not tried again until the pads change
+again. The step's result has `braids_checked` (or `regenerated`): per braid `rebuilt`,
+`changed`, `why`, and `digest` (a hash of its copper: equal digests, equal copper).
+
+Snapshots, the accept's result (`braid`) and `status.json` (`braids`) describe each braid:
+`members`, `tracks`, `vias`, `status` (`ok` or `attention`) and `attention` (why), `front`,
+`other`, `nets` and `connected` (counts as built), `spine`, `digest`, and `start_pads`: per start
+pad its `net` now, its destination (`to`) and whether it `reaches` it through copper of its own
+net; `reached` counts them.
+
+In the saved board a braid is a plain group with its definition in a custom property
+(`kicad_braid`): KiCad without the braid router reads its copper as a group of tracks and vias
+and keeps the property. Worked examples: `qa/data/pcbnew/braid_test/drive_braid.json` (accept,
+regenerate, reopen and bend, a pin swap at J1) and `drive_braid_attention.json` (J2 moved, a
+start pad deleted: needs attention).
+
 ## What the driver cannot do that the GUI can
 
 - Drag in between: a drag is many frames; the driver makes each edit at once (the end state
@@ -217,4 +263,5 @@ no collisions and no exit problems; the saved board `braid_peel_bus.kicad_pcb` l
   drawing from editing; replace the spine with a later `spine` step instead.
 - Cycle the other layer with +/-: name the layer.
 - Interactive router options outside the braid (shove, walkaround of other modes), zone refill,
-  and the GUI's own undo of an accepted bundle: rerun the job without the accept.
+  and the GUI's own undo of an accepted bundle or an edit session: rerun the job without the
+  step (`BraidDrive/BraidUndoRedoSwap` checks the generator's side of undo).

@@ -1,0 +1,19 @@
+// BraidDrive: a braid's pads change under it (qa/tests/pcbnew/BRAID_DRIVE.md, "Braids").  Band
+// A accepted as a braid; J2 moved down a millimetre (the braid builds itself again to the pads
+// where they are now); then J1's pad 1 deleted (A1 would be left out: the braid keeps its
+// copper and needs attention, and an Update leaves it so).
+{
+  "board": "braid_test.kicad_pcb",
+  "out_board": "braid_test_attention.kicad_pcb",
+  "bundles": [
+    { "name": "A",
+      "pads": ["J1"],
+      "steps": [
+        {"spine": [[55, 60.89], [145, 60.89]]},
+        {"accept": true},
+        {"move_footprint": {"ref": "J2", "by": [0, 1]}},
+        {"delete": {"pad": "J1.1"}},
+        {"regenerate": "A"}
+      ] }
+  ]
+}
