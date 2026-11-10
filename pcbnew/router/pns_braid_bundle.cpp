@@ -3352,9 +3352,10 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
     // GENTLE_ARC_WIDTHS bundle widths takes a radius that makes it that long, as far as half
     // the straight left on each side of it allows (the other half is its neighbour's), never
     // less than the least radius.  Not with stages: their windows stand on the straights, and
-    // a bundle with stages is rounded for its spread width, its radius larger already.
+    // a bundle with stages is rounded for its spread width, its radius larger already; nor with
+    // nets leaving along the way, whose peels turn out of the lanes there.
     std::vector<double> gentle( aSpine.size(), 0.0 );
-    const bool          gentleOn = m_plan && m_plan->StageCount() == 0;
+    const bool          gentleOn = m_plan && m_plan->StageCount() == 0 && !m_peelOn;
 
     for( size_t i = 1; i < last; i++ )
     {

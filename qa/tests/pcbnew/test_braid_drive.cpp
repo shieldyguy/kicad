@@ -3870,6 +3870,15 @@ BOOST_AUTO_TEST_CASE( HeroGentleBendsCurve )
     }
 
     BOOST_CHECK_EQUAL( snap["collisions"]["total"].get<int>(), 0 );
+
+    // ... but not where nets leave along the way: the hero bus's peels turn out of the lanes on
+    // its gentle bends, and with them rounded wider four of them found no way to their pads
+    BRAID_DRIVE                 bus;
+    const std::filesystem::path out2 = runTrial( bus, "hero_peel" );
+    const json                  peel = loadJson( out2 / "q-1.json" );
+
+    BOOST_TEST_MESSAGE( "bus: " << peel["connected"].dump() );
+    BOOST_CHECK_EQUAL( peel["connected"]["nets"].get<int>(), 10 );
 }
 
 
