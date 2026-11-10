@@ -25,6 +25,8 @@
 #include <set>
 #include <vector>
 
+#include "pns_braid_exits.h"
+
 namespace PNS {
 
 /**
@@ -161,6 +163,90 @@ public:
     std::vector<REGROUP> Regroupings( int aNet,
                                       const std::set<int>& aLandsOnEitherLayer = {} ) const;
 
+    // ---- Exits (peel-offs) ----
+    //
+    // Build the plan from a BRAID_EXITS: start order its StartOrder(), target its
+    // TargetOrder(), due its Due().  Then give each stage a window along the spine
+    // (LayoutStages(), or the caller's own) and Schedule(): the plan learns each net's
+    // runway, places the exits, and splits the spine into stretches where the set and order
+    // of nets is fixed or moving through one stage.  With every net an END exit nothing
+    // above changes: the stretches are the stage windows and the gaps between them.
+
+    using STAGE_WINDOW = BRAID_EXITS::WINDOW;
+
+    /// How LayoutStages() spaces stages along the spine; the defaults are the prototype's px.
+    struct STAGE_LAYOUT
+    {
+        double m_start = 34.0;        ///< The first stage starts here (lo * L + 4).
+        double m_endReserve = 20.0;   ///< Stages end this far before the end, squeezed to fit.
+        double m_gap = 14.0;          ///< Between stages.
+        double m_minLength = 40.0;    ///< A stage is max( m_minLength, m_perShift * shift
+        double m_perShift = 13.0;     ///< + m_base ) long, shift the most lanes any net
+        double m_base = 18.0;         ///< moves in it.
+        double m_minSqueezed = 28.0;  ///< Squeezing stops when the longest is this long.
+
+        /// The prototype's lengths scaled from its 11 px pitch to aPitch.
+        static STAGE_LAYOUT ForPitch( double aPitch );
+    };
+
+    /**
+     * Stage windows packed from the start of a spine of length aLength, in stage order, as
+     * the prototype's layeredPlan places them before it steps around no-via zones, locked
+     * copper and underpasses (those are the board's, so the geometry adds them).  aNudges[k]
+     * (missing: 0) moves stage k later, never earlier.
+     */
+    std::vector<STAGE_WINDOW> LayoutStages( double aLength, const STAGE_LAYOUT& aLayout,
+                                            const std::vector<double>& aNudges = {} ) const;
+
+    /// With the prototype's STAGE_LAYOUT and no nudges.
+    std::vector<STAGE_WINDOW> LayoutStages( double aLength ) const;
+
+    /**
+     * Fit the exits to the stages.  Each net's need is aExits.Params().m_exitMargin past the
+     * end of the last stage that moves it (it dives, or its lane changes); the exits are
+     * placed with it (BRAID_EXITS::Place(), which pushes an exit later when the params allow).
+     * False, and nothing scheduled, when the plan is invalid, aWindows is not one per stage
+     * or aExits is not over this plan's start order.
+     */
+    bool Schedule( const BRAID_EXITS& aExits, const std::vector<STAGE_WINDOW>& aWindows );
+
+    bool Scheduled() const { return m_scheduled; }
+
+    const std::vector<STAGE_WINDOW>& Windows() const { return m_windows; }
+
+    /// Arclength each net must stay in the bundle to (0 for a net no stage moves).
+    double Need( int aNet ) const;
+    const std::map<int, double>& Needs() const { return m_need; }
+
+    /// The placed exits, by net number, and one net's.
+    const std::vector<BRAID_EXITS::EXIT>& Exits() const { return m_exits; }
+    const BRAID_EXITS::EXIT* ExitOf( int aNet ) const;
+
+    /**
+     * What the schedule cannot satisfy: LATE nets (with m_by, the arclength short of their
+     * need), PAST_END (the last stage ends within m_exitMargin of the end), CROWDED and
+     * INSIDE exits.
+     */
+    const std::vector<BRAID_EXITS::PROBLEM>& Problems() const { return m_problems; }
+
+    /// The prototype's late count: LATE side exits, plus one when a stage runs past the end.
+    int LateCount() const;
+
+    /// The bundle along the spine: consecutive stretches covering [ 0, length ].
+    const std::vector<BRAID_EXITS::STRETCH>& Stretches() const { return m_stretches; }
+
+    /// The stretch holding arclength aS, or nullptr.
+    const BRAID_EXITS::STRETCH* StretchAt( double aS ) const;
+
+    /**
+     * Nets in the bundle at arclength aS in lane order (inside a stage window, the order it
+     * moves from); empty when not scheduled.
+     */
+    std::vector<int> NetsAt( double aS ) const;
+
+    /// A net's lane among NetsAt( aS ), or -1 when it is not in the bundle there.
+    int LaneAtArc( int aNet, double aS ) const;
+
 private:
     bool inOrder( const std::vector<int>& aNets ) const;
     std::vector<std::vector<int>> autoGroups() const;
@@ -177,6 +263,14 @@ private:
     std::vector<std::vector<int>> m_groups;
     std::vector<int>              m_stageOrder;
     std::vector<std::vector<int>> m_orders;
+
+    bool                              m_scheduled = false;
+    double                            m_length = 0.0;
+    std::vector<STAGE_WINDOW>         m_windows;
+    std::map<int, double>             m_need;
+    std::vector<BRAID_EXITS::EXIT>    m_exits;
+    std::vector<BRAID_EXITS::PROBLEM> m_problems;
+    std::vector<BRAID_EXITS::STRETCH> m_stretches;
 };
 
 } // namespace PNS
