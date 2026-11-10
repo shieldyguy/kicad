@@ -142,6 +142,9 @@ public:
      */
     bool MoveSpineVertex( int aIndex, const VECTOR2I& aPos );
 
+    /// Replace the whole spine (at least two vertices) in one edit: one rebuild.
+    bool SetSpine( const std::vector<VECTOR2I>& aSpine );
+
     /**
      * Insert a spine vertex on the bundle near aP: on the drawn spine segment nearest aP, at
      * aP's foot on it.  aP must be within aReach of the bundle's rounded spine or the drawn
@@ -285,7 +288,8 @@ public:
     /**
      * Why the bundle may not be committed as it is, in words; empty when it may.  A bundle
      * whose body collides with the board or with itself (BodyCollisions(), counted here if it
-     * was not yet) is refused, as is one left on show from before an edit that gave no bundle.
+     * was not yet) is refused, as is one whose body runs past the spine's end for want of room
+     * for its stages (OVERRUN), and one left on show from before an edit that gave no bundle.
      * Committing it (CommitPlacement(), or FixRoute finishing while editing) then does nothing
      * and editing goes on.
      */
@@ -444,6 +448,9 @@ private:
 
     bool                          m_editing;
     std::vector<double>           m_stageNudges;
+
+    /// The detours of the bundle last on show, as hints for the next rebuild (hysteresis).
+    std::vector<BRAID_BUNDLE::PARAMS::DETOUR_HINT> m_detourHints;
 
     /// Hand-made groups, set by a regroup; kept as a wish while the spine gives an order they
     /// do not fit.

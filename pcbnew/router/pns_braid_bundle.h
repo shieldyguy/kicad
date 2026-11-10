@@ -41,8 +41,21 @@ namespace PNS {
  * (milestone 4) come in through two optional callbacks in PARAMS; without them the board is
  * empty and the bundle is milestone 3's.
  *
- *   Lanes   are offsets from the spine by lane index times pitch, centred on the spine.  The
- *           spine's corners are rounded (segment-approximated arcs) so offset lanes never fold.
+ *   Spine   the user's vertices are control points.  The spine the lanes follow is the one
+ *           nearest them whose curvature the bundle can take: every corner is rounded to the
+ *           full radius (half width plus a pitch, so the innermost lane keeps a pitch of
+ *           radius).  Where neighbouring corners have no room for that on the segment between
+ *           them the spine cuts them: two turns the same way merge into one corner where the
+ *           outer segments meet; an S-bend slides its two corners apart along the outer
+ *           segments until the middle one is long enough; a corner next to an end slides along
+ *           its far segment.  Only when none of that fits (a turn back on itself, a hairpin
+ *           tighter than twice the radius, a sawtooth of tiny segments) is a vertex dropped,
+ *           reported (CORNER) when the spine then passes more than half a width from it.  Where the rounded spine comes back within a bundle
+ *           width of itself further along than half a turn, the loop between is cut straight
+ *           across (CORNER too).  So lanes, offsets of a spine whose curvature and reach both
+ *           hold a half width plus a pitch, never fold or cross: no spine the user can drag to
+ *           gives copper through itself.  The ends stay where the user put them.
+ *   Lanes   are offsets from that spine by lane index times pitch, centred on it.
  *   Orders  the start lane order is the start pads' order across the first spine direction,
  *           the target order the end pads' order across the last one; BRAID_PLAN does the rest.
  *   Stages  one window per plan stage, one after another along the spine, on straight
@@ -51,7 +64,10 @@ namespace PNS {
  *           lane before the stage to its lane after it (smoothstep, as the prototype's
  *           laneAt), and the group surfaces by a via at the window end.  The motion is held
  *           off the vias by a lead at both ends of the window, so every via sits where all
- *           lanes are still.
+ *           lanes are still.  Windows that do not fit clear of the obstacles stand on the
+ *           straights regardless (SQUEEZED, where they stand on something); when even the
+ *           straights are too short the last one runs on past the spine's end until they fit
+ *           (OVERRUN).  The motion is never steeper than the spacing allows.
  *   Nudges  (milestone 5) the user may slide a stage along the spine: PARAMS::m_stageNudges
  *           asks for an offset from where the layout put the window by itself, and the window
  *           takes the legal spot nearest that, never passing its neighbours.
@@ -63,24 +79,22 @@ namespace PNS {
  *           too); blocked cells are bisected down to half a track width and become blocked
  *           spans.  Cell bounds sit at fixed steps along each straight's own line, so a
  *           stretch of spine that did not move probes exactly as before (the placer caches
- *           probe answers across rebuilds; the probes themselves are unchanged).  Probes in the runways know which net rides each lane and let that net's
- *           own copper through; in the body every copper counts.
- *   Push-off  a span blocked on both layers (a hole, a via, a through-hole pad) is passed
- *           sideways, wherever on the spine it lies: the stretch of spine around it is shifted
- *           to the side that needs the smaller shift (probed along the rounded spine, around
- *           its corners too), far enough that the whole shifted bundle is no longer blocked on
- *           both layers there.  A spine corner on that stretch moves out or in with it, by its
- *           miter.  A ramp leaves the spine before the stretch and one rejoins it after; they
- *           may cross a corner (the corner goes), start at a corner when they would end too
- *           close to it, steepen up to 60 degrees and shorten their lead near the spine's ends
- *           or a corner, and run straight to a moved corner when it is too close to their own
- *           bend.  The corner rounding above makes every bend, so every rule of a rounded spine
- *           holds.  A detour is tried only when it sharpens no corner, and kept only when the
- *           bundle built on it has fewer spans blocked on both layers and none on the detour.
- *           An obstacle that needs more than MAX_DEFLECT_WIDTHS bundle widths, or whose every
- *           detour is itself blocked, stays a problem.  The deflected spine is what everything
- *           below follows; the user's spine itself is not changed, though a moved corner is no
- *           longer on the deflected one.
+ *           probe answers across rebuilds).  Probes in the runways know which net rides each
+ *           lane and let that net's own copper through; in the body every copper counts.
+ *   Detours  a stretch blocked on both layers (a hole, a via, a through-hole pad) is passed
+ *           sideways, one obstacle at a time and locally: blocked stretches closer than
+ *           JOIN_DETOUR_WIDTHS bundle widths are one obstacle; for it the smallest shift on
+ *           each side that leaves the bundle's corridor open on a layer is found by probing
+ *           only around it, the smaller taken (a tie goes left, the left of the spine's
+ *           direction, unless PARAMS::m_detourHints asks for the other side within
+ *           DETOUR_HYSTERESIS_WIDTHS widths), the control points around it are shifted with a
+ *           ramp in and out, the spine refitted, and the detour kept when the bundle along it
+ *           is not blocked on both layers anywhere between its ramps (probed there, nowhere
+ *           else).  Else the next shift, up to MAX_DEFLECT_WIDTHS widths; else the obstacle
+ *           stays a problem (BLOCKED_BOTH).  Obstacles are taken from the spine's end back, so
+ *           a detour leaves everything before it as it was.  What the bundle does at an
+ *           obstacle therefore depends only on the obstacle and the spine within DetourReach()
+ *           of it along the spine: no trial budget, nothing far away.
  *   Underpasses  a span blocked on the front layer and open on the back one: every net dives
  *           before it and surfaces after it, at the nearest spots where every lane's via is
  *           clear, lane order unchanged.  Blocked on the back layer only: no stage there.
@@ -135,6 +149,21 @@ public:
          * automatic groups are (Plan()->UsesHandMadeGroups() says which).
          */
         std::optional<std::vector<std::vector<int>>> m_groups;
+
+        /**
+         * Hysteresis for detours, kept by the caller (the placer passes the detours of the
+         * bundle on show): an obstacle whose middle is within a bundle width of a hint's
+         * m_at passes on the hint's side (m_side, +1 left of the spine's direction, -1 right)
+         * unless the other side needs a shift smaller by more than DETOUR_HYSTERESIS_WIDTHS
+         * bundle widths.  Without hints the result depends on nothing but the spine.
+         */
+        struct DETOUR_HINT
+        {
+            VECTOR2I m_at;
+            int      m_side;
+        };
+
+        std::vector<DETOUR_HINT> m_detourHints;
     };
 
     /// A stretch of the rounded spine, in arclength (IU).
@@ -146,10 +175,12 @@ public:
 
     enum class PROBLEM_KIND
     {
-        CORNER,         ///< A corner got less than the full radius.
-        SQUEEZED,       ///< The stages did not fit around the obstacles and were squeezed.
+        CORNER,         ///< A turn too tight for the bundle: the spine was cut there.
+        SQUEEZED,       ///< The stages did not fit around the obstacles: they stand on it.
         BLOCKED_BOTH,   ///< Copper on both layers across the bundle: it cannot pass there.
-        NO_VIA_SPOT     ///< An underpass found no clear spot for its vias on one side.
+        NO_VIA_SPOT,    ///< An underpass found no clear spot for its vias on one side.
+        OVERRUN         ///< The stages need more spine than there is: the body runs on
+                        ///< straight past the spine's end (and may not be committed).
     };
 
     struct PROBLEM
@@ -193,6 +224,7 @@ public:
         VECTOR2I m_from;    ///< Where the detour leaves the spine it deflects.
         VECTOR2I m_to;      ///< Where it rejoins it.
         double   m_shift;   ///< Sideways, to the left of the spine's direction (IU).
+        VECTOR2I m_at;      ///< The middle of the obstacle's stretch on the spine before it.
     };
 
     /// A stage window along the rounded spine, in arclength (IU).
@@ -216,10 +248,11 @@ public:
     bool IsValid() const { return m_valid; }
 
     /**
-     * False when the geometry had to give way: a corner got less than the full radius (its
-     * segments were too short), the stages did not fit on the open straight stretches between
-     * the runways and were squeezed, or an obstacle could not be passed.  The runs are still
-     * built, but spacing and clearance are not promised.  Problems() says where and why.
+     * False when the geometry had to give way: a turn too tight for the bundle was cut, the
+     * stages did not fit on the open straight stretches (they stand on what is blocked, or the
+     * body runs on past the spine's end), or an obstacle could not be passed.  The runs are
+     * still built, lanes never closer than the spacing; clearance to the board is not promised
+     * where a problem is.  Problems() says where and why.
      */
     bool Fits() const { return m_fits; }
 
@@ -250,8 +283,21 @@ public:
     /// The rounded spine, start first.
     const std::vector<VECTOR2I>& RoundedSpine() const { return m_roundedSpine; }
 
-    /// The spine the lanes follow before rounding: the user's vertices plus the detours'.
+    /**
+     * The spine the lanes follow before rounding: the user's vertices as fitted to the
+     * bundle's curvature (cut corners merged, slid or dropped), plus the detours'.
+     */
     const std::vector<VECTOR2I>& DeflectedSpine() const { return m_deflectedSpine; }
+
+    /// A bundle width: the outermost lanes' distance plus a pitch.
+    double Width() const { return 2.0 * HalfWidth() + m_pitch; }
+
+    /**
+     * How far along the spine from an obstacle's blocked stretch its detour may reach: the
+     * longest ramp at the largest shift, its lead and corners, and the joining distance.
+     * Nothing further away changes how the bundle passes the obstacle.
+     */
+    double DetourReach() const;
 
     /// The detours taken around what is blocked on both layers, in the order they were found.
     const std::vector<DEFLECTION>& Deflections() const { return m_deflections; }
@@ -308,14 +354,33 @@ public:
     double HalfWidth() const { return ( m_lanes - 1 ) / 2.0 * m_pitch; }
 
 private:
+    /// A polyline with per segment tangents, normals and arclengths: the rounded spine.
+    struct PATH
+    {
+        std::vector<VECTOR2D> m_pts;
+        std::vector<VECTOR2D> m_tangent;
+        std::vector<VECTOR2D> m_normal;
+        std::vector<double>   m_cum;
+        std::vector<bool>     m_onArc;
+
+        double   Length() const { return m_cum.empty() ? 0.0 : m_cum.back(); }
+        VECTOR2D PointAt( double aS, double aOffset ) const;
+        VECTOR2D VertexAt( int aVertex, double aOffset ) const;
+        double   ArclengthAt( const VECTOR2D& aP, double* aDistance = nullptr ) const;
+    };
+
     void   build( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                   const std::vector<VECTOR2I>& aSpine );
-    void   roundSpine( const std::vector<VECTOR2D>& aSpine );
-    void   pushOff( std::vector<VECTOR2D>& aSpine,
-                    const std::function<void( const std::vector<VECTOR2D>& )>& aShape );
-    bool   deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, int aSpans, int& aTrials,
-                    const std::function<void( const std::vector<VECTOR2D>& )>& aShape );
-    bool   shiftBlockedBoth( double aS0, double aS1, double aShift );
+    void   setPitch( int aPitch );
+    void   roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
+                      std::vector<std::pair<int, int>>* aSharpened ) const;
+    void   geometry( const std::vector<VECTOR2D>& aSpine );
+    void   cutLoops( std::vector<VECTOR2D>& aSpine, std::vector<VECTOR2D>& aCuts,
+                     std::vector<VECTOR2D>& aLoops ) const;
+    bool   detourAll( std::vector<VECTOR2D>& aSpine );
+    bool   deflect( std::vector<VECTOR2D>& aSpine, const SPAN& aSpan, double& aLo );
+    bool   blockedBoth( const PATH& aPath, double aS0, double aS1, double aShift );
+    void   flagCuts( const std::vector<VECTOR2D>& aCuts, const std::vector<VECTOR2D>& aLoops );
     int    countProblems( PROBLEM_KIND aKind ) const;
     void   probeObstacles();
     bool   cellBlocked( double aA, double aB, int aLayer );
@@ -334,8 +399,7 @@ private:
 
     double   laneAt( int aNet, double aS ) const;
     double   offsetOf( double aLane ) const;
-    VECTOR2D pointAt( double aS, double aOffset ) const;
-    VECTOR2D vertexAt( int aVertex, double aOffset ) const;
+    VECTOR2D pointAt( double aS, double aOffset ) const { return m_sp.PointAt( aS, aOffset ); }
 
     PARAMS                      m_params;
     bool                        m_valid;
@@ -350,18 +414,13 @@ private:
     double                      m_step;     ///< Finest obstacle resolution along the spine.
     mutable int                 m_probes;
 
-    // The rounded spine: vertices, per segment unit tangent and left normal, cumulative
-    // arclength at each vertex, and whether a segment belongs to a rounded corner.
-    std::vector<VECTOR2D>       m_path;
-    std::vector<VECTOR2D>       m_tangent;
-    std::vector<VECTOR2D>       m_normal;
-    std::vector<double>         m_cum;
-    std::vector<bool>           m_onArc;
+    PATH                        m_sp;       ///< The rounded spine.
+    bool                        m_ignoreObstacles;   ///< Windows: on the straights regardless.
+    double                      m_overrun;  ///< More spine the stages need, when they do.
     std::vector<VECTOR2I>       m_roundedSpine;
     std::vector<VECTOR2I>       m_deflectedSpine;
     std::vector<DEFLECTION>     m_deflections;
 
-    std::vector<std::pair<int, int>> m_corners;   ///< Path vertices of sharpened corners.
     std::vector<SPAN>           m_straights;      ///< Straight stretches of the rounded spine.
 
     std::vector<SPAN>           m_blockedFront;

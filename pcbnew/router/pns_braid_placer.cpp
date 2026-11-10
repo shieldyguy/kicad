@@ -105,6 +105,7 @@ bool BRAID_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
     m_idle = false;
     m_editing = false;
     m_stageNudges.clear();
+    m_detourHints.clear();
     m_groups.reset();
     m_regroupOptions.clear();
     m_regroupShown.clear();
@@ -470,8 +471,13 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
             break;
 
         case BRAID_BUNDLE::PROBLEM_KIND::CORNER:
-            phrase = count == 1 ? _( "a corner too tight" )
-                                : wxString::Format( _( "%d corners too tight" ), count );
+            phrase = count == 1 ? _( "a turn too tight for the bundle, cut" )
+                                : wxString::Format( _( "%d turns too tight for the bundle, cut" ),
+                                                    count );
+            break;
+
+        case BRAID_BUNDLE::PROBLEM_KIND::OVERRUN:
+            phrase = _( "the stages need more spine: the body runs past its end" );
             break;
 
         case BRAID_BUNDLE::PROBLEM_KIND::NO_VIA_SPOT:
@@ -526,6 +532,17 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
     std::shared_ptr<BRAID_BUNDLE> last = std::move( m_bundle );
     std::vector<LINE>             lastLines = std::move( m_bundleLines );
     std::vector<NET_HANDLE>       lastNets = std::move( m_bundleNets );
+
+    // Hysteresis for detours: each obstacle passed on the side the bundle on show passes it,
+    // unless the other side has become clearly better.  Kept here, not in the bundle, so the
+    // bundle stays a function of what it is given.
+    if( last )
+    {
+        m_detourHints.clear();
+
+        for( const BRAID_BUNDLE::DEFLECTION& d : last->Deflections() )
+            m_detourHints.push_back( { d.m_at, d.m_shift > 0.0 ? 1 : -1 } );
+    }
 
     m_marks.clear();
     buildFresh( aWithHead );
@@ -591,6 +608,15 @@ wxString BRAID_PLACER::CommitRefusal() const
     {
         return _( "Not accepted: the spine as it is gives no bundle (the last one is shown); "
                   "move the vertex back" );
+    }
+
+    for( const BRAID_BUNDLE::PROBLEM& problem : m_bundle->Problems() )
+    {
+        if( problem.m_kind == BRAID_BUNDLE::PROBLEM_KIND::OVERRUN )
+        {
+            return _( "Not accepted: the stages need more spine than there is (the body runs "
+                      "past the spine's end); lengthen the spine or regroup" );
+        }
     }
 
     const int body = BodyCollisions();
@@ -752,6 +778,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
             };
 
     params.m_stageNudges = m_stageNudges;
+    params.m_detourHints = m_detourHints;
 
     // Hand-made groups in bundle nets; a net that dropped out (no end pad) drops from its group
     if( m_groups )
@@ -944,6 +971,25 @@ void BRAID_PLACER::countCollisions() const
             m_marks.push_back( mark );
         }
     }
+
+    // The scratch node owns these items, so the resolver cached their clearances by address.
+    // They die with the scratch node and the next count reuses the addresses: forget them, or
+    // a later count reads another pair's clearance (phantom and missed collisions).
+    if( RULE_RESOLVER* resolver = Router()->GetRuleResolver() )
+    {
+        std::vector<const ITEM*> items;
+
+        for( const auto& [item, body] : added )
+        {
+            items.push_back( item );
+
+            // A via's hole is an item of its own, cached by its own address
+            if( item->Kind() == ITEM::VIA_T && static_cast<VIA*>( item )->Hole() )
+                items.push_back( static_cast<VIA*>( item )->Hole() );
+        }
+
+        resolver->ClearCacheForItems( items );
+    }
 }
 
 
@@ -1044,6 +1090,22 @@ bool BRAID_PLACER::MoveSpineVertex( int aIndex, const VECTOR2I& aPos )
     if( m_spine[aIndex] != aPos )
     {
         m_spine[aIndex] = aPos;
+        rebuildBranch();
+    }
+
+    return true;
+}
+
+
+bool BRAID_PLACER::SetSpine( const std::vector<VECTOR2I>& aSpine )
+{
+    if( !IsEditing() || aSpine.size() < 2 )
+        return false;
+
+    if( m_spine != aSpine )
+    {
+        m_spine = aSpine;
+        m_head = m_spine.back();
         rebuildBranch();
     }
 
