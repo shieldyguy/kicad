@@ -660,9 +660,11 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
             if( e.m_net != s.m_net )
                 continue;
 
-            // Each pad's way out toward the other row, its run straight out of it
-            const VECTOR2D sx = BRAID_FAN::ExitOf( s, to - VECTOR2D( s.m_pos ), out );
-            const VECTOR2D ex = BRAID_FAN::ExitOf( e, from - VECTOR2D( e.m_pos ), -out );
+            // Each pad's way out toward the other row, its run straight out of it (ExitOf()
+            // takes the way out of the body toward the pad: away from the other row)
+            // A round or square pad at the end comes in parallel to the start pad's run
+            const VECTOR2D sx = BRAID_FAN::ExitOf( s, to - VECTOR2D( s.m_pos ), -out );
+            const VECTOR2D ex = BRAID_FAN::ExitOf( e, from - VECTOR2D( e.m_pos ), sx );
 
             // Rows facing: each pad leaves toward the other row
             if( sx.Dot( out ) < 0.7 || ex.Dot( -out ) < 0.7 || !s.m_onFront || !e.m_onFront )
@@ -704,8 +706,8 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
                                              {
                                                  return aP.m_net == nets.front().m_net;
                                              } );
-    const VECTOR2D leave = BRAID_FAN::ExitOf( firstStart, to - VECTOR2D( firstStart.m_pos ), out );
-    const VECTOR2D arrive = -BRAID_FAN::ExitOf( firstEnd, from - VECTOR2D( firstEnd.m_pos ), -out );
+    const VECTOR2D leave = BRAID_FAN::ExitOf( firstStart, to - VECTOR2D( firstStart.m_pos ), -out );
+    const VECTOR2D arrive = -BRAID_FAN::ExitOf( firstEnd, from - VECTOR2D( firstEnd.m_pos ), leave );
 
     VECTOR2D origin( 0, 0 );
     VECTOR2D end( 0, 0 );
@@ -714,16 +716,6 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
     {
         origin += net.m_startExit / (double) nets.size();
         end += net.m_endExit / (double) nets.size();
-    }
-
-    // Every start exit on one line across the way out, every end exit on one across the way in
-    for( const NET& net : nets )
-    {
-        if( std::abs( ( net.m_startExit - origin ).Dot( leave ) ) > 1.0
-            || std::abs( ( net.m_endExit - end ).Dot( arrive ) ) > 1.0 )
-        {
-            return;
-        }
     }
 
     if( ( end - origin ).Dot( leave ) < m_params.m_trackWidth + m_params.m_clearance )

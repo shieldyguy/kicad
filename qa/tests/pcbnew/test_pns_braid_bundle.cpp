@@ -4015,6 +4015,21 @@ BOOST_AUTO_TEST_CASE( FacingRowsPadToPad )
 
     padsPicture( old, p, starts, ends, nullptr, "_before" );
     padsPicture( bundle, p, starts, ends, nullptr, "", "facing rows: no body, nested curves" );
+
+    // The same onto a DIP's round through-hole pads (their way in straight toward the fingers)
+    for( BUNDLE::PAD_END& pad : ends )
+    {
+        pad.m_size = VECTOR2I( mm( 1.6 ), mm( 1.6 ) );
+        pad.m_round = true;
+        pad.m_onBack = true;
+    }
+
+    BUNDLE round( starts, ends, spine, p );
+
+    BOOST_CHECK( round.Direct() );
+    BOOST_CHECK_EQUAL( round.FanGaps().size(), 0 );
+    checkBundle( round, starts, ends, p, 0 );
+    padsPicture( round, p, starts, ends, nullptr, "_round", "facing rows onto round pads" );
 }
 
 
