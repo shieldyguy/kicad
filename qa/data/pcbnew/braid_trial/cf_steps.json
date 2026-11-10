@@ -1,0 +1,69 @@
+{
+ "board": "cf_leak.kicad_pcb",
+ "bundles": [
+  {
+   "name": "BOARD",
+   "pads": [
+    "MCU_PORT201.18",
+    "MCU_PORT201.20",
+    "MCU_PORT201.22",
+    "MCU_PORT201.24"
+   ],
+   "steps": [
+    {
+     "unfill_zones": true
+    },
+    {
+     "drc": true
+    },
+    {
+     "delete": {
+      "via_at": [
+       148.5,
+       118
+      ]
+     }
+    },
+    {
+     "delete": {
+      "net": "GND",
+      "within": [
+       135,
+       110,
+       146,
+       122
+      ]
+     }
+    },
+    {
+     "delete": {
+      "track_at": [
+       1,
+       1
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "TWINS",
+   "pads": [
+    "SW201.1#2",
+    "SW201.2@B.Cu"
+   ],
+   "steps": [
+    {
+     "snapshot": "nothing yet"
+    }
+   ]
+  },
+  {
+   "name": "NO_THIRD",
+   "pads": [
+    "SW201.1#3",
+    "SW201.2"
+   ],
+   "steps": []
+  }
+ ]
+}

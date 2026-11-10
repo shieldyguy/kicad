@@ -17,6 +17,7 @@ the snapshot says is what the tool's message panel would say.
 
 - `BRAID_JOB` names the job. Without it, `BraidDrive/Job` does nothing.
 - `BRAID_OUT=/abs/dir`, when set, is the out folder whatever the job says.
+- `BRAID_PROFILE=1`: each step's result gets `profile`, the bundle builds' time per phase.
 - `--log_level=message` prints one line per step (ok, or why not) and one per bundle.
 - `BraidDrive/Example` runs the checked-in example below to a temporary folder; it runs with
   every `--run_test='Pns*,BraidDrive'` so the driver cannot rot.
@@ -37,8 +38,12 @@ the board-local numbers of `make_board.py`; add its `OX, OY`). Spine vertices ar
       "out_board": "out.kicad_pcb",     // optional; relative: to out_dir
       "bundles": [
         { "name": "A",
-          "pads": ["J1"],               // every pad of a footprint, or named pads ["J1.1", ...]
-          "layer": "F.Cu",              // optional: the front (start) layer, F.Cu by default
+          "pads": ["J1"],               // every pad of a footprint, or named pads ["J1.1", ...];
+                                        // of pads sharing a number, "J1.3@B.Cu" (the one on
+                                        // that layer) or "J1.3#2" (the second in the footprint)
+          "layer": "F.Cu",              // optional: the front (start) layer, F.Cu by default;
+                                        // start pads on another layer start there (the spine
+                                        // step's result says "layer" and a "note")
           "layer_pair": ["F.Cu", "In2.Cu"],   // optional: the routing layer pair (the frame's);
                                               // none by default: the other layer falls back
                                               // to the opposite outer layer
@@ -66,6 +71,10 @@ Each step is an object with one key.
 | `{"via_diameter": mm}`, `{"via_drill": mm}` | The bundle's vias; 0 is the rules' via. Raised to the rules' minimums, the diameter to the drill plus the board's least annular ring both sides. The lanes spread to the via pitch at the vias, so the diameter moves the spread width. |
 | `{"ramp_slope": x}` | How steeply the lanes spread at vias and close again: the outermost lane's rise over run, 1 (the default) is 45 degrees; taken between 0.05 and 1. Gentler is a longer ramp. |
 | `{"uniform_pitch": true}` | One pitch throughout (the via pitch the whole way, no spreads). |
+| `{"through_vias_only": true}` | Through vias only, whatever the layer pair; `false` allows blind and buried; `"board"` (the default) follows the board: through only when it has no blind or buried via. `used` says which. |
+| `{"unfill_zones": true}` | Drop every copper zone's fill (before the bundle's `spine` step, or after an accept). `zones`: how many. |
+| `{"delete": {"via_at": [x, y]}}`, `{"delete": {"track_at": [x, y]}}`, `{"delete": {"net": "GND", "within": [x0, y0, x1, y1]}}` | Delete the via over the point, the tracks over it, or a net's vias standing in the box and tracks lying in it, as a designer clears a corridor (before the bundle's `spine` step). `deleted` lists them; nothing there fails the step. |
+| `{"drc": true}` | KiCad's DRC on the board as it is, in process (tens of ms on a cut-down board): `errors`, `by_kind`, `warnings`, and `accepted_copper` (errors touching accepted bundles). A bundle in hand is not in the board. |
 | `{"min_bend_radius": mm}` | The least radius the bundle's corners turn on; 0 (the default) is the bundle's own (half its width plus a pitch), and less than that is raised to it. The result's `used_mm` is the corner radius used. |
 | `{"crossing_slope": x}` | How quickly nets swap lanes in a stage: the crossing's steepest slope as a fraction of what the spacing allows, 0.9 (the default, the shortest crossing) down to 0.15; beyond is clamped (`used`). Less is a longer crossing. |
 | `{"crossing_lead": mm}` | A straight lead before and after a stage's vias, beyond what keeps the crossing clear of them; 0 (the default) adds none. |
@@ -90,7 +99,7 @@ run goes on with the next bundle.
 
 - `status.json`: per bundle, every step with `ok`, its reason when not, and what it returned
   (`vertex` for insert, `nudged_mm`, the regroup `options` and `chosen`, `tracks`/`vias`/
-  `tracks_per_layer` for accept, `ms`); then `accepted`, `failed`, `why`.
+  `tracks_per_layer` for accept, by standard layer names, with `layer_names` the board's own where it has its own, `ms`); then `accepted`, `failed`, `why`.
 - `board.svg` / `.png`: the whole board at the end, accepted bundles in layer colours and
   named, footprints labelled.
 - `out_board` (when asked): the board with every accepted bundle, saved by KiCad's own writer,
@@ -115,13 +124,13 @@ JSON fields (all positions `[x, y]` in board mm, `s_mm` arclength along the bund
 | `editing`, `stale`, `fits`, `undo_steps`, `redo_steps` | state; `stale`: the spine as it is gives no bundle and the last one is shown (cannot be accepted) |
 | `nets` | bundle nets, in bundle order |
 | `counts` | nets, vias, stages, detours, underpasses, left_out |
-| `problems` | `kind` (CORNER, SQUEEZED, BLOCKED_BOTH, NO_VIA_SPOT, OVERRUN, FAN_ROOM, PAD_LAYER), `words`, `from`/`to`/`at`, `s_mm` |
-| `collisions` | `total`, `body`, `fans`, and `list`: where (body/fan), net, piece (segment/via), layer, from/to or at, and `hits` (`what`: "pad J1.3", "hole H2", "track", "via", "bundle piece"; its kind, net, layers) |
+| `problems` | `kind` (CORNER, SQUEEZED, BLOCKED_BOTH, NO_VIA_SPOT, OVERRUN, FAN_ROOM, UNSETTLED: the lanes did not spread at a via spot and one pitch throughout did worse, PAD_LAYER), `words`, `from`/`to`/`at`, `s_mm` |
+| `collisions` | `total`, `body`, `fans`, and `list`: where (body/fan), net, piece (segment/via), layer, from/to or at, and `hits` (`what`: "pad J1.3", "hole H2", "track", "via", "bundle piece", "keepout X", "board edge"; its `kind`: pad, segment, via, hole, keepout, zone, board edge, or the item's class; net, layers) |
 | `left_out` | nets a fan could not reach cleanly: net, end (start/end), lane end, pad. They stay ratsnest; accepting is not refused for them |
 | `runs` | per net: its pads, how each fan reached its pad (STRAIGHT, SHAPED, HOP, DOWN, WALKED, NONE), whether it dives |
 | `track_mm_per_layer`, `via_count` | copper totals |
-| `width_mm` | `plain` (bundle width on tight stretches), `at_vias` (spread), the two pitches, `lane_gap`, `lane_gap_raised`, `uniform_pitch`, `spreads` |
-| `sizes` | `track_width_mm` and `track_width_min_mm` (the rules'), `via_diameter_mm`, `via_drill_mm`, `via_min_mm` (diameter, drill), `ramp_slope`, `ramp_mm` (a spread's ramp length) |
+| `width_mm` | `plain` (bundle width on tight stretches), `at_vias` (spread), the two pitches, `lane_gap`, `lane_gap_raised`, `uniform_pitch`, `uniform_fallback` (one pitch because the spreads did not settle and that had fewer problems), `spreads` |
+| `sizes` | `track_width_mm` and `track_width_min_mm` (the rules'), `via_diameter_mm`, `via_drill_mm`, `via_min_mm` (diameter, drill), `clearance_mm` and `via_clearance_mm` (the rules' between the bundle nets, custom rules too), `mixed_widths` (each net its class's width; `runs[].width_mm`), `ramp_slope`, `ramp_mm` (a spread's ramp length) |
 | `shape` | `min_bend_radius_mm` (asked; 0 the bundle's own), `own_bend_radius_mm`, `corner_radius_mm` (used), `crossing_slope`, `crossing_lead_mm`, and `fan`: `style` ("curved" or "45"), `min_radius_mm` (used), `stagger`, `handle`, `pad_run_mm` |
 | `hints` | `arrival`: per end where arriving from the other side would need fewer stage vias, `end` (start/end), `vias` (now), `mirrored_vias` (BRAID_PLAN with that end's order reversed); `underpass`: per underpass going round the end of its crossing track would avoid, `underpass` (index), `at`, `vias` (two a net), `net`, `track_end`, `end_distance_mm` (from the bundle's edge), `tracks`. Empty when there is no cheaper way; the status says the same in words (`Approach`, `Underpass`) |
 | `plan` | the plan text ("F.Cu A1 A2; B.Cu (A3 A6) (A8)"), hand-made groups in use or dropped |
