@@ -26,9 +26,55 @@
 
 namespace PNS {
 
+std::vector<std::vector<int>> BRAID_PLAN::WholePairs( const std::vector<std::vector<int>>& aGroups,
+                                                      const std::vector<std::pair<int, int>>& aPairs )
+{
+    std::vector<std::vector<int>> out = aGroups;
+
+    for( const auto& [p, n] : aPairs )
+    {
+        int at = -1;
+
+        for( int g = 0; g < (int) out.size() && at < 0; g++ )
+        {
+            if( std::count( out[g].begin(), out[g].end(), p )
+                || std::count( out[g].begin(), out[g].end(), n ) )
+            {
+                at = g;
+            }
+        }
+
+        if( at < 0 )
+            continue;
+
+        for( int g = 0; g < (int) out.size(); g++ )
+        {
+            if( g == at )
+                continue;
+
+            out[g].erase( std::remove_if( out[g].begin(), out[g].end(),
+                                          [&]( int aNet ) { return aNet == p || aNet == n; } ),
+                          out[g].end() );
+        }
+
+        for( int net : { p, n } )
+        {
+            if( !std::count( out[at].begin(), out[at].end(), net ) )
+                out[at].push_back( net );
+        }
+    }
+
+    out.erase( std::remove_if( out.begin(), out.end(),
+                               []( const std::vector<int>& aG ) { return aG.empty(); } ),
+               out.end() );
+    return out;
+}
+
+
 BRAID_PLAN::BRAID_PLAN( const std::vector<int>& aStartOrder,
                         const std::vector<int>& aTargetOrder, const std::map<int, double>& aDue,
-                        const std::optional<std::vector<std::vector<int>>>& aGroups ) :
+                        const std::optional<std::vector<std::vector<int>>>& aGroups,
+                        const std::vector<std::pair<int, int>>& aPairs ) :
         m_valid( false ),
         m_handMade( false ),
         m_start( aStartOrder ),
@@ -53,8 +99,100 @@ BRAID_PLAN::BRAID_PLAN( const std::vector<int>& aStartOrder,
     if( !m_valid )
         return;
 
-    m_handMade = aGroups && ValidGroups( *aGroups, m_start, m_target );
-    m_groups = m_handMade ? *aGroups : autoGroups();
+    // Pairs that can be one unit: neighbours in both orders, in the same order
+    for( const auto& [p, n] : aPairs )
+    {
+        if( !m_startLane.count( p ) || !m_startLane.count( n ) )
+            continue;
+
+        const int ds = m_startLane[n] - m_startLane[p];
+        const int dt = m_rank[n] - m_rank[p];
+
+        if( std::abs( ds ) == 1 && ds == dt )
+            m_pairsKept.emplace_back( p, n );
+    }
+
+    std::optional<std::vector<std::vector<int>>> handMade = aGroups;
+
+    if( handMade && !m_pairsKept.empty() )
+        handMade = WholePairs( *handMade, m_pairsKept );
+
+    m_handMade = handMade && ValidGroups( *handMade, m_start, m_target );
+
+    if( m_handMade )
+    {
+        m_groups = *handMade;
+    }
+    else if( !m_pairsKept.empty() )
+    {
+        // Each kept pair one net (its first in start order): the automatic groups for those
+        // orders, each pair's other net put back beside it
+        std::map<int, int> partner;
+
+        for( const auto& [p, n] : m_pairsKept )
+        {
+            const bool pFirst = m_startLane[p] < m_startLane[n];
+            partner[pFirst ? p : n] = pFirst ? n : p;
+        }
+
+        std::set<int> second;
+
+        for( const auto& [first, other] : partner )
+            second.insert( other );
+
+        std::vector<int>      start;
+        std::vector<int>      target;
+        std::map<int, double> due;
+
+        for( int net : m_start )
+        {
+            if( !second.count( net ) )
+                start.push_back( net );
+        }
+
+        for( int net : m_target )
+        {
+            if( !second.count( net ) )
+                target.push_back( net );
+        }
+
+        for( const auto& [net, d] : aDue )
+        {
+            const auto it = std::find_if( partner.begin(), partner.end(),
+                                          [&]( const auto& aP ) { return aP.second == net; } );
+            const int  unit = it != partner.end() ? it->first : net;
+            auto       known = due.find( unit );
+
+            due[unit] = known == due.end() ? d : std::min( known->second, d );
+        }
+
+        BRAID_PLAN units( start, target, due );
+
+        m_groups = units.Groups();
+
+        for( std::vector<int>& g : m_groups )
+        {
+            const std::vector<int> members = g;
+
+            for( int net : members )
+            {
+                if( partner.count( net ) )
+                    g.push_back( partner[net] );
+            }
+        }
+
+        // The expanded groups are a valid partition (each pair keeps its place in both
+        // orders); should they not be, the plan of before
+        if( !ValidGroups( m_groups, m_start, m_target ) )
+        {
+            m_groups = autoGroups();
+            m_pairsKept.clear();
+        }
+    }
+    else
+    {
+        m_groups = autoGroups();
+    }
 
     for( std::vector<int>& g : m_groups )
     {

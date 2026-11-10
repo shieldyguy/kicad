@@ -636,10 +636,25 @@ BRAID_BUNDLE::PAD_END BRAID_PLACER::padEnd( const ITEM* aPad, int aIndex,
     end.m_onFront = aPad->Layers().Overlaps( aLayers.m_front );
     end.m_onBack = aPad->Layers().Overlaps( aLayers.m_other );
 
+    // On neither of the bundle's layers: a layer of the pad the bundle's vias reach, the one
+    // nearest the front layer, for a via beside the pad (an LGA under a bundle on inner layers)
+    if( !end.m_onFront && !end.m_onBack )
+    {
+        const int lo = std::max( aPad->Layers().Start(), aLayers.m_viaLayers.Start() );
+        const int hi = std::min( aPad->Layers().End(), aLayers.m_viaLayers.End() );
+
+        if( lo <= hi )
+            end.m_ownLayer = std::abs( lo - aLayers.m_front ) <= std::abs( hi - aLayers.m_front ) ? lo
+                                                                                                   : hi;
+    }
+
     if( aPad->Parent() && aPad->Parent()->Type() == PCB_PAD_T )
     {
         const PAD*         pad = static_cast<const PAD*>( aPad->Parent() );
-        const int          layer = end.m_onFront ? aLayers.m_front : aLayers.m_other;
+        const int          layer = end.m_onFront  ? aLayers.m_front
+                                   : end.m_onBack ? aLayers.m_other
+                                   : end.m_ownLayer >= 0 ? end.m_ownLayer
+                                                         : aLayers.m_front;
         const PCB_LAYER_ID board = Router()->GetInterface()->GetBoardLayerFromPNSLayer( layer );
 
         end.m_size = pad->GetSize( board );
@@ -934,6 +949,7 @@ void BRAID_PLACER::applySizes()
         m_minViaDiameter = bds.m_ViasMinSize;
         m_minViaDrill = bds.m_MinThroughDrill;
         m_minAnnular = bds.m_ViasMinAnnularWidth;
+        m_holeClearance = bds.m_HoleToHoleMin;
     }
 
     // Each bundle net's class width, when the widths come from the net classes
@@ -1259,7 +1275,11 @@ static bool sameFan( const BRAID_FAN_PARAMS& aA, const BRAID_FAN_PARAMS& aB )
            && aA.m_handle == aB.m_handle && aA.m_delta == aB.m_delta
            && aA.m_deltaStagger == aB.m_deltaStagger && aA.m_spacingMargin == aB.m_spacingMargin
            && aA.m_padRun == aB.m_padRun && aA.m_cornerRadii == aB.m_cornerRadii
-           && aA.m_sharpFallback == aB.m_sharpFallback && aA.m_walk == aB.m_walk;
+           && aA.m_sharpFallback == aB.m_sharpFallback && aA.m_walk == aB.m_walk
+           && aA.m_viaFan == aB.m_viaFan && aA.m_viaFanRows == aB.m_viaFanRows
+           && aA.m_viaFanShifts == aB.m_viaFanShifts && aA.m_viaFanMargin == aB.m_viaFanMargin
+           && aA.m_viaFanCandidates == aB.m_viaFanCandidates
+           && aA.m_escapeSpots == aB.m_escapeSpots && aA.m_viaInPad == aB.m_viaInPad;
 }
 
 
@@ -1477,6 +1497,93 @@ int BRAID_PLACER::BodyCollisions() const
     }
 
     return count;
+}
+
+
+wxString BRAID_PLACER::PairText() const
+{
+    if( !m_bundle || m_pairs.empty() )
+        return wxEmptyString;
+
+    auto lengthOf =
+            []( const BRAID_BUNDLE::RUN* aRun )
+            {
+                double length = 0.0;
+
+                for( const BRAID_BUNDLE::PIECE& piece : aRun->m_pieces )
+                {
+                    if( piece.m_kind == BRAID_BUNDLE::PIECE_KIND::TRACK )
+                        length += piece.m_line.Length();
+                }
+
+                return length;
+            };
+
+    auto hops =
+            []( const BRAID_BUNDLE::RUN* aRun )
+            {
+                return ( aRun->m_startFan == BRAID_BUNDLE::FAN_HOW::HOP )
+                       + 2 * ( aRun->m_endFan == BRAID_BUNDLE::FAN_HOW::HOP );
+            };
+
+    wxString text;
+
+    for( const auto& [p, n] : m_pairs )
+    {
+        const BRAID_BUNDLE::RUN* runP = m_bundle->RunOf( p );
+        const BRAID_BUNDLE::RUN* runN = m_bundle->RunOf( n );
+
+        if( !runP || !runN )
+            continue;
+
+        wxString name = NetName( p );
+
+        // The pair's name: its P net's without the polarity
+        for( const wxString& suffix : { wxT( "_P" ), wxT( "+" ), wxT( "P" ) } )
+        {
+            if( name.EndsWith( suffix ) )
+            {
+                name = name.Left( name.Length() - suffix.Length() );
+                break;
+            }
+        }
+
+        bool kept = false;
+
+        for( const auto& [kp, kn] : m_bundle->Plan()->PairsKept() )
+            kept |= ( kp == p && kn == n ) || ( kp == n && kn == p );
+
+        if( !text.IsEmpty() )
+            text += wxT( "; " );
+
+        const bool leftOut = runP->m_startFan == BRAID_BUNDLE::FAN_HOW::NONE
+                             || runP->m_endFan == BRAID_BUNDLE::FAN_HOW::NONE
+                             || runN->m_startFan == BRAID_BUNDLE::FAN_HOW::NONE
+                             || runN->m_endFan == BRAID_BUNDLE::FAN_HOW::NONE;
+
+        if( leftOut )
+        {
+            text += wxString::Format( _( "%s: a net left out, no skew" ), name );
+            continue;
+        }
+
+        text += wxString::Format( _( "%s skew %.2f mm" ), name,
+                                  std::abs( lengthOf( runP ) - lengthOf( runN ) ) / 1e6 );
+
+        if( !kept )
+            text += wxT( " " ) + _( "(planned apart: not side by side at both ends)" );
+        else if( hops( runP ) != hops( runN ) )
+            text += wxT( " " ) + _( "(split by a hop at an end)" );
+    }
+
+    if( m_pairGap > 0 && m_pairGap < m_clearance && m_laneGap == 0 )
+    {
+        text += wxString::Format( _( "; lanes %.3f mm apart, wider than the pairs' %.3f mm gap "
+                                     "(the clearance)" ),
+                                  m_clearance / 1e6, m_pairGap / 1e6 );
+    }
+
+    return text;
 }
 
 
@@ -1759,6 +1866,26 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
                                    (int) m_bundleLayers.m_otherLayerPads.size(),
                                    LayerName( m_bundleLayers.m_other ) ) );
 
+        if( !m_bundleLayers.m_ownLayerPads.empty() )
+            add( wxString::Format( _( "%d end pads on neither layer, reached by a via beside each" ),
+                                   (int) m_bundleLayers.m_ownLayerPads.size() ) );
+
+        if( m_bundle->Direct() )
+            add( _( "facing rows: no body, every net one curve from pad to pad" ) );
+
+        if( m_bundle->LayerChange() )
+            add( wxString::Format( _( "the bundle changes to %s at %.1f mm" ),
+                                   LayerName( m_bundleLayers.m_other ),
+                                   *m_bundle->LayerChange() / 1e6 ) );
+        else if( m_layerChange )
+            add( _( "the layer change asked for has no room on the body" ) );
+
+        if( m_bundle->ViaFanVias() > 0 && m_bundle->ViaFanRows() > 1 )
+            add( wxString::Format( _( "%d vias near the pads, staggered in %d rows" ),
+                                   m_bundle->ViaFanVias(), m_bundle->ViaFanRows() ) );
+        else if( m_bundle->ViaFanVias() > 0 )
+            add( wxString::Format( _( "%d vias near the pads" ), m_bundle->ViaFanVias() ) );
+
         const std::vector<wxString> gaps = FanGapText();
 
         for( const wxString& gap : gaps )
@@ -1797,6 +1924,10 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
                                                   (int) gaps.size() ) + tried );
         }
     }
+
+    // Differential pairs: each kept together or not, and its skew
+    if( !m_pairs.empty() )
+        lines.emplace_back( _( "Pairs" ), PairText() );
 
     if( !m_bundleLayers.m_problems.empty() )
     {
@@ -2426,6 +2557,11 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
             {
                 layers.m_otherLayerPads.push_back( padText( endItem ) );
             }
+            else if( padEnd( endItem, 0, layers ).m_ownLayer >= 0 )
+            {
+                // Reached by a via beside it, the last track on its own layer
+                layers.m_ownLayerPads.push_back( padText( endItem ) );
+            }
             else
             {
                 layers.m_problems.push_back(
@@ -2471,6 +2607,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     params.m_viaClearance = m_viaClearance;
     params.m_viaDiameter = m_viaDiameter;
     params.m_viaDrill = m_viaDrill;
+    params.m_holeClearance = m_holeClearance;
     params.m_frontLayer = layers.m_front;
     params.m_backLayer = layers.m_other;
     params.m_uniformPitch = m_uniformPitch;
@@ -2480,6 +2617,59 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     params.m_minCornerRadius = m_minBendRadius;
     params.m_crossingSlope = m_crossingSlope;
     params.m_crossingLead = m_crossingLead;
+
+    // Differential pairs among the bundle's nets, as KiCad finds them (the _P/_N, +/- names),
+    // and their gap from the rules: each pair planned as one unit, the lanes at its gap
+    m_pairs.clear();
+    m_pairGap = 0;
+
+    if( RULE_RESOLVER* resolver = Router()->GetRuleResolver() )
+    {
+        std::map<NET_HANDLE, int> index;
+
+        for( int i = 0; i < (int) m_bundleNets.size(); i++ )
+            index[m_bundleNets[i]] = i;
+
+        for( int i = 0; i < (int) m_bundleNets.size(); i++ )
+        {
+            NET_HANDLE coupled = resolver->DpCoupledNet( m_bundleNets[i] );
+
+            if( !coupled || !index.count( coupled ) || resolver->DpNetPolarity( m_bundleNets[i] ) <= 0 )
+                continue;
+
+            m_pairs.emplace_back( i, index[coupled] );
+
+            SEGMENT    a, b;
+            CONSTRAINT constraint;
+
+            a.SetNet( m_bundleNets[i] );
+            a.SetLayer( layers.m_front );
+            b.SetNet( coupled );
+            b.SetLayer( layers.m_front );
+
+            if( resolver->QueryConstraint( CONSTRAINT_TYPE::CT_DIFF_PAIR_GAP, &a, &b, layers.m_front,
+                                           &constraint ) )
+            {
+                m_pairGap = std::max( m_pairGap, constraint.m_Value.Opt() );
+            }
+        }
+    }
+
+    params.m_pairs = m_pairs;
+    params.m_layerChange = m_layerChange;
+
+    // Lanes one pitch apart: a pair's gap wider than the lane gap widens them all (the pairs at
+    // their gap, the others wider than they need); a narrower one cannot be had, the lanes
+    // keeping the clearance between every two nets (the status says so)
+    if( !m_pairs.empty() && m_laneGap == 0 && m_pairGap > m_clearance )
+        params.m_laneGap = m_pairGap;
+
+    if( !m_pairs.empty() )
+    {
+        BRAID_TRACE( wxT( "pairs: %d, gap %.3f mm (rules), lanes %.3f mm apart" ), (int) m_pairs.size(),
+                     m_pairGap / 1e6,
+                     std::max( m_clearance, params.m_laneGap ) / 1e6 );
+    }
 
     // Peel-offs, the user's exits by bundle net index
     params.m_peel.m_enabled = m_peelOffs;
@@ -2687,6 +2877,9 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     for( const wxString& pad : layers.m_otherLayerPads )
         BRAID_TRACE( wxT( "  end pad on %s only, a via near it: %s" ), LayerName( layers.m_other ),
                      pad );
+
+    if( m_bundle->Direct() )
+        BRAID_TRACE( wxT( "  facing rows: no body, every net one curve from pad to pad" ) );
 
     BRAID_TRACE( wxT( "  fans: body cut back %.2f mm at the start, %.2f mm at the end; %d hops, "
                       "%d walked, %d vias saved, %d left out; %d fan probes; reused %s/%s" ),
@@ -4373,6 +4566,26 @@ void BRAID_PLACER::peelChanged( const wxString& aWhat )
         rebuildBranch();
 
     editDone();
+}
+
+
+bool BRAID_PLACER::SetLayerChange( std::optional<double> aAt )
+{
+    if( aAt == m_layerChange )
+        return false;
+
+    m_layerChange = aAt;
+
+    if( aAt )
+        BRAID_TRACE( wxT( "layer change at %.2f mm along the spine" ), *aAt / 1e6 );
+    else
+        BRAID_TRACE( wxT( "no layer change" ) );
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+    return true;
 }
 
 

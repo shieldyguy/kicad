@@ -688,4 +688,87 @@ BOOST_AUTO_TEST_CASE( ScheduleAllToEndKeepsThePlan )
 }
 
 
+/**
+ * (Trial 11) Differential pairs plan as one unit: four pairs (0,1) (2,3) (4,5) (6,7), the
+ * pairs' order changed at the end.  Every pair dives or stays together, in one group, and its
+ * two nets are neighbours in every lane order between the stages.  (The automatic groups never
+ * split a pair side by side in both orders anyway: first fit puts its second net where its
+ * first went.)  A hand-made group holding one net of a pair takes the other: before, the pair
+ * was split across the layers.  A pair apart at one end plans as two nets.
+ */
+BOOST_AUTO_TEST_CASE( PairsPlanTogether )
+{
+    const NETS                             start = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    const NETS                             target = { 2, 3, 0, 1, 6, 7, 4, 5 };
+    const std::vector<std::pair<int, int>> pairs = { { 0, 1 }, { 2, 3 }, { 4, 5 }, { 6, 7 } };
+
+    auto groupOf =
+            []( const PNS::BRAID_PLAN& aPlan, int aNet )
+            {
+                for( int g = 0; g < (int) aPlan.Groups().size(); g++ )
+                {
+                    for( int net : aPlan.Groups()[g] )
+                    {
+                        if( net == aNet )
+                            return g;
+                    }
+                }
+
+                return -1;
+            };
+
+    auto together =
+            [&]( const PNS::BRAID_PLAN& aPlan )
+            {
+                for( const auto& [p, n] : pairs )
+                {
+                    if( groupOf( aPlan, p ) != groupOf( aPlan, n ) )
+                        return false;
+
+                    for( const NETS& order : aPlan.Orders() )
+                    {
+                        const auto ip = std::find( order.begin(), order.end(), p );
+                        const auto in = std::find( order.begin(), order.end(), n );
+
+                        if( std::abs( (int) ( ip - in ) ) != 1 )
+                            return false;
+                    }
+                }
+
+                return true;
+            };
+
+    PNS::BRAID_PLAN apart( start, target, {} );
+    PNS::BRAID_PLAN paired( start, target, {}, std::nullopt, pairs );
+
+    BOOST_TEST_MESSAGE( "without pairs: " << apart.Groups().size() << " groups, "
+                        << apart.ViaCount() << " vias; with: " << paired.Groups().size()
+                        << " groups, " << paired.ViaCount() << " vias" );
+
+    BOOST_REQUIRE( paired.IsValid() );
+    BOOST_CHECK( together( apart ) );
+    BOOST_CHECK( together( paired ) );
+    BOOST_CHECK_EQUAL( paired.PairsKept().size(), pairs.size() );
+    BOOST_CHECK( !paired.UsesHandMadeGroups() );
+    BOOST_CHECK( PNS::BRAID_PLAN::ValidGroups( paired.Groups(), start, target ) );
+
+    // A hand-made group with one net of a pair takes the other (in order already: the user
+    // sent net 0 down alone)
+    PNS::BRAID_PLAN split( start, start, {}, ROWS{ { 0 } } );
+    PNS::BRAID_PLAN handMade( start, start, {}, ROWS{ { 0 } }, pairs );
+
+    BOOST_CHECK( split.UsesHandMadeGroups() );
+    BOOST_CHECK( split.Dives( 0 ) && !split.Dives( 1 ) );
+    BOOST_CHECK( handMade.UsesHandMadeGroups() );
+    BOOST_REQUIRE_EQUAL( handMade.Groups().size(), 1 );
+    BOOST_CHECK( handMade.Groups().front() == NETS( { 0, 1 } ) );
+    BOOST_CHECK( handMade.Dives( 0 ) && handMade.Dives( 1 ) );
+
+    // A pair apart at the end (6 between 4 and 5) is planned as two nets
+    PNS::BRAID_PLAN broken( start, NETS{ 2, 3, 0, 1, 4, 6, 7, 5 }, {}, std::nullopt, pairs );
+
+    BOOST_CHECK_EQUAL( broken.PairsKept().size(), 3 );
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

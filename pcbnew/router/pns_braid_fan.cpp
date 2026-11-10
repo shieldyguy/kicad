@@ -40,6 +40,10 @@ constexpr int MAX_HOP_STAGGERS = 8;
 /// Via spots tried out of the lane and near the pad, for a hop.
 constexpr int MAX_VIA_SPOTS = 6;
 
+/// The via fan keeps this much (IU, a micrometre) beyond every spacing: its spots are rounded
+/// to the grid, and a spacing met exactly would fail by the rounding.
+constexpr int VIA_FAN_SLACK = 1000;
+
 /// Samples along a curve, from which its chords are chosen.
 constexpr int DENSE = 256;
 
@@ -194,6 +198,46 @@ double polylineGap( const std::vector<VECTOR2D>& aA, const std::vector<VECTOR2D>
     }
 
     return best;
+}
+
+/**
+ * Positions in order, neighbours at least aGap apart, each as near its target as that allows:
+ * the least squared shift (pool adjacent violators on the targets less i gaps).
+ */
+std::vector<double> spreadApart( const std::vector<double>& aTargets, double aGap )
+{
+    struct BLOCK
+    {
+        double m_sum;
+        int    m_count;
+    };
+
+    std::vector<BLOCK> blocks;
+
+    for( size_t i = 0; i < aTargets.size(); i++ )
+    {
+        blocks.push_back( { aTargets[i] - i * aGap, 1 } );
+
+        while( blocks.size() > 1
+               && blocks[blocks.size() - 2].m_sum / blocks[blocks.size() - 2].m_count
+                          > blocks.back().m_sum / blocks.back().m_count )
+        {
+            BLOCK top = blocks.back();
+            blocks.pop_back();
+            blocks.back().m_sum += top.m_sum;
+            blocks.back().m_count += top.m_count;
+        }
+    }
+
+    std::vector<double> out;
+
+    for( const BLOCK& b : blocks )
+    {
+        for( int k = 0; k < b.m_count; k++ )
+            out.push_back( b.m_sum / b.m_count + out.size() * aGap );
+    }
+
+    return out;
 }
 
 } // namespace
@@ -1214,7 +1258,7 @@ bool BRAID_FAN::geometryClear( const std::vector<PIECE>& aPieces, int aNet ) con
 {
     const int    trackGap = m_width + m_clearance;
     const int    viaTrackGap = m_viaRadius + m_width / 2 + m_clearance;
-    const int    viaViaGap = 2 * m_viaRadius + m_clearance;
+    const int    viaViaGap = KiROUND( std::ceil( ViaPitch() ) );
     const double padTrackGap = m_width / 2.0 + m_clearance;
     const double padViaGap = m_viaRadius + m_clearance;
     const int    front = m_params.m_frontLayer;
@@ -1254,6 +1298,10 @@ bool BRAID_FAN::geometryClear( const std::vector<PIECE>& aPieces, int aNet ) con
                 {
                     return false;
                 }
+
+                // ... and the one via standing where it is kept for
+                if( aCopper.m_net == aNet && aCopper.m_seg.A == aPiece.m_pos )
+                    return false;
 
                 const BOX2I copperBox = boxOf( aCopper.m_seg );
 
@@ -1296,12 +1344,13 @@ bool BRAID_FAN::geometryClear( const std::vector<PIECE>& aPieces, int aNet ) con
 
                 if( aPiece.m_kind == BRAID_BUNDLE::PIECE_KIND::VIA )
                 {
-                    return ( aPad.m_onFront || aPad.m_onBack )
+                    return ( aPad.m_onFront || aPad.m_onBack || aPad.m_ownLayer >= 0 )
                            && PadDistance( aPad, SEG( aPiece.m_pos, aPiece.m_pos ) ) < padViaGap;
                 }
 
                 const bool on = ( aPiece.m_layer == front && aPad.m_onFront )
-                                || ( aPiece.m_layer == back && aPad.m_onBack );
+                                || ( aPiece.m_layer == back && aPad.m_onBack )
+                                || ( aPad.m_ownLayer >= 0 && aPiece.m_layer == aPad.m_ownLayer );
 
                 if( !on )
                     return false;
@@ -1451,6 +1500,602 @@ bool BRAID_FAN::clear( const std::vector<PIECE>& aPieces, int aNet )
 }
 
 
+double BRAID_FAN::ViaPitch() const
+{
+    double pitch = 2.0 * m_viaRadius + m_clearance;
+
+    if( m_params.m_holeClearance > 0 && m_params.m_viaDrill > 0 )
+        pitch = std::max( pitch, (double) m_params.m_viaDrill + m_params.m_holeClearance );
+
+    return pitch;
+}
+
+
+int BRAID_FAN::viaLayerOf( const NET_END& aNet ) const
+{
+    const int front = m_params.m_frontLayer;
+    const int back = m_params.m_backLayer;
+    const int other = aNet.m_layer == front ? back : front;
+
+    if( other == front ? aNet.m_pad.m_onFront : aNet.m_pad.m_onBack )
+        return other;
+
+    return aNet.m_pad.m_ownLayer;
+}
+
+
+bool BRAID_FAN::viaSpotClear( const VECTOR2D& aPos, const NET_END& aNet )
+{
+    const VECTOR2I g = grid( aPos );
+
+    // Not on its own pad, unless the board takes vias in pads
+    if( !m_fan.m_viaInPad && PadDistance( aNet.m_pad, SEG( g, g ) ) < m_viaRadius )
+        return false;
+
+    PIECE via;
+    via.m_kind = BRAID_BUNDLE::PIECE_KIND::VIA;
+    via.m_pos = g;
+    via.m_fan = true;
+
+    return geometryClear( { via }, aNet.m_net ) && viaClear( g, aNet.m_net );
+}
+
+
+std::vector<BRAID_FAN::PIECE> BRAID_FAN::viaIntoPad( const VECTOR2D& aVia, int aLayer,
+                                                     const NET_END& aNet )
+{
+    const PAD_END& pad = aNet.m_pad;
+    const VECTOR2D p( pad.m_pos );
+    const VECTOR2D exit = ExitOf( pad, m_origin - p, m_a );
+    const double   tmin = PadExtent( pad, exit ) + m_escape;
+
+    PIECE via;
+    via.m_kind = BRAID_BUNDLE::PIECE_KIND::VIA;
+    via.m_pos = grid( aVia );
+    via.m_fan = true;
+
+    // A via in the pad needs no track
+    if( via.m_pos == pad.m_pos )
+        return clear( { via }, aNet.m_net ) ? std::vector<PIECE>{ via } : std::vector<PIECE>{};
+
+    // The short straight neck of a dog-bone first
+    if( std::optional<PIECE> neck = track( { aVia, p }, aLayer ) )
+    {
+        if( clear( { via, *neck }, aNet.m_net ) )
+            return { via, *neck };
+    }
+
+    std::vector<PIECE> out;
+
+    visitPaths( aVia, p, exit, tmin, 0.0, true, true,
+                [&]( FAN_PATH& c )
+                {
+                    std::optional<PIECE> in = track( c.m_pts, aLayer );
+
+                    if( !in || !clear( { via, *in }, aNet.m_net ) )
+                        return false;
+
+                    out = { via, *in };
+                    return true;
+                } );
+
+    return out;
+}
+
+
+std::vector<VECTOR2D> BRAID_FAN::EscapeSpots( const PAD_END& aPad ) const
+{
+    std::vector<VECTOR2D> out;
+    const VECTOR2D        p( aPad.m_pos );
+    const VECTOR2D        exit = ExitOf( aPad, m_origin - p, m_a );
+
+    auto add =
+            [&]( const VECTOR2D& aSpot )
+            {
+                for( const VECTOR2D& s : out )
+                {
+                    if( ( s - aSpot ).EuclideanNorm() < 1.0 )
+                        return;
+                }
+
+                out.push_back( aSpot );
+            };
+
+    // Along the pad's way out first, as a hop's via near its pad always went
+    for( int k = 0; k < MAX_VIA_SPOTS; k++ )
+        add( p + exit * ( PadExtent( aPad, exit ) + m_viaRadius + m_clearance + k * m_step * 2 ) );
+
+    // Around the pad: along its axes and between them (the dog-bone, a via in the gap between
+    // four pads of a field), toward the body first; a short neck from the pad, then a clearance
+    if( m_fan.m_escapeSpots > 0 && !m_exitLineOnly )
+    {
+        const VECTOR2D        u = axisOf( aPad );
+        const VECTOR2D        v( -u.y, u.x );
+        std::vector<VECTOR2D> dirs = { u, -u, v, -v, unitOf( u + v ), unitOf( u - v ),
+                                       unitOf( -u + v ), unitOf( -u - v ) };
+
+        std::stable_sort( dirs.begin(), dirs.end(),
+                          [&]( const VECTOR2D& aA, const VECTOR2D& aB )
+                          {
+                              return aA.Dot( -m_a ) > aB.Dot( -m_a ) + 1e-9;
+                          } );
+
+        dirs.resize( std::min( dirs.size(), (size_t) m_fan.m_escapeSpots ) );
+
+        for( double extra : { m_width / 2.0, (double) m_clearance } )
+        {
+            for( const VECTOR2D& d : dirs )
+                add( p + d * ( PadExtent( aPad, d ) + m_viaRadius + extra ) );
+        }
+    }
+
+    if( m_fan.m_viaInPad && !m_exitLineOnly )
+        add( p );
+
+    return out;
+}
+
+
+std::map<int, std::vector<VECTOR2D>> BRAID_FAN::PlanVias( const std::vector<NET_END>& aNets )
+{
+    m_viaSpots.clear();
+    m_viaReserved.clear();
+    m_viaDelta.clear();
+    m_viaFanRows = 0;
+    m_viaFanFits = 0;
+
+    struct NEED
+    {
+        size_t m_index;
+        double m_lane;     ///< Its lane's offset across the end.
+        double m_across;   ///< Its pad's.
+        double m_face;     ///< How far ahead its pad's face toward the body is.
+        int    m_layer;    ///< The layer it reaches its pad on from the via.
+    };
+
+    // Escape vias (m_escapeNets): the nets whose pads are on the layer they arrive on but no
+    // way in on it, their vias near their pads, reached on the other layer, left on theirs;
+    // planned around what the other nets have (m_placed)
+    auto needsVia =
+            [&]( const NET_END& aNet )
+            {
+                if( m_escapeNets )
+                    return m_escapeNets->count( aNet.m_net ) > 0;
+
+                const bool onIt = aNet.m_layer == m_params.m_frontLayer ? aNet.m_pad.m_onFront
+                                                                        : aNet.m_pad.m_onBack;
+                return !onIt && viaLayerOf( aNet ) >= 0;
+            };
+
+    // The rows run along the pads' row (their centres' principal axis) when they are one, the
+    // depth toward them from the body; else across the body's end
+    VECTOR2D in = m_a;
+    VECTOR2D along = m_n;
+    {
+        std::vector<VECTOR2D> centres;
+        VECTOR2D              mean( 0, 0 );
+
+        for( const NET_END& net : aNets )
+        {
+            if( needsVia( net ) )
+                centres.emplace_back( net.m_pad.m_pos );
+        }
+
+        for( const VECTOR2D& c : centres )
+            mean += c / (double) centres.size();
+
+        double sxx = 0.0, syy = 0.0, sxy = 0.0;
+
+        for( const VECTOR2D& c : centres )
+        {
+            sxx += ( c.x - mean.x ) * ( c.x - mean.x );
+            syy += ( c.y - mean.y ) * ( c.y - mean.y );
+            sxy += ( c.x - mean.x ) * ( c.y - mean.y );
+        }
+
+        const double   theta = 0.5 * std::atan2( 2.0 * sxy, sxx - syy );
+        const VECTOR2D axis( std::cos( theta ), std::sin( theta ) );
+        const VECTOR2D normal( -axis.y, axis.x );
+        double         spread = 0.0, thick = 0.0;
+
+        for( const VECTOR2D& c : centres )
+        {
+            spread = std::max( spread, std::abs( ( c - mean ).Dot( axis ) ) );
+            thick = std::max( thick, std::abs( ( c - mean ).Dot( normal ) ) );
+        }
+
+        // A row (not a field), facing the body more than sideways
+        if( centres.size() >= 2 && thick < 0.25 * spread
+            && std::abs( normal.Dot( m_a ) ) > std::cos( M_PI / 3.0 ) )
+        {
+            in = normal.Dot( m_a ) > 0.0 ? normal : -normal;
+            along = VECTOR2D( -in.y, in.x );
+        }
+    }
+
+    std::vector<NEED> needs;
+    double            laneDepth = 0.0;
+
+    for( size_t i = 0; i < aNets.size(); i++ )
+    {
+        const NET_END& net = aNets[i];
+        const PAD_END& pad = net.m_pad;
+
+        laneDepth = std::max( laneDepth, ( VECTOR2D( net.m_lane ) - m_origin ).Dot( in ) );
+
+        if( !needsVia( net ) )
+            continue;
+
+        const VECTOR2D p( pad.m_pos );
+
+        needs.push_back( { i, ( VECTOR2D( net.m_lane ) - m_origin ).Dot( along ),
+                           ( p - m_origin ).Dot( along ),
+                           ( p - m_origin ).Dot( in ) - PadExtent( pad, in ),
+                           m_escapeNets ? net.m_layer : viaLayerOf( net ) } );
+    }
+
+    if( needs.empty() )
+        return m_viaSpots;
+
+    // Every net's stubs kept free while the vias are planned, as they will be while they are
+    // placed: a via or a track into a pad must leave the other pads' ways out open.  Escaping,
+    // the others are placed: their copper stays, the escaping nets' stubs are kept
+    m_reserved.clear();
+
+    if( !m_escapeNets )
+        m_placed.clear();
+
+    for( const NET_END& net : aNets )
+    {
+        if( m_escapeNets && !m_escapeNets->count( net.m_net ) )
+            continue;
+
+        for( const COPPER& c : stubsOf( net ) )
+            m_reserved.push_back( c );
+    }
+
+    // Without the via fan each net's via is found on its own, around its pad
+    if( !m_fan.m_viaFan )
+    {
+        for( const NEED& need : needs )
+            m_viaSpots[aNets[need.m_index].m_net] = EscapeSpots( aNets[need.m_index].m_pad );
+
+        return m_viaSpots;
+    }
+
+    // In lane order: the tracks from the lanes to the vias run side by side, uncrossed
+    std::stable_sort( needs.begin(), needs.end(),
+                      []( const NEED& aA, const NEED& aB )
+                      {
+                          return aA.m_lane < aB.m_lane;
+                      } );
+
+    const int    margin = std::max( 0, m_fan.m_viaFanMargin ) + VIA_FAN_SLACK;
+    const double viaPitch = ViaPitch() + margin;
+    const double channel = std::max( viaPitch, 2.0 * m_viaRadius + 2.0 * m_clearance + m_width
+                                                       + margin );
+
+    // As near the pads as a via's clearance from their faces, never among the lanes' ends
+    double face = std::numeric_limits<double>::max();
+
+    for( const NEED& need : needs )
+        face = std::min( face, need.m_face );
+
+    // Beyond the stubs kept out of the lanes' ends
+    const double nearest = laneDepth + m_width + m_clearance + m_viaRadius + m_width / 2.0
+                           + m_clearance;
+    // Dive vias (m_diving): out of the lanes, as near the body as they fit, toward the pads
+    // only as far as two rows and their curves need
+    const double base = std::max( nearest, face - m_viaRadius - m_clearance - margin );
+
+    struct PATTERN
+    {
+        int                                m_rows;
+        double                             m_shallow;   ///< The row nearest the body.
+        std::vector<VECTOR2D>              m_spots;
+        std::vector<int>                   m_fit;   ///< Per net: the via fits (1), a clean way
+                                                    ///< on into its pad (1), the delta to it (1).
+        std::vector<std::vector<VECTOR2D>> m_delta;
+        int                                m_score = 0;
+    };
+
+    // The lanes open toward the vias as one delta (as toward a row of pads): every net's curve
+    // an offset of one centre curve ending on the row nearest the body, a net of a further row
+    // running on straight between that row's vias to its own.  Neighbours a spacing apart, or
+    // the further one has none.
+    auto deltaOf =
+            [&]( PATTERN& aPattern )
+            {
+                aPattern.m_delta.assign( needs.size(), {} );
+
+                if( !curved() || !m_fan.m_delta || ( m_escapeNets && !m_diving ) )
+                    return;
+
+                double mean = 0.0;
+
+                for( const VECTOR2D& spot : aPattern.m_spots )
+                    mean += ( spot - m_origin ).Dot( along ) / aPattern.m_spots.size();
+
+                std::vector<double> lanes;
+                std::vector<double> offsets;
+
+                for( size_t i = 0; i < needs.size(); i++ )
+                {
+                    lanes.push_back( ( VECTOR2D( aNets[needs[i].m_index].m_lane ) - m_origin )
+                                             .Dot( m_n ) );
+                    offsets.push_back( ( aPattern.m_spots[i] - m_origin ).Dot( along ) - mean );
+                }
+
+                // The curves end spread a via's clearance before the nearest row, and run on
+                // straight from there: a via beside a neighbour still spreading would be too
+                // near it
+                const double   lead = m_viaRadius + m_width / 2.0 + m_clearance;
+                const VECTOR2D end = m_origin + in * ( aPattern.m_shallow - lead ) + along * mean;
+                std::vector<std::vector<VECTOR2D>> curves = DeltaCurves( m_fan, m_minRadius,
+                                                                         m_origin, m_a, end, in,
+                                                                         lanes, offsets );
+                int last = -1;
+
+                for( size_t i = 0; i < needs.size(); i++ )
+                {
+                    if( curves[i].empty() )
+                        continue;
+
+                    std::vector<VECTOR2D> pts = curves[i];
+
+                    pts.front() = VECTOR2D( aNets[needs[i].m_index].m_lane );
+
+                    if( ( pts.back() - aPattern.m_spots[i] ).EuclideanNorm() > 1.0 )
+                        pts.push_back( aPattern.m_spots[i] );
+                    else
+                        pts.back() = aPattern.m_spots[i];
+
+                    if( last >= 0
+                        && polylineGap( aPattern.m_delta[last], pts, DELTA_GAP_WINDOW )
+                                   < m_width + m_clearance )
+                    {
+                        continue;
+                    }
+
+                    aPattern.m_delta[i] = std::move( pts );
+                    last = (int) i;
+                }
+            };
+
+    std::vector<PATTERN>                     patterns;
+    const int                                maxRows = std::clamp( m_fan.m_viaFanRows, 1, 4 );
+    const bool                               intoPads = !m_diving;
+
+    // The rest of a pattern's score: from each via a clean way on into its pad, past the
+    // pattern's other vias, and the delta to it
+    auto evaluate =
+            [&]( PATTERN& pattern )
+            {
+                // And from each via a clean way on into its pad, past the pattern's other vias
+                const size_t kept = m_reserved.size();
+
+                for( size_t i = 0; i < needs.size(); i++ )
+                {
+                    if( pattern.m_fit[i] > 0 )
+                    {
+                        const VECTOR2I v = grid( pattern.m_spots[i] );
+                        m_reserved.push_back( { aNets[needs[i].m_index].m_net, -1, SEG( v, v ) } );
+                    }
+                }
+
+                for( size_t i = 0; i < needs.size() && intoPads; i++ )
+                {
+                    if( pattern.m_fit[i] > 0
+                        && !viaIntoPad( pattern.m_spots[i], needs[i].m_layer,
+                                        aNets[needs[i].m_index] ).empty() )
+                    {
+                        pattern.m_fit[i]++;
+                        pattern.m_score++;
+                    }
+                }
+
+                m_reserved.resize( kept );
+
+                deltaOf( pattern );
+
+                for( size_t i = 0; i < needs.size(); i++ )
+                {
+                    if( pattern.m_fit[i] == 0 || pattern.m_delta[i].empty() )
+                        continue;
+
+                    // Diving, the curve must come clean too: it is all there is to it
+                    if( m_diving )
+                    {
+                        std::optional<PIECE> curve = track( pattern.m_delta[i],
+                                                            aNets[needs[i].m_index].m_layer );
+
+                        if( !curve || !clear( { *curve }, aNets[needs[i].m_index].m_net ) )
+                        {
+                            pattern.m_delta[i].clear();
+                            continue;
+                        }
+                    }
+
+                    pattern.m_fit[i]++;
+                    pattern.m_score++;
+                }
+            };
+
+    for( int rows = 1; rows <= maxRows; rows++ )
+    {
+        // One row: a via pitch apart.  More: neighbours half a channel apart across, so that
+        // a track runs straight between two vias of a row it passes, and the rows far enough
+        // apart that neighbours in two rows keep the via pitch
+        const double gap = rows == 1 ? viaPitch : channel / 2.0;
+        const double rise = rows == 1 ? 0.0 : std::max( std::sqrt( std::max( 0.0, viaPitch * viaPitch
+                                                                                    - gap * gap ) ),
+                                                        viaPitch / 2.0 );
+        const double room = std::max( 0.0, base - ( rows - 1 ) * rise - nearest );
+        const int    shifts = std::max( 0, m_fan.m_viaFanShifts );
+        double       step = rows == 1 ? viaPitch / 2.0 : rise;
+
+        if( shifts > 0 && room / step > shifts )
+            step = room / shifts;
+
+        for( int shift = 0; shift <= shifts; shift++ )
+        {
+            // Diving, from the lanes' ends on toward the pads; else from the pads back
+            const double first = m_diving ? nearest + ( rows - 1 ) * rise + shift * step
+                                          : base - shift * step;
+
+            if( m_diving && first > face - m_viaRadius - m_clearance )
+                break;
+
+            if( !m_diving && shift > 0 && first - ( rows - 1 ) * rise < nearest - 1.0 )
+                break;
+
+            // Each via between its lane and its pad's column as far as the rows are between
+            // the body and the pads: in line with the lanes near the body, the pads near them
+            std::vector<double> targets;
+
+            for( const NEED& need : needs )
+            {
+                const double depth = first - ( rows - 1 ) * rise / 2.0;
+                const double f = need.m_face > nearest
+                                         ? std::clamp( ( depth - nearest ) / ( need.m_face - nearest ),
+                                                       0.0, 1.0 )
+                                         : 1.0;
+
+                targets.push_back( need.m_lane + ( need.m_across - need.m_lane ) * f );
+            }
+
+            const std::vector<double> across = spreadApart( targets, gap );
+
+            for( int phase = 0; phase < rows; phase++ )
+            {
+                PATTERN pattern;
+                pattern.m_rows = rows;
+                pattern.m_shallow = first - ( rows - 1 ) * rise;
+
+                for( size_t i = 0; i < needs.size(); i++ )
+                {
+                    const NET_END& net = aNets[needs[i].m_index];
+                    const int      row = (int) ( ( i + phase ) % rows );
+                    const VECTOR2D spot = m_origin + in * ( first - row * rise )
+                                          + along * across[i];
+                    const int      fit = viaSpotClear( spot, net ) ? 1 : 0;
+
+                    pattern.m_spots.push_back( spot );
+                    pattern.m_fit.push_back( fit );
+                    pattern.m_score += fit;
+                }
+
+                patterns.push_back( std::move( pattern ) );
+            }
+        }
+    }
+
+    // No room for any pattern (diving, the pads closer than a row): no spots
+    if( patterns.empty() )
+    {
+        m_reserved.clear();
+        return m_viaSpots;
+    }
+
+    // The patterns where most vias fit (fewer rows and nearer the pads first, as made) are
+    // scored further, at most m_viaFanCandidates of them: their tracks cost more to check
+    {
+        std::vector<size_t> byVias( patterns.size() );
+
+        for( size_t k = 0; k < byVias.size(); k++ )
+            byVias[k] = k;
+
+        std::stable_sort( byVias.begin(), byVias.end(),
+                          [&]( size_t aA, size_t aB )
+                          {
+                              return patterns[aA].m_score > patterns[aB].m_score;
+                          } );
+
+        const size_t most = (size_t) std::max( 1, m_fan.m_viaFanCandidates );
+
+        for( size_t k = 0; k < byVias.size(); k++ )
+        {
+            if( k < most && patterns[byVias[k]].m_score > 0 )
+                evaluate( patterns[byVias[k]] );
+            else
+                patterns[byVias[k]].m_delta.assign( needs.size(), {} );
+        }
+    }
+
+    // The best: the most vias that fit, fewer rows and nearer the pads (made first) on a tie
+    size_t best = 0;
+
+    for( size_t k = 1; k < patterns.size(); k++ )
+    {
+        if( patterns[k].m_score > patterns[best].m_score )
+            best = k;
+    }
+
+    std::vector<size_t> order( patterns.size() );
+
+    for( size_t k = 0; k < order.size(); k++ )
+        order[k] = k;
+
+    std::stable_sort( order.begin(), order.end(),
+                      [&]( size_t aA, size_t aB )
+                      {
+                          return patterns[aA].m_score > patterns[aB].m_score;
+                      } );
+
+    m_viaFanRows = patterns[best].m_rows;
+
+    for( int fit : patterns[best].m_fit )
+        m_viaFanFits += fit > 0;
+
+    // Per net: the best pattern's spot, the other patterns' where they fit, then the escape
+    // spots around its pad
+    constexpr size_t MAX_PATTERN_SPOTS = 4;
+
+    for( size_t i = 0; i < needs.size(); i++ )
+    {
+        const NET_END&         net = aNets[needs[i].m_index];
+        std::vector<VECTOR2D>& spots = m_viaSpots[net.m_net];
+
+        auto add =
+                [&]( const VECTOR2D& aSpot )
+                {
+                    for( const VECTOR2D& s : spots )
+                    {
+                        if( ( s - aSpot ).EuclideanNorm() < m_viaRadius )
+                            return;
+                    }
+
+                    spots.push_back( aSpot );
+                };
+
+        spots.push_back( patterns[best].m_spots[i] );
+
+        if( patterns[best].m_fit[i] >= 2 )
+            m_viaReserved.insert( net.m_net );
+
+        if( !patterns[best].m_delta[i].empty() )
+            m_viaDelta[net.m_net] = patterns[best].m_delta[i];
+
+        for( size_t k : order )
+        {
+            if( spots.size() >= MAX_PATTERN_SPOTS )
+                break;
+
+            if( patterns[k].m_fit[i] > 0 )
+                add( patterns[k].m_spots[i] );
+        }
+
+        if( !m_diving )
+        {
+            for( const VECTOR2D& spot : EscapeSpots( net.m_pad ) )
+                add( spot );
+        }
+    }
+
+    return m_viaSpots;
+}
+
+
 BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
 {
     RESULT result;
@@ -1496,8 +2141,9 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
     // nothing more
     const bool far = ( p - lane ).EuclideanNorm() > m_reach;
 
-    // Curved: the delta's curve first, when it has one for this net
-    if( padOn( on ) )
+    // Curved: the delta's curve first, when it has one for this net.  Escaping (Build()), the
+    // net found no way on its layer already: through the other layer only
+    if( padOn( on ) && !m_escaping )
     {
         auto it = m_deltaPaths.find( aNet.m_net );
 
@@ -1510,7 +2156,7 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
         }
     }
 
-    if( padOn( on ) )
+    if( padOn( on ) && !m_escaping )
     {
         int  tried = 0;
         bool done = visitPaths( lane, p, exit, tmin, aStagger, far, false,
@@ -1546,54 +2192,146 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
 
     // A hop through the other layer
     const double viaStep = 2.0 * m_viaRadius + m_clearance;
+    const int    viaLayer = viaLayerOf( aNet );
 
-    // A pad on the other layer only: along this layer to a via near the pad, then in
-    if( padOn( other ) && !padOn( on ) )
+    // The pad off this layer: along it to a via, then into the pad on the pad's layer.  The via
+    // fan's spots first (PlanVias()), then the escape spots around the pad
+    auto viaNearPad =
+            [&]() -> bool
     {
-        for( int k = 0; k < MAX_VIA_SPOTS; k++ )
+        // (A pad on this layer too only when the net must hop: its pair's other net did)
+        if( viaLayer < 0 || ( padOn( on ) && !m_escaping ) )
+            return false;
+
+        auto                  it = m_viaSpots.find( aNet.m_net );
+        std::vector<VECTOR2D> spots = it != m_viaSpots.end() ? it->second : EscapeSpots( pad );
+
+        for( const VECTOR2D& v : spots )
         {
-            const double   tv = PadExtent( pad, exit ) + m_viaRadius + m_clearance + k * m_step * 2;
-            const VECTOR2D v = p + exit * tv;
+            if( !viaSpotClear( v, aNet ) )
+                continue;
 
-            bool done = visitPaths( lane, v, exit, 0.0, aStagger, true, false,
-                                    [&]( FAN_PATH& c )
-                                    {
-                                        std::optional<PIECE> near = track( c.m_pts, on );
-                                        std::optional<PIECE> in = track( { v, p }, other );
+            const std::vector<PIECE> in = viaIntoPad( v, viaLayer, aNet );
 
-                                        if( !near || !in )
-                                            return false;
+            if( in.empty() )
+                continue;
 
-                                        std::vector<PIECE> pieces = { *near, via( v ), *in };
+            // The via fan's delta to its planned via first
+            if( auto delta = m_viaDelta.find( aNet.m_net );
+                delta != m_viaDelta.end() && ( delta->second.back() - v ).EuclideanNorm() < 1.0 )
+            {
+                if( std::optional<PIECE> near = track( delta->second, on ) )
+                {
+                    std::vector<PIECE> pieces = { *near };
+                    pieces.insert( pieces.end(), in.begin(), in.end() );
 
-                                        if( !clear( pieces, aNet.m_net ) )
-                                            return false;
+                    if( clear( pieces, aNet.m_net ) )
+                    {
+                        accept( std::move( pieces ), FAN_HOW::HOP );
+                        return true;
+                    }
+                }
+            }
 
-                                        if( c.m_primary )
-                                            aStagger = std::max( aStagger, c.m_stagger );
+            // Arriving straight on, out of the body; else along the way to it
+            const VECTOR2D toward = unitOf( v - lane );
 
-                                        accept( std::move( pieces ), FAN_HOW::HOP );
-                                        return true;
-                                    } );
+            for( const VECTOR2D& arrive : { m_a, toward } )
+            {
+                bool done = visitPaths( lane, v, -arrive, 0.0, aStagger, true, false,
+                                        [&]( FAN_PATH& c )
+                                        {
+                                            std::optional<PIECE> near = track( c.m_pts, on );
 
-            if( done )
-                return result;
+                                            if( !near )
+                                                return false;
+
+                                            std::vector<PIECE> pieces = { *near };
+                                            pieces.insert( pieces.end(), in.begin(), in.end() );
+
+                                            if( !clear( pieces, aNet.m_net ) )
+                                                return false;
+
+                                            if( c.m_primary )
+                                                aStagger = std::max( aStagger, c.m_stagger );
+
+                                            accept( std::move( pieces ), FAN_HOW::HOP );
+                                            return true;
+                                        } );
+
+                if( done )
+                    return true;
+
+                if( angleOf( toward, m_a ) < 1e-3 )
+                    break;
+            }
+        }
+
+        return false;
+    };
+
+    if( !m_hopsFirst && viaNearPad() )
+        return result;
+
+    // Out of the lane by a via, along the other layer: onto the pad when it is there, else up
+    // by a via beside it (along its way out, then the escape spots around it)
+    std::vector<VECTOR2D> upSpots;
+
+    // Only for a pad on this layer alone: one on the other layer too is reached there
+    if( padOn( on ) && viaLayer < 0 )
+    {
+        // The escape pass's spots (Build()) when it planned them, else along the pad's way
+        // out only, as before: the spots around the pad cost, and the escape pass has them
+        auto                        planned = m_upSpots.find( aNet.m_net );
+        const bool                  own = planned != m_upSpots.end();
+        const std::vector<VECTOR2D> spots = own ? planned->second : EscapeSpots( pad );
+        const size_t                most = MAX_VIA_SPOTS / 2;
+
+        // Escaping again (Build()), the spots along the pad's way out were tried already:
+        // around it only
+        const size_t first = m_escaping && !own ? (size_t) MAX_VIA_SPOTS : 0;
+
+        for( size_t k = first; k < spots.size() && upSpots.size() < most; k++ )
+        {
+            if( ( own || k < most || m_escaping ) && viaSpotClear( spots[k], aNet ) )
+                upSpots.push_back( spots[k] );
         }
     }
 
-    // Out of the lane by a via, along the other layer: onto the pad when it is there, else up
-    // by a via near the pad
-    for( int j = 0; j < MAX_VIA_SPOTS; j++ )
+    // Where it dives: the planned dive vias first (a via fan out of the lanes, each reached by
+    // its curve), then straight out of its lane
+    std::vector<std::pair<VECTOR2D, std::optional<PIECE>>> dives;
+
+    if( auto planned = m_diveSpots.find( aNet.m_net ); planned != m_diveSpots.end() && padOn( on ) )
+    {
+        auto delta = m_diveDelta.find( aNet.m_net );
+
+        for( const VECTOR2D& q : planned->second )
+        {
+            if( delta != m_diveDelta.end() && ( delta->second.back() - q ).EuclideanNorm() < 1.0 )
+            {
+                if( std::optional<PIECE> curve = track( delta->second, on ) )
+                    dives.emplace_back( q, curve );
+            }
+        }
+    }
+
+    // Escaping again (Build()), half as many: the nearest were tried already
+    for( int j = 0; j < ( m_escaping ? MAX_VIA_SPOTS / 2 : MAX_VIA_SPOTS ); j++ )
     {
         const VECTOR2D q = lane + m_a * ( std::max( 0.0, aStagger ) + j * viaStep / 2.0 );
-        std::optional<PIECE> out = track( { lane, q }, on );
+        dives.emplace_back( q, track( { lane, q }, on ) );
+    }
 
-        if( padOn( other ) )
+    for( const auto& [q, out] : dives )
+    {
+
+        if( viaLayer >= 0 )
         {
             bool done = visitPaths( q, p, exit, tmin, 0.0, true, true,
                                     [&]( FAN_PATH& c )
                                     {
-                                        std::optional<PIECE> run = track( c.m_pts, other );
+                                        std::optional<PIECE> run = track( c.m_pts, viaLayer );
 
                                         if( !run )
                                             return false;
@@ -1616,14 +2354,11 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
             if( done )
                 return result;
         }
-        else if( padOn( on ) )
-        {
-            for( int k = 0; k < MAX_VIA_SPOTS / 2; k++ )
-            {
-                const double   tv = PadExtent( pad, exit ) + m_viaRadius + m_clearance
-                                    + k * m_step * 2;
-                const VECTOR2D v = p + exit * tv;
 
+        if( padOn( on ) && viaLayer < 0 )
+        {
+            for( const VECTOR2D& v : upSpots )
+            {
                 bool done = visitPaths( q, v, exit, 0.0, 0.0, true, true,
                                         [&]( FAN_PATH& c )
                                         {
@@ -1656,8 +2391,11 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
         }
     }
 
+    if( m_hopsFirst && viaNearPad() )
+        return result;
+
     // Walked around what is in the way, on the layer it arrives on
-    if( padOn( on ) && m_params.m_fanWalk && m_fan.m_walk && m_walks < MAX_WALKS )
+    if( padOn( on ) && m_params.m_fanWalk && m_fan.m_walk && m_walks < MAX_WALKS && !m_escaping )
     {
         m_walks++;
 
@@ -1736,7 +2474,7 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
 
     // Curved, nothing round reached the pad: the staircase's shapes, corners and all, rather
     // than leave the net out (BRAID_FAN_PARAMS::m_sharpFallback)
-    if( curved() && m_fan.m_sharpFallback )
+    if( curved() && m_fan.m_sharpFallback && !m_escaping )
     {
         const BRAID_FAN_PARAMS shape = m_fan;
         const double           escape = m_escape;
@@ -1768,6 +2506,7 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
 std::vector<BRAID_FAN::RESULT> BRAID_FAN::Build( const std::vector<NET_END>& aNets )
 {
     planDelta( aNets );
+    PlanVias( aNets );
 
     std::vector<RESULT> results = attempt( aNets, {} );
 
@@ -1804,6 +2543,198 @@ std::vector<BRAID_FAN::RESULT> BRAID_FAN::Build( const std::vector<NET_END>& aNe
             results = std::move( again );
     }
 
+    // A via fan that leaves nets out may have taken the room their own hops would have had:
+    // once more with each via found on its own around its pad, then with the hops out of the
+    // lanes' ends tried first, then with the vias along the pads' ways out only (the fans as
+    // they were before the via fan); the best kept
+    if( score( results ).first > 0 && !m_viaSpots.empty() )
+    {
+        const std::map<int, std::vector<VECTOR2D>> planned = m_viaSpots;
+        const std::set<int>                        reserved = m_viaReserved;
+        const std::map<int, std::vector<VECTOR2D>> delta = m_viaDelta;
+        int                                        taken = 0;
+
+        for( int k = 1; k <= 3 && score( results ).first > 0; k++ )
+        {
+            m_hopsFirst = k == 2;
+            m_exitLineOnly = k == 3;
+            m_viaReserved.clear();
+            m_viaSpots.clear();
+            m_viaDelta.clear();
+
+            for( const auto& [net, list] : planned )
+            {
+                for( const NET_END& end : aNets )
+                {
+                    if( end.m_net == net )
+                        m_viaSpots[net] = EscapeSpots( end.m_pad );
+                }
+            }
+
+            std::vector<RESULT> again = attempt( aNets, {} );
+
+            if( score( again ) < score( results ) )
+            {
+                results = std::move( again );
+                taken = k;
+            }
+        }
+
+        // As the kept one was made, for the tries after
+        m_hopsFirst = taken == 2;
+        m_exitLineOnly = taken == 3;
+
+        if( !taken )
+        {
+            m_viaSpots = planned;
+            m_viaReserved = reserved;
+            m_viaDelta = delta;
+        }
+        else
+        {
+            for( auto& [net, list] : m_viaSpots )
+            {
+                for( const NET_END& end : aNets )
+                {
+                    if( end.m_net == net )
+                        list = EscapeSpots( end.m_pad );
+                }
+            }
+        }
+    }
+
+    // Pads on the layer their nets arrive on alone, left out with no way in on it (deep in a
+    // field, behind others): each escapes through the other layer, diving out of its lane and
+    // coming up by a via near its pad, those vias planned together as via fans (staggered rows
+    // near the pads, and out of the lanes).  Only those nets are placed again, around what the
+    // others have: a pass costs a few nets, not a fan
+    if( score( results ).first > 0 && m_fan.m_viaFan && !m_exitLineOnly && aNets.size() > 1 )
+    {
+        std::set<int> escape;
+        std::set<int> hopped;
+        bool          leftOut = false;
+
+        for( size_t i = 0; i < results.size(); i++ )
+        {
+            const NET_END& net = aNets[i];
+            const bool     onIt = net.m_layer == m_params.m_frontLayer ? net.m_pad.m_onFront
+                                                                       : net.m_pad.m_onBack;
+            const bool     onOther = net.m_layer == m_params.m_frontLayer ? net.m_pad.m_onBack
+                                                                          : net.m_pad.m_onFront;
+            const bool     near = ( VECTOR2D( net.m_pad.m_pos ) - VECTOR2D( net.m_lane ) )
+                                          .EuclideanNorm()
+                              <= m_reach;
+
+            if( results[i].m_how == FAN_HOW::NONE && onIt && !onOther && near )
+            {
+                escape.insert( net.m_net );
+                leftOut = true;
+            }
+            else if( results[i].m_how == FAN_HOW::HOP && onIt && !onOther && near )
+            {
+                hopped.insert( net.m_net );
+            }
+        }
+
+        // Two or more left out: those through a via already too, all their vias staggered
+        // together; one alone takes what room the others leave it
+        if( escape.size() > 1 )
+            escape.insert( hopped.begin(), hopped.end() );
+
+        if( leftOut )
+        {
+            // What the others have, as they have it
+            const std::vector<RESULT> before = results;
+
+            m_placed.clear();
+            m_reserved.clear();
+
+            for( const RESULT& r : results )
+            {
+                if( r.m_how != FAN_HOW::NONE && !escape.count( r.m_net ) )
+                    m_placed.push_back( { r.m_net, r.m_pieces } );
+            }
+
+            std::map<int, std::vector<VECTOR2D>> spots = std::move( m_viaSpots );
+            std::set<int>                        reserved = std::move( m_viaReserved );
+            std::map<int, std::vector<VECTOR2D>> delta = std::move( m_viaDelta );
+            const int                            rows = m_viaFanRows;
+
+            // A net or two need no pattern: the spots around their pads, straight dives
+            m_escapeNets = &escape;
+
+            if( escape.size() > 2 )
+            {
+                m_upSpots = PlanVias( aNets );
+                m_diving = true;
+                m_diveSpots = PlanVias( aNets );
+                m_diveDelta = m_viaDelta;
+                m_diving = false;
+            }
+            else
+            {
+                for( const NET_END& net : aNets )
+                {
+                    if( escape.count( net.m_net ) )
+                        m_upSpots[net.m_net] = EscapeSpots( net.m_pad );
+                }
+            }
+
+            m_escapeNets = nullptr;
+            m_viaSpots = std::move( spots );
+            m_viaReserved = std::move( reserved );
+            m_viaDelta = std::move( delta );
+            m_viaFanRows = std::max( rows, m_viaFanRows );
+
+            // The escaping nets' stubs kept free until each is placed, in lane order
+            std::vector<size_t> order;
+
+            for( size_t i = 0; i < aNets.size(); i++ )
+            {
+                if( escape.count( aNets[i].m_net ) )
+                {
+                    order.push_back( i );
+
+                    for( const COPPER& c : stubsOf( aNets[i] ) )
+                        m_reserved.push_back( c );
+                }
+            }
+
+            for( size_t i : order )
+            {
+                const int net = aNets[i].m_net;
+
+                m_reserved.erase( std::remove_if( m_reserved.begin(), m_reserved.end(),
+                                                  [&]( const COPPER& aC )
+                                                  {
+                                                      return aC.m_net == net;
+                                                  } ),
+                                  m_reserved.end() );
+
+                double stagger = 0.0;
+
+                m_escaping = true;
+                RESULT result = place( aNets[i], stagger );
+                m_escaping = false;
+
+                // Failing, its pieces of before when they are still clean
+                if( result.m_how == FAN_HOW::NONE && before[i].m_how != FAN_HOW::NONE
+                    && clear( before[i].m_pieces, net ) )
+                {
+                    result = before[i];
+                }
+
+                if( result.m_how != FAN_HOW::NONE )
+                    m_placed.push_back( { net, result.m_pieces } );
+
+                results[i] = std::move( result );
+            }
+
+            if( !( score( results ) < score( before ) ) )
+                results = before;
+        }
+    }
+
     // Curved: a delta that leaves nets out may have crowded them, its pieces hugging theirs;
     // once more with every net on its own curve, staggered, the better kept
     if( score( results ).first > 0 && !m_deltaPaths.empty() )
@@ -1816,7 +2747,82 @@ std::vector<BRAID_FAN::RESULT> BRAID_FAN::Build( const std::vector<NET_END>& aNe
             results = std::move( again );
     }
 
+    keepPairsTogether( aNets, results );
     return results;
+}
+
+
+void BRAID_FAN::keepPairsTogether( const std::vector<NET_END>& aNets, std::vector<RESULT>& aResults )
+{
+    // A differential pair is never split by a hop: when one of a pair goes through the other
+    // layer and the other reached its pad on its own, the other goes through it too if it can
+    // (else the pair stays as it is, and the status says so)
+    std::map<int, size_t> index;
+
+    for( size_t i = 0; i < aNets.size(); i++ )
+        index[aNets[i].m_net] = i;
+
+    for( const auto& [p, n] : m_params.m_pairs )
+    {
+        if( !index.count( p ) || !index.count( n ) )
+            continue;
+
+        const size_t ip = index[p];
+        const size_t in = index[n];
+        const bool   hopP = aResults[ip].m_how == FAN_HOW::HOP;
+        const bool   hopN = aResults[in].m_how == FAN_HOW::HOP;
+
+        if( hopP == hopN || aResults[ip].m_how == FAN_HOW::NONE
+            || aResults[in].m_how == FAN_HOW::NONE )
+        {
+            continue;
+        }
+
+        const size_t k = hopP ? in : ip;
+
+        // Everything else as it is
+        m_placed.clear();
+        m_reserved.clear();
+
+        for( const RESULT& r : aResults )
+        {
+            if( r.m_how != FAN_HOW::NONE && r.m_net != aNets[k].m_net )
+                m_placed.push_back( { r.m_net, r.m_pieces } );
+        }
+
+        double stagger = 0.0;
+
+        m_escaping = true;
+        RESULT hop = place( aNets[k], stagger );
+        m_escaping = false;
+
+        if( hop.m_how == FAN_HOW::HOP )
+            aResults[k] = std::move( hop );
+    }
+}
+
+
+std::vector<BRAID_FAN::COPPER> BRAID_FAN::stubsOf( const NET_END& aNet ) const
+{
+    std::vector<COPPER> out;
+    const VECTOR2D      p( aNet.m_pad.m_pos );
+    const VECTOR2D      exit = ExitOf( aNet.m_pad, m_origin - p, m_a );
+    const VECTOR2I      x = grid( p + exit * ( PadExtent( aNet.m_pad, exit ) + m_escape ) );
+    const double        stub = m_width + m_clearance;
+
+    out.push_back( { aNet.m_net, aNet.m_layer,
+                     SEG( aNet.m_lane, grid( VECTOR2D( aNet.m_lane ) + m_a * stub ) ) } );
+
+    if( aNet.m_pad.m_onFront )
+        out.push_back( { aNet.m_net, m_params.m_frontLayer, SEG( aNet.m_pad.m_pos, x ) } );
+
+    if( aNet.m_pad.m_onBack )
+        out.push_back( { aNet.m_net, m_params.m_backLayer, SEG( aNet.m_pad.m_pos, x ) } );
+
+    if( aNet.m_pad.m_ownLayer >= 0 )
+        out.push_back( { aNet.m_net, aNet.m_pad.m_ownLayer, SEG( aNet.m_pad.m_pos, x ) } );
+
+    return out;
 }
 
 
@@ -1847,7 +2853,11 @@ std::vector<BRAID_FAN::RESULT> BRAID_FAN::attempt( const std::vector<NET_END>& a
         const NET_END& net = aNets[i];
         const VECTOR2D p( net.m_pad.m_pos );
         const VECTOR2D exit = ExitOf( net.m_pad, m_origin - p, m_a );
-        const VECTOR2D x = p + exit * ( PadExtent( net.m_pad, exit ) + m_escape );
+        // Where its track on this layer goes: its pad's exit point, or the via fan's via
+        auto           viaDelta = m_viaDelta.find( net.m_net );
+        const VECTOR2D x = viaDelta != m_viaDelta.end()
+                                   ? viaDelta->second.back()
+                                   : p + exit * ( PadExtent( net.m_pad, exit ) + m_escape );
         const double   lane = ( VECTOR2D( net.m_lane ) - m_origin ).Dot( m_n );
         const double   across = ( x - VECTOR2D( net.m_lane ) ).Dot( m_n );
 
@@ -1858,14 +2868,20 @@ std::vector<BRAID_FAN::RESULT> BRAID_FAN::attempt( const std::vector<NET_END>& a
         else
             down.push_back( { i, lane, -1.0 } );
 
-        m_reserved.push_back( { net.m_net, net.m_layer,
-                                SEG( net.m_lane, grid( VECTOR2D( net.m_lane ) + m_a * stub ) ) } );
+        // A net of the via fan's delta keeps no stub out of its lane: the delta keeps its curves
+        // apart, each leaving its lane at once
+        for( const COPPER& c : stubsOf( net ) )
+        {
+            if( !( m_viaDelta.count( net.m_net ) && c.m_seg.A == net.m_lane ) )
+                m_reserved.push_back( c );
+        }
 
-        if( net.m_pad.m_onFront )
-            m_reserved.push_back( { net.m_net, m_params.m_frontLayer, SEG( net.m_pad.m_pos, grid( x ) ) } );
-
-        if( net.m_pad.m_onBack )
-            m_reserved.push_back( { net.m_net, m_params.m_backLayer, SEG( net.m_pad.m_pos, grid( x ) ) } );
+        // The via fan's via for it (PlanVias()), kept free until it is placed, when it fits
+        if( m_viaReserved.count( net.m_net ) )
+        {
+            const VECTOR2I v = grid( m_viaSpots[net.m_net].front() );
+            m_reserved.push_back( { net.m_net, -1, SEG( v, v ) } );
+        }
     }
 
     // Each way, the net furthest along it turns first

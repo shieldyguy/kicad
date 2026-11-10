@@ -177,6 +177,8 @@ public:
         std::vector<wxString> m_problems;       ///< Pads neither layer reaches, in words.
         std::vector<wxString> m_otherLayerPads; ///< End pads on the other layer only, reached
                                                 ///< through a via by the fan, in words.
+        std::vector<wxString> m_ownLayerPads;   ///< End pads on neither layer but one the vias
+                                                ///< reach: a via beside each, in words.
     };
 
     /// The layers of the bundle on show (or, before there is one, as they would be now).
@@ -294,6 +296,14 @@ public:
 
     /// The nets of Bundle(), by its net index.
     const std::vector<NET_HANDLE>& BundleNets() const { return m_bundleNets; }
+
+    /// Differential pairs among the bundle's nets (P, N), bundle net indices, and their gap
+    /// from the rules (IU, 0 when none is set).
+    const std::vector<std::pair<int, int>>& Pairs() const { return m_pairs; }
+    int PairGap() const { return m_pairGap; }
+
+    /// Each pair: kept together or not, and its skew (length difference), in words.
+    wxString PairText() const;
 
     /**
      * Stop drawing and edit the bundle: the head is dropped, the fixed spine stays.  Needs a
@@ -703,6 +713,16 @@ public:
      * no change.
      */
     bool SetPeelOffs( bool aOn );
+
+    /**
+     * One layer change of the whole bundle: at aAt (IU along the bundle's rounded spine) every
+     * net vias to the other layer and carries on there to its pads; unset, none.  One edit step
+     * while editing; false for no change.  (The GUI has no handle for it yet: the driver's
+     * "layer_change" step sets it.)
+     */
+    bool SetLayerChange( std::optional<double> aAt );
+
+    std::optional<double> LayerChangeAsked() const { return m_layerChange; }
     bool PeelOffs() const { return m_peelOffs; }
 
     /// What the nets still in the bundle do where one leaves (BRAID_BUNDLE).  Rebuilds; one
@@ -1041,6 +1061,9 @@ private:
     bool                  m_idle;
 
     std::vector<BUNDLE_PAD>       m_bundlePads;
+    std::optional<double>            m_layerChange;   ///< SetLayerChange().
+    std::vector<std::pair<int, int>> m_pairs;     ///< Differential pairs, bundle nets.
+    int                              m_pairGap = 0;
     std::vector<NET_HANDLE>       m_bundleNets;    ///< Bundle net index -> net, this bundle.
     std::shared_ptr<BRAID_BUNDLE> m_bundle;
     LAYERS                        m_bundleLayers;  ///< The layers m_bundle was built on.
@@ -1120,6 +1143,8 @@ private:
     // board has a blind or buried via anywhere
     std::optional<bool>                                 m_throughOnlyAsked;
     bool                                                m_boardHasBlind = false;
+    int                                                 m_holeClearance = 0;   ///< The board's
+                                                                               ///< hole to hole.
     double                                              m_rampSlope = 1.0;
     double                                              m_rampSlopeAsked = 1.0;
     int                                                 m_minBendRadius = 0;

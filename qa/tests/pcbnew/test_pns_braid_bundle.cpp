@@ -227,7 +227,10 @@ void checkBundle( const BUNDLE& aBundle, const std::vector<BUNDLE::PAD_END>& aSt
             if( run.m_endFan == BUNDLE::FAN_HOW::NONE )
                 BOOST_CHECK_EQUAL( pieces.back().m_layer, run.m_bodyEndsDown ? BACK : FRONT );
             else
-                BOOST_CHECK( pieces.back().m_layer == FRONT ? endPad->m_onFront : endPad->m_onBack );
+                BOOST_CHECK( pieces.back().m_layer == FRONT  ? endPad->m_onFront
+                             : pieces.back().m_layer == BACK ? endPad->m_onBack
+                                                             : pieces.back().m_layer
+                                                                       == endPad->m_ownLayer );
 
             BOOST_CHECK( !down || pieces.back().m_layer == BACK );
             BOOST_CHECK( pieces.front().m_line.CPoint( 0 )
@@ -260,7 +263,8 @@ void checkBundle( const BUNDLE& aBundle, const std::vector<BUNDLE::PAD_END>& aSt
                     continue;
                 }
 
-                BOOST_REQUIRE( piece.m_layer == FRONT || piece.m_layer == BACK );
+                BOOST_REQUIRE( piece.m_layer == FRONT || piece.m_layer == BACK
+                               || ( piece.m_fan && piece.m_layer == endPad->m_ownLayer ) );
                 BOOST_REQUIRE_GE( piece.m_line.PointCount(), 2 );
 
                 if( i > 0 && pieces[i - 1].m_kind == BUNDLE::PIECE_KIND::TRACK )
@@ -315,7 +319,8 @@ void checkBundle( const BUNDLE& aBundle, const std::vector<BUNDLE::PAD_END>& aSt
             for( const LAID_SEG& seg : segs )
             {
                 const bool on = ( seg.m_layer == FRONT && pad.m_onFront )
-                                || ( seg.m_layer == BACK && pad.m_onBack );
+                                || ( seg.m_layer == BACK && pad.m_onBack )
+                                || ( pad.m_ownLayer >= 0 && seg.m_layer == pad.m_ownLayer );
                 const bool counts = on && ( seg.m_net != pad.m_net || !seg.m_fan );
                 const double d = PNS::BRAID_FAN::PadDistance( pad, seg.m_seg );
 
@@ -400,6 +405,18 @@ void checkBundle( const BUNDLE& aBundle, const std::vector<BUNDLE::PAD_END>& aSt
                 if( viaViolations++ < 5 )
                     BOOST_ERROR( "vias of nets " << via.m_net << " and " << other.m_net
                                                  << " too close" );
+            }
+
+            // Holes keep the board's hole to hole gap, whatever their nets
+            const double holeGap = aParams.m_viaDrill + aParams.m_holeClearance;
+
+            if( aParams.m_holeClearance > 0 && other.m_pos != via.m_pos
+                && ( other.m_pos - via.m_pos ).EuclideanNorm() < holeGap )
+            {
+                if( viaViolations++ < 5 )
+                    BOOST_ERROR( "holes of nets " << via.m_net << " and " << other.m_net
+                                                  << " at " << via.m_pos << " closer than "
+                                                  << holeGap );
             }
         }
     }
@@ -3430,6 +3447,758 @@ BOOST_AUTO_TEST_CASE( NarrowerBodyIsProbedNarrower )
     BOOST_CHECK( !fixed.Underpasses().empty() );
     checkObstacles( fixed, obstacles );
     BOOST_CHECK( !fixed.Blocked( FRONT ).empty() );
+}
+
+
+BOOST_AUTO_TEST_SUITE_END()
+
+
+/*
+ * Getting into the pads (the trial on real boards): the via fan, escape vias into pad fields,
+ * pad rows the end fan could not handle.  Synthetic pad fields, the pure builder.
+ */
+BOOST_AUTO_TEST_SUITE( PnsBraidPads )
+
+namespace
+{
+
+using PnsBraidBundle::padRow;
+using PnsBraidBundle::checkFans;
+using PnsBraidBundle::ROW_CASE;
+using STYLE = PNS::BRAID_FAN_PARAMS::STYLE;
+
+/**
+ * Other nets' pads around the bundle's: on their layers to tracks, to every via (a via spans
+ * every layer), answered by plain distances as the placer's world would, the fans' probes
+ * included; and checked by the same distances.
+ */
+struct FIELD
+{
+    std::vector<BUNDLE::PAD_END> m_pads;   ///< Net -1: other nets.
+    BUNDLE::PARAMS               m_params = params();
+
+    static bool On( const BUNDLE::PAD_END& aPad, int aLayer )
+    {
+        return ( aLayer == FRONT && aPad.m_onFront ) || ( aLayer == BACK && aPad.m_onBack )
+               || ( aPad.m_ownLayer >= 0 && aLayer == aPad.m_ownLayer );
+    }
+
+    bool TrackBlocked( const SEG& aSeg, int aLayer ) const
+    {
+        for( const BUNDLE::PAD_END& pad : m_pads )
+        {
+            if( On( pad, aLayer )
+                && PNS::BRAID_FAN::PadDistance( pad, aSeg )
+                           < m_params.m_trackWidth / 2.0 + m_params.m_clearance )
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    bool ViaBlocked( const VECTOR2I& aPos ) const
+    {
+        for( const BUNDLE::PAD_END& pad : m_pads )
+        {
+            if( PNS::BRAID_FAN::PadDistance( pad, SEG( aPos, aPos ) )
+                < m_params.m_viaDiameter / 2.0 + m_params.m_clearance )
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    BUNDLE::PARAMS Params() const
+    {
+        BUNDLE::PARAMS p = m_params;
+
+        p.m_trackBlocked = [this]( const SEG& aSeg, int aLayer, int )
+                           {
+                               return TrackBlocked( aSeg, aLayer );
+                           };
+        p.m_viaBlocked = [this]( const VECTOR2I& aPos, int )
+                         {
+                             return ViaBlocked( aPos );
+                         };
+        p.m_fanTrackBlocked = p.m_trackBlocked;
+        p.m_fanViaBlocked = p.m_viaBlocked;
+        return p;
+    }
+
+    /// Pieces too near a pad of the field: none, or say which.
+    int Violations( const BUNDLE& aBundle ) const
+    {
+        int count = 0;
+
+        for( const BUNDLE::RUN& run : aBundle.Runs() )
+        {
+            for( const BUNDLE::PIECE& piece : run.m_pieces )
+            {
+                for( const BUNDLE::PAD_END& pad : m_pads )
+                {
+                    double d = 0.0;
+                    double need = 0.0;
+
+                    if( piece.m_kind == BUNDLE::PIECE_KIND::VIA )
+                    {
+                        d = PNS::BRAID_FAN::PadDistance( pad, SEG( piece.m_pos, piece.m_pos ) );
+                        need = m_params.m_viaDiameter / 2.0 + m_params.m_clearance;
+                    }
+                    else if( On( pad, piece.m_layer ) )
+                    {
+                        d = std::numeric_limits<double>::max();
+
+                        for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
+                            d = std::min( d, PNS::BRAID_FAN::PadDistance( pad,
+                                                                          piece.m_line.CSegment( k ) ) );
+
+                        need = m_params.m_trackWidth / 2.0 + m_params.m_clearance;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+
+                    if( d < need - 1.0 && count++ < 5 )
+                    {
+                        BOOST_ERROR( "net " << run.m_net << " "
+                                     << ( piece.m_kind == BUNDLE::PIECE_KIND::VIA ? "via" : "track" )
+                                     << " is " << d << " from the field pad at " << pad.m_pos
+                                     << ", need " << need );
+                    }
+                }
+            }
+        }
+
+        return count;
+    }
+};
+
+
+/// The picture, every pad drawn (the bundle's green, the field's grey), tracks on the pads'
+/// own layer orange.
+void padsPicture( const BUNDLE& aBundle, const BUNDLE::PARAMS& aParams,
+                  const std::vector<BUNDLE::PAD_END>& aStarts,
+                  const std::vector<BUNDLE::PAD_END>& aEnds, const FIELD* aField,
+                  const std::string& aSuffix = "", const std::string& aCaption = "" )
+{
+    if( !BRAID_QA::SVG::Enabled() )
+        return;
+
+    BRAID_QA::SVG svg( "PnsBraidPads_"
+                       + boost::unit_test::framework::current_test_case().p_name.get() + aSuffix );
+
+    auto drawPad =
+            [&]( const BUNDLE::PAD_END& aPad, const std::string& aColor )
+            {
+                if( aPad.m_round )
+                {
+                    svg.Circle( aPad.m_pos, aPad.m_size.x, aColor, 0.7 );
+                    return;
+                }
+
+                const VECTOR2D u( std::cos( aPad.m_orient ), std::sin( aPad.m_orient ) );
+                const VECTOR2D v( -u.y, u.x );
+                const VECTOR2D c( aPad.m_pos );
+                const double   hx = aPad.m_size.x / 2.0;
+                const double   hy = aPad.m_size.y / 2.0;
+                SHAPE_LINE_CHAIN outline;
+
+                for( const VECTOR2D& q : { c + u * hx + v * hy, c - u * hx + v * hy,
+                                           c - u * hx - v * hy, c + u * hx - v * hy } )
+                {
+                    outline.Append( VECTOR2I( KiROUND( q.x ), KiROUND( q.y ) ) );
+                }
+
+                outline.SetClosed( true );
+                svg.Polygon( outline, aColor, 0.7 );
+            };
+
+    if( aField )
+    {
+        for( const BUNDLE::PAD_END& pad : aField->m_pads )
+            drawPad( pad, BRAID_QA::OBSTACLE_FRONT );
+    }
+
+    for( const std::vector<BUNDLE::PAD_END>* list : { &aStarts, &aEnds } )
+    {
+        for( const BUNDLE::PAD_END& pad : *list )
+            drawPad( pad, BRAID_QA::PAD_COLOR );
+    }
+
+    BRAID_QA::DrawBundle( svg, aBundle, FRONT, BACK, aParams.m_trackWidth, aParams.m_viaDiameter,
+                          aParams.m_viaDrill, mm( 0.3 ) );
+
+    for( const BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        for( const BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind == BUNDLE::PIECE_KIND::TRACK && piece.m_layer != FRONT
+                && piece.m_layer != BACK )
+            {
+                svg.Chain( piece.m_line, aParams.m_trackWidth, "#ff7f0e", 0.9 );
+            }
+        }
+    }
+
+    // Again on top: the vias of the fans over the tracks into their pads
+    for( const BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        for( const BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind == BUNDLE::PIECE_KIND::VIA )
+                svg.Via( piece.m_pos, aParams.m_viaDiameter, aParams.m_viaDrill );
+        }
+    }
+
+    if( !aCaption.empty() )
+        svg.Caption( aCaption );
+
+    svg.Caption( "front red, back blue, the pads' own layer orange; bundle pads green, other "
+                 "pads grey; vias gold" );
+    BOOST_CHECK( svg.Write() );
+}
+
+
+/// The fan vias at the end (after the body's last piece), in run order.
+std::vector<VECTOR2I> endFanVias( const BUNDLE& aBundle )
+{
+    std::vector<VECTOR2I> out;
+
+    for( const BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        for( auto it = run.m_pieces.rbegin(); it != run.m_pieces.rend() && it->m_fan; ++it )
+        {
+            if( it->m_kind == BUNDLE::PIECE_KIND::VIA )
+                out.push_back( it->m_pos );
+        }
+    }
+
+    return out;
+}
+
+
+/// The via fan, its escape spots and the in-pad via off: the fans as they were before them.
+BUNDLE::PARAMS before( BUNDLE::PARAMS aParams )
+{
+    aParams.m_fan.m_viaFan = false;
+    aParams.m_fan.m_escapeSpots = 0;
+    return aParams;
+}
+
+
+/// Start pads for aNets, a 2.54 mm column 3 mm before a straight 60 mm spine's start.
+std::vector<BUNDLE::PAD_END> startColumn( const std::vector<int>& aNets, double aPitch = 1.0 )
+{
+    const double half = ( aNets.size() - 1 ) / 2.0 * aPitch;
+    return padRow( VECTOR2D( -3, -half ), VECTOR2D( 0, 1 ), aPitch, aNets, VECTOR2D( 1.2, 0.6 ) );
+}
+
+} // namespace
+
+
+/**
+ * (Trial 12) Ten pads on the back layer only, 0.5 mm apart: closer than a via pitch, so one via
+ * each along its pad's way out (one diagonal row, before) leaves about half of them out.  The
+ * via fan staggers them: two rows (a zig-zag), each via under its pad's column as near as the
+ * spacing allows, every track straight between the vias it passes.  Every net reaches its pad;
+ * the strict checks hold, and the board's hole to hole gap (larger here than the copper's) too.
+ */
+BOOST_AUTO_TEST_CASE( ViaFanStaggersDensePads )
+{
+    const std::vector<int> nets = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const double           pitch = 0.5;
+    const double           half = ( nets.size() - 1 ) / 2.0 * pitch;
+
+    std::vector<BUNDLE::PAD_END> starts = startColumn( nets );
+    std::vector<BUNDLE::PAD_END> ends = padRow( VECTOR2D( 66, -half ), VECTOR2D( 0, 1 ), pitch,
+                                                nets, VECTOR2D( 1.2, 0.3 ), 0.0, false, false,
+                                                true );
+
+    // Walls either side of the way in (other copper, as a connector's shell): one row of vias
+    // a via pitch apart would be wider than the room between them
+    FIELD field;
+    field.m_params.m_holeClearance = mm( 0.6 );   // 0.9 mm between holes: more than the vias' 0.8
+
+    for( double y : { -3.8, 3.8 } )
+    {
+        BUNDLE::PAD_END wall;
+        wall.m_pos = VECTOR2I( mm( 63.5 ), mm( y ) );
+        wall.m_size = VECTOR2I( mm( 4.0 ), mm( 1.0 ) );
+        wall.m_net = -1;
+        wall.m_onBack = true;
+        field.m_pads.push_back( wall );
+    }
+
+    const BUNDLE::PARAMS p = field.Params();
+
+    BUNDLE old( starts, ends, straightSpine(), before( p ) );
+    BUNDLE bundle( starts, ends, straightSpine(), p );
+
+    BOOST_TEST_MESSAGE( "before: " << old.FanGaps().size() << " left out; now "
+                        << bundle.FanGaps().size() << ", via fan in " << bundle.ViaFanRows()
+                        << " rows" );
+
+    BOOST_CHECK_GT( old.FanGaps().size(), 0 );
+    checkBundle( bundle, starts, ends, p, bundle.ViaCount() );
+    checkFans( bundle, 0, STYLE::CURVED );
+    BOOST_CHECK_EQUAL( field.Violations( bundle ), 0 );
+    BOOST_CHECK_GE( bundle.ViaFanRows(), 2 );
+
+    // Staggered: the vias stand at more than one depth, each a via pitch from the others
+    const std::vector<VECTOR2I> vias = endFanVias( bundle );
+    std::set<int>               depths;
+
+    BOOST_CHECK_EQUAL( vias.size(), nets.size() );
+
+    for( const VECTOR2I& v : vias )
+    {
+        depths.insert( KiROUND( v.x / 1e4 ) );
+        BOOST_CHECK_GT( v.x, mm( 60 ) );
+        BOOST_CHECK_LT( v.x, mm( 66 ) );
+    }
+
+    BOOST_CHECK_GE( depths.size(), 2 );
+
+    // Built twice, the same
+    BUNDLE again( starts, ends, straightSpine(), p );
+    BOOST_CHECK_EQUAL( BRAID_QA::Digest( again ), BRAID_QA::Digest( bundle ) );
+
+    padsPicture( old, p, starts, ends, &field, "_before" );
+    padsPicture( bundle, p, starts, ends, &field, "", "the via fan: two staggered rows" );
+}
+
+
+/**
+ * (Trial 8) An LGA field on a layer the bundle does not run on (as an LGA on F.Cu under a bundle
+ * on inner layers): 5 x 5 round pads 1 mm apart, six of them the bundle's, three on the field's
+ * edge and three deep inside.  Each is reached by a via beside it, between its neighbours (the
+ * dog-bone), and a short track on its own layer; no via in a pad.  Before, a pad on neither
+ * layer could not be reached at all; with vias only along the pads' ways out the inner ones are
+ * left out.
+ */
+BOOST_AUTO_TEST_CASE( ViaFanLgaEscape )
+{
+    const int OWN = 2;
+
+    BUNDLE::PARAMS p = params();
+    p.m_trackWidth = mm( 0.15 );
+    p.m_clearance = mm( 0.15 );
+    p.m_viaDiameter = mm( 0.45 );
+    p.m_viaDrill = mm( 0.2 );
+
+    FIELD field;
+    field.m_params = p;
+
+    // The field's rows across the spine (y), its columns along it (x from 64 mm)
+    std::map<std::pair<int, int>, int> ours = { { { 0, 0 }, 0 }, { { 0, 2 }, 1 }, { { 0, 4 }, 2 },
+                                                { { 1, 1 }, 3 }, { { 2, 2 }, 4 }, { { 1, 3 }, 5 } };
+    std::vector<BUNDLE::PAD_END> ends;
+
+    for( int col = 0; col < 5; col++ )
+    {
+        for( int row = 0; row < 5; row++ )
+        {
+            BUNDLE::PAD_END pad;
+            pad.m_pos = VECTOR2I( mm( 64 + col ), mm( row - 2.0 ) );
+            pad.m_size = VECTOR2I( mm( 0.5 ), mm( 0.5 ) );
+            pad.m_round = true;
+            pad.m_onFront = false;
+            pad.m_onBack = false;
+            pad.m_ownLayer = OWN;
+
+            auto it = ours.find( { col, row } );
+            pad.m_net = it != ours.end() ? it->second : -1;
+
+            ( it != ours.end() ? ends : field.m_pads ).push_back( pad );
+        }
+    }
+
+    // In the order across the spine their lanes come in
+    std::sort( ends.begin(), ends.end(),
+               []( const BUNDLE::PAD_END& aA, const BUNDLE::PAD_END& aB )
+               {
+                   return aA.m_pos.y < aB.m_pos.y;
+               } );
+
+    std::vector<int> order;
+
+    for( const BUNDLE::PAD_END& pad : ends )
+        order.push_back( pad.m_net );
+
+    std::vector<BUNDLE::PAD_END> starts = startColumn( order );
+
+    const BUNDLE::PARAMS withField = field.Params();
+    BUNDLE               old( starts, ends, straightSpine(), before( withField ) );
+    BUNDLE               bundle( starts, ends, straightSpine(), withField );
+
+    BOOST_TEST_MESSAGE( "before: " << old.FanGaps().size() << " left out; now "
+                        << bundle.FanGaps().size() );
+
+    BOOST_CHECK_GT( old.FanGaps().size(), 0 );
+    checkBundle( bundle, starts, ends, p, bundle.ViaCount() );
+    BOOST_CHECK_EQUAL( bundle.FanGaps().size(), 0 );
+    BOOST_CHECK_EQUAL( field.Violations( bundle ), 0 );
+
+    // Every end: a via beside its pad (within a pitch), not in it, and a track on the pad's
+    // own layer into it
+    for( const BUNDLE::RUN& run : bundle.Runs() )
+    {
+        BOOST_TEST_CONTEXT( "net " << run.m_net )
+        {
+            BOOST_REQUIRE( run.m_endFan != BUNDLE::FAN_HOW::NONE );
+            BOOST_REQUIRE_GE( run.m_pieces.size(), 3 );
+
+            const BUNDLE::PIECE& in = run.m_pieces.back();
+            const BUNDLE::PIECE& via = run.m_pieces[run.m_pieces.size() - 2];
+
+            BOOST_CHECK_EQUAL( in.m_layer, OWN );
+            BOOST_REQUIRE( via.m_kind == BUNDLE::PIECE_KIND::VIA );
+            BOOST_CHECK_LT( ( via.m_pos - run.m_endPad ).EuclideanNorm(), mm( 1.0 ) );
+            BOOST_CHECK_GE( ( via.m_pos - run.m_endPad ).EuclideanNorm(),
+                            mm( 0.25 ) + p.m_viaDiameter / 2 );
+        }
+    }
+
+    padsPicture( bundle, p, starts, ends, &field, "", "an LGA field: a via beside each pad" );
+}
+
+
+/**
+ * (Trial 8) The far row of a two-row SMD header, its near row's pads too wide for a track
+ * between them: the far row cannot be reached on the front layer.  Each far net dives out of
+ * its lane, runs on the back layer and comes up by a via beside its pad, behind or beside it
+ * where its own row leaves room (before: only toward the body, between the rows, where there is
+ * none, and the whole far row was left out).  What is left: the far row's dive vias, out of
+ * lanes a track pitch apart, crowd the near row's tracks at the body's end; the plan would have
+ * to bring the far row on the back layer to the end (no dive there), which it does not yet.
+ */
+BOOST_AUTO_TEST_CASE( ViaFanTwoRowHeader )
+{
+    const double pitch = 1.27;
+    const double half = 4 / 2.0 * pitch;
+
+    std::vector<BUNDLE::PAD_END> nearRow = padRow( VECTOR2D( 65, -half ), VECTOR2D( 0, 1 ), pitch,
+                                                   { 0, 2, 4, 6, 8 }, VECTOR2D( 1.4, 0.95 ) );
+    std::vector<BUNDLE::PAD_END> farRow = padRow( VECTOR2D( 67.2, -half + pitch / 2 ),
+                                                  VECTOR2D( 0, 1 ), pitch, { 1, 3, 5, 7, 9 },
+                                                  VECTOR2D( 1.4, 0.95 ) );
+    std::vector<BUNDLE::PAD_END> ends = nearRow;
+
+    ends.insert( ends.end(), farRow.begin(), farRow.end() );
+
+    std::sort( ends.begin(), ends.end(),
+               []( const BUNDLE::PAD_END& aA, const BUNDLE::PAD_END& aB )
+               {
+                   return aA.m_pos.y < aB.m_pos.y;
+               } );
+
+    std::vector<int> order;
+
+    for( const BUNDLE::PAD_END& pad : ends )
+        order.push_back( pad.m_net );
+
+    std::vector<BUNDLE::PAD_END> starts = startColumn( order );
+    const BUNDLE::PARAMS         p = params();
+
+    BUNDLE old( starts, ends, straightSpine(), before( p ) );
+    BUNDLE bundle( starts, ends, straightSpine(), p );
+
+    BOOST_TEST_MESSAGE( "before: " << old.FanGaps().size() << " left out; now "
+                        << bundle.FanGaps().size() );
+
+    checkBundle( bundle, starts, ends, p, bundle.ViaCount() );
+    BOOST_CHECK_LT( bundle.FanGaps().size(), old.FanGaps().size() );
+
+    // Every far pad reached, by a via beside it
+    for( const BUNDLE::PAD_END& pad : farRow )
+    {
+        const BUNDLE::RUN* run = bundle.RunOf( pad.m_net );
+        BOOST_REQUIRE( run );
+        BOOST_CHECK_MESSAGE( run->m_endFan == BUNDLE::FAN_HOW::HOP,
+                             "far net " << pad.m_net << " not reached" );
+    }
+
+    padsPicture( old, p, starts, ends, nullptr, "_before" );
+    padsPicture( bundle, p, starts, ends, nullptr, "", "a two-row header: the far row by vias" );
+}
+
+
+/**
+ * (Trial 8) A QFP row behind a row of decoupling capacitors (other nets' pads on the front
+ * layer, close in front of it): no track passes between the capacitors to the pads.  Each net
+ * escapes by a via beside its pad, between the row and the capacitors, reached on the back
+ * layer.
+ */
+BOOST_AUTO_TEST_CASE( ViaFanQfpBehindCapacitors )
+{
+    const double pitch = 0.65;
+    const double half = 5 / 2.0 * pitch;
+
+    std::vector<BUNDLE::PAD_END> ends = padRow( VECTOR2D( 68.5, -half ), VECTOR2D( 0, 1 ), pitch,
+                                                { 0, 1, 2, 3, 4, 5 }, VECTOR2D( 1.5, 0.35 ) );
+    std::vector<BUNDLE::PAD_END> starts = startColumn( { 0, 1, 2, 3, 4, 5 } );
+
+    FIELD field;
+
+    // 0603 capacitors two by two across the way in, 2.2 mm from the row's face: a wall
+    for( int k = 0; k < 6; k++ )
+    {
+        for( double x : { 63.9, 65.1 } )
+        {
+            BUNDLE::PAD_END cap;
+            cap.m_pos = VECTOR2I( mm( x ), mm( -2.5 + k * 1.0 ) );
+            cap.m_size = VECTOR2I( mm( 0.9 ), mm( 0.95 ) );
+            cap.m_net = -1;
+            field.m_pads.push_back( cap );
+        }
+    }
+
+    const BUNDLE::PARAMS p = field.Params();
+
+    BUNDLE old( starts, ends, straightSpine(), before( p ) );
+    BUNDLE bundle( starts, ends, straightSpine(), p );
+
+    BOOST_TEST_MESSAGE( "before: " << old.FanGaps().size() << " left out; now "
+                        << bundle.FanGaps().size() );
+
+    checkBundle( bundle, starts, ends, params(), bundle.ViaCount() );
+    BOOST_CHECK_EQUAL( field.Violations( bundle ), 0 );
+    BOOST_CHECK_LT( bundle.FanGaps().size(), old.FanGaps().size() );
+
+    padsPicture( old, params(), starts, ends, &field, "_before" );
+    padsPicture( bundle, params(), starts, ends, &field, "", "a QFP row behind capacitors" );
+}
+
+
+/**
+ * (Trial 11) Three differential pairs, (0,1) (2,3) (4,5), the first two swapping places: the
+ * pair that crosses dives as one, its nets side by side through the stage.  At the end net 4's
+ * pad is on the back layer only, its partner's on both: net 4 hops through the back layer, and
+ * so does net 5, the pair never split by a hop (before: net 5 went straight on, the pair on two
+ * layers at its pads).
+ */
+BOOST_AUTO_TEST_CASE( PairsDiveAndHopTogether )
+{
+    ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 2, 3, 0, 1, 4, 5 } );
+
+    for( BUNDLE::PAD_END& pad : c.m_ends )
+    {
+        if( pad.m_net == 4 )
+        {
+            pad.m_onFront = false;
+            pad.m_onBack = true;
+        }
+        else if( pad.m_net == 5 )
+        {
+            pad.m_onBack = true;
+        }
+    }
+
+    BUNDLE::PARAMS p = params();
+
+    BUNDLE apart( c.m_starts, c.m_ends, c.m_spine, p );
+
+    p.m_pairs = { { 0, 1 }, { 2, 3 }, { 4, 5 } };
+
+    BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, p );
+
+    checkBundle( bundle, c.m_starts, c.m_ends, params(), bundle.ViaCount() );
+    BOOST_CHECK_EQUAL( bundle.FanGaps().size(), 0 );
+    BOOST_CHECK_EQUAL( bundle.Plan()->PairsKept().size(), 3 );
+
+    // Each pair dives together
+    for( const auto& [pn, nn] : p.m_pairs )
+        BOOST_CHECK_EQUAL( bundle.Plan()->Dives( pn ), bundle.Plan()->Dives( nn ) );
+
+    BOOST_CHECK( bundle.Plan()->Dives( 0 ) || bundle.Plan()->Dives( 2 ) );
+
+    // Both of the last pair through the back layer at the end; before, only net 4
+    BOOST_CHECK( apart.RunOf( 4 )->m_endFan == BUNDLE::FAN_HOW::HOP );
+    BOOST_CHECK( apart.RunOf( 5 )->m_endFan != BUNDLE::FAN_HOW::HOP );
+    BOOST_CHECK( bundle.RunOf( 4 )->m_endFan == BUNDLE::FAN_HOW::HOP );
+    BOOST_CHECK( bundle.RunOf( 5 )->m_endFan == BUNDLE::FAN_HOW::HOP );
+
+    BUNDLE again( c.m_starts, c.m_ends, c.m_spine, p );
+    BOOST_CHECK_EQUAL( BRAID_QA::Digest( again ), BRAID_QA::Digest( bundle ) );
+
+    padsPicture( bundle, params(), c.m_starts, c.m_ends, nullptr, "",
+                 "pairs (0,1) (2,3) (4,5): the crossing pair dives together; 4 and 5 hop together" );
+}
+
+
+/**
+ * (Trial 10a) Two rows of pads facing each other 9 mm apart, in the same order (ISA fingers to a
+ * 74LS245): a body there has no room for its fans, and before most nets were left out.  No body:
+ * each net one curve from pad to pad, the curves nested, every net connected, nothing closer
+ * than the spacing.
+ */
+BOOST_AUTO_TEST_CASE( FacingRowsPadToPad )
+{
+    const std::vector<int> nets = { 0, 1, 2, 3, 4, 5, 6, 7 };
+
+    // Fingers 2.54 mm apart on the left, the part's row 2.54 mm apart, shifted, on the right
+    std::vector<BUNDLE::PAD_END> starts = padRow( VECTOR2D( 0, -8.89 ), VECTOR2D( 0, 1 ), 2.54,
+                                                  nets, VECTOR2D( 2.0, 1.2 ) );
+    std::vector<BUNDLE::PAD_END> ends = padRow( VECTOR2D( 9, -6.35 ), VECTOR2D( 0, 1 ), 2.54,
+                                                nets, VECTOR2D( 2.0, 1.2 ) );
+    const std::vector<VECTOR2I>  spine = { VECTOR2I( mm( 3 ), mm( 0 ) ), VECTOR2I( mm( 6 ), mm( 0 ) ) };
+
+    BUNDLE::PARAMS p = params();
+
+    p.m_fan.m_facingRows = false;
+    BUNDLE old( starts, ends, spine, p );
+
+    p.m_fan.m_facingRows = true;
+    BUNDLE bundle( starts, ends, spine, p );
+
+    int connectedBefore = 0;
+
+    for( const BUNDLE::RUN& run : old.Runs() )
+        connectedBefore += run.m_startFan != BUNDLE::FAN_HOW::NONE && run.m_endFan != BUNDLE::FAN_HOW::NONE;
+
+    BOOST_TEST_MESSAGE( "before: " << connectedBefore << " of 8 connected" );
+
+    BOOST_CHECK_LT( connectedBefore, 8 );
+    BOOST_REQUIRE( bundle.Direct() );
+    BOOST_CHECK_EQUAL( bundle.FanGaps().size(), 0 );
+    BOOST_CHECK_EQUAL( bundle.ViaCount(), 0 );
+    checkBundle( bundle, starts, ends, p, 0 );
+
+    BUNDLE again( starts, ends, spine, p );
+    BOOST_CHECK_EQUAL( BRAID_QA::Digest( again ), BRAID_QA::Digest( bundle ) );
+
+    padsPicture( old, p, starts, ends, nullptr, "_before" );
+    padsPicture( bundle, p, starts, ends, nullptr, "", "facing rows: no body, nested curves" );
+
+    // The same onto a DIP's round through-hole pads (their way in straight toward the fingers)
+    for( BUNDLE::PAD_END& pad : ends )
+    {
+        pad.m_size = VECTOR2I( mm( 1.6 ), mm( 1.6 ) );
+        pad.m_round = true;
+        pad.m_onBack = true;
+    }
+
+    BUNDLE round( starts, ends, spine, p );
+
+    BOOST_CHECK( round.Direct() );
+    BOOST_CHECK_EQUAL( round.FanGaps().size(), 0 );
+    checkBundle( round, starts, ends, p, 0 );
+    padsPicture( round, p, starts, ends, nullptr, "_round", "facing rows onto round pads" );
+}
+
+
+/**
+ * (Trial 10b) A pad row parallel to the route (a DIP row the bundle runs along, interf_u): six
+ * pads beside the spine's last 13 mm, to one side.  Before, those within the end's reach rode to
+ * the end and its fan, which could not turn back along the row; now the row is recognised and
+ * every net drops off by the side, one by one, as peel-offs.
+ */
+BOOST_AUTO_TEST_CASE( ParallelRowPeelsOff )
+{
+    // The first to leave (net 0) rides on the row's side of the bundle
+    const std::vector<int>       nets = { 0, 1, 2, 3, 4, 5 };
+    std::vector<BUNDLE::PAD_END> starts = startColumn( { 5, 4, 3, 2, 1, 0 } );
+    std::vector<BUNDLE::PAD_END> ends = padRow( VECTOR2D( 27.3, 4.0 ), VECTOR2D( 1, 0 ), 2.54, nets,
+                                                VECTOR2D( 0.6, 1.6 ) );
+    const std::vector<VECTOR2I>  spine = { VECTOR2I( 0, 0 ), VECTOR2I( mm( 40 ), 0 ) };
+
+    BUNDLE::PARAMS p = params();
+    p.m_peel.m_enabled = true;
+    p.m_peel.m_rowAlongside = false;
+
+    BUNDLE old( starts, ends, spine, p );
+
+    p.m_peel.m_rowAlongside = true;
+
+    BUNDLE bundle( starts, ends, spine, p );
+
+    auto sideExits =
+            []( const BUNDLE& aBundle )
+            {
+                int count = 0;
+
+                for( const BUNDLE::EXIT& e : aBundle.Exits() )
+                    count += e.m_side != PNS::BRAID_EXITS::SIDE::END;
+
+                return count;
+            };
+
+    BOOST_TEST_MESSAGE( "before: " << sideExits( old ) << " side exits, " << old.FanGaps().size()
+                        << " left out; now " << sideExits( bundle ) << ", "
+                        << bundle.FanGaps().size() );
+
+    BOOST_CHECK_LT( sideExits( old ), (int) nets.size() );
+    BOOST_CHECK_EQUAL( sideExits( bundle ), (int) nets.size() );
+    BOOST_CHECK_LE( bundle.FanGaps().size(), old.FanGaps().size() );
+    checkBundle( bundle, starts, ends, params(), bundle.ViaCount() );
+
+    padsPicture( old, params(), starts, ends, nullptr, "_before" );
+    padsPicture( bundle, params(), starts, ends, nullptr, "", "a pad row alongside: peel-offs" );
+}
+
+
+/**
+ * (Trial 9) One layer change of the whole bundle along its run (the CM5's MIPI pairs do so mid
+ * way): six nets onto pads on the back layer only, with a stage on the way.  Without a change
+ * each net reaches its pad by a via near it.  With a change at 35 mm every net vias to the back
+ * layer there, its lanes spread for the row, the stage before it, and the end fans run on the
+ * back layer to the pads with no via: as many vias, the row in one place along the run.
+ */
+BOOST_AUTO_TEST_CASE( LayerChangeAlongTheRun )
+{
+    ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 1, 0, 2, 3, 4, 5 } );
+
+    for( BUNDLE::PAD_END& pad : c.m_ends )
+    {
+        pad.m_onFront = false;
+        pad.m_onBack = true;
+    }
+
+    BUNDLE::PARAMS p = params();
+    BUNDLE         before( c.m_starts, c.m_ends, c.m_spine, p );
+
+    p.m_layerChange = mm( 35 );
+
+    BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, p );
+
+    BOOST_REQUIRE( bundle.LayerChange() );
+    BOOST_CHECK_CLOSE( *bundle.LayerChange(), mm( 35 ), 1.0 );
+    checkBundle( bundle, c.m_starts, c.m_ends, params(), bundle.ViaCount() );
+    BOOST_CHECK_EQUAL( bundle.FanGaps().size(), 0 );
+    BOOST_CHECK( bundle.Fits() );
+    BOOST_CHECK_EQUAL( bundle.FanHops(), 0 );
+
+    // Each net: down at the change, on the back layer to its pad; the stage's vias before it
+    for( const BUNDLE::RUN& run : bundle.Runs() )
+    {
+        BOOST_TEST_CONTEXT( "net " << run.m_net )
+        {
+            BOOST_CHECK( run.m_bodyEndsDown );
+            BOOST_CHECK_EQUAL( run.m_pieces.back().m_layer, BACK );
+            BOOST_REQUIRE( !run.m_backSpans.empty() );
+            BOOST_CHECK_LE( run.m_backSpans.back().m_s0, *bundle.LayerChange() + 1.0 );
+        }
+    }
+
+    for( const BUNDLE::WINDOW& w : bundle.Windows() )
+        BOOST_CHECK_LT( w.m_s1, *bundle.LayerChange() );
+
+    BOOST_TEST_MESSAGE( "vias: " << before.ViaCount() << " without the change ("
+                        << before.FanHops() << " hops at the pads), " << bundle.ViaCount()
+                        << " with it" );
+    BOOST_CHECK_LE( bundle.ViaCount(), before.ViaCount() );
+
+    BUNDLE again( c.m_starts, c.m_ends, c.m_spine, p );
+    BOOST_CHECK_EQUAL( BRAID_QA::Digest( again ), BRAID_QA::Digest( bundle ) );
+
+    padsPicture( before, params(), c.m_starts, c.m_ends, nullptr, "_before" );
+    padsPicture( bundle, params(), c.m_starts, c.m_ends, nullptr, "",
+                 "the whole bundle changes to the back layer at 35 mm" );
 }
 
 

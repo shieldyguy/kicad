@@ -150,6 +150,57 @@ struct BRAID_FAN_PARAMS
     /// The walk sees the bundle's copper within this far of the path it starts from (IU: 2 mm).
     int m_walkMargin = 2000000;
 
+    /**
+     * The via fan: the nets of an end (or a peel) that must change layer to reach their pads
+     * have their vias planned together, in staggered rows at via pitch (one row, a zig-zag of
+     * two, or more: a dog-bone escape) in the free space between the body's end and the pads,
+     * each via under its own pad's column as near as the spacing allows.  The pattern that
+     * fits the board best is taken (every candidate probed).  Off, each net's via is found on
+     * its own along its pad's way out, as before.
+     */
+    bool m_viaFan = true;
+
+    /**
+     * The most rows the via fan's pattern takes (1 to 4).  Two (a zig-zag) are as dense as
+     * straight tracks between vias allow; more only stagger further.
+     */
+    int m_viaFanRows = 2;
+
+    /// The via fan's patterns where the most vias fit are scored further (their tracks into
+    /// the pads, the delta to them), at most this many: those checks cost.
+    int m_viaFanCandidates = 6;
+
+    /**
+     * The via fan's rows stand as near the pads as their clearance allows; when they do not
+     * fit there, they are tried further toward the body, a row step at a time back to the
+     * lanes' ends, at most this many more times (the steps grow to cover the whole gap).
+     */
+    int m_viaFanShifts = 12;
+
+    /// Room kept beyond the spacing between the via fan's vias, and around the track passing
+    /// between two of them (IU).
+    int m_viaFanMargin = 0;
+
+    /**
+     * Escape vias: a pad with no clean way in on the bundle's layers (deep in a pin field, an
+     * LGA, a row behind others) is reached by a via beside it, between its neighbours (the
+     * dog-bone), at most this many spots around it tried, toward the body first.  0: none.
+     */
+    int m_escapeSpots = 8;
+
+    /**
+     * Two rows of pads facing each other, in the same order, too close for a body with a fan
+     * at each end (the body cramped, or a fan leaving nets out): no body, each net one curve
+     * from pad to pad, the curves nested (a delta from row to row), when that connects more.
+     */
+    bool m_facingRows = true;
+
+    /**
+     * A via in the pad itself, when nothing beside it is free.  Off by default: allow it only
+     * when the board already does it (filled, capped vias in pads).
+     */
+    bool m_viaInPad = false;
+
     /// A walked path is straightened where a shortcut is clear: at most this many tried.
     int m_walkShortcuts = 24;
 

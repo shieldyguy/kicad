@@ -174,6 +174,13 @@ public:
         bool     m_round = false;
         bool     m_onFront = true;   ///< On the bundle's front layer.
         bool     m_onBack = false;   ///< On its back (other) layer.
+
+        /**
+         * A pad on neither of the bundle's layers (an LGA on F.Cu under a bundle on inner
+         * layers): a layer it is on that the bundle's vias reach, the fan's last track then
+         * running there from a via beside the pad; -1 (the default) for none.
+         */
+        int      m_ownLayer = -1;
     };
 
     /**
@@ -198,6 +205,11 @@ public:
 
         int m_viaDiameter = 0;
         int m_viaDrill = 0;
+
+        /// The least gap between two holes (IU): the fans' vias keep it from each other as well
+        /// as their copper's clearance.  0 (the default): the copper's clearance only.
+        int m_holeClearance = 0;
+
         int m_frontLayer = 0;   ///< The layer every net starts and ends on (PNS layer).
         int m_backLayer = 0;    ///< The layer the diving groups run on (PNS layer).
 
@@ -352,6 +364,22 @@ public:
         /// (milestone 8) The fans' shape: curved by default (BRAID_FAN_PARAMS).
         BRAID_FAN_PARAMS m_fan;
 
+        /**
+         * Differential pairs among the bundle's nets (P, N): each pair is planned as one unit
+         * (BRAID_PLAN: it dives, surfaces and keeps its lanes together, never split across the
+         * layers by a stage), and a fan hops both of a pair or neither when it can.  Empty by
+         * default.
+         */
+        std::vector<std::pair<int, int>> m_pairs;
+
+        /**
+         * One layer change of the whole bundle (the user's, a handle along the spine): at this
+         * arclength along the rounded spine (IU) every net vias to the back layer, its lanes
+         * spread for the row of vias, and carries on there to its end pads, the end fan
+         * arriving on the back layer.  Stages stand before it.  Unset (the default): none.
+         */
+        std::optional<double> m_layerChange;
+
         /// Peel-offs: nets leaving along the way (see PEEL_PARAMS).
         struct PEEL_PARAMS
         {
@@ -398,6 +426,16 @@ public:
              */
             bool   m_peelNearEnd = false;
             double m_aheadRatio = 0.7;
+
+            /**
+             * The end pads a row alongside the spine's last stretch, to one side of it (a DIP
+             * row the bundle runs along), at least m_rowPads of them within m_rowAngle degrees
+             * of it: they drop off one by one by the side, as peel-offs (m_peelNearEnd for
+             * that bundle), not into an end fan.  Off, as before.
+             */
+            bool   m_rowAlongside = true;
+            int    m_rowPads = 3;
+            double m_rowAngle = 30.0;
 
             /**
              * A peel with no clean way from its lane tries again from a lead out of the bundle:
@@ -759,6 +797,34 @@ public:
     /// Fan pieces at both ends walked around something (WALKED).
     int FanWalks() const;
 
+    /// Vias of the fans at both ends (the via fans' and the hops'), peels not counted.
+    int ViaFanVias() const;
+
+    /**
+     * Facing rows (BRAID_FAN_PARAMS::m_facingRows): no body, each net one curve from its start
+     * pad to its end pad.
+     */
+    bool Direct() const { return m_direct; }
+
+    /// Where the bundle changes layer as a whole (PARAMS::m_layerChange, clamped to the body),
+    /// or unset.
+    std::optional<double> LayerChange() const
+    {
+        if( !LayerChanged() )
+            return std::nullopt;
+
+        return m_underpasses.back().m_s0;
+    }
+
+    bool LayerChanged() const
+    {
+        return m_params.m_layerChange && !m_underpasses.empty()
+               && m_underpasses.back().m_s1 >= m_length - 1.0;
+    }
+
+    /// The most rows of the via fans at the two ends (BRAID_FAN::PlanVias()); 0 for none.
+    int ViaFanRows() const { return std::max( m_viaFanRows[0], m_viaFanRows[1] ); }
+
     /// Vias saved by nets staying on the other layer down to their end pad (DOWN).
     int ViasSaved() const;
 
@@ -797,6 +863,9 @@ private:
                   const std::vector<VECTOR2I>& aSpine );
     void   buildAt( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                     const std::vector<VECTOR2I>& aSpine );
+
+    /// Facing rows: the runs replaced by one curve each, pad to pad, when that connects more.
+    void   facingRows( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd );
     void   setPitch( int aPitch );
     bool   settle( const std::vector<VECTOR2D>& aSpine, const std::vector<VECTOR2D>& aCuts,
                    const std::vector<VECTOR2D>& aLoops );
@@ -851,6 +920,11 @@ private:
      * 0 on its left; the bundle's lane 0 is on the right of the spine, so it is handed the
      * mirror image (x negated), the same arclengths.
      */
+    /// The end pads of the nets aStart a row alongside the end of aPts, to one side of it
+    /// (PEEL_PARAMS::m_rowAlongside)?
+    bool parallelRow( const std::vector<VECTOR2D>& aPts, const std::vector<PAD_END>& aEnd,
+                      const std::vector<int>& aStart ) const;
+
     std::unique_ptr<BRAID_EXITS> exitsAlong( const std::vector<VECTOR2D>& aPts,
                                              const std::vector<PAD_END>& aEnd,
                                              const std::vector<int>& aStart,
@@ -937,6 +1011,9 @@ private:
     bool                        m_cramped[2] = { false, false };
     std::vector<FAN_GAP>        m_fanGaps;
     bool                        m_fanReused[2] = { false, false };
+    int                         m_viaFanRows[2] = { 0, 0 };
+    bool                        m_direct = false;
+    int                         m_altViaFanRows[2] = { 0, 0 };
     int                         m_fanProbes = 0;
 
     /// What each end's fan was built from, and what it gave: for PARAMS::m_previous.

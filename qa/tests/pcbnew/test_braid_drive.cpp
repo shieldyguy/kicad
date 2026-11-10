@@ -109,11 +109,14 @@
  *           {"fan_stagger": x},                 // 0 .. 0.9; 0.2 by default
  *           {"fan_handle": x},                  // 0.1 (tight) .. 0.5 (loose); 1/3 by default
  *           {"fan_pad_run": mm},                // straight out of the pad first; 0 by default
+ *           {"via_fan": true | false},          // pads off the layer reached by vias; on
  *           {"other_layer": "B.Cu"},
  *           {"peel_offs": true | false},        // nets leave along the way; on by default
  *           {"exit": {"net": "A3", "at": mm | "end" | "auto"}},   // mm along the spine
  *           {"narrowing": "far_edge" | "fixed"},
  *           {"peel_length": mm},                // 0: three track pitches
+ *           {"layer_change": {"at": mm, "to": "B.Cu"}},   // the whole bundle, at mm along
+ *                                                   // the spine, to its other layer; "none
  *           {"undo": 1}, {"redo": 1},
  *           {"accept": true}
  *         ] } ] }
@@ -1130,6 +1133,64 @@ private:
                 return false;
             }
 
+            return true;
+        }
+
+        // One layer change of the whole bundle: at mm along the bundle's rounded spine, to the
+        // bundle's other layer (the only one it can change to), or "none"
+        if( op == "layer_change" )
+        {
+            if( arg.is_string() && arg.get<std::string>() == "none" )
+            {
+                if( !m_placer->SetLayerChange( std::nullopt ) )
+                    aResult["note"] = "no change";
+
+                return true;
+            }
+
+            if( !arg.is_object() || !arg.contains( "at" ) || !arg["at"].is_number() )
+            {
+                aWhy = "layer_change is {\"at\": mm, \"to\": layer} or \"none\"";
+                return false;
+            }
+
+            if( arg.contains( "to" ) )
+            {
+                PCB_LAYER_ID layer = layerByName( arg["to"].get<std::string>() );
+
+                if( layer == UNDEFINED_LAYER
+                    || m_iface.GetPNSLayerFromBoardLayer( layer ) != m_placer->BundleLayers().m_other )
+                {
+                    aWhy = "a layer change goes to the bundle's other layer; set other_layer first";
+                    return false;
+                }
+            }
+
+            if( !m_placer->SetLayerChange( pcbIUScale.mmToIU( arg["at"].get<double>() ) ) )
+                aResult["note"] = "no change";
+
+            if( const PNS::BRAID_BUNDLE* bundle = m_placer->Bundle(); bundle && bundle->LayerChange() )
+                aResult["s_mm"] = toMm( *bundle->LayerChange() );
+
+            return true;
+        }
+
+        // The via fan (BRAID_FAN_PARAMS::m_viaFan): on or off
+        if( op == "via_fan" )
+        {
+            if( !arg.is_boolean() )
+            {
+                aWhy = "via_fan is true or false";
+                return false;
+            }
+
+            PNS::BRAID_FAN_PARAMS fan = m_placer->FanParams();
+
+            if( fan.m_viaFan == arg.get<bool>() )
+                aResult["note"] = "no change";
+
+            fan.m_viaFan = arg.get<bool>();
+            m_placer->SetFanParams( fan );
             return true;
         }
 
@@ -2553,6 +2614,12 @@ BOOST_AUTO_TEST_CASE( TrialMixedClasses )
  * fewer problems.  The tight bundle is now kept, spread at its vias all the same (no lane
  * nearer another than the spacing), the spot that did not settle a problem of its own; one
  * pitch throughout is taken only with fewer problems, and the status says which is shown.
+ *
+ * Q2 and Q3 are with the via fan off, as the trial was: its room for the end pads (on F.Cu
+ * only, the bundle on B.Cu) cuts the one pitch bundle's end back off a block, so with it on
+ * (Q4) one pitch throughout has one problem fewer (4, against 5 with the spot that did not
+ * settle) and is taken: 3.0 mm wide, 27 collisions against the tight bundle's 26.  Q4 checks
+ * only that whichever is shown is clean between the bundle nets and says which it is.
  */
 BOOST_AUTO_TEST_CASE( TrialNudgeKeepsTight )
 {
@@ -2560,7 +2627,25 @@ BOOST_AUTO_TEST_CASE( TrialNudgeKeepsTight )
     const std::filesystem::path out = runTrial( drive, "cf_nudge" );
     const json                  plain = loadJson( out / "q2-1.json" );
     const json                  nudged = loadJson( out / "q3-1.json" );
+    const json                  viaFan = loadJson( out / "q4-1.json" );
     int                         unsettled = 0;
+
+    BOOST_TEST_MESSAGE( "nudged, via fan on: " << viaFan["width_mm"]["plain"].dump()
+                        << " mm wide, one pitch " << viaFan["width_mm"]["uniform_pitch"].dump()
+                        << ", " << viaFan["collisions"]["total"].dump() << " collisions" );
+    BOOST_CHECK_EQUAL( selfCollisions( viaFan ), 0 );
+
+    bool saidWhich = false;
+
+    for( const json& line : viaFan["status"] )
+    {
+        const std::string text = line["text"].get<std::string>();
+        saidWhich |= text.find( viaFan["width_mm"]["uniform_pitch"].get<bool>() ? "fewer problems"
+                                                                              : "did not spread" )
+                     != std::string::npos;
+    }
+
+    BOOST_CHECK( saidWhich );
 
     for( const json& p : nudged["problems"] )
         unsettled += p["kind"].get<std::string>() == "UNSETTLED" ? 1 : 0;

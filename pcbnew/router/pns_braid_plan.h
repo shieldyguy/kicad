@@ -56,10 +56,26 @@ public:
      *             A net with no entry counts as due last.
      * @param aGroups hand-made B.Cu groups.  Used when ValidGroups() passes, otherwise the
      *                plan falls back to the automatic first-fit groups.
+     * @param aPairs differential pairs (P, N): a pair is one unit, diving, surfacing and
+     *               keeping its lanes together.  A pair neighbouring in both orders, in the same
+     *               order, plans as one net (the automatic groups made on the orders with each
+     *               pair one net); a hand-made group holding one of a pair takes the other too.
+     *               A pair apart, or crossing itself, plans as two nets (PairsKept() says so).
      */
     BRAID_PLAN( const std::vector<int>& aStartOrder, const std::vector<int>& aTargetOrder,
                 const std::map<int, double>& aDue,
-                const std::optional<std::vector<std::vector<int>>>& aGroups = std::nullopt );
+                const std::optional<std::vector<std::vector<int>>>& aGroups = std::nullopt,
+                const std::vector<std::pair<int, int>>& aPairs = {} );
+
+    /// The pairs planned as one unit: in no group apart, never one diving without the other.
+    const std::vector<std::pair<int, int>>& PairsKept() const { return m_pairsKept; }
+
+    /**
+     * aGroups with every pair of aPairs whole: a group holding one net of a pair takes the
+     * other (out of any other group).
+     */
+    static std::vector<std::vector<int>> WholePairs( const std::vector<std::vector<int>>& aGroups,
+                                                     const std::vector<std::pair<int, int>>& aPairs );
 
     /// False if start and target are not the same set of distinct nets; the plan is then empty.
     bool IsValid() const { return m_valid; }
@@ -263,6 +279,7 @@ private:
     std::vector<std::vector<int>> m_groups;
     std::vector<int>              m_stageOrder;
     std::vector<std::vector<int>> m_orders;
+    std::vector<std::pair<int, int>> m_pairsKept;
 
     bool                              m_scheduled = false;
     double                            m_length = 0.0;

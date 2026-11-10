@@ -227,6 +227,81 @@ private:
     /// Curved: the delta's piece for each net it serves (m_deltaPaths).
     void planDelta( const std::vector<NET_END>& aNets );
 
+public:
+    /**
+     * The via fan (BRAID_FAN_PARAMS::m_viaFan): per net of aNets that cannot reach its pad on
+     * the layer it arrives on, its via spots, best first: the via fan's pattern that fits the
+     * board best, then the other patterns' spots, then the escape spots around its pad.
+     *
+     * A pattern is K rows across the way out (K = 1 to m_viaFanRows), the nets in their pads'
+     * order across, net i in row (i + phase) mod K, each via as near its pad's column as the
+     * spacing allows (the least total shift).  One row keeps a via pitch between neighbours;
+     * more rows a zig-zag: neighbours half a channel apart across (a via, a track between two
+     * vias, their clearances), so that every track runs straight between the vias of the rows
+     * it passes, on the bundle's layer toward the body and on the pad's toward the pads, and
+     * rows far enough apart that neighbours in two rows keep the via pitch.  The rows stand as
+     * near the pads as their faces allow, else further back (m_viaFanShifts).  Each pattern is
+     * scored by its vias clear of the pads, the bundle's copper and (probed) the board, and of
+     * their straight tracks into their pads; the best is taken (fewer rows, nearer the pads,
+     * on a tie).
+     */
+    std::map<int, std::vector<VECTOR2D>> PlanVias( const std::vector<NET_END>& aNets );
+
+    /// The via fan's pattern taken by the last PlanVias(): rows, and how many vias fit in it.
+    int ViaFanRows() const { return m_viaFanRows; }
+    int ViaFanFits() const { return m_viaFanFits; }
+
+    /**
+     * Escape spots for a via of aPad's net beside it: around its copper, between its
+     * neighbours (the dog-bone), toward the body first; none closer to its centre than its
+     * copper and the via allow (the pad itself only with BRAID_FAN_PARAMS::m_viaInPad, last).
+     */
+    std::vector<VECTOR2D> EscapeSpots( const PAD_END& aPad ) const;
+
+    /// The least distance between two vias' centres: their copper's clearance and their holes'.
+    double ViaPitch() const;
+
+private:
+    /// The layer net aNet's pad is reached on from a via: the other bundle layer, or the pad's
+    /// own (PAD_END::m_ownLayer); -1 for none.
+    int viaLayerOf( const NET_END& aNet ) const;
+
+    /// Differential pairs (PARAMS::m_pairs) one of which hops: the other through the other
+    /// layer too, when it can.
+    void keepPairsTogether( const std::vector<NET_END>& aNets, std::vector<RESULT>& aResults );
+
+    /// What is kept free for aNet until it is placed: a stub out of its lane's end, and one
+    /// out of its pad on each layer the pad is on.
+    std::vector<COPPER> stubsOf( const NET_END& aNet ) const;
+
+    /// Could a via of aNet stand at aPos: clear of the pads, the bundle's copper (geometry) and
+    /// the board (a probe)?
+    bool viaSpotClear( const VECTOR2D& aPos, const NET_END& aNet );
+
+    /// From a via at aVia on aLayer into aNet's pad: the straight track first, then curves
+    /// leaving the via any way; each with the via, clean.  Empty when none is.
+    std::vector<PIECE> viaIntoPad( const VECTOR2D& aVia, int aLayer, const NET_END& aNet );
+
+    std::map<int, std::vector<VECTOR2D>> m_viaSpots;   ///< Per net, from PlanVias().
+    std::map<int, std::vector<VECTOR2D>> m_viaDelta;   ///< Per net, the via fan's curve from
+                                                       ///< its lane to its planned via.
+    std::map<int, std::vector<VECTOR2D>> m_upSpots;   ///< Per net escaping through the other
+                                                      ///< layer: its via near its pad.
+    const std::set<int>*                 m_escapeNets = nullptr;   ///< PlanVias() for these.
+    bool                                 m_diving = false;   ///< PlanVias(): their dive vias.
+    bool                                 m_escaping = false;   ///< place(): through the other
+                                                               ///< layer only.
+    std::map<int, std::vector<VECTOR2D>> m_diveSpots;   ///< Per escaping net: its dive via.
+    std::map<int, std::vector<VECTOR2D>> m_diveDelta;   ///< And its curve from its lane.
+    std::set<int>                        m_viaReserved;   ///< Nets whose first spot fits:
+                                                          ///< kept free until they are placed.
+    bool                                 m_hopsFirst = false;   ///< Out of the lanes' ends
+                                                                ///< before the vias near pads.
+    bool                                 m_exitLineOnly = false;   ///< Vias near pads along
+                                                                   ///< their ways out only.
+    int                                  m_viaFanRows = 0;
+    int                                  m_viaFanFits = 0;
+
     bool curved() const { return m_fan.m_style == BRAID_FAN_PARAMS::STYLE::CURVED; }
 
     struct FAN_PATH

@@ -83,11 +83,13 @@ Each step is an object with one key.
 | `{"fan_stagger": x}` | How much later a net shifting less starts to spread toward its pad, 0 (all together) to 0.9; 0.2 by default; clamped (`used`). |
 | `{"fan_handle": x}` | The fan curves' handles as a share of the distance they span, 0.1 (tight) to 0.5 (loose); 1/3 by default; clamped (`used`). |
 | `{"fan_pad_run": mm}` | The straight run out of a pad before a curved fan turns; 0 by default. |
+| `{"via_fan": true \| false}` | The via fan: pads off the bundle's layer reached by vias near them; on by default. |
 | `{"other_layer": "B.Cu"}` | The bundle's other layer (vias span the pair; blind or buried when the board allows). |
 | `{"peel_offs": true}` | Nets leave along the way (on by default): each net goes to its first pad beside the spine (within 12 mm of it) and peels off there, the rest carrying on. `false`: every net rides to its pad nearest the spine's end, as before peel-offs. |
 | `{"exit": {"net": "A3", "at": 20}}` | Where a net leaves: `mm` along the bundle's rounded spine (`exits[].s_mm`; it lands as near as its side's order, its crossing and the spine's ends allow; the result's `s_mm` says where), `"end"` (it rides to the end and fans out there, its destination then its pad nearest the end), or `"auto"` (where the router puts it). One edit step. |
 | `{"narrowing": "far_edge"}` | Where nets leave, the rest carry on and the body is checked as narrower (`far_edge`, the default), or is checked at its full width all the way (`fixed`, the prototype's fixed lanes). |
 | `{"peel_length": mm}` | Same-side exits at least this far apart; 0 (the default) is three track pitches. `used_mm` says what is used. |
+| `{"layer_change": {"at": mm, "to": "B.Cu"}}` | The whole bundle changes layer at `mm` along its rounded spine: every net vias to the bundle's other layer there (the lanes spread for the row) and carries on there to its pads, the end fan arriving on that layer. `to` must be the other layer (set `other_layer` first). Stages stand before it. `"none"` takes it back. The result's `s_mm` is where it stands (clamped to the body). |
 | `{"undo": n}`, `{"redo": n}` | Step back or forward through the edits made while editing. |
 | `{"accept": true}` | Commit. Refused bundles record why and stop. Accepted copper goes into the board as real tracks and vias, and the router's world is synced again, so later bundles see it as obstacles. |
 
