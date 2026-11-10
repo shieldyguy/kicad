@@ -3011,6 +3011,7 @@ void PNS_KICAD_IFACE::AddItem( PNS::ITEM* aItem )
         boardItem->ClearFlags();
 
         m_commit->Add( boardItem );
+        m_added.push_back( boardItem );
     }
 }
 
@@ -3068,6 +3069,11 @@ void PNS_KICAD_IFACE::Commit()
 
     m_itemGroups.clear();
     m_replacementMap.clear();
+
+    if( COMMIT_HOOK hook = std::exchange( m_commitHook, nullptr ) )
+        hook( *m_commit, m_added );
+
+    m_added.clear();
 
     m_commit->Push( _( "Routing" ), m_commitFlags | SKIP_ENTERED_GROUP );
     m_commit = std::make_unique<BOARD_COMMIT>( m_tool );
@@ -3139,6 +3145,7 @@ void PNS_KICAD_IFACE::SetHostTool( PCB_TOOL_BASE* aTool )
 {
     m_tool = aTool;
     m_commit = std::make_unique<BOARD_COMMIT>( m_tool );
+    m_added.clear();
 }
 
 
