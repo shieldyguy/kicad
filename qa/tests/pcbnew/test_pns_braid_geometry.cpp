@@ -38,11 +38,14 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <random>
 #include <sstream>
 #include <vector>
+
+#include <unistd.h>
 
 
 /**
@@ -615,6 +618,40 @@ struct GEOMETRY_FIXTURE
         return out;
     }
 
+    /**
+     * With BRAID_QA_DIGEST_LOG naming a file, one line per call: aLabel and the digest of the
+     * bundle on show (BRAID_QA::Digest()).  Two runs' logs differ where a build was not a pure
+     * function of its inputs.
+     */
+    static void logDigest( PNS::BRAID_PLACER* aPlacer, const std::string& aLabel )
+    {
+        static std::ofstream* log = nullptr;
+        static bool           asked = false;
+
+        if( !asked )
+        {
+            asked = true;
+
+            if( const char* path = std::getenv( "BRAID_QA_DIGEST_LOG" ) )
+                log = new std::ofstream( path, std::ios::app );
+        }
+
+        if( !log )
+            return;
+
+        *log << aLabel << " "
+             << ( aPlacer->Bundle() ? BRAID_QA::DigestText( *aPlacer->Bundle() ) : "none" )
+             << "\n";
+
+        // BRAID_QA_DUMP_AT=label: the whole bundle at that line too
+        if( const char* at = std::getenv( "BRAID_QA_DUMP_AT" ) )
+        {
+            if( aLabel == at && aPlacer->Bundle() )
+                *log << BRAID_QA::DumpText( *aPlacer->Bundle() );
+        }
+        log->flush();
+    }
+
     SETTINGS_MANAGER       m_settingsManager;
     std::unique_ptr<BOARD> m_board;
     PNS::ROUTER            m_router;
@@ -785,17 +822,26 @@ std::string spineText( const std::vector<VECTOR2I>& aSpine )
  */
 std::string fanStyleAsked( PNS::BRAID_PLACER* aPlacer )
 {
-    const char* asked = std::getenv( "BRAID_QA_FAN_STYLE" );
+    const char*           asked = std::getenv( "BRAID_QA_FAN_STYLE" );
+    PNS::BRAID_FAN_PARAMS fan;
+    std::string           name = "curved";
 
     if( asked && std::string( asked ) == "staircase" )
     {
-        PNS::BRAID_FAN_PARAMS fan;
         fan.m_style = PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE;
-        aPlacer->SetFanParams( fan );
-        return "staircase";
+        name = "staircase";
     }
 
-    return "curved";
+    // BRAID_QA_CHORD_ERROR=IU: curves drawn to another chord error (a huge one: by the arc step
+    // alone, as before the chord error)
+    if( const char* error = std::getenv( "BRAID_QA_CHORD_ERROR" ) )
+    {
+        fan.m_chordError = std::atoi( error );
+        name += ", chord error " + std::string( error );
+    }
+
+    aPlacer->SetFanParams( fan );
+    return name;
 }
 
 
@@ -842,6 +888,9 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
         int    kindFlagged[6] = { 0 };
         int    uniform = 0;
         int    spread = 0;
+        long   bodyVertices = 0;
+        long   fanVertices = 0;
+        int    built = 0;
         double worstMs = 0.0;
         double totalMs = 0.0;
 
@@ -906,6 +955,18 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
 
             if( placer->Bundle() )
             {
+                built++;
+
+                // Vertices drawn: what the chord tessellation costs in copper
+                for( const PNS::BRAID_BUNDLE::RUN& run : placer->Bundle()->Runs() )
+                {
+                    for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+                    {
+                        if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
+                            ( piece.m_fan ? fanVertices : bodyVertices ) += piece.m_line.PointCount();
+                    }
+                }
+
                 netEnds += 2 * (int) placer->Bundle()->Runs().size();
                 fanHops += placer->Bundle()->FanHops();
 
@@ -1012,12 +1073,28 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
             const double ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
 
             PNS::BRAID_BUNDLE::SetProfiling( false );
-            BOOST_TEST_MESSAGE( "  the slowest spine again: " << ms << " ms\n"
+            BOOST_TEST_MESSAGE( "  the slowest spine again: " << ms << " ms, spine "
+                                << spineText( worstSpine ) << "\n"
                                 << PNS::BRAID_BUNDLE::ProfileText() );
+
+            // BRAID_QA_REPEAT=n: that spine n times more, from the straight one each time (to
+            // look at it with a sampling profiler)
+            if( const char* repeat = std::getenv( "BRAID_QA_REPEAT" ) )
+            {
+                for( int k = 0; k < std::atoi( repeat ); k++ )
+                {
+                    BOOST_REQUIRE( placer->SetSpine( { aF.m_spineStart, aF.m_spineEnd } ) );
+                    BOOST_REQUIRE( placer->SetSpine( worstSpine ) );
+                }
+            }
         }
 
         BOOST_TEST_MESSAGE( "  " << spread << " spread round their vias, " << uniform
                             << " at one pitch throughout" );
+
+        BOOST_TEST_MESSAGE( "  vertices per bundle: " << ( built ? bodyVertices / built : 0 )
+                            << " in the body, " << ( built ? fanVertices / built : 0 )
+                            << " in the fans" );
 
         BOOST_TEST_MESSAGE( "  " << padHits << " ran the body over a bundle net's own pad; "
                             << leftOutSpines << " left nets out (" << leftOutNets << " of "
@@ -1065,6 +1142,56 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
         aF.m_router.StopRouting();
         BOOST_CHECK_EQUAL( aF.m_iface.m_commits, 0 );
     }
+}
+
+/**
+ * The digests (BRAID_QA::Digest()) of PURE_SPINES seeded stress spines of band A, built in the
+ * order aOrder (indices into the spines), each after the straight spine (so no detour hints
+ * carry over from the spine before).  aCaching and aShortCuts as the
+ * placer's.  Returns the digest per spine index.
+ */
+constexpr int PURE_SPINES = 36;
+
+std::vector<std::string> pureDigests( GEOMETRY_FIXTURE& aF, const std::vector<int>& aOrder,
+                                      bool aCaching, bool aShortCuts )
+{
+    aF.setUp();
+
+    PNS::BRAID_PLACER*          placer = aF.begin( wxT( "J1" ), wxT( "J2" ) );
+    const std::vector<VECTOR2I> holes = aF.throughCopper();
+    RNG                         rng( 20261110u );
+    std::vector<std::vector<VECTOR2I>> spines;
+
+    for( int i = 0; i < PURE_SPINES; i++ )
+        spines.push_back( stressSpine( rng, i, aF.m_spineStart, aF.m_spineEnd, holes ) );
+
+    placer->SetProbeCaching( aCaching );
+    placer->SetShortCuts( aShortCuts );
+
+    std::vector<std::string> out( PURE_SPINES );
+
+    for( int i : aOrder )
+    {
+        // The detour hints are the bundle on show's (hysteresis, by design): the straight
+        // spine first, which passes nothing, so every spine starts with none
+        BOOST_REQUIRE( placer->SetSpine( { aF.m_spineStart, aF.m_spineEnd } ) );
+        BOOST_REQUIRE( placer->Bundle() && placer->Bundle()->Deflections().empty() );
+        BOOST_REQUIRE( placer->SetSpine( spines[i] ) );
+        out[i] = placer->Bundle() && !placer->IsBundleStale()
+                         ? BRAID_QA::DigestText( *placer->Bundle() )
+                         : "none";
+
+        if( std::getenv( "BRAID_QA_PURE_DUMP" ) && placer->Bundle() )
+        {
+            std::ofstream dump( std::string( std::getenv( "BRAID_QA_PURE_DUMP" ) ) + "_"
+                                + std::to_string( aOrder.front() ) + "_" + std::to_string( i ) );
+            dump << BRAID_QA::DumpText( *placer->Bundle() );
+        }
+    }
+
+    aF.m_router.AbortPlacement();
+    aF.m_router.StopRouting();
+    return out;
 }
 
 } // namespace
@@ -1628,7 +1755,11 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
     int                broken = 0;
     int                switched = 0;
 
-    for( int trial = 0; trial < 200; trial++ )
+    // BRAID_QA_TRIALS: fewer trials, for a quick look (the checks below then may not hold)
+    const int trials = std::getenv( "BRAID_QA_TRIALS" ) ? std::atoi( std::getenv( "BRAID_QA_TRIALS" ) )
+                                                        : 200;
+
+    for( int trial = 0; trial < trials; trial++ )
     {
         std::vector<VECTOR2I> spine = { m_spineStart,
                                         at( rng.Uniform( 58, 64 ), rng.Uniform( 50, 72 ) ),
@@ -1646,11 +1777,17 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
 
         spine.push_back( m_spineEnd );
 
+        // BRAID_QA_TRIAL=n: that trial only (the spines before it drawn, not built)
+        if( std::getenv( "BRAID_QA_TRIAL" ) && trial != std::atoi( std::getenv( "BRAID_QA_TRIAL" ) ) )
+            continue;
+
         // Twice, so the detour hints are this spine's own
         std::vector<VECTOR2I> nudged = spine;
         nudged[1] += VECTOR2I( 1, 0 );
         BOOST_REQUIRE( placer->SetSpine( nudged ) );
+        logDigest( placer, "t" + std::to_string( trial ) + " nudged" );
         BOOST_REQUIRE( placer->SetSpine( spine ) );
+        logDigest( placer, "t" + std::to_string( trial ) + " spine" );
 
         if( !placer->Bundle() )
             continue;
@@ -1706,9 +1843,23 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
                 std::vector<VECTOR2I> moved = spine;
                 moved[1] += VECTOR2I( 0, pcbIUScale.mmToIU( 0.5 * k ) * ( trial % 2 ? 1 : -1 ) );
                 BOOST_REQUIRE( placer->SetSpine( moved ) );
+                logDigest( placer, "t" + std::to_string( trial ) + " k" + std::to_string( k ) );
                 BOOST_REQUIRE( placer->Bundle() );
 
                 const PNS::BRAID_BUNDLE& b = *placer->Bundle();
+
+                if( std::getenv( "BRAID_QA_TRIAL" ) )
+                {
+                    std::ostringstream d;
+                    d << "  k" << k << " ends " << b.EndSpread( 0 ) << b.EndSpread( 1 ) << " trim "
+                      << b.TrimStart() << " " << b.TrimEnd() << " defl";
+
+                    for( const VECTOR2I& q : b.DeflectedSpine() )
+                        d << " " << q.x << "," << q.y;
+
+                    BOOST_TEST_MESSAGE( d.str() );
+                }
+
                 const bool piecesCount = !refSpread && !spreadNear( b, h, r6 )
                                          && stagesBefore( b, h ) == refStages;
 
@@ -1723,6 +1874,29 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
                     || !sameSpine( spineNear( b, h, 2 * r6 ), refSpine ) )
                 {
                     changes++;
+
+                    if( std::getenv( "BRAID_QA_TRIAL" ) )
+                    {
+                        const auto now = near( b, h, r6 );
+                        const auto nowSpine = spineNear( b, h, 2 * r6 );
+
+                        BOOST_TEST_MESSAGE( "  step " << k << ": spine near " << nowSpine.size()
+                                            << " points (was " << refSpine.size() << "), pieces "
+                                            << now.size() << " (was " << ref.size() << ")" );
+
+                        for( size_t q = 0; q < std::min( now.size(), ref.size() ); q++ )
+                        {
+                            if( !sameNear( { now[q] }, { ref[q] } ) )
+                            {
+                                const auto& [n0, l0, a0, b0] = ref[q];
+                                const auto& [n1, l1, a1, b1] = now[q];
+                                BOOST_TEST_MESSAGE( "    first: net " << n0 << " L" << l0 << " "
+                                                    << a0 << " " << b0 << " now net " << n1 << " L"
+                                                    << l1 << " " << a1 << " " << b1 );
+                                break;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1743,6 +1917,172 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
                         "mode (not compared)" );
     BOOST_CHECK_GT( cases, 30 );
     BOOST_CHECK_EQUAL( broken, 0 );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
+/**
+ * A bundle is a pure function of what it is given (problem 1 of the robustness round): the same
+ * spines built in one order, again in the reverse order with the probe cache and the fans of the
+ * previous bundle out of play, and once more in a fresh process, give the same copper to the
+ * IU.  Before, a delta fan read past its chords (DeltaCurves) and the fan walk took obstacles in
+ * address order under a wall-clock timeout, so a build could differ from run to run.
+ */
+BOOST_AUTO_TEST_CASE( BuildsArePure )
+{
+    std::vector<int> order;
+
+    for( int i = 0; i < PURE_SPINES; i++ )
+        order.push_back( i );
+
+    const std::vector<std::string> first = pureDigests( *this, order, true, true );
+
+    std::reverse( order.begin(), order.end() );
+
+    // Reversed (the fans of the bundle before, the probe cache and the memos all hold other
+    // things), then without the probe cache, then without the short cuts too
+    int differ = 0;
+
+    for( const auto& [caching, shortCuts, words] :
+         { std::make_tuple( true, true, "reversed" ),
+           std::make_tuple( false, true, "reversed, uncached" ),
+           std::make_tuple( false, false, "reversed, uncached, no short cuts" ) } )
+    {
+        const std::vector<std::string> again = pureDigests( *this, order, caching, shortCuts );
+
+        for( int i = 0; i < PURE_SPINES; i++ )
+        {
+            if( first[i] != again[i] )
+            {
+                differ++;
+                BOOST_TEST_MESSAGE( "spine " << i << ": " << first[i] << " in order, " << again[i]
+                                    << " " << words );
+            }
+        }
+    }
+
+    // A fresh process: this binary again, running PureBuildsChild, which writes its digests
+    const std::string file = std::string( std::getenv( "TMPDIR" ) ? std::getenv( "TMPDIR" ) : "/tmp" )
+                             + "/braid_pure_" + std::to_string( (long) getpid() ) + ".txt";
+    const std::string self = boost::unit_test::framework::master_test_suite().argv[0];
+    const std::string command = "BRAID_QA_PURE_CHILD='" + file + "' '" + self
+                                + "' --run_test=PnsBraidGeometry/PureBuildsChild > /dev/null 2>&1";
+
+    BOOST_REQUIRE_EQUAL( std::system( command.c_str() ), 0 );
+
+    std::ifstream            in( file );
+    std::vector<std::string> child;
+    std::string              line;
+
+    while( std::getline( in, line ) )
+        child.push_back( line );
+
+    std::remove( file.c_str() );
+    BOOST_REQUIRE_EQUAL( (int) child.size(), PURE_SPINES );
+
+    int differChild = 0;
+
+    for( int i = 0; i < PURE_SPINES; i++ )
+    {
+        if( first[i] != child[i] )
+        {
+            differChild++;
+            BOOST_TEST_MESSAGE( "spine " << i << ": " << first[i] << " here, " << child[i]
+                                << " in a fresh process" );
+        }
+    }
+
+    int none = (int) std::count( first.begin(), first.end(), std::string( "none" ) );
+
+    BOOST_TEST_MESSAGE( "pure builds: " << PURE_SPINES << " spines (" << none << " gave no bundle), "
+                        << differ << " differ reversed (cached or not, short cuts or not), " << differChild
+                        << " differ in a fresh process" );
+    BOOST_CHECK_EQUAL( differ, 0 );
+    BOOST_CHECK_EQUAL( differChild, 0 );
+}
+
+
+/// BuildsArePure's other process: with BRAID_QA_PURE_CHILD naming a file, the digests into it.
+BOOST_AUTO_TEST_CASE( PureBuildsChild )
+{
+    const char* file = std::getenv( "BRAID_QA_PURE_CHILD" );
+
+    if( !file )
+        return;
+
+    std::vector<int> order;
+
+    for( int i = 0; i < PURE_SPINES; i++ )
+        order.push_back( i );
+
+    std::ofstream out( file );
+
+    for( const std::string& digest : pureDigests( *this, order, true, true ) )
+        out << digest << "\n";
+}
+
+
+/**
+ * What a rebuild costs (problem 5 of the robustness round): band A's first 120 stress spines,
+ * each built once as the stress test builds them, must average no more than the staircase fans
+ * did before the curved ones came (33 ms), and none take a frame of 100 ms or more.  The
+ * slowest three are built twice more and judged on their best (the machine is shared: a spike
+ * of its own is not the bundle's).  Before: 70 ms mean, the worst over a second (fan walks of
+ * 70 ms and more, each up to three per fan).
+ */
+BOOST_AUTO_TEST_CASE( BandARebuildBudget )
+{
+    using CLOCK = std::chrono::steady_clock;
+
+    setUp();
+
+    PNS::BRAID_PLACER*          placer = begin( wxT( "J1" ), wxT( "J2" ) );
+    const std::vector<VECTOR2I> holes = throughCopper();
+    RNG                         rng( 20261109u + 'A' );
+    const int                   SPINES = 120;
+
+    std::vector<std::pair<double, std::vector<VECTOR2I>>> timed;
+    double                                                total = 0.0;
+
+    for( int i = 0; i < SPINES; i++ )
+    {
+        const std::vector<VECTOR2I> spine = stressSpine( rng, i, m_spineStart, m_spineEnd, holes );
+        CLOCK::time_point           t0 = CLOCK::now();
+
+        BOOST_REQUIRE( placer->SetSpine( spine ) );
+
+        const double ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+        total += ms;
+        timed.emplace_back( ms, spine );
+    }
+
+    std::sort( timed.begin(), timed.end(),
+               []( const auto& aA, const auto& aB ) { return aA.first > aB.first; } );
+
+    double worst = 0.0;
+
+    for( size_t k = 0; k < 3 && k < timed.size(); k++ )
+    {
+        double best = timed[k].first;
+
+        for( int again = 0; again < 2; again++ )
+        {
+            BOOST_REQUIRE( placer->SetSpine( { m_spineStart, m_spineEnd } ) );
+
+            CLOCK::time_point t0 = CLOCK::now();
+            BOOST_REQUIRE( placer->SetSpine( timed[k].second ) );
+            best = std::min( best, std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count() );
+        }
+
+        worst = std::max( worst, best );
+    }
+
+    BOOST_TEST_MESSAGE( "band A rebuilds: " << total / SPINES << " ms mean over " << SPINES
+                        << " spines, the slowest " << worst << " ms" );
+    BOOST_CHECK_LE( total / SPINES, 33.0 );
+    BOOST_CHECK_LT( worst, 100.0 );
 
     m_router.AbortPlacement();
     m_router.StopRouting();

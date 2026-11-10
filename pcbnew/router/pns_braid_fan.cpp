@@ -43,6 +43,12 @@ constexpr int MAX_VIA_SPOTS = 6;
 /// Samples along a curve, from which its chords are chosen.
 constexpr int DENSE = 256;
 
+/// A delta's chords are halved around a too sharp turn at most this many times over.
+constexpr int MAX_REFINE_ROUNDS = 8;
+
+/// A delta's neighbouring curves are compared chord by chord this many picks either side.
+constexpr int DELTA_GAP_WINDOW = 8;
+
 /// Exit directions closer than this are one direction: their pads are one row for the delta.
 constexpr double SAME_EXIT = M_PI / 60.0;
 
@@ -377,45 +383,67 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
                 return aLanes[aK] + ( aPads[aK] - aLanes[aK] ) * smoothstep( u );
             };
 
-    // Where the chords go: a vertex wherever the centre or any net's way has turned the arc step
-    // since the last one, and one a sample in from each end, so each net leaves its lane and
-    // meets its pad's run straight on (tangent to both)
-    auto direction =
-            [&]( size_t aK, int aJ ) -> VECTOR2D
+    // Where the chords go: a vertex wherever a chord from the last one on would stray from the
+    // centre or any net's way by more than the chord error (aFan.m_chordError, checked at its
+    // quarter points), or turn more than the arc step, unless the chord would be shorter than
+    // the shortest (aFan.m_minChord); and one a sample in from each end, so each net leaves
+    // its lane and meets its pad's run straight on (tangent to both)
+    std::vector<std::vector<VECTOR2D>> way( count + 1, std::vector<VECTOR2D>( DENSE + 1 ) );
+
+    for( size_t k = 0; k <= count; k++ )
+    {
+        for( int j = 0; j <= DENSE; j++ )
+            way[k][j] = k < count ? centre[j] + normal[j] * offset( k, j ) : centre[j];
+    }
+
+    auto strays =
+            [&]( int aFrom, int aTo )
             {
-                const VECTOR2D p0 = centre[aJ] + normal[aJ] * offset( aK, aJ );
-                const VECTOR2D p1 = centre[aJ + 1] + normal[aJ + 1] * offset( aK, aJ + 1 );
-                return unitOf( p1 - p0 );
+                for( size_t k = 0; k <= count; k++ )
+                {
+                    const VECTOR2D& a = way[k][aFrom];
+                    const VECTOR2D  d = way[k][aTo] - a;
+                    const double    len = d.EuclideanNorm();
+
+                    if( len < 1e-9 )
+                        continue;
+
+                    if( angleOf( way[k][aFrom + 1] - a, way[k][aTo] - way[k][aTo - 1] )
+                        > aFan.m_arcStep )
+                    {
+                        return true;
+                    }
+
+                    for( int q = 1; q < 4; q++ )
+                    {
+                        const int m = aFrom + ( aTo - aFrom ) * q / 4;
+
+                        if( m <= aFrom || m >= aTo )
+                            continue;
+
+                        if( std::abs( crossOf( d, way[k][m] - a ) ) / len > aFan.m_chordError )
+                            return true;
+                    }
+                }
+
+                return false;
             };
 
-    // (How far each has turned, every way it turned counted: a chord over a bend's steepest
-    // point turns there and back)
-    std::vector<int>      picked = { 0, 1 };
-    std::vector<VECTOR2D> last( count + 1 );
-    std::vector<double>   turned( count + 1, 0.0 );
+    auto shortChord =
+            [&]( int aFrom, int aTo )
+            {
+                return ( centre[aTo] - centre[aFrom] ).EuclideanNorm() < aFan.m_minChord;
+            };
 
-    for( size_t k = 0; k < count; k++ )
-        last[k] = direction( k, 1 );
-
-    last[count] = unitOf( centre[2] - centre[1] );
+    std::vector<int> picked = { 0, 1 };
+    int              anchor = 1;
 
     for( int j = 2; j < DENSE - 1; j++ )
     {
-        bool full = false;
-
-        for( size_t k = 0; k <= count; k++ )
-        {
-            const VECTOR2D d = k < count ? direction( k, j ) : unitOf( centre[j + 1] - centre[j] );
-
-            turned[k] += angleOf( last[k], d );
-            last[k] = d;
-            full = full || turned[k] >= aFan.m_arcStep;
-        }
-
-        if( full )
+        if( strays( anchor, j + 1 ) && !shortChord( anchor, j ) )
         {
             picked.push_back( j );
-            std::fill( turned.begin(), turned.end(), 0.0 );
+            anchor = j;
         }
     }
 
@@ -486,7 +514,7 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
                 return true;
             };
 
-    for( int round = 0; round < 8; round++ )
+    for( int round = 0; round < MAX_REFINE_ROUNDS; round++ )
     {
         if( !build() )
             return std::vector<std::vector<VECTOR2D>>( count );
@@ -510,7 +538,9 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
             }
         }
 
-        if( more.empty() )
+        // The last round's chords stand as they are: refined further, the paths would have to
+        // be built again (the paths, not the picks, are what is checked below)
+        if( more.empty() || round + 1 == MAX_REFINE_ROUNDS )
             break;
 
         picked.insert( picked.end(), more.begin(), more.end() );
@@ -518,7 +548,9 @@ std::vector<std::vector<VECTOR2D>> BRAID_FAN::DeltaCurves( const BRAID_FAN_PARAM
         picked.erase( std::unique( picked.begin(), picked.end() ), picked.end() );
     }
 
-    const size_t n = picked.size();
+    // The paths as last built: every one has a vertex per pick (reading past them, when the
+    // picks had grown after the last build, made this depend on whatever lay in memory)
+    const size_t n = spine.size();
 
     // Each net's way, checked: no bend tighter than the minimum radius, never steeper across the
     // centre than the steepest angle, never turning back on it
@@ -560,8 +592,12 @@ double deltaDepthOf( const BRAID_BUNDLE::PARAMS& aParams, const std::vector<doub
     if( count == 0 || aPads.size() != count )
         return infinite;
 
-    const BRAID_FAN_PARAMS& fan = aParams.m_fan;
-    const double            radius = BRAID_FAN::MinRadius( aParams );
+    // The depth is a search over many trial deltas: they are drawn by the arc step alone (the
+    // chord error is for the copper; planDelta() checks the delta as drawn)
+    BRAID_FAN_PARAMS fan = aParams.m_fan;
+    fan.m_chordError = std::numeric_limits<int>::max();
+
+    const double radius = BRAID_FAN::MinRadius( aParams );
     const double            base = aParams.m_trackWidth + aParams.m_clearance;
     const double            spacing = base + std::max( 0, fan.m_spacingMargin );
 
@@ -649,14 +685,25 @@ double BRAID_FAN::DeltaDepth( const BRAID_BUNDLE::PARAMS& aParams,
                                    aParams.m_fan.m_minRadius, aParams.m_fan.m_spacingMargin,
                                    KiROUND( aParams.m_fan.m_maxAngle * 1e6 ),
                                    KiROUND( aParams.m_fan.m_arcStep * 1e6 ),
+                                   aParams.m_fan.m_chordError, aParams.m_fan.m_minChord,
                                    KiROUND( aParams.m_fan.m_handle * 1e6 ),
                                    KiROUND( aParams.m_fan.m_deltaStagger * 1e6 ) };
+
+    // Worked out from the offsets as keyed, a tenth of a micron: the depth is a function of the
+    // key, so which caller asked first never changes the answer
+    std::vector<double> lanes;
+    std::vector<double> pads;
 
     for( size_t k = 0; k < aLanes.size() && k < aPads.size(); k++ )
     {
         key.push_back( std::llround( aLanes[k] / 100.0 ) );
         key.push_back( std::llround( aPads[k] / 100.0 ) );
+        lanes.push_back( 100.0 * key[key.size() - 2] );
+        pads.push_back( 100.0 * key.back() );
     }
+
+    if( aLanes.size() != aPads.size() )
+        key.push_back( -1 );
 
     static std::mutex                               lock;
     static std::map<std::vector<long long>, double> memo;
@@ -668,7 +715,8 @@ double BRAID_FAN::DeltaDepth( const BRAID_BUNDLE::PARAMS& aParams,
             return it->second;
     }
 
-    const double depth = deltaDepthOf( aParams, aLanes, aPads );
+    const double depth = aLanes.size() == aPads.size() ? deltaDepthOf( aParams, lanes, pads )
+                                                        : std::numeric_limits<double>::max();
 
     std::lock_guard<std::mutex> guard( lock );
 
@@ -851,7 +899,8 @@ std::optional<std::vector<VECTOR2D>> BRAID_FAN::rounded( const std::vector<VECTO
         const VECTOR2D a = p[i] - tin * ( radius * half );
         const VECTOR2D b = p[i] + tout * ( radius * half );
         const VECTOR2D centre = a + leftOf( tin ) * ( side * radius );
-        const int      steps = std::max( 1, (int) std::ceil( theta / m_fan.m_arcStep - 1e-6 ) );
+        const int      steps = std::max( 1, (int) std::ceil( theta / m_fan.ChordAngle( radius )
+                                                             - 1e-6 ) );
 
         out.push_back( a );
 
@@ -873,6 +922,29 @@ std::vector<BRAID_FAN::FAN_PATH> BRAID_FAN::paths( const VECTOR2D& aFrom, const 
 {
     std::vector<FAN_PATH> out;
 
+    visitPaths( aFrom, aTarget, aExit, aTmin, aSFirst, aPrimaryOnly, aFromVia,
+                [&]( FAN_PATH& aPath )
+                {
+                    out.push_back( std::move( aPath ) );
+                    return false;
+                } );
+
+    return out;
+}
+
+
+bool BRAID_FAN::visitPaths( const VECTOR2D& aFrom, const VECTOR2D& aTarget, const VECTOR2D& aExit,
+                            double aTmin, double aSFirst, bool aPrimaryOnly, bool aFromVia,
+                            const std::function<bool( FAN_PATH& )>& aVisit ) const
+{
+    // Each candidate handed over as soon as it is drawn, the next drawn only when the visitor
+    // asks for more (a curve costs a cubic sampled and fitted)
+    auto give =
+            [&]( FAN_PATH&& aPath )
+            {
+                return aVisit( aPath );
+            };
+
     const VECTOR2D x = aTarget + aExit * aTmin;
     const double   across = ( x - aFrom ).Dot( m_n );
     const double   ahead = ( x - aFrom ).Dot( m_a );
@@ -880,8 +952,11 @@ std::vector<BRAID_FAN::FAN_PATH> BRAID_FAN::paths( const VECTOR2D& aFrom, const 
     const VECTOR2D diag = unitOf( m_a + m_n * side );
 
     // In line with the pad: one straight piece
-    if( std::abs( across ) < m_width / 10.0 && ahead > 0.0 )
-        out.push_back( { { aFrom, x, aTarget }, true, 0.0 } );
+    if( std::abs( across ) < m_width / 10.0 && ahead > 0.0
+        && give( { { aFrom, x, aTarget }, true, 0.0 } ) )
+    {
+        return true;
+    }
 
     // Curved, out of a via: a track may leave a via any way, so first the round arc to the exit
     // point, leaving the via along the way in mirrored in the chord
@@ -893,7 +968,8 @@ std::vector<BRAID_FAN::FAN_PATH> BRAID_FAN::paths( const VECTOR2D& aFrom, const 
 
         if( angleOf( leave, in ) < 1e-6 )
         {
-            out.push_back( { { aFrom, x, aTarget }, true, 0.0 } );
+            if( give( { { aFrom, x, aTarget }, true, 0.0 } ) )
+                return true;
         }
         else
         {
@@ -905,7 +981,9 @@ std::vector<BRAID_FAN::FAN_PATH> BRAID_FAN::paths( const VECTOR2D& aFrom, const 
             {
                 std::vector<VECTOR2D> pts = c[0];
                 pts.push_back( aTarget );
-                out.push_back( { std::move( pts ), true, 0.0 } );
+
+                if( give( { std::move( pts ), true, 0.0 } ) )
+                    return true;
             }
         }
     }
@@ -941,17 +1019,17 @@ std::vector<BRAID_FAN::FAN_PATH> BRAID_FAN::paths( const VECTOR2D& aFrom, const 
                                                           : shaped( aFrom, s, diag, aTarget, aExit,
                                                                     aTmin );
 
-        if( p )
-            out.push_back( { std::move( *p ), true, s } );
+        if( p && give( { std::move( *p ), true, s } ) )
+            return true;
     }
 
     // Direct: out of the lane, straight to the exit point, into the pad (curved: the curve
     // with no run out of the lane is that)
-    if( !curved() )
-        out.push_back( { { aFrom, x, aTarget }, false, 0.0 } );
+    if( !curved() && give( { { aFrom, x, aTarget }, false, 0.0 } ) )
+        return true;
 
     if( aPrimaryOnly )
-        return out;
+        return false;
 
     // Other shapes: straight on until the pad's axis, square across, and back diagonally; and
     // (staircase) out of the lane, then straight to the exit point.  Curved, their corners
@@ -969,15 +1047,18 @@ std::vector<BRAID_FAN::FAN_PATH> BRAID_FAN::paths( const VECTOR2D& aFrom, const 
             if( p && curved() )
                 p = rounded( *p, aTmin );
 
-            if( p )
-                out.push_back( { std::move( *p ), false, staggers[k] } );
+            if( p && give( { std::move( *p ), false, staggers[k] } ) )
+                return true;
         }
 
-        if( !curved() )
-            out.push_back( { { aFrom, aFrom + m_a * staggers[k], x, aTarget }, false, staggers[k] } );
+        if( !curved()
+            && give( { { aFrom, aFrom + m_a * staggers[k], x, aTarget }, false, staggers[k] } ) )
+        {
+            return true;
+        }
     }
 
-    return out;
+    return false;
 }
 
 
@@ -1104,7 +1185,9 @@ void BRAID_FAN::planDelta( const std::vector<NET_END>& aNets )
             const double need = std::max( (double) m_width + m_clearance,
                                           std::min( spacing, rows[k].m_lane - rows[last].m_lane ) );
 
-            if( polylineGap( curves[last], curves[k] ) < need )
+            // Chords of neighbours share their picks: each compared with those a few picks
+            // either side (a closer approach elsewhere is caught when the pieces are checked)
+            if( polylineGap( curves[last], curves[k], DELTA_GAP_WINDOW ) < need )
                 return;
         }
 
@@ -1137,13 +1220,39 @@ bool BRAID_FAN::geometryClear( const std::vector<PIECE>& aPieces, int aNet ) con
     const int    front = m_params.m_frontLayer;
     const int    back = m_params.m_backLayer;
 
+    // Nothing further from a piece than this can be too close to it: a box test first, then
+    // the distances, segment by segment, only where the boxes come that close
+    const int reach = std::max( { trackGap, viaTrackGap, viaViaGap } ) + 1;
+
+    auto boxOf =
+            []( const SEG& aSeg )
+            {
+                return BOX2I( VECTOR2I( std::min( aSeg.A.x, aSeg.B.x ), std::min( aSeg.A.y, aSeg.B.y ) ),
+                              VECTOR2I( std::abs( aSeg.B.x - aSeg.A.x ),
+                                        std::abs( aSeg.B.y - aSeg.A.y ) ) );
+            };
+
+    auto near =
+            []( const BOX2I& aA, const BOX2I& aB, int aGap )
+            {
+                return aA.GetLeft() - aGap <= aB.GetRight() && aB.GetLeft() - aGap <= aA.GetRight()
+                       && aA.GetTop() - aGap <= aB.GetBottom()
+                       && aB.GetTop() - aGap <= aA.GetBottom();
+            };
+
+    BOX2I pieceBox;
+
     auto hitsCopper =
             [&]( const COPPER& aCopper, const PIECE& aPiece ) -> bool
             {
                 if( aCopper.m_net == aNet )
                     return false;
 
-                const bool copperVia = aCopper.m_layer < 0;
+                const bool  copperVia = aCopper.m_layer < 0;
+                const BOX2I copperBox = boxOf( aCopper.m_seg );
+
+                if( !near( copperBox, pieceBox, reach ) )
+                    return false;
 
                 if( aPiece.m_kind == BRAID_BUNDLE::PIECE_KIND::VIA )
                 {
@@ -1159,6 +1268,9 @@ bool BRAID_FAN::geometryClear( const std::vector<PIECE>& aPieces, int aNet ) con
                 for( int k = 0; k < line.SegmentCount(); k++ )
                 {
                     const SEG seg = line.CSegment( k );
+
+                    if( !near( boxOf( seg ), copperBox, reach ) )
+                        continue;
 
                     if( copperVia ? seg.Distance( aCopper.m_seg.A ) < viaTrackGap
                                   : seg.Distance( aCopper.m_seg ) < trackGap )
@@ -1188,10 +1300,23 @@ bool BRAID_FAN::geometryClear( const std::vector<PIECE>& aPieces, int aNet ) con
                 if( !on )
                     return false;
 
+                // The pad's copper lies within its half diagonal of its centre
+                const int   padReach = KiROUND( std::hypot( aPad.m_size.x, aPad.m_size.y ) / 2.0
+                                                + padTrackGap ) + 1;
+                const BOX2I padBox( aPad.m_pos, VECTOR2I( 0, 0 ) );
+
+                if( !near( padBox, pieceBox, padReach ) )
+                    return false;
+
                 for( int k = 0; k < aPiece.m_line.SegmentCount(); k++ )
                 {
-                    if( PadDistance( aPad, aPiece.m_line.CSegment( k ) ) < padTrackGap )
+                    const SEG seg = aPiece.m_line.CSegment( k );
+
+                    if( near( boxOf( seg ), padBox, padReach )
+                        && PadDistance( aPad, seg ) < padTrackGap )
+                    {
                         return true;
+                    }
                 }
 
                 return false;
@@ -1199,6 +1324,9 @@ bool BRAID_FAN::geometryClear( const std::vector<PIECE>& aPieces, int aNet ) con
 
     for( const PIECE& piece : aPieces )
     {
+        pieceBox = piece.m_kind == BRAID_BUNDLE::PIECE_KIND::VIA ? BOX2I( piece.m_pos, VECTOR2I( 0, 0 ) )
+                                                                 : piece.m_line.BBox();
+
         if( m_region )
         {
             if( piece.m_kind == BRAID_BUNDLE::PIECE_KIND::VIA )
@@ -1378,26 +1506,33 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
 
     if( padOn( on ) )
     {
-        int tried = 0;
+        int  tried = 0;
+        bool done = visitPaths( lane, p, exit, tmin, aStagger, far, false,
+                                [&]( FAN_PATH& c )
+                                {
+                                    if( far && c.m_primary && tried++ > 0 )
+                                        return false;
 
-        for( const FAN_PATH& c : paths( lane, p, exit, tmin, aStagger, far ) )
-        {
-            if( far && c.m_primary && tried++ > 0 )
-                continue;
+                                    std::optional<PIECE> piece = track( c.m_pts, on );
 
-            std::optional<PIECE> piece = track( c.m_pts, on );
+                                    if( !piece || !clear( { *piece }, aNet.m_net ) )
+                                        return false;
 
-            if( !piece || !clear( { *piece }, aNet.m_net ) )
-                continue;
+                                    if( c.m_primary )
+                                    {
+                                        aStagger = std::max( aStagger, c.m_stagger );
+                                        accept( { *piece }, FAN_HOW::STRAIGHT );
+                                    }
+                                    else
+                                    {
+                                        accept( { *piece }, FAN_HOW::SHAPED );
+                                    }
 
-            if( c.m_primary )
-            {
-                aStagger = std::max( aStagger, c.m_stagger );
-                return accept( { *piece }, FAN_HOW::STRAIGHT );
-            }
+                                    return true;
+                                } );
 
-            return accept( { *piece }, FAN_HOW::SHAPED );
-        }
+        if( done )
+            return result;
     }
 
     if( far )
@@ -1414,24 +1549,29 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
             const double   tv = PadExtent( pad, exit ) + m_viaRadius + m_clearance + k * m_step * 2;
             const VECTOR2D v = p + exit * tv;
 
-            for( const FAN_PATH& c : paths( lane, v, exit, 0.0, aStagger, true ) )
-            {
-                std::optional<PIECE> near = track( c.m_pts, on );
-                std::optional<PIECE> in = track( { v, p }, other );
+            bool done = visitPaths( lane, v, exit, 0.0, aStagger, true, false,
+                                    [&]( FAN_PATH& c )
+                                    {
+                                        std::optional<PIECE> near = track( c.m_pts, on );
+                                        std::optional<PIECE> in = track( { v, p }, other );
 
-                if( !near || !in )
-                    continue;
+                                        if( !near || !in )
+                                            return false;
 
-                std::vector<PIECE> pieces = { *near, via( v ), *in };
+                                        std::vector<PIECE> pieces = { *near, via( v ), *in };
 
-                if( clear( pieces, aNet.m_net ) )
-                {
-                    if( c.m_primary )
-                        aStagger = std::max( aStagger, c.m_stagger );
+                                        if( !clear( pieces, aNet.m_net ) )
+                                            return false;
 
-                    return accept( std::move( pieces ), FAN_HOW::HOP );
-                }
-            }
+                                        if( c.m_primary )
+                                            aStagger = std::max( aStagger, c.m_stagger );
+
+                                        accept( std::move( pieces ), FAN_HOW::HOP );
+                                        return true;
+                                    } );
+
+            if( done )
+                return result;
         }
     }
 
@@ -1444,24 +1584,31 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
 
         if( padOn( other ) )
         {
-            for( const FAN_PATH& c : paths( q, p, exit, tmin, 0.0, true, true ) )
-            {
-                std::optional<PIECE> run = track( c.m_pts, other );
+            bool done = visitPaths( q, p, exit, tmin, 0.0, true, true,
+                                    [&]( FAN_PATH& c )
+                                    {
+                                        std::optional<PIECE> run = track( c.m_pts, other );
 
-                if( !run )
-                    continue;
+                                        if( !run )
+                                            return false;
 
-                std::vector<PIECE> pieces;
+                                        std::vector<PIECE> pieces;
 
-                if( out )
-                    pieces.push_back( *out );
+                                        if( out )
+                                            pieces.push_back( *out );
 
-                pieces.push_back( via( q ) );
-                pieces.push_back( *run );
+                                        pieces.push_back( via( q ) );
+                                        pieces.push_back( *run );
 
-                if( clear( pieces, aNet.m_net ) )
-                    return accept( std::move( pieces ), FAN_HOW::HOP );
-            }
+                                        if( !clear( pieces, aNet.m_net ) )
+                                            return false;
+
+                                        accept( std::move( pieces ), FAN_HOW::HOP );
+                                        return true;
+                                    } );
+
+            if( done )
+                return result;
         }
         else if( padOn( on ) )
         {
@@ -1471,27 +1618,34 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
                                     + k * m_step * 2;
                 const VECTOR2D v = p + exit * tv;
 
-                for( const FAN_PATH& c : paths( q, v, exit, 0.0, 0.0, true, true ) )
-                {
-                    std::optional<PIECE> run = track( c.m_pts, other );
-                    std::optional<PIECE> in = track( { v, p }, on );
+                bool done = visitPaths( q, v, exit, 0.0, 0.0, true, true,
+                                        [&]( FAN_PATH& c )
+                                        {
+                                            std::optional<PIECE> run = track( c.m_pts, other );
+                                            std::optional<PIECE> in = track( { v, p }, on );
 
-                    if( !run || !in )
-                        continue;
+                                            if( !run || !in )
+                                                return false;
 
-                    std::vector<PIECE> pieces;
+                                            std::vector<PIECE> pieces;
 
-                    if( out )
-                        pieces.push_back( *out );
+                                            if( out )
+                                                pieces.push_back( *out );
 
-                    pieces.push_back( via( q ) );
-                    pieces.push_back( *run );
-                    pieces.push_back( via( v ) );
-                    pieces.push_back( *in );
+                                            pieces.push_back( via( q ) );
+                                            pieces.push_back( *run );
+                                            pieces.push_back( via( v ) );
+                                            pieces.push_back( *in );
 
-                    if( clear( pieces, aNet.m_net ) )
-                        return accept( std::move( pieces ), FAN_HOW::HOP );
-                }
+                                            if( !clear( pieces, aNet.m_net ) )
+                                                return false;
+
+                                            accept( std::move( pieces ), FAN_HOW::HOP );
+                                            return true;
+                                        } );
+
+                if( done )
+                    return result;
             }
         }
     }
@@ -1504,14 +1658,15 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
         // From the construction as it would be, else straight to the exit point
         std::vector<VECTOR2D> initial = { lane, p + exit * tmin, p };
 
-        for( const FAN_PATH& c : paths( lane, p, exit, tmin, std::max( 0.0, aStagger ), true ) )
-        {
-            if( c.m_primary )
-            {
-                initial = c.m_pts;
-                break;
-            }
-        }
+        visitPaths( lane, p, exit, tmin, std::max( 0.0, aStagger ), true, false,
+                    [&]( FAN_PATH& c )
+                    {
+                        if( !c.m_primary )
+                            return false;
+
+                        initial = c.m_pts;
+                        return true;
+                    } );
 
         std::optional<PIECE> start = track( initial, on );
 

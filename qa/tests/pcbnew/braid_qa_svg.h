@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -589,6 +590,144 @@ inline void DrawBoardCopper( SVG& aSvg, BOARD* aBoard, const BOX2I& aArea )
             }
         }
     }
+}
+
+/**
+ * A digest of everything a bundle gives: per run its net, fan styles and pieces (kind, layer,
+ * every point, fan or body), the problems, the fan gaps, the detours, windows and trims.  Two
+ * bundles with the same digest drew the same copper and said the same things.  FNV-1a, 64 bit,
+ * over integers only, so it is the same on every platform.
+ */
+inline uint64_t Digest( const PNS::BRAID_BUNDLE& aBundle )
+{
+    uint64_t h = 1469598103934665603ULL;
+
+    auto mix =
+            [&]( int64_t aV )
+            {
+                for( int k = 0; k < 8; k++ )
+                {
+                    h ^= (uint64_t) ( ( aV >> ( 8 * k ) ) & 0xff );
+                    h *= 1099511628211ULL;
+                }
+            };
+
+    auto mixS = [&]( double aS ) { mix( (int64_t) std::llround( aS ) ); };
+
+    mix( aBundle.IsValid() );
+    mix( aBundle.Fits() );
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        mix( run.m_net );
+        mix( (int) run.m_startFan );
+        mix( (int) run.m_endFan );
+
+        for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            mix( (int) piece.m_kind );
+            mix( piece.m_fan );
+
+            if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA )
+            {
+                mix( piece.m_pos.x );
+                mix( piece.m_pos.y );
+                continue;
+            }
+
+            mix( piece.m_layer );
+            mix( piece.m_line.PointCount() );
+
+            for( int k = 0; k < piece.m_line.PointCount(); k++ )
+            {
+                mix( piece.m_line.CPoint( k ).x );
+                mix( piece.m_line.CPoint( k ).y );
+            }
+        }
+    }
+
+    for( const PNS::BRAID_BUNDLE::PROBLEM& p : aBundle.Problems() )
+    {
+        mix( (int) p.m_kind );
+        mixS( p.m_s0 );
+        mixS( p.m_s1 );
+    }
+
+    for( const PNS::BRAID_BUNDLE::FAN_GAP& g : aBundle.FanGaps() )
+    {
+        mix( g.m_net );
+        mix( g.m_atEnd );
+    }
+
+    for( const PNS::BRAID_BUNDLE::DEFLECTION& d : aBundle.Deflections() )
+    {
+        mix( d.m_from.x );
+        mix( d.m_from.y );
+        mixS( d.m_shift );
+    }
+
+    for( const PNS::BRAID_BUNDLE::WINDOW& w : aBundle.Windows() )
+    {
+        mix( w.m_stage );
+        mixS( w.m_s0 );
+        mixS( w.m_s1 );
+    }
+
+    mixS( aBundle.TrimStart() );
+    mixS( aBundle.TrimEnd() );
+    return h;
+}
+
+
+/// What Digest() reads, as text, a line per piece: for finding where two builds differ.
+inline std::string DumpText( const PNS::BRAID_BUNDLE& aBundle )
+{
+    std::ostringstream out;
+
+    out << "fits " << aBundle.Fits() << " trim " << std::llround( aBundle.TrimStart() ) << " "
+        << std::llround( aBundle.TrimEnd() ) << "\n";
+
+    for( const PNS::BRAID_BUNDLE::PROBLEM& p : aBundle.Problems() )
+        out << "problem " << (int) p.m_kind << " " << std::llround( p.m_s0 ) << " "
+            << std::llround( p.m_s1 ) << "\n";
+
+    for( const PNS::BRAID_BUNDLE::DEFLECTION& d : aBundle.Deflections() )
+        out << "detour " << d.m_from.x << " " << d.m_from.y << " " << std::llround( d.m_shift )
+            << "\n";
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        out << "run " << run.m_net << " fans " << (int) run.m_startFan << " " << (int) run.m_endFan
+            << "\n";
+
+        for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA )
+            {
+                out << "  via " << piece.m_fan << " " << piece.m_pos.x << " " << piece.m_pos.y
+                    << "\n";
+                continue;
+            }
+
+            out << "  track " << piece.m_fan << " L" << piece.m_layer;
+
+            for( int k = 0; k < piece.m_line.PointCount(); k++ )
+                out << " " << piece.m_line.CPoint( k ).x << "," << piece.m_line.CPoint( k ).y;
+
+            out << "\n";
+        }
+    }
+
+    return out.str();
+}
+
+
+/// Digest() as sixteen hex digits.
+inline std::string DigestText( const PNS::BRAID_BUNDLE& aBundle )
+{
+    char buf[24];
+    snprintf( buf, sizeof( buf ), "%016llx", (unsigned long long) Digest( aBundle ) );
+    return buf;
 }
 
 } // namespace BRAID_QA

@@ -1406,7 +1406,8 @@ BOOST_AUTO_TEST_CASE( WallCannotBePassed )
  * check as strict as on a straight.  The user's vertices may move when the detour moves a
  * corner; the drawn spine itself is not the bundle's to change.
  */
-void detourCase( const std::vector<VECTOR2D>& aSpine, const VECTOR2D& aHole, double aDiameter )
+void detourCase( const std::vector<VECTOR2D>& aSpine, const std::vector<VECTOR2D>& aHoles,
+                 double aDiameter )
 {
     std::vector<VECTOR2I> spine;
 
@@ -1419,7 +1420,9 @@ void detourCase( const std::vector<VECTOR2D>& aSpine, const VECTOR2D& aHole, dou
     padsFor( c.m_spine, c.m_start, c.m_target, starts, ends );
 
     OBSTACLES obstacles;
-    obstacles.m_holes.push_back( { VECTOR2I( mm( aHole.x ), mm( aHole.y ) ), mm( aDiameter ) } );
+
+    for( const VECTOR2D& hole : aHoles )
+        obstacles.m_holes.push_back( { VECTOR2I( mm( hole.x ), mm( hole.y ) ), mm( aDiameter ) } );
 
     BUNDLE bundle( starts, ends, c.m_spine, obstacles.Params() );
     picture( bundle, &obstacles );
@@ -1431,6 +1434,12 @@ void detourCase( const std::vector<VECTOR2D>& aSpine, const VECTOR2D& aHole, dou
     BOOST_CHECK_EQUAL( bundle.BlockedBothCount(), 0 );
     BOOST_CHECK_GE( bundle.Deflections().size(), 1 );
     BOOST_CHECK_EQUAL( bundle.Windows().size(), 1 );
+}
+
+
+void detourCase( const std::vector<VECTOR2D>& aSpine, const VECTOR2D& aHole, double aDiameter )
+{
+    detourCase( aSpine, std::vector<VECTOR2D>{ aHole }, aDiameter );
 }
 
 
@@ -1472,6 +1481,31 @@ BOOST_AUTO_TEST_CASE( HoleNearStart )
 BOOST_AUTO_TEST_CASE( HoleNearEnd )
 {
     detourCase( { VECTOR2D( 0, 0 ), VECTOR2D( 60, 0 ) }, VECTOR2D( 55, 0.3 ), 1.5 );
+}
+
+
+/**
+ * Obstacles closer to an end than a detour's ramp back (problem 2 of the robustness round): the
+ * body runs shifted to that end and the fan starts from there, instead of the obstacle staying
+ * blocked on both layers.  At the very end, at the very start, and the gauntlet's case: two
+ * vias side by side on the last leg of a bent spine, a few millimetres from its end.
+ */
+BOOST_AUTO_TEST_CASE( HoleAtTheVeryEnd )
+{
+    detourCase( { VECTOR2D( 0, 0 ), VECTOR2D( 60, 0 ) }, VECTOR2D( 58.8, 0.3 ), 1.5 );
+}
+
+
+BOOST_AUTO_TEST_CASE( HoleAtTheVeryStart )
+{
+    detourCase( { VECTOR2D( 0, 0 ), VECTOR2D( 60, 0 ) }, VECTOR2D( 1.2, -0.3 ), 1.5 );
+}
+
+
+BOOST_AUTO_TEST_CASE( ViaPairNearBentEnd )
+{
+    detourCase( { VECTOR2D( 0, 0 ), VECTOR2D( 40, 0 ), VECTOR2D( 40, 30 ) },
+                { VECTOR2D( 39.3, 27.5 ), VECTOR2D( 41.8, 27.5 ) }, 0.6 );
 }
 
 
@@ -1897,6 +1931,139 @@ BOOST_AUTO_TEST_CASE( FanOffsetPadRow )
             BOOST_CHECK_EQUAL( checkFans( bundle, 0, style, &c.m_starts, &c.m_ends ), 12 );
         }
     }
+}
+
+
+/**
+ * A short jog just before the end pads (problem 3 of the robustness round): the last stretch is
+ * shorter than the fan needs and the one before it turns.  The body ends earlier, before the
+ * jog, and the fan follows on to the pads from there: no FAN_ROOM, every pad reached, nothing
+ * closer than the spacing.  At the start too, mirrored.
+ */
+BOOST_AUTO_TEST_CASE( FanRoomPastShortJog )
+{
+    for( STYLE style : STYLES )
+    {
+        BOOST_TEST_CONTEXT( styleName( style ) )
+        {
+            ROW_CASE c( { 0, 1, 2, 3, 4, 5, 6, 7 }, { 2, 0, 1, 5, 7, 3, 6, 4 } );
+
+            c.m_spine = { VECTOR2I( mm( 1 ), mm( 1.5 ) ), VECTOR2I( mm( 4 ), mm( 1.5 ) ),
+                          VECTOR2I( mm( 8 ), 0 ), VECTOR2I( mm( 50 ), 0 ),
+                          VECTOR2I( mm( 54 ), mm( -2 ) ), VECTOR2I( mm( 59 ), mm( -2 ) ) };
+
+            BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, styleParams( style ) );
+
+            checkBundle( bundle, c.m_starts, c.m_ends, styleParams( style ) );
+            picture( bundle, nullptr, std::string( "_" ) + styleName( style ) );
+
+            for( const BUNDLE::PROBLEM& problem : bundle.Problems() )
+                BOOST_CHECK( problem.m_kind != BUNDLE::PROBLEM_KIND::FAN_ROOM );
+
+            BOOST_CHECK( bundle.Fits() );
+
+            // Cut back past the jogs at both ends
+            BOOST_CHECK_GT( bundle.TrimStart(), mm( 3 ) );
+            BOOST_CHECK_GT( bundle.TrimEnd(), mm( 5 ) );
+            checkFans( bundle, 0, style, &c.m_starts, &c.m_ends );
+        }
+    }
+}
+
+
+/**
+ * The worst a track's chords stray from the curve they stand for, in IU, per kind of piece: at
+ * each vertex where the track turns gently (a curve, not a corner) between chords of like length
+ * (not where a curve meets a straight), the circle through it and its neighbours, and the
+ * sagitta of the chord after it on that circle.
+ */
+std::pair<double, double> worstSagitta( const BUNDLE& aBundle, double aCornerTurn )
+{
+    double worst[2] = { 0.0, 0.0 };
+
+    for( const BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        for( const BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind != BUNDLE::PIECE_KIND::TRACK )
+                continue;
+
+            const SHAPE_LINE_CHAIN& line = piece.m_line;
+
+            for( int k = 1; k + 1 < line.PointCount(); k++ )
+            {
+                const VECTOR2D a( line.CPoint( k - 1 ) );
+                const VECTOR2D b( line.CPoint( k ) );
+                const VECTOR2D c( line.CPoint( k + 1 ) );
+                const double   turn = angleBetween( b - a, c - b );
+
+                // A corner, or straight through
+                if( turn > aCornerTurn || turn < 1e-4 )
+                    continue;
+
+                // Where a curve meets a straight the chords either side differ in length: the
+                // circle through them is no curve's
+                const double in = ( b - a ).EuclideanNorm();
+                const double out = ( c - b ).EuclideanNorm();
+
+                if( std::max( in, out ) > 3.0 * std::min( in, out ) )
+                    continue;
+
+                const double twice = std::abs( ( b - a ).Cross( c - a ) );
+                const double r = ( b - a ).EuclideanNorm() * ( c - b ).EuclideanNorm()
+                                 * ( c - a ).EuclideanNorm() / twice;
+                const double chord = ( c - b ).EuclideanNorm();
+
+                if( chord >= 2.0 * r )
+                    continue;
+
+                const double sagitta = r - std::sqrt( r * r - chord * chord / 4.0 );
+                double&      w = worst[piece.m_fan ? 1 : 0];
+
+                w = std::max( w, sagitta );
+            }
+        }
+    }
+
+    return { worst[0], worst[1] };
+}
+
+
+/**
+ * Curves drawn by chord error (problem 4 of the robustness round): a bent spine, a stage (its
+ * lanes' motion and the spreads' ramps), the body's corner, and curved fans at both ends.  Every
+ * chord on a curve stays within twice the chord error of the curve through its neighbours (twice:
+ * the three-point circle only approximates a ramp's or a fan's curve), give or take the grid.
+ * Before, chords turned up to 10 degrees each: on the body's corner that was some 20
+ * micrometres off the arc, on a ramp a tenth of a millimetre.
+ */
+BOOST_AUTO_TEST_CASE( CurvesWithinChordError )
+{
+    ROW_CASE c( { 0, 1, 2, 3, 4, 5, 6, 7 }, { 2, 0, 1, 5, 7, 3, 6, 4 } );
+
+    c.m_spine = { VECTOR2I( 0, 0 ), VECTOR2I( mm( 25 ), 0 ), VECTOR2I( mm( 45 ), mm( 20 ) ),
+                  VECTOR2I( mm( 60 ), mm( 20 ) ) };
+
+    for( BUNDLE::PAD_END& pad : c.m_ends )
+        pad.m_pos.y += mm( 20 );
+
+    const BUNDLE::PARAMS p = styleParams( STYLE::CURVED );
+    BUNDLE               bundle( c.m_starts, c.m_ends, c.m_spine, p );
+
+    checkBundle( bundle, c.m_starts, c.m_ends, p );
+    picture( bundle );
+    BOOST_REQUIRE( !bundle.Windows().empty() );
+    BOOST_REQUIRE( !bundle.Spreads().empty() );
+
+    const auto [body, fans] = worstSagitta( bundle, 1.5 * p.m_fan.m_arcStep );
+    // Twice the default chord error (3 um), and a micron for the grid
+    const double allowed = 2.0 * 3000.0 + 1000.0;
+
+    BOOST_TEST_MESSAGE( "worst chord off its curve: " << body / 1000.0 << " um in the body, "
+                        << fans / 1000.0 << " um in the fans (allowed " << allowed / 1000.0
+                        << ")" );
+    BOOST_CHECK_LE( body, allowed );
+    BOOST_CHECK_LE( fans, allowed );
 }
 
 

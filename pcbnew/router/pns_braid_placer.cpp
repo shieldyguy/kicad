@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -48,6 +49,8 @@
 #include "pns_segment.h"
 #include "pns_sizes_settings.h"
 #include "pns_solid.h"
+#include "pns_topology.h"
+#include "pns_utils.h"
 #include "pns_walkaround.h"
 
 namespace PNS {
@@ -420,7 +423,9 @@ bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTO
         VECTOR2I pos = static_cast<SOLID*>( item )->Pos();
         double   dist = ( pos - aNear ).EuclideanNorm();
 
-        if( !found || r > rank || dist < best )
+        // The items come ordered by address: a tie goes by position, the same every time
+        if( !found || r > rank || dist < best
+            || ( dist == best && std::tie( pos.x, pos.y ) < std::tie( aPos.x, aPos.y ) ) )
         {
             found = true;
             rank = r;
@@ -2049,6 +2054,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
 
                 bool hit = aAsk();
                 m_probeCache.emplace( aKey, hit );
+
                 return hit;
             };
 
@@ -2239,16 +2245,80 @@ SHAPE_LINE_CHAIN BRAID_PLACER::walkFan( const SHAPE_LINE_CHAIN& aPath, int aLaye
     std::unique_ptr<NODE>    branch( m_world->Branch() );
     std::vector<const ITEM*> added;
 
+    // Only what lies near the path (BRAID_FAN_PARAMS::m_walkMargin) and on its layer: the walk
+    // cannot reach further, and the fan checks what it gets against all of its copper anyway
+    BOX2I near = aPath.BBox();
+    near.Inflate( std::max( 0, m_fanParams.m_walkMargin ) + m_width + m_clearance + m_viaDiameter );
+
+    // The tracks run on in chains of short chords (the curves): consecutive segments of one
+    // net that join are one chain, drawn for the walk within BRAID_FAN_PARAMS::m_walkTolerance
+    // and that much wider, so the walk goes round a few long hulls, not hundreds of short ones.
+    // What it gives is checked against the copper as it is.
+    const int tolerance = std::max( 0, m_fanParams.m_walkTolerance );
+
+    auto netOf =
+            [&]( int aNet ) -> NET_HANDLE
+            {
+                return aNet >= 0 && aNet < (int) m_bundleNets.size() ? m_bundleNets[aNet] : nullptr;
+            };
+
+    auto addChain =
+            [&]( const std::vector<VECTOR2I>& aPts, int aNetIndex )
+            {
+                // Within the tolerance of a chord, every point between: the chord stands for them
+                std::vector<VECTOR2I> kept = { aPts.front() };
+                size_t                anchor = 0;
+
+                for( size_t i = 1; i + 1 < aPts.size(); i++ )
+                {
+                    const SEG chord( aPts[anchor], aPts[i + 1] );
+                    bool      close = true;
+
+                    for( size_t k = anchor + 1; k <= i && close; k++ )
+                        close = chord.Distance( aPts[k] ) <= tolerance;
+
+                    if( !close )
+                    {
+                        kept.push_back( aPts[i] );
+                        anchor = i;
+                    }
+                }
+
+                kept.push_back( aPts.back() );
+
+                for( size_t i = 0; i + 1 < kept.size(); i++ )
+                {
+                    if( kept[i] == kept[i + 1] )
+                        continue;
+
+                    std::unique_ptr<SEGMENT> seg = std::make_unique<SEGMENT>(
+                            SEG( kept[i], kept[i + 1] ), netOf( aNetIndex ) );
+                    seg->SetWidth( m_width + 2 * tolerance );
+                    seg->SetLayer( aLayer );
+
+                    const ITEM* raw = seg.get();
+
+                    if( branch->Add( std::move( seg ) ) )
+                        added.push_back( raw );
+                }
+            };
+
+    std::vector<VECTOR2I> chain;
+    int                   chainNet = -1;
+
     for( const BRAID_BUNDLE::COPPER& c : aOthers )
     {
-        NET_HANDLE net = c.m_net >= 0 && c.m_net < (int) m_bundleNets.size() ? m_bundleNets[c.m_net]
-                                                                             : nullptr;
+        if( ( c.m_layer >= 0 && c.m_layer != aLayer )
+            || !near.Intersects( BOX2I( c.m_seg.A, c.m_seg.B - c.m_seg.A ).Normalize() ) )
+        {
+            continue;
+        }
 
         if( c.m_layer < 0 )
         {
             std::unique_ptr<VIA> via = std::make_unique<VIA>( c.m_seg.A, aLayers.m_viaLayers,
-                                                              m_viaDiameter, m_viaDrill, net,
-                                                              aLayers.m_viaType );
+                                                              m_viaDiameter, m_viaDrill,
+                                                              netOf( c.m_net ), aLayers.m_viaType );
             added.push_back( via.get() );
 
             if( via->Hole() )
@@ -2261,15 +2331,21 @@ SHAPE_LINE_CHAIN BRAID_PLACER::walkFan( const SHAPE_LINE_CHAIN& aPath, int aLaye
         if( c.m_seg.A == c.m_seg.B )
             continue;
 
-        std::unique_ptr<SEGMENT> seg = std::make_unique<SEGMENT>( c.m_seg, net );
-        seg->SetWidth( m_width );
-        seg->SetLayer( c.m_layer );
+        if( !chain.empty() && ( c.m_net != chainNet || c.m_seg.A != chain.back() ) )
+        {
+            addChain( chain, chainNet );
+            chain.clear();
+        }
 
-        const ITEM* raw = seg.get();
+        if( chain.empty() )
+            chain.push_back( c.m_seg.A );
 
-        if( branch->Add( std::move( seg ) ) )
-            added.push_back( raw );
+        chain.push_back( c.m_seg.B );
+        chainNet = c.m_net;
     }
+
+    if( chain.size() >= 2 )
+        addChain( chain, chainNet );
 
     LINE line;
     line.SetNet( m_bundleNets[aNet] );
@@ -2277,23 +2353,253 @@ SHAPE_LINE_CHAIN BRAID_PLACER::walkFan( const SHAPE_LINE_CHAIN& aPath, int aLaye
     line.SetWidth( m_width );
     line.SetShape( aPath );
 
-    WALKAROUND walk( branch.get(), Router() );
-    walk.SetSolidsOnly( false );
-    walk.SetIterationLimit( 10 );
-    walk.SetAllowedPolicies( { WALKAROUND::WP_CCW, WALKAROUND::WP_CW } );
+    // PNS's own WALKAROUND, done here so that the walk is a function of the geometry alone: it
+    // takes the items of a cluster in the order of their addresses (a std::set of OBSTACLEs)
+    // and gives up on a cluster after a wall-clock timeout, so the same fan walked twice could
+    // come out two ways.  Here the obstacles go in a fixed geometric order, nearest-obstacle
+    // ties go the same way, and the budget is counted in work (BRAID_FAN_PARAMS::m_walkSteps,
+    // m_walkHulls).
+    NODE*                    node = branch.get();
+    RULE_RESOLVER*           resolver = node->GetRuleResolver();
+    const bool               boxHulls =
+            Settings().GetCornerMode() == DIRECTION_45::MITERED_90
+            || Settings().GetCornerMode() == DIRECTION_45::ROUNDED_90;
+    COLLISION_SEARCH_OPTIONS opts;
+    opts.m_useClearanceEpsilon = false;
 
-    WALKAROUND::RESULT result = walk.Route( line );
+    // A fixed order for items: kind, layers, the box of their shape on the walk's layer, and a
+    // segment's ends (two segments may share a box)
+    using ITEM_KEY = std::tuple<int, int, int, int, int, int, int, int, int, int, int>;
+
+    auto keyOf =
+            [&]( const ITEM* aItem ) -> ITEM_KEY
+            {
+                const SHAPE* shape = aItem->Shape( aLayer );
+                const BOX2I  box = shape ? shape->BBox() : BOX2I();
+                VECTOR2I     a, b;
+
+                if( aItem->Kind() == ITEM::SEGMENT_T )
+                {
+                    a = static_cast<const SEGMENT*>( aItem )->Seg().A;
+                    b = static_cast<const SEGMENT*>( aItem )->Seg().B;
+
+                    if( std::tie( b.x, b.y ) < std::tie( a.x, a.y ) )
+                        std::swap( a, b );
+                }
+
+                return { (int) aItem->Kind(), aItem->Layers().Start(), aItem->Layers().End(),
+                         box.GetX(), box.GetY(), box.GetWidth(), box.GetHeight(), a.x, a.y, b.x,
+                         b.y };
+            };
+
+    auto hullOf =
+            [&]( const ITEM* aItem, int aThickness, const LINE& aLine )
+            {
+                const int clearance = node->GetClearance( aItem, &aLine, false )
+                                      + ( aThickness ? 0 : aLine.Width() / 2 );
+                SHAPE_LINE_CHAIN hull = resolver->HullCache( aItem, clearance, aThickness,
+                                                             aLine.Layer() );
+
+                if( boxHulls )
+                {
+                    const BOX2I      box = hull.BBox();
+                    SHAPE_LINE_CHAIN square;
+                    square.Append( box.GetLeft(), box.GetTop() );
+                    square.Append( box.GetRight(), box.GetTop() );
+                    square.Append( box.GetRight(), box.GetBottom() );
+                    square.Append( box.GetLeft(), box.GetBottom() );
+                    square.SetClosed( true );
+                    return square;
+                }
+
+                return hull;
+            };
+
+    // The obstacle the line meets first along itself; ties to the lower key
+    auto nearest =
+            [&]( const LINE& aLine ) -> const ITEM*
+            {
+                NODE::OBSTACLES found;
+
+                for( int i = 0; i < aLine.CLine().SegmentCount(); i++ )
+                {
+                    const SEGMENT s( aLine, aLine.CLine().CSegment( i ) );
+                    node->QueryColliding( &s, found, opts );
+                }
+
+                const ITEM* best = nullptr;
+                int         bestDist = INT_MAX;
+                ITEM_KEY    bestKey;
+
+                for( const OBSTACLE& obstacle : found )
+                {
+                    std::vector<SHAPE_LINE_CHAIN::INTERSECTION> ips;
+                    HullIntersection( hullOf( obstacle.m_item, 0, aLine ), aLine.CLine(), ips );
+
+                    int dist = INT_MAX;
+
+                    for( const SHAPE_LINE_CHAIN::INTERSECTION& ip : ips )
+                    {
+                        if( ip.valid )
+                            dist = std::min( dist, aLine.CLine().PathLength( ip.p, ip.index_their ) );
+                    }
+
+                    const ITEM_KEY key = keyOf( obstacle.m_item );
+
+                    if( !best || dist < bestDist || ( dist == bestDist && key < bestKey ) )
+                    {
+                        best = obstacle.m_item;
+                        bestDist = dist;
+                        bestKey = key;
+                    }
+                }
+
+                return best;
+            };
+
+    const int           maxSteps = std::max( 1, m_fanParams.m_walkSteps );
+    int                 hulls = std::max( 1, m_fanParams.m_walkHulls );
+    const double        initial = std::max<double>( 1.0, aPath.Length() );
     std::optional<LINE> best;
 
-    for( int policy : { WALKAROUND::WP_CW, WALKAROUND::WP_CCW } )
+    for( bool cw : { true, false } )
     {
-        if( result.status[policy] != WALKAROUND::ST_DONE )
+        LINE walked( line );
+        bool done = false;
+        bool stuck = false;
+
+        for( int step = 0; step < maxSteps && !done && !stuck; step++ )
+        {
+            const ITEM* obstacle = nearest( walked );
+
+            if( !obstacle )
+            {
+                done = true;
+                break;
+            }
+
+            // The obstacle and what touches it, as WALKAROUND gathers them (TOPOLOGY::
+            // AssembleCluster, without the line assembly it does only to measure the cluster),
+            // in a fixed order
+            const int                margin = 2 * node->GetClearance( obstacle, &walked, false )
+                                              + walked.Width();
+            std::vector<const ITEM*> items = { obstacle };
+            std::set<const ITEM*>    seen = { obstacle };
+            COLLISION_SEARCH_OPTIONS touching;
+
+            touching.m_differentNetsOnly = false;
+            touching.m_overrideClearance = margin;
+
+            for( size_t q = 0; q < items.size(); q++ )
+            {
+                NODE::OBSTACLES found;
+                node->QueryColliding( items[q], found, touching );
+
+                for( const OBSTACLE& o : found )
+                {
+                    const bool trackOnTrack = o.m_item->Net() != items[q]->Net()
+                                              && o.m_item->OfKind( ITEM::SEGMENT_T )
+                                              && items[q]->OfKind( ITEM::SEGMENT_T );
+
+                    if( trackOnTrack || ( walked.Net() && o.m_item->Net() == walked.Net() )
+                        || !o.m_item->Layers().Overlaps( aLayer ) || seen.count( o.m_item ) )
+                    {
+                        continue;
+                    }
+
+                    seen.insert( o.m_item );
+                    items.push_back( o.m_item );
+                }
+            }
+
+            std::stable_sort( items.begin(), items.end(),
+                              [&]( const ITEM* aA, const ITEM* aB )
+                              {
+                                  return keyOf( aA ) < keyOf( aB );
+                              } );
+
+            for( const ITEM* item : items )
+            {
+                if( hulls-- <= 0 )
+                {
+                    stuck = true;
+                    break;
+                }
+
+                SHAPE_LINE_CHAIN path;
+                walked.Line().Simplify2();
+
+                if( !walked.Walkaround( hullOf( item, walked.Width(), walked ), path, cw ) )
+                {
+                    stuck = true;
+                    break;
+                }
+
+                walked.SetShape( path );
+            }
+
+            // Far longer than it started: there is no short way round
+            if( walked.CLine().Length() > m_fanParams.m_walkLength * initial )
+                stuck = true;
+        }
+
+        if( !done && !stuck && !nearest( walked ) )
+            done = true;
+
+        if( !done || walked.CLine().PointCount() < 2
+            || walked.CLine().CPoint( 0 ) != aPath.CPoint( 0 )
+            || walked.CLine().CLastPoint() != aPath.CLastPoint() )
+        {
             continue;
+        }
 
-        LINE walked = result.lines[policy];
-        OPTIMIZER::Optimize( &walked, OPTIMIZER::MERGE_SEGMENTS, branch.get() );
+        // Shortcuts across the walked path where a straight segment is clear, greedily from its
+        // start, at most BRAID_FAN_PARAMS::m_walkShortcuts tries (PNS's OPTIMIZER merges every
+        // pair it can, each try a collision search with fresh clearances: on a long walk that
+        // was most of a frame)
+        walked.ClearLinks();
+        walked.Line().Simplify();
 
-        if( branch->CheckColliding( &walked ) )
+        {
+            const SHAPE_LINE_CHAIN pts = walked.CLine();
+            const int              n = pts.PointCount();
+            int                    tries = std::max( 0, m_fanParams.m_walkShortcuts );
+            SHAPE_LINE_CHAIN       cut;
+
+            auto straight =
+                    [&]( int aI, int aJ )
+                    {
+                        SEGMENT s( SEG( pts.CPoint( aI ), pts.CPoint( aJ ) ), walked.Net() );
+                        s.SetWidth( walked.Width() );
+                        s.SetLayer( aLayer );
+                        return !node->CheckColliding( &s, opts ).has_value();
+                    };
+
+            cut.Append( pts.CPoint( 0 ) );
+
+            for( int i = 0; i + 1 < n; )
+            {
+                int next = i + 1;
+
+                for( int j = n - 1; j > i + 1 && tries > 0; j-- )
+                {
+                    tries--;
+
+                    if( straight( i, j ) )
+                    {
+                        next = j;
+                        break;
+                    }
+                }
+
+                cut.Append( pts.CPoint( next ) );
+                i = next;
+            }
+
+            walked.SetShape( cut );
+        }
+
+        if( node->CheckColliding( &walked ) )
             continue;
 
         if( !best || walked.CLine().Length() < best->CLine().Length() )
@@ -2307,7 +2613,7 @@ SHAPE_LINE_CHAIN BRAID_PLACER::walkFan( const SHAPE_LINE_CHAIN& aPath, int aLaye
     SHAPE_LINE_CHAIN out = best ? best->CLine() : SHAPE_LINE_CHAIN();
 
     // The branch's items die with it, and the resolver cached their clearances by address
-    if( RULE_RESOLVER* resolver = Router()->GetRuleResolver() )
+    if( resolver )
     {
         resolver->ClearCacheForItems( added );
         resolver->ClearTemporaryCaches();
@@ -2398,12 +2704,33 @@ void BRAID_PLACER::countCollisions() const
 
         // A body piece is blamed as a body collision only for what it hits besides the fan
         // pieces: those carry the collision themselves
+        // The obstacles come ordered by address: the one blamed is chosen by what it is and
+        // where, so the same bundle always reports the same collision
         const ITEM* hit = nullptr;
+
+        auto keyOf =
+                []( const ITEM* aItem )
+                {
+                    const BOX2I box = aItem->Shape( aItem->Layer() )
+                                              ? aItem->Shape( aItem->Layer() )->BBox()
+                                              : BOX2I();
+
+                    return std::make_tuple( (int) aItem->Kind(), aItem->Layers().Start(),
+                                            aItem->Layers().End(), box.GetX(), box.GetY(),
+                                            box.GetWidth(), box.GetHeight(),
+                                            aItem->Parent() == nullptr );
+                };
 
         for( const OBSTACLE& obstacle : obstacles )
         {
-            if( !hit || ( fanPieces.count( hit ) && !fanPieces.count( obstacle.m_item ) ) )
+            const bool fan = fanPieces.count( obstacle.m_item ) > 0;
+
+            if( !hit || ( fanPieces.count( hit ) && !fan )
+                || ( fanPieces.count( hit ) == (size_t) fan
+                     && keyOf( obstacle.m_item ) < keyOf( hit ) ) )
+            {
                 hit = obstacle.m_item;
+            }
         }
 
         COLLISION collision;
