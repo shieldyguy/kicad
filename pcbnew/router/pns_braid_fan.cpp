@@ -2206,6 +2206,22 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
         auto                  it = m_viaSpots.find( aNet.m_net );
         std::vector<VECTOR2D> spots = it != m_viaSpots.end() ? it->second : EscapeSpots( pad );
 
+        // (trial 2, finding 3) The via fan's planned spots first, then the pad's own escape
+        // spots: a via fan whose spots are taken leaves the net no worse than without it
+        if( it != m_viaSpots.end() )
+        {
+            for( const VECTOR2D& spot : EscapeSpots( pad ) )
+            {
+                bool seen = false;
+
+                for( const VECTOR2D& s : spots )
+                    seen |= ( s - spot ).EuclideanNorm() < 1.0;
+
+                if( !seen )
+                    spots.push_back( spot );
+            }
+        }
+
         for( const VECTOR2D& v : spots )
         {
             if( !viaSpotClear( v, aNet ) )

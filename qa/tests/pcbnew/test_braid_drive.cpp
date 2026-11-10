@@ -2614,6 +2614,32 @@ BOOST_AUTO_TEST_CASE( TrialLeftOutCountsNets )
 
 
 /**
+ * Trial 2, finding 3: coldfire's BDM job, unchanged (cut-down board).  Its end pads lie in a row
+ * beside the spine's end: all four peeled off at one spot ("crowded"), and the row, as pads tied
+ * across, took the start's order, so the end fan could not reach them: 0 of 4 connected.  The
+ * crowded exits now ride to the end and the end fan takes them; a row of more than two pads keeps
+ * its order along the spine (the plan of the first trial: PST0 and PST1 dive); the fans' room
+ * cut back at an end is dropped when the bundle without it connects more.
+ */
+BOOST_AUTO_TEST_CASE( TrialRowAtTheEnd )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "cf_bdm" );
+    const json                  snap = loadJson( out / "final.json" );
+    std::map<double, int>       sideExitsAt;
+
+    BOOST_TEST_MESSAGE( "bdm: " << snap["connected"].dump() << ", plan "
+                        << snap["plan"]["text"].get<std::string>() );
+    BOOST_CHECK_GE( snap["connected"]["nets"].get<int>(), 1 );
+    BOOST_CHECK_EQUAL( snap["counts"]["stages"].get<int>(), 1 );
+    BOOST_CHECK_EQUAL( snap["collisions"]["total"].get<int>(), 0 );
+
+    for( const json& e : snap["exits"] )
+        BOOST_CHECK_LE( ++sideExitsAt[e["s_mm"].get<double>()], 1 );
+}
+
+
+/**
  * Trial finding 22: the router holds keepouts and board edges as solids, as it holds pads, so
  * collisions with them were labelled "pad".  They are named for what they are now.
  */

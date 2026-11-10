@@ -361,6 +361,20 @@ public:
          */
         bool m_spreadEndsForFans = true;
 
+        /**
+         * (trial 2, finding 3) The body cut back at the start ([0]) and end ([1]) for the fans'
+         * room: a 45 degree fan's depth, the via fan's rows.  Off: only as far as keeps the body
+         * clear of the pads.
+         */
+        std::array<bool, 2> m_fanRoom = { true, true };
+
+        /**
+         * When the room cut back for a fan leaves nets out at that end: build again without that
+         * room and keep whichever leaves fewer ends out (the room must never leave the bundle
+         * worse than without it).
+         */
+        bool m_fanRoomFallback = true;
+
         /// (milestone 8) The fans' shape: curved by default (BRAID_FAN_PARAMS).
         BRAID_FAN_PARAMS m_fan;
 
@@ -907,9 +921,12 @@ private:
                              const std::set<int>& aStayDown );
     double fanReach() const;
     /// aShift: the lanes' middle off the spine, to its left (peel-offs: the narrowed body).
+    /// aRoom false: only as far as keeps the body clear of the pads; aClear, when given, says
+    /// how far that is (-1: never clear).
     double trimFor( const std::vector<VECTOR2D>& aSpine, const std::vector<PAD_END>& aPads,
                     const std::vector<int>& aOrder, int aPitch, double aRadius,
-                    bool& aCramped, double aShift = 0.0 ) const;
+                    bool& aCramped, double aShift = 0.0, bool aRoom = true,
+                    double* aClear = nullptr ) const;
     std::vector<SPAN> backSpansOf( int aNet ) const;
     bool   overlaps( const std::vector<SPAN>& aSpans, double aA, double aB ) const;
 
@@ -1009,6 +1026,8 @@ private:
     // Milestone 8: the fans
     double                      m_trim[2] = { 0.0, 0.0 };
     bool                        m_cramped[2] = { false, false };
+    bool                        m_roomTrim[2] = { false, false };   ///< Cut back further than
+                                                                     ///< clear of the pads
     std::vector<FAN_GAP>        m_fanGaps;
     bool                        m_fanReused[2] = { false, false };
     int                         m_viaFanRows[2] = { 0, 0 };
