@@ -2514,6 +2514,9 @@ private:
         out["track_mm_per_layer"] = length;
         out["via_count"] = vias;
 
+        // How far the body was cut back from the spine's ends for the fans
+        out["trim_mm"] = { toMm( bundle->TrimStart() ), toMm( bundle->TrimEnd() ) };
+
         out["width_mm"] = { { "plain", toMm( bundle->TightWidth() ) },
                             { "at_vias", toMm( bundle->Width() ) },
                             { "pitch_plain", toMm( bundle->TightPitch() ) },
@@ -3530,6 +3533,25 @@ BOOST_AUTO_TEST_CASE( TrialThroughViasOnly )
                          board["layers"]["text"].get<std::string>() );
     BOOST_CHECK_EQUAL( allowed["layers"]["via_type"].get<std::string>(), "blind" );
     BOOST_CHECK_EQUAL( again["layers"]["via_type"].get<std::string>(), "through" );
+}
+
+
+/**
+ * Hero finding 2 (run r7): with the first two spine vertices moved a little, the body was cut
+ * back 32 mm from the spine's start for the fan's room, and the start fan took the whole S-bend
+ * as straight tracks.  The cut back for room is now bounded by what the fan lacks where every
+ * pad first comes ahead (and a bundle width): the S-bend stays body.
+ */
+BOOST_AUTO_TEST_CASE( HeroFanRoomBounded )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_fanroom" );
+    const json                  snap = loadJson( out / "f-1.json" );
+
+    BOOST_TEST_MESSAGE( "cut back " << snap["trim_mm"].dump() << ", connected "
+                        << snap["connected"].dump() );
+    BOOST_CHECK_LT( snap["trim_mm"][0].get<double>(), 12.0 );
+    BOOST_CHECK_GT( snap["connected"]["nets"].get<int>(), 0 );
 }
 
 

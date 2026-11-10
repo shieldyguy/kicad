@@ -2463,8 +2463,20 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
     int        deltaSegment = -1;
     double     deltaDepth = std::numeric_limits<double>::max();
 
+    // (hero finding 2) How far the room may take the cut: from the first spot with every pad
+    // ahead, as far as the fan there lacks and a bundle width more (on a straight the depth
+    // grows as fast as the cut).  Not on until the fan has its room wherever that is: through
+    // bends the depth grows slower than the cut, and a fan that took the whole S-bend near the
+    // end as straight tracks is worse than a cramped one (which the bundle then reports, and
+    // build() weighs against no room at all, PARAMS::m_fanRoomFallback)
+    double aheadAt = -1.0;
+    double bound = std::numeric_limits<double>::max();
+
     for( double t : cuts )
     {
+        if( t > bound + S_EPSILON )
+            break;
+
         if( inCorner( t ) )
             continue;
 
@@ -2596,6 +2608,24 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
 
         if( ahead && ( need <= 0.0 || deltaFits ) )
             return t;
+
+        if( ahead && aheadAt < 0.0 )
+        {
+            aheadAt = t;
+
+            double lacks = std::max( 0.0, need );
+
+            // (the delta's depth, when the delta could do: pads on the front layer only)
+            bool viaPads = false;
+
+            for( const PAD_END* pad : near )
+                viaPads |= !pad->m_onFront && m_params.m_fan.m_viaFan;
+
+            if( curved && !viaPads && deltaDepth < std::numeric_limits<double>::max() )
+                lacks = std::min( lacks, std::max( 0.0, deltaDepth ) );
+
+            bound = t + lacks + width;
+        }
 
         if( ahead && need < bestNeed )
         {
