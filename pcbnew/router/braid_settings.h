@@ -64,6 +64,15 @@ public:
     double m_rampSlope;     ///< Where lanes spread, the outermost one's rise over run; 1 is
                             ///< 45 degrees.
     bool   m_uniformPitch;  ///< One pitch throughout.
+    double m_minBendRadius; ///< mm; 0: the bundle's own (half its width plus a pitch).
+    double m_crossingSlope; ///< How steeply nets cross lanes in a stage, a fraction of what the
+                            ///< spacing allows; 0.9 (the shortest crossing) by default.
+    double m_crossingLead;  ///< mm of straight lead before and after a stage's vias; 0: none.
+    int    m_fanStyle;      ///< 0 curved, 1 45 degrees (BRAID_FAN_PARAMS::STYLE).
+    double m_fanMinRadius;  ///< mm; 0: the body's own (one track pitch).
+    double m_fanStagger;    ///< BRAID_FAN_PARAMS::m_deltaStagger.
+    double m_fanHandle;     ///< BRAID_FAN_PARAMS::m_handle.
+    double m_fanPadRun;     ///< mm; BRAID_FAN_PARAMS::m_padRun.
 };
 
 #endif // BRAID_SETTINGS_H

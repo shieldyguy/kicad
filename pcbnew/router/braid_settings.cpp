@@ -42,9 +42,17 @@ static bool same( bool aA, bool aB )
 }
 
 
+static bool same( int aA, int aB )
+{
+    return aA == aB;
+}
+
+
 BRAID_SETTINGS::BRAID_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
         NESTED_SETTINGS( "braid", braidSchemaVersion, aParent, aPath, false )
 {
+    const PNS::BRAID_FAN_PARAMS defaultFan;
+
     Reset();
 
     m_params.emplace_back( new PARAM<double>( "lane_gap", &m_laneGap, 0.0, 0.0, 100.0 ) );
@@ -55,6 +63,24 @@ BRAID_SETTINGS::BRAID_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath
                                               PNS::BRAID_PLACER::MIN_RAMP_SLOPE,
                                               PNS::BRAID_PLACER::MAX_RAMP_SLOPE ) );
     m_params.emplace_back( new PARAM<bool>( "uniform_pitch", &m_uniformPitch, false ) );
+    m_params.emplace_back( new PARAM<double>( "min_bend_radius", &m_minBendRadius, 0.0, 0.0,
+                                              1000.0 ) );
+    m_params.emplace_back( new PARAM<double>( "crossing_slope", &m_crossingSlope,
+                                              PNS::BRAID_PLACER::MAX_CROSSING_SLOPE,
+                                              PNS::BRAID_PLACER::MIN_CROSSING_SLOPE,
+                                              PNS::BRAID_PLACER::MAX_CROSSING_SLOPE ) );
+    m_params.emplace_back( new PARAM<double>( "crossing_lead", &m_crossingLead, 0.0, 0.0,
+                                              100.0 ) );
+    m_params.emplace_back( new PARAM<int>( "fan_style", &m_fanStyle, 0, 0, 1 ) );
+    m_params.emplace_back( new PARAM<double>( "fan_min_radius", &m_fanMinRadius, 0.0, 0.0,
+                                              100.0 ) );
+    m_params.emplace_back( new PARAM<double>( "fan_stagger", &m_fanStagger,
+                                              defaultFan.m_deltaStagger, 0.0,
+                                              PNS::BRAID_PLACER::MAX_FAN_STAGGER ) );
+    m_params.emplace_back( new PARAM<double>( "fan_handle", &m_fanHandle, defaultFan.m_handle,
+                                              PNS::BRAID_PLACER::MIN_FAN_HANDLE,
+                                              PNS::BRAID_PLACER::MAX_FAN_HANDLE ) );
+    m_params.emplace_back( new PARAM<double>( "fan_pad_run", &m_fanPadRun, 0.0, 0.0, 100.0 ) );
 
     // The params exist only now: load them from the parent
     if( aParent )
@@ -70,6 +96,17 @@ void BRAID_SETTINGS::Reset()
     m_viaDrill = 0.0;
     m_rampSlope = 1.0;
     m_uniformPitch = false;
+
+    const PNS::BRAID_FAN_PARAMS defaultFan;
+
+    m_minBendRadius = 0.0;
+    m_crossingSlope = PNS::BRAID_PLACER::MAX_CROSSING_SLOPE;
+    m_crossingLead = 0.0;
+    m_fanStyle = 0;
+    m_fanMinRadius = 0.0;
+    m_fanStagger = defaultFan.m_deltaStagger;
+    m_fanHandle = defaultFan.m_handle;
+    m_fanPadRun = 0.0;
 }
 
 
@@ -81,6 +118,15 @@ void BRAID_SETTINGS::ApplyTo( PNS::BRAID_PLACER& aPlacer ) const
     aPlacer.SetViaDrill( pcbIUScale.mmToIU( m_viaDrill ) );
     aPlacer.SetRampSlope( m_rampSlope );
     aPlacer.SetUniformPitch( m_uniformPitch );
+    aPlacer.SetMinBendRadius( pcbIUScale.mmToIU( m_minBendRadius ) );
+    aPlacer.SetCrossingSlope( m_crossingSlope );
+    aPlacer.SetCrossingLead( pcbIUScale.mmToIU( m_crossingLead ) );
+    aPlacer.SetFanStyle( m_fanStyle == 1 ? PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE
+                                         : PNS::BRAID_FAN_PARAMS::STYLE::CURVED );
+    aPlacer.SetFanMinRadius( pcbIUScale.mmToIU( m_fanMinRadius ) );
+    aPlacer.SetFanStagger( m_fanStagger );
+    aPlacer.SetFanHandle( m_fanHandle );
+    aPlacer.SetFanPadRun( pcbIUScale.mmToIU( m_fanPadRun ) );
 }
 
 
@@ -107,6 +153,17 @@ bool BRAID_SETTINGS::TakeFrom( const PNS::BRAID_PLACER& aPlacer )
     take( m_viaDrill, mm( aPlacer.ViaDrillAsked() ) );
     take( m_rampSlope, aPlacer.RampSlope() );
     take( m_uniformPitch, aPlacer.UniformPitch() );
+    take( m_minBendRadius, mm( aPlacer.MinBendRadiusAsked() ) );
+    take( m_crossingSlope, aPlacer.CrossingSlope() );
+    take( m_crossingLead, mm( aPlacer.CrossingLead() ) );
+
+    const PNS::BRAID_FAN_PARAMS& fan = aPlacer.FanParams();
+
+    take( m_fanStyle, fan.m_style == PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE ? 1 : 0 );
+    take( m_fanMinRadius, fan.m_minRadius > 0 ? mm( fan.m_minRadius ) : 0.0 );
+    take( m_fanStagger, fan.m_deltaStagger );
+    take( m_fanHandle, fan.m_handle );
+    take( m_fanPadRun, mm( fan.m_padRun ) );
 
     return changed;
 }
@@ -116,5 +173,11 @@ bool BRAID_SETTINGS::operator==( const BRAID_SETTINGS& aOther ) const
 {
     return same( m_laneGap, aOther.m_laneGap ) && same( m_trackWidth, aOther.m_trackWidth )
            && same( m_viaDiameter, aOther.m_viaDiameter ) && same( m_viaDrill, aOther.m_viaDrill )
-           && same( m_rampSlope, aOther.m_rampSlope ) && m_uniformPitch == aOther.m_uniformPitch;
+           && same( m_rampSlope, aOther.m_rampSlope ) && m_uniformPitch == aOther.m_uniformPitch
+           && same( m_minBendRadius, aOther.m_minBendRadius )
+           && same( m_crossingSlope, aOther.m_crossingSlope )
+           && same( m_crossingLead, aOther.m_crossingLead ) && m_fanStyle == aOther.m_fanStyle
+           && same( m_fanMinRadius, aOther.m_fanMinRadius )
+           && same( m_fanStagger, aOther.m_fanStagger ) && same( m_fanHandle, aOther.m_fanHandle )
+           && same( m_fanPadRun, aOther.m_fanPadRun );
 }

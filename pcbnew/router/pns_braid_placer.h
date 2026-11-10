@@ -368,9 +368,115 @@ public:
 
     bool UniformPitch() const { return m_uniformPitch; }
 
-    /// The fans' shape (BRAID_BUNDLE::PARAMS::m_fan): curved by default.  Rebuilds; no edit step.
+    /**
+     * The fans' shape (BRAID_BUNDLE::PARAMS::m_fan): curved by default.  Rebuilds; one edit
+     * step while editing.
+     */
     void SetFanParams( const BRAID_FAN_PARAMS& aParams );
     const BRAID_FAN_PARAMS& FanParams() const { return m_fanParams; }
+
+    /**
+     * The fan numbers a person plays with, each a part of FanParams().  Each rebuilds and is one
+     * edit step while editing; false for no change.  Out of range is clamped.
+     *
+     * SetFanStyle(): curved (the default) or the 45 degree staircase.
+     * SetFanMinRadius(): the tightest bend of a curved fan track (IU); 0 or less is the body's
+     *     own (one track pitch).
+     * SetFanStagger(): how much later a net shifting less starts to spread (BRAID_FAN_PARAMS::
+     *     m_deltaStagger), 0 (all together) to MAX_FAN_STAGGER.
+     * SetFanHandle(): the curves' handles as a fraction of their ends' distance (BRAID_FAN_
+     *     PARAMS::m_handle), MIN_FAN_HANDLE (tight) to MAX_FAN_HANDLE (loose); 1/3 by default.
+     * SetFanPadRun(): the straight run out of a pad before a curved fan turns (IU), 0 or more.
+     */
+    bool SetFanStyle( BRAID_FAN_PARAMS::STYLE aStyle );
+    bool SetFanMinRadius( int aRadius );
+    bool SetFanStagger( double aStagger );
+    bool SetFanHandle( double aHandle );
+    bool SetFanPadRun( int aRun );
+
+    static constexpr double MAX_FAN_STAGGER = 0.9;
+    static constexpr double MIN_FAN_HANDLE = 0.1;
+    static constexpr double MAX_FAN_HANDLE = 0.5;
+
+    /// The fans' tightest bend in use (IU): as asked, or the body's own (the track pitch).
+    int FanMinRadius() const;
+
+    /**
+     * The least radius the bundle's corners are rounded to (IU, BRAID_BUNDLE::PARAMS::
+     * m_minCornerRadius): 0 (the default) is the bundle's own (OwnBendRadius()), and less than
+     * that is raised to it (the status says so).  Rebuilds; one edit step while editing.  False
+     * for no change.
+     */
+    bool SetMinBendRadius( int aRadius );
+
+    /// The least bend radius asked for (0: the bundle's own).
+    int MinBendRadiusAsked() const { return m_minBendRadius; }
+
+    /// The bundle's own corner radius, half its width plus a pitch: the least there is.  0
+    /// without a bundle.
+    int OwnBendRadius() const;
+
+    /// The steepest and gentlest crossing slope SetCrossingSlope() takes; beyond is clamped.
+    static constexpr double MIN_CROSSING_SLOPE = 0.15;
+    static constexpr double MAX_CROSSING_SLOPE = 0.9;
+
+    /**
+     * How quickly nets swap lanes in a stage (BRAID_BUNDLE::PARAMS::m_crossingSlope): the
+     * crossing's steepest slope as a fraction of what the spacing allows.  0.9, the default and
+     * the most, is the shortest crossing; less is longer.  Clamped to MIN_CROSSING_SLOPE ..
+     * MAX_CROSSING_SLOPE.  Rebuilds; one edit step while editing.  False for no change.
+     */
+    bool SetCrossingSlope( double aSlope );
+
+    /// The crossing slope in use (clamped).
+    double CrossingSlope() const { return m_crossingSlope; }
+
+    /**
+     * The straight lead a stage window keeps before and after its vias beyond what keeps the
+     * crossing clear of them (IU, BRAID_BUNDLE::PARAMS::m_crossingLead), 0 or more.  Rebuilds;
+     * one edit step while editing.  False for no change.
+     */
+    bool SetCrossingLead( int aLead );
+
+    int CrossingLead() const { return m_crossingLead; }
+
+    /**
+     * One end of the bundle that arriving from the other side would make cheaper: the pad row
+     * met from its other side reverses the lane order there, and the plan with that order needs
+     * fewer stage vias.  Plan arithmetic only (BRAID_PLAN, automatic groups), no geometry.
+     */
+    struct ARRIVAL_HINT
+    {
+        bool m_atEnd = false;       ///< The end pads; false for the start pads.
+        int  m_vias = 0;            ///< BRAID_PLAN's stage vias with the orders as they are.
+        int  m_mirroredVias = 0;    ///< With that end's order reversed.
+    };
+
+    /// Each end where arriving from the other side would need fewer stage vias; usually none.
+    std::vector<ARRIVAL_HINT> ArrivalHints() const;
+
+    /**
+     * An underpass that going round the end of its crossing track would avoid: every front
+     * layer track the bundle passes under there ends (no other track joined at that end) within
+     * UNDERPASS_HINT_WIDTHS bundle widths of the bundle's edge, all on the same side.
+     */
+    struct UNDERPASS_HINT
+    {
+        int        m_underpass = -1;    ///< Index into Bundle()->Underpasses().
+        VECTOR2I   m_at;                ///< Where the (first) crossing track crosses the spine.
+        int        m_vias = 0;          ///< What the underpass costs: two vias per net.
+        NET_HANDLE m_net = nullptr;     ///< The crossing track's net.
+        VECTOR2I   m_trackEnd;          ///< Its end near the bundle.
+        double     m_endDistance = 0.0; ///< From the bundle's edge to that end (IU).
+        int        m_tracks = 0;        ///< Crossing tracks in the underpass.
+    };
+
+    static constexpr double UNDERPASS_HINT_WIDTHS = 3.0;
+
+    std::vector<UNDERPASS_HINT> UnderpassHints() const;
+
+    /// The hints in words, label and text, as Status() gives them; empty when there are none.
+    std::vector<std::pair<wxString, wxString>> HintText() const;
 
     /// Probe answers given by the cache and asked of the world, since the placement began.
     int ProbeCacheHits() const { return m_cacheHits; }
@@ -638,6 +744,10 @@ private:
         int                                                 m_viaDrill = 0;
         double                                              m_rampSlope = 1.0;
         bool                                                m_uniform = false;
+        BRAID_FAN_PARAMS                                    m_fan;
+        int                                                 m_minBendRadius = 0;
+        double                                              m_crossingSlope = 0.9;  ///< Asked.
+        int                                                 m_crossingLead = 0;
         SHOWN                                               m_shown;
     };
 
@@ -810,6 +920,16 @@ private:
     int                                                 m_minAnnular = 0;
     double                                              m_rampSlope = 1.0;
     double                                              m_rampSlopeAsked = 1.0;
+    int                                                 m_minBendRadius = 0;
+    double                                              m_crossingSlope = MAX_CROSSING_SLOPE;
+    double                                              m_crossingSlopeAsked = MAX_CROSSING_SLOPE;
+    int                                                 m_crossingLead = 0;
+
+    /// The hints last traced, so a hint is traced once, not every frame.
+    mutable wxString                                    m_hintsTraced;
+
+    /// Set aFan as the fans' shape: rebuild and an edit step; false when it is the same.
+    bool setFan( const BRAID_FAN_PARAMS& aFan, const wxString& aWhat );
 };
 
 }

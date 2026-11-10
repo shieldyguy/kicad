@@ -296,6 +296,14 @@ static const TOOL_ACTION ACT_BraidPanelChange( TOOL_ACTION_ARGS()
         .Name( "pcbnew.InteractiveRouter.BraidPanelChange" )
         .Scope( AS_CONTEXT ) );
 
+/// Show or hide the braid panel (it stays as left, across sessions).  No default hotkey; one
+/// may be given in the hotkey preferences.
+static const TOOL_ACTION ACT_BraidPanelToggle( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.InteractiveRouter.BraidPanelToggle" )
+        .Scope( AS_CONTEXT )
+        .FriendlyName( _( "Braid Panel" ) )
+        .Tooltip( _( "Shows or hides the braid router's settings panel." ) ) );
+
 static const TOOL_ACTION ACT_SwitchPosture( TOOL_ACTION_ARGS()
         .Name( "pcbnew.InteractiveRouter.SwitchPosture" )
         .Scope( AS_CONTEXT )
@@ -698,6 +706,21 @@ bool ROUTER_TOOL::Init()
     menu.AddItem( ACT_SelLayerAndPlaceMicroVia,       SELECTION_CONDITIONS::ShowAlways );
     menu.AddItem( ACT_SwitchPosture,                  SELECTION_CONDITIONS::ShowAlways );
 
+    // The braid panel, while Route Braid has a bundle in hand
+    auto braidCond =
+            [this]( const SELECTION& )
+            {
+                return braidBundle() != nullptr;
+            };
+
+    auto braidPanelShownCond =
+            [this]( const SELECTION& )
+            {
+                return m_braidPanel && m_braidPanel->IsShown();
+            };
+
+    menu.AddCheckItem( ACT_BraidPanelToggle,          braidCond );
+
     // Add submenu for track corner mode handling
     CONDITIONAL_MENU* submenuCornerMode = new CONDITIONAL_MENU( this );
     submenuCornerMode->SetTitle( _( "Track Corner Mode" ) );
@@ -742,6 +765,7 @@ bool ROUTER_TOOL::Init()
     mgr->SetConditions( ACT_SwitchCornerMode90,       CHECK( cornerMode90Cond ) );
     mgr->SetConditions( ACT_SwitchCornerModeArc45,    CHECK( cornerModeArc45Cond ) );
     mgr->SetConditions( ACT_SwitchCornerModeArc90,    CHECK( cornerModeArc90Cond ) );
+    mgr->SetConditions( ACT_BraidPanelToggle,         CHECK( braidPanelShownCond ) );
 
     auto diffPairCond =
         [this]( const SELECTION& )
@@ -1978,6 +2002,13 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
         if( evt->IsAction( &ACT_BraidPanelChange ) )
         {
             handleBraidPanel( evt->Parameter<BRAID_PANEL_CHANGE>() );
+            continue;
+        }
+
+        // Shown or hidden from the menu (or a hotkey given to it)
+        if( evt->IsAction( &ACT_BraidPanelToggle ) )
+        {
+            toggleBraidPanel();
             continue;
         }
 
@@ -3854,6 +3885,11 @@ void ROUTER_TOOL::updateBraidStatus()
         for( const auto& [label, text] : placer->Status( count ) )
             status += label + wxT( ": " ) + text + wxT( "\n" );
 
+        // Closed by the user, kept closed: say how to have it back
+        if( placer->IsBundle() && !braidPanelWanted() )
+            status += _( "Panel" ) + wxT( ": " ) + _( "closed; right-click > Braid Panel shows it" )
+                      + wxT( "\n" );
+
         // The count marks the colliding pieces, body and fans: redraw to show them.  While
         // editing a redraw does not rebuild, so the marks stay.
         if( count && placer->IsEditing() && placer->Collisions() > 0 )
@@ -3912,10 +3948,74 @@ void ROUTER_TOOL::showBraidPanel( bool aShow )
                                         {
                                             m_toolMgr->PostAction( ACT_BraidPanelChange, aChange );
                                         } );
+
+        // Where the user left it, and whether they closed it, kept with KiCad's own settings
+        if( PCBNEW_SETTINGS* cfg = frame()->GetPcbNewSettings();
+            cfg && cfg->m_AuiPanels.braid_panel_placed )
+        {
+            m_braidPanel->SetKeptPosition( wxPoint( cfg->m_AuiPanels.braid_panel_x,
+                                                    cfg->m_AuiPanels.braid_panel_y ) );
+        }
+
+        m_braidPanel->SetStateHandler(
+                [this]( BRAID_PANEL::STATE aState, const wxPoint& aPos )
+                {
+                    PCBNEW_SETTINGS* cfg = frame()->GetPcbNewSettings();
+
+                    if( !cfg )
+                        return;
+
+                    cfg->m_AuiPanels.braid_panel_placed = true;
+                    cfg->m_AuiPanels.braid_panel_x = aPos.x;
+                    cfg->m_AuiPanels.braid_panel_y = aPos.y;
+
+                    // The status says how to have it back at the next event
+                    if( aState == BRAID_PANEL::STATE::CLOSED )
+                        cfg->m_AuiPanels.show_braid_panel = false;
+                } );
     }
 
     syncBraidPanel();
+
+    if( !braidPanelWanted() )
+    {
+        BRAID_TRACE( wxT( "panel kept closed (the user closed it)" ) );
+        return;
+    }
+
     m_braidPanel->Appear();
+}
+
+
+bool ROUTER_TOOL::braidPanelWanted() const
+{
+    PCBNEW_SETTINGS* cfg = frame()->GetPcbNewSettings();
+
+    return !cfg || cfg->m_AuiPanels.show_braid_panel;
+}
+
+
+void ROUTER_TOOL::toggleBraidPanel()
+{
+    PCBNEW_SETTINGS* cfg = frame()->GetPcbNewSettings();
+    const bool       show = !( m_braidPanel && m_braidPanel->IsShown() );
+
+    if( cfg )
+        cfg->m_AuiPanels.show_braid_panel = show;
+
+    BRAID_TRACE( wxT( "panel %s from the menu" ), show ? wxT( "shown" ) : wxT( "hidden" ) );
+
+    if( show && braidBundle() )
+    {
+        showBraidPanel( true );
+    }
+    else if( m_braidPanel )
+    {
+        // A run of changes open ends through the panel's own END
+        m_braidPanel->Disappear();
+    }
+
+    updateBraidStatus();
 }
 
 

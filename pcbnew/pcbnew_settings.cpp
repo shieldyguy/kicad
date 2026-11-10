@@ -106,6 +106,18 @@ PCBNEW_SETTINGS::PCBNEW_SETTINGS() :
     m_params.emplace_back( new PARAM<int>( "aui.search_panel_dock_direction",
             &m_AuiPanels.search_panel_dock_direction, 3 ) );
 
+    m_params.emplace_back( new PARAM<bool>( "aui.show_braid_panel",
+            &m_AuiPanels.show_braid_panel, true ) );
+
+    m_params.emplace_back( new PARAM<bool>( "aui.braid_panel_placed",
+            &m_AuiPanels.braid_panel_placed, false ) );
+
+    m_params.emplace_back( new PARAM<int>( "aui.braid_panel_x",
+            &m_AuiPanels.braid_panel_x, 0 ) );
+
+    m_params.emplace_back( new PARAM<int>( "aui.braid_panel_y",
+            &m_AuiPanels.braid_panel_y, 0 ) );
+
     m_params.emplace_back( new PARAM<int>( "aui.appearance_panel_tab",
             &m_AuiPanels.appearance_panel_tab, 0, 0, 2 ) );
 

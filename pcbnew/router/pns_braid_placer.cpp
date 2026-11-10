@@ -42,6 +42,7 @@
 #include "braid_trace.h"
 
 #include "pns_hole.h"
+#include "pns_joint.h"
 #include "pns_optimizer.h"
 #include "pns_router.h"
 #include "pns_segment.h"
@@ -748,6 +749,7 @@ void BRAID_PLACER::applySizes()
         m_viaDiameter = std::max( m_viaDiameter, m_viaDrill + 2 * m_minAnnular );
 
     m_rampSlope = std::clamp( m_rampSlopeAsked, MIN_RAMP_SLOPE, MAX_RAMP_SLOPE );
+    m_crossingSlope = std::clamp( m_crossingSlopeAsked, MIN_CROSSING_SLOPE, MAX_CROSSING_SLOPE );
 }
 
 
@@ -875,12 +877,164 @@ bool BRAID_PLACER::SetRampSlope( double aSlope )
 }
 
 
+/// Every number of the fans' shape the same.
+static bool sameFan( const BRAID_FAN_PARAMS& aA, const BRAID_FAN_PARAMS& aB )
+{
+    return aA.m_style == aB.m_style && aA.m_minRadius == aB.m_minRadius
+           && aA.m_maxAngle == aB.m_maxAngle && aA.m_arcStep == aB.m_arcStep
+           && aA.m_handle == aB.m_handle && aA.m_delta == aB.m_delta
+           && aA.m_deltaStagger == aB.m_deltaStagger && aA.m_spacingMargin == aB.m_spacingMargin
+           && aA.m_padRun == aB.m_padRun && aA.m_cornerRadii == aB.m_cornerRadii
+           && aA.m_sharpFallback == aB.m_sharpFallback && aA.m_walk == aB.m_walk;
+}
+
+
 void BRAID_PLACER::SetFanParams( const BRAID_FAN_PARAMS& aParams )
 {
-    m_fanParams = aParams;
+    setFan( aParams, wxT( "fan params" ) );
+}
+
+
+bool BRAID_PLACER::setFan( const BRAID_FAN_PARAMS& aFan, const wxString& aWhat )
+{
+    if( sameFan( aFan, m_fanParams ) )
+        return false;
+
+    m_fanParams = aFan;
+
+    BRAID_TRACE( wxT( "fan: %s; style %s, least radius %d, stagger %.2f, handle %.3f, pad run %d" ),
+                 aWhat,
+                 aFan.m_style == BRAID_FAN_PARAMS::STYLE::CURVED ? wxT( "curved" )
+                                                                 : wxT( "45 degrees" ),
+                 aFan.m_minRadius, aFan.m_deltaStagger, aFan.m_handle, aFan.m_padRun );
 
     if( !m_idle )
         rebuildBranch();
+
+    editDone();
+    return true;
+}
+
+
+bool BRAID_PLACER::SetFanStyle( BRAID_FAN_PARAMS::STYLE aStyle )
+{
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_style = aStyle;
+    return setFan( fan, wxT( "style" ) );
+}
+
+
+bool BRAID_PLACER::SetFanMinRadius( int aRadius )
+{
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_minRadius = aRadius > 0 ? aRadius : -1;
+    return setFan( fan, wxT( "least radius" ) );
+}
+
+
+bool BRAID_PLACER::SetFanStagger( double aStagger )
+{
+    if( !std::isfinite( aStagger ) )
+        return false;
+
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_deltaStagger = std::clamp( aStagger, 0.0, MAX_FAN_STAGGER );
+    return setFan( fan, wxT( "stagger" ) );
+}
+
+
+bool BRAID_PLACER::SetFanHandle( double aHandle )
+{
+    if( !std::isfinite( aHandle ) )
+        return false;
+
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_handle = std::clamp( aHandle, MIN_FAN_HANDLE, MAX_FAN_HANDLE );
+    return setFan( fan, wxT( "handle" ) );
+}
+
+
+bool BRAID_PLACER::SetFanPadRun( int aRun )
+{
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_padRun = std::max( aRun, 0 );
+    return setFan( fan, wxT( "pad run" ) );
+}
+
+
+int BRAID_PLACER::FanMinRadius() const
+{
+    // As BRAID_FAN::MinRadius(): the body's innermost lane turns on one track pitch
+    if( m_fanParams.m_minRadius < 0 )
+        return std::max( 1, m_width + m_clearance );
+
+    return std::max( 1, m_fanParams.m_minRadius );
+}
+
+
+bool BRAID_PLACER::SetMinBendRadius( int aRadius )
+{
+    aRadius = std::max( aRadius, 0 );
+
+    if( aRadius == m_minBendRadius )
+        return false;
+
+    m_minBendRadius = aRadius;
+
+    BRAID_TRACE( wxT( "least bend radius: %d asked (the bundle's own %d)" ), aRadius,
+                 OwnBendRadius() );
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+    return true;
+}
+
+
+int BRAID_PLACER::OwnBendRadius() const
+{
+    if( !m_bundle )
+        return 0;
+
+    return KiROUND( m_bundle->HalfWidth() + m_bundle->Pitch() );
+}
+
+
+bool BRAID_PLACER::SetCrossingSlope( double aSlope )
+{
+    if( !( aSlope > 0.0 ) || !std::isfinite( aSlope ) || aSlope == m_crossingSlopeAsked )
+        return false;
+
+    m_crossingSlopeAsked = aSlope;
+    applySizes();
+
+    BRAID_TRACE( wxT( "crossing slope: %.3f asked, %.3f used" ), aSlope, m_crossingSlope );
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+    return true;
+}
+
+
+bool BRAID_PLACER::SetCrossingLead( int aLead )
+{
+    aLead = std::max( aLead, 0 );
+
+    if( aLead == m_crossingLead )
+        return false;
+
+    m_crossingLead = aLead;
+
+    BRAID_TRACE( wxT( "crossing lead: %d" ), aLead );
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+    return true;
 }
 
 
@@ -985,13 +1139,19 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
     wxString bundle = wxString::Format( _( "%d nets, %d vias" ), (int) m_bundle->Runs().size(),
                                         m_bundle->ViaCount() );
 
-    if( !m_bundle->Windows().empty() )
+    if( m_bundle->Windows().size() == 1 )
+        bundle += _( ", 1 stage" );
+    else if( !m_bundle->Windows().empty() )
         bundle += wxString::Format( _( ", %d stages" ), (int) m_bundle->Windows().size() );
 
-    if( !m_bundle->Underpasses().empty() )
+    if( m_bundle->Underpasses().size() == 1 )
+        bundle += _( ", 1 underpass" );
+    else if( !m_bundle->Underpasses().empty() )
         bundle += wxString::Format( _( ", %d underpasses" ), (int) m_bundle->Underpasses().size() );
 
-    if( !m_bundle->Deflections().empty() )
+    if( m_bundle->Deflections().size() == 1 )
+        bundle += _( ", 1 detour" );
+    else if( !m_bundle->Deflections().empty() )
         bundle += wxString::Format( _( ", %d detours" ), (int) m_bundle->Deflections().size() );
 
     lines.emplace_back( _( "Braid" ), bundle );
@@ -1009,6 +1169,39 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
     else if( !m_bundle->Spreads().empty() )
         spacing += wxT( "; " ) + wxString::Format( _( "spread to %s mm at the vias" ),
                                                    wxString::FromCDouble( m_bundle->Pitch() / 1e6, 3 ) );
+
+    // The bends, and the crossings when not as short as they go
+    if( m_minBendRadius > 0 )
+    {
+        const int own = OwnBendRadius();
+
+        if( m_minBendRadius > own )
+            spacing += wxT( "; " ) + wxString::Format( _( "bends at least %s mm" ),
+                                                       wxString::FromCDouble( m_minBendRadius / 1e6,
+                                                                              3 ) );
+        else
+            spacing += wxT( "; " ) + wxString::Format( _( "bends %s mm (%s mm asked: the "
+                                                          "bundle's own is the least)" ),
+                                                       wxString::FromCDouble( own / 1e6, 3 ),
+                                                       wxString::FromCDouble( m_minBendRadius / 1e6,
+                                                                              3 ) );
+    }
+
+    if( m_crossingSlope != MAX_CROSSING_SLOPE || m_crossingSlopeAsked != m_crossingSlope )
+    {
+        spacing += wxT( "; " ) + wxString::Format( _( "crossings %.1f times the shortest" ),
+                                                   MAX_CROSSING_SLOPE / m_crossingSlope );
+
+        if( m_crossingSlopeAsked != m_crossingSlope )
+            spacing += wxT( " " ) + _( "(clamped)" );
+    }
+
+    if( m_crossingLead > 0 )
+    {
+        spacing += wxT( "; " )
+                   + wxString::Format( _( "%s mm lead at the stage vias" ),
+                                       wxString::FromCDouble( m_crossingLead / 1e6, 3 ) );
+    }
 
     lines.emplace_back( _( "Spacing" ), spacing );
     lines.emplace_back( _( "Sizes" ), sizesText() );
@@ -1037,6 +1230,10 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         plan += wxT( "; " ) + _( "hand-made groups" );
 
     lines.emplace_back( _( "Plan" ), plan );
+
+    // Cheaper ways in, only when there is one
+    for( std::pair<wxString, wxString>& hint : HintText() )
+        lines.push_back( std::move( hint ) );
 
     // A regroup in hand: what dropping it here does, and what it costs, in plain words
     if( IsRegrouping() && m_regroupChosen >= 0 )
@@ -1134,18 +1331,27 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
                                    m_bundle->TrimStart() / 1e6, m_bundle->TrimEnd() / 1e6 ) );
         }
 
-        if( m_bundle->FanHops() > 0 )
-            add( wxString::Format( _( "%d hop through %s by a via" ), m_bundle->FanHops(),
+        if( m_bundle->FanHops() == 1 )
+            add( wxString::Format( _( "1 hops through %s by a via" ),
+                                   LayerName( m_bundleLayers.m_other ) ) );
+        else if( m_bundle->FanHops() > 0 )
+            add( wxString::Format( _( "%d hop through %s by a via each" ), m_bundle->FanHops(),
                                    LayerName( m_bundleLayers.m_other ) ) );
 
         if( m_bundle->FanWalks() > 0 )
             add( wxString::Format( _( "%d walked around copper" ), m_bundle->FanWalks() ) );
 
-        if( m_bundle->ViasSaved() > 0 )
+        if( m_bundle->ViasSaved() == 1 )
+            add( wxString::Format( _( "1 stays on %s to the pad (a via saved)" ),
+                                   LayerName( m_bundleLayers.m_other ) ) );
+        else if( m_bundle->ViasSaved() > 0 )
             add( wxString::Format( _( "%d stay on %s to the pad (a via saved each)" ),
                                    m_bundle->ViasSaved(), LayerName( m_bundleLayers.m_other ) ) );
 
-        if( !m_bundleLayers.m_otherLayerPads.empty() )
+        if( m_bundleLayers.m_otherLayerPads.size() == 1 )
+            add( wxString::Format( _( "1 end pad on %s only, reached by a via" ),
+                                   LayerName( m_bundleLayers.m_other ) ) );
+        else if( !m_bundleLayers.m_otherLayerPads.empty() )
             add( wxString::Format( _( "%d end pads on %s only, reached by a via" ),
                                    (int) m_bundleLayers.m_otherLayerPads.size(),
                                    LayerName( m_bundleLayers.m_other ) ) );
@@ -1158,9 +1364,17 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         if( gaps.empty() )
             fans = fans.IsEmpty() ? _( "every pad reached" ) : _( "every pad reached; " ) + fans;
 
+        if( m_fanParams.m_style == BRAID_FAN_PARAMS::STYLE::STAIRCASE )
+            fans += wxT( "; " ) + _( "45 degree fans" );
+
         lines.emplace_back( _( "Fanout" ), fans );
 
-        if( !gaps.empty() )
+        if( gaps.size() == 1 )
+        {
+            lines.emplace_back( _( "Left out" ), _( "1 net stops at its lane's end (marked); "
+                                                    "accepting leaves it as ratsnest" ) );
+        }
+        else if( !gaps.empty() )
         {
             lines.emplace_back( _( "Left out" ),
                                 wxString::Format( _( "%d nets stop at their lane's end (marked); "
@@ -1205,6 +1419,297 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
     {
         lines.emplace_back( _( "Accept" ), _( "refused while the body runs through what is "
                                               "marked" ) );
+    }
+
+    return lines;
+}
+
+
+std::vector<BRAID_PLACER::ARRIVAL_HINT> BRAID_PLACER::ArrivalHints() const
+{
+    std::vector<ARRIVAL_HINT> hints;
+
+    if( !m_bundle || !m_bundle->Plan() || !m_bundle->Plan()->IsValid() )
+        return hints;
+
+    const std::vector<int>& start = m_bundle->Plan()->StartOrder();
+    const std::vector<int>& target = m_bundle->Plan()->TargetOrder();
+
+    if( start.size() < 2 )
+        return hints;
+
+    // A pad row met from its other side gives its lanes in the reverse order across the spine.
+    // The plan alone says what that costs (automatic groups both ways, so like for like).
+    const int now = BRAID_PLAN( start, target, {} ).ViaCount();
+
+    for( bool atEnd : { false, true } )
+    {
+        std::vector<int> mirroredStart = start;
+        std::vector<int> mirroredTarget = target;
+
+        if( atEnd )
+            std::reverse( mirroredTarget.begin(), mirroredTarget.end() );
+        else
+            std::reverse( mirroredStart.begin(), mirroredStart.end() );
+
+        const int mirrored = BRAID_PLAN( mirroredStart, mirroredTarget, {} ).ViaCount();
+
+        if( mirrored < now )
+        {
+            ARRIVAL_HINT hint;
+            hint.m_atEnd = atEnd;
+            hint.m_vias = now;
+            hint.m_mirroredVias = mirrored;
+            hints.push_back( hint );
+        }
+    }
+
+    return hints;
+}
+
+
+std::vector<BRAID_PLACER::UNDERPASS_HINT> BRAID_PLACER::UnderpassHints() const
+{
+    std::vector<UNDERPASS_HINT> hints;
+
+    if( !m_bundle || !m_world || m_bundle->Underpasses().empty() )
+        return hints;
+
+    const BRAID_BUNDLE&        bundle = *m_bundle;
+    const int                  front = m_bundleLayers.m_front;
+    const double               reach = UNDERPASS_HINT_WIDTHS * bundle.Width();
+    const std::set<NET_HANDLE> own( m_bundleNets.begin(), m_bundleNets.end() );
+
+    // Which side of the spine aP is at arclength aS: +1 left, -1 right
+    auto sideOf =
+            [&]( const VECTOR2I& aP, double aS )
+            {
+                const VECTOR2D on( bundle.PointAt( aS ) );
+                const VECTOR2D left = VECTOR2D( bundle.PointAt( aS, 1000.0 ) ) - on;
+
+                return ( VECTOR2D( aP ) - on ).Dot( left ) >= 0.0 ? 1 : -1;
+            };
+
+    for( int k = 0; k < (int) bundle.Underpasses().size(); k++ )
+    {
+        const BRAID_BUNDLE::SPAN& under = bundle.Underpasses()[k];
+        UNDERPASS_HINT            hint;
+        std::set<const ITEM*>     seen;
+        int                       side = 0;
+        bool                      avoidable = true;
+
+        hint.m_underpass = k;
+        hint.m_vias = 2 * (int) bundle.Runs().size();
+
+        // Each stretch blocked on the front layer inside the underpass: what lies across it
+        for( const BRAID_BUNDLE::SPAN& blocked : bundle.Blocked( front ) )
+        {
+            if( !avoidable )
+                break;
+
+            if( blocked.m_s1 < under.m_s0 || blocked.m_s0 > under.m_s1 )
+                continue;
+
+            const double s = ( blocked.m_s0 + blocked.m_s1 ) / 2.0;
+            const double half = bundle.HalfWidthAt( s ) + bundle.PitchAt( s );
+            SEGMENT      probe( SEG( bundle.PointAt( s, half ), bundle.PointAt( s, -half ) ),
+                                nullptr );
+
+            probe.SetWidth( std::max( m_width, KiROUND( blocked.m_s1 - blocked.m_s0 ) ) );
+            probe.SetLayer( front );
+
+            NODE::OBSTACLES          obstacles;
+            COLLISION_SEARCH_OPTIONS opts;
+            opts.m_kindMask = ITEM::SEGMENT_T | ITEM::ARC_T;
+            opts.m_differentNetsOnly = false;
+
+            m_world->QueryColliding( &probe, obstacles, opts );
+
+            for( const OBSTACLE& obstacle : obstacles )
+            {
+                ITEM* item = obstacle.m_item;
+
+                if( !item || !item->Layers().Overlaps( front ) || own.count( item->Net() )
+                    || seen.count( item ) || !item->OfKind( ITEM::SEGMENT_T | ITEM::ARC_T ) )
+                {
+                    continue;
+                }
+
+                // The whole track this piece is part of, up to its ends
+                LINE track = m_world->AssembleLine( static_cast<LINKED_ITEM*>( item ) );
+
+                for( const LINKED_ITEM* link : track.Links() )
+                    seen.insert( link );
+
+                seen.insert( item );
+
+                if( track.PointCount() < 2 )
+                    continue;
+
+                // The end nearer the bundle that no other track goes on from
+                std::optional<VECTOR2I> end;
+                double                  endDistance = 0.0;
+
+                for( const VECTOR2I& p : { track.CPoint( 0 ), track.CLastPoint() } )
+                {
+                    const JOINT* joint = m_world->FindJoint( p, front, item->Net() );
+
+                    if( joint && joint->LinkCount( ITEM::SEGMENT_T | ITEM::ARC_T ) > 1 )
+                        continue;
+
+                    double distance = 0.0;
+                    bundle.ArclengthAt( p, &distance );
+
+                    const double edge = std::max( 0.0, distance - bundle.HalfWidth()
+                                                               - bundle.Pitch() / 2.0 );
+
+                    if( edge <= reach && ( !end || edge < endDistance ) )
+                    {
+                        end = p;
+                        endDistance = edge;
+                    }
+                }
+
+                // A track going on at both ends near here, or ending far away: no way round
+                if( !end )
+                {
+                    avoidable = false;
+                    break;
+                }
+
+                const int endSide = sideOf( *end, s );
+
+                // Ends on both sides: one detour cannot go round them all
+                if( side != 0 && endSide != side )
+                {
+                    avoidable = false;
+                    break;
+                }
+
+                side = endSide;
+
+                if( hint.m_tracks++ == 0 )
+                {
+                    hint.m_at = bundle.PointAt( s );
+                    hint.m_net = item->Net();
+                    hint.m_trackEnd = *end;
+                }
+
+                hint.m_endDistance = std::max( hint.m_endDistance, endDistance );
+            }
+        }
+
+        if( avoidable && hint.m_tracks > 0 )
+            hints.push_back( hint );
+    }
+
+    return hints;
+}
+
+
+/// Which way aTo is from aFrom, as a compass point (board y grows downward: north is up).
+static wxString compassWord( const VECTOR2I& aFrom, const VECTOR2I& aTo )
+{
+    const double angle = std::atan2( -(double) ( aTo.y - aFrom.y ), (double) ( aTo.x - aFrom.x ) );
+    const int    octant = ( (int) std::lround( angle / ( M_PI / 4.0 ) ) + 8 ) % 8;
+
+    switch( octant )
+    {
+    case 0:  return _( "east" );
+    case 1:  return _( "north-east" );
+    case 2:  return _( "north" );
+    case 3:  return _( "north-west" );
+    case 4:  return _( "west" );
+    case 5:  return _( "south-west" );
+    case 6:  return _( "south" );
+    default: return _( "south-east" );
+    }
+}
+
+
+std::vector<std::pair<wxString, wxString>> BRAID_PLACER::HintText() const
+{
+    std::vector<std::pair<wxString, wxString>> lines;
+
+    auto mm =
+            []( double aIU )
+            {
+                return wxString::FromCDouble( aIU / 1e6, 2 );
+            };
+
+    wxString approach;
+
+    for( const ARRIVAL_HINT& hint : ArrivalHints() )
+    {
+        const int fewer = hint.m_vias - hint.m_mirroredVias;
+        wxString  text;
+
+        if( hint.m_atEnd )
+            text = fewer == 1 ? _( "arriving at the end pads from the other side would need 1 "
+                                   "fewer via (%d instead of %d)" )
+                              : _( "arriving at the end pads from the other side would need %d "
+                                   "fewer vias (%d instead of %d)" );
+        else
+            text = fewer == 1 ? _( "leaving the start pads from the other side would need 1 "
+                                   "fewer via (%d instead of %d)" )
+                              : _( "leaving the start pads from the other side would need %d "
+                                   "fewer vias (%d instead of %d)" );
+
+        text = fewer == 1 ? wxString::Format( text, hint.m_mirroredVias, hint.m_vias )
+                          : wxString::Format( text, fewer, hint.m_mirroredVias, hint.m_vias );
+
+        approach += ( approach.IsEmpty() ? wxString() : wxString( wxT( "; " ) ) ) + text;
+    }
+
+    if( !approach.IsEmpty() )
+        lines.emplace_back( _( "Approach" ), approach );
+
+    wxString underpasses;
+
+    for( const UNDERPASS_HINT& hint : UnderpassHints() )
+    {
+        wxString netName = Router()->GetInterface()->GetNetName( hint.m_net );
+
+        // A board's net handles are its nets
+        if( netName.IsEmpty() && hint.m_net )
+            netName = static_cast<NETINFO_ITEM*>( hint.m_net )->GetNetname();
+
+        const wxString place = netName.IsEmpty()
+                                       ? wxString::Format( _( "the underpass at (%s, %s) mm" ),
+                                                           mm( hint.m_at.x ), mm( hint.m_at.y ) )
+                                       : wxString::Format( _( "the underpass under %s at (%s, "
+                                                              "%s) mm" ),
+                                                           netName, mm( hint.m_at.x ),
+                                                           mm( hint.m_at.y ) );
+
+        const wxString way = wxString::Format( _( "%s mm to the %s" ), mm( hint.m_endDistance ),
+                                               compassWord( hint.m_at, hint.m_trackEnd ) );
+
+        const wxString text =
+                hint.m_tracks == 1
+                        ? wxString::Format( _( "%s costs %d vias: going round the end of that "
+                                               "track (%s) avoids it" ),
+                                            place, hint.m_vias, way )
+                        : wxString::Format( _( "%s costs %d vias: going round the ends of those "
+                                               "%d tracks (%s) avoids it" ),
+                                            place, hint.m_vias, hint.m_tracks, way );
+
+        underpasses += ( underpasses.IsEmpty() ? wxString() : wxString( wxT( "; " ) ) ) + text;
+    }
+
+    if( !underpasses.IsEmpty() )
+        lines.emplace_back( _( "Underpass" ), underpasses );
+
+    // Traced once each time the hints change, not every frame
+    wxString traced;
+
+    for( const auto& [label, text] : lines )
+        traced += label + wxT( ": " ) + text + wxT( " " );
+
+    if( traced != m_hintsTraced )
+    {
+        BRAID_TRACE( wxT( "hints: %s" ), traced.IsEmpty() ? wxString( wxT( "none" ) ) : traced );
+        m_hintsTraced = traced;
     }
 
     return lines;
@@ -1485,6 +1990,9 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     params.m_laneGap = m_laneGap;
     params.m_rampSlope = m_rampSlope;
     params.m_fan = m_fanParams;
+    params.m_minCornerRadius = m_minBendRadius;
+    params.m_crossingSlope = m_crossingSlope;
+    params.m_crossingLead = m_crossingLead;
 
     // The probes ask the live world, with the rule resolver's clearances.  A probe carrying a
     // bundle net lets that net's own copper through; without one (-1) every copper counts,
@@ -2185,6 +2693,10 @@ BRAID_PLACER::EDIT_STATE BRAID_PLACER::editState() const
     state.m_viaDrill = m_viaDrillAsked;
     state.m_rampSlope = m_rampSlopeAsked;
     state.m_uniform = m_uniformPitch;
+    state.m_fan = m_fanParams;
+    state.m_minBendRadius = m_minBendRadius;
+    state.m_crossingSlope = m_crossingSlopeAsked;
+    state.m_crossingLead = m_crossingLead;
     state.m_shown = copyShown();
     return state;
 }
@@ -2206,7 +2718,10 @@ bool BRAID_PLACER::sameEdit( const EDIT_STATE& aState ) const
            && aState.m_groups == m_groups && aState.m_other == m_otherChosen
            && aState.m_laneGap == m_laneGap && aState.m_width == m_widthAsked
            && aState.m_viaDiameter == m_viaDiameterAsked && aState.m_viaDrill == m_viaDrillAsked
-           && aState.m_rampSlope == m_rampSlopeAsked && aState.m_uniform == m_uniformPitch;
+           && aState.m_rampSlope == m_rampSlopeAsked && aState.m_uniform == m_uniformPitch
+           && sameFan( aState.m_fan, m_fanParams ) && aState.m_minBendRadius == m_minBendRadius
+           && aState.m_crossingSlope == m_crossingSlopeAsked
+           && aState.m_crossingLead == m_crossingLead;
 }
 
 
@@ -2223,6 +2738,10 @@ void BRAID_PLACER::restoreEdit( const EDIT_STATE& aState )
     m_viaDrillAsked = aState.m_viaDrill;
     m_rampSlopeAsked = aState.m_rampSlope;
     m_uniformPitch = aState.m_uniform;
+    m_fanParams = aState.m_fan;
+    m_minBendRadius = aState.m_minBendRadius;
+    m_crossingSlopeAsked = aState.m_crossingSlope;
+    m_crossingLead = aState.m_crossingLead;
     applySizes();
 
     // The very bundle it showed: no rebuild, so the same detours and the same vias

@@ -1198,7 +1198,7 @@ void BRAID_BUNDLE::setPitch( int aPitch )
     m_pitch = aPitch;
 
     // The innermost lane keeps a pitch of radius, so no offset folds
-    m_radius = HalfWidth() + m_pitch;
+    m_radius = std::max( HalfWidth() + m_pitch, (double) m_params.m_minCornerRadius );
 }
 
 
@@ -1457,7 +1457,8 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
     m_lanes = (int) startOrder.size();
 
     // Keeps the motion in a stage window clear of the window's vias
-    m_lead = m_params.m_viaDiameter / 2.0 + width / 2.0 + clearance + PITCH_HEADROOM;
+    m_lead = m_params.m_viaDiameter / 2.0 + width / 2.0 + clearance + PITCH_HEADROOM
+             + std::max( 0, m_params.m_crossingLead );
     m_step = std::max( 1.0, width / 2.0 );
 
     // A spread holds the via pitch this far past its vias: along a straight, no copper of
@@ -3082,7 +3083,8 @@ void BRAID_BUNDLE::layoutWindows()
     // that above track width plus clearance, with a tenth to spare.  Smoothstep's steepest
     // slope is 1.5 times the average, so the motion length follows from the largest shift.
     double ratio = pitch / std::max( 1.0, spacing );
-    double slope = 0.9 * std::sqrt( std::max( 1e-6, ratio * ratio - 1.0 ) );
+    double slope = std::clamp( m_params.m_crossingSlope, 0.01, 0.9 )
+                   * std::sqrt( std::max( 1e-6, ratio * ratio - 1.0 ) );
 
     std::vector<double> motion;
 
