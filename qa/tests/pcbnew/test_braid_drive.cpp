@@ -1479,6 +1479,91 @@ private:
             else
                 aResult["at"] = "end";
 
+            // (hero finding 12) An exit that lands far from where it was asked says so, and why
+            if( at.is_number() && bundle )
+            {
+                const double asked = at.get<double>();
+
+                if( !exit )
+                {
+                    aResult["warning"] = "the exit asked at " + mmText( asked )
+                                         + " mm is not taken: the net rides to the end";
+                }
+                else if( std::abs( toMm( exit->m_s ) - asked ) > 0.5 )
+                {
+                    std::vector<std::string> why;
+                    const double             s = pcbIUScale.mmToIU( asked );
+                    const double             peel = bundle->PeelLength();
+
+                    // The nets outside it on its side leave first, a peel length apart
+                    std::string outside;
+
+                    for( const PNS::BRAID_BUNDLE::EXIT& e : bundle->Exits() )
+                    {
+                        if( e.m_side == exit->m_side && e.m_rank < exit->m_rank
+                            && e.m_s + peel > s )
+                        {
+                            outside += ( outside.empty() ? "" : ", " )
+                                       + netName( m_placer->BundleNets()[e.m_net] ) + " at "
+                                       + mmText( toMm( e.m_s ) ) + " mm";
+                        }
+                    }
+
+                    if( !outside.empty() )
+                    {
+                        why.push_back( "the nets outside it on its side leave first, a peel length ("
+                                       + mmText( toMm( peel ) ) + " mm) apart: " + outside );
+                    }
+
+                    // On the inside of a turn there: it is held in by the lanes outside it
+                    if( s > 0.0 && s < bundle->Length() )
+                    {
+                        const double   d = std::min( 2.0 * peel, bundle->Length() / 4.0 );
+                        const VECTOR2D a( bundle->PointAt( std::max( 0.0, s - d ) ) );
+                        const VECTOR2D b( bundle->PointAt( s ) );
+                        const VECTOR2D c( bundle->PointAt( std::min( bundle->Length(), s + d ) ) );
+                        const VECTOR2D bend = ( c - b ).Resize( 1.0 ) - ( b - a ).Resize( 1.0 );
+                        const VECTOR2D lane = VECTOR2D( bundle->LanePoint( index, s ) ) - b;
+
+                        if( bend.EuclideanNorm() > 0.2 && lane.Dot( bend ) > 0.0 )
+                            why.push_back( "the net is on the inside of the turn there" );
+                    }
+
+                    // Its stage: it crosses before it leaves
+                    for( const PNS::BRAID_BUNDLE::WINDOW& w : bundle->Windows() )
+                    {
+                        if( bundle->Plan() && w.m_s1 > s && w.m_stage < bundle->Plan()->StageCount() )
+                        {
+                            for( int n : bundle->Plan()->StageNets( w.m_stage ) )
+                            {
+                                if( n == index )
+                                {
+                                    why.push_back( "it crosses in stage " + std::to_string( w.m_stage + 1 )
+                                                   + ", which ends at " + mmText( toMm( w.m_s1 ) )
+                                                   + " mm" );
+                                }
+                            }
+                        }
+                    }
+
+                    if( s < bundle->Runway() + peel )
+                        why.push_back( "the body keeps a runway at its start" );
+
+                    if( why.empty() )
+                        why.push_back( "its side's order, its crossing and the spine's ends allow no nearer spot" );
+
+                    std::string words;
+
+                    for( const std::string& w : why )
+                        words += ( words.empty() ? "" : "; " ) + w;
+
+                    aResult["exit_why"] = words;
+                    aResult["warning"] = netName( net ) + "'s exit landed at "
+                                         + mmText( toMm( exit->m_s ) ) + " mm (" + mmText( asked )
+                                         + " asked): " + words;
+                }
+            }
+
             return true;
         }
 
@@ -3807,6 +3892,30 @@ BOOST_AUTO_TEST_CASE( HeroBraidOfOne )
     BOOST_CHECK_EQUAL( snap["collisions"]["total"].get<int>(), 0 );
     BOOST_CHECK_EQUAL( changed["counts"]["vias"].get<int>(), 1 );
     BOOST_CHECK( drive.Records()[0].accepted );
+}
+
+
+/**
+ * Hero finding 12 (dock runs/06, l4x): an exit asked at 4.5 mm landed at 28.9 mm, and the step
+ * said ok and nothing more.  An exit landing far from the spot asked for now says where it
+ * went and why (the nets outside it leave first, the inside of a turn, its stage, the runway).
+ */
+BOOST_AUTO_TEST_CASE( HeroExitSaysWhy )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_exit" );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+    const json& step = drive.Records()[0].steps[2];
+
+    BOOST_TEST_MESSAGE( "exit: " << step.dump() );
+    BOOST_REQUIRE( step["ok"].get<bool>() );
+
+    if( step.contains( "s_mm" ) && std::abs( step["s_mm"].get<double>() - 1.0 ) > 0.5 )
+    {
+        BOOST_CHECK( step.contains( "warning" ) );
+        BOOST_CHECK( !step.value( "exit_why", "" ).empty() );
+    }
 }
 
 
