@@ -1934,6 +1934,43 @@ BOOST_AUTO_TEST_CASE( FanOffsetPadRow )
 }
 
 
+/**
+ * A short jog just before the end pads (problem 3 of the robustness round): the last stretch is
+ * shorter than the fan needs and the one before it turns.  The body ends earlier, before the
+ * jog, and the fan follows on to the pads from there: no FAN_ROOM, every pad reached, nothing
+ * closer than the spacing.  At the start too, mirrored.
+ */
+BOOST_AUTO_TEST_CASE( FanRoomPastShortJog )
+{
+    for( STYLE style : STYLES )
+    {
+        BOOST_TEST_CONTEXT( styleName( style ) )
+        {
+            ROW_CASE c( { 0, 1, 2, 3, 4, 5, 6, 7 }, { 2, 0, 1, 5, 7, 3, 6, 4 } );
+
+            c.m_spine = { VECTOR2I( mm( 1 ), mm( 1.5 ) ), VECTOR2I( mm( 4 ), mm( 1.5 ) ),
+                          VECTOR2I( mm( 8 ), 0 ), VECTOR2I( mm( 50 ), 0 ),
+                          VECTOR2I( mm( 54 ), mm( -2 ) ), VECTOR2I( mm( 59 ), mm( -2 ) ) };
+
+            BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, styleParams( style ) );
+
+            checkBundle( bundle, c.m_starts, c.m_ends, styleParams( style ) );
+            picture( bundle, nullptr, std::string( "_" ) + styleName( style ) );
+
+            for( const BUNDLE::PROBLEM& problem : bundle.Problems() )
+                BOOST_CHECK( problem.m_kind != BUNDLE::PROBLEM_KIND::FAN_ROOM );
+
+            BOOST_CHECK( bundle.Fits() );
+
+            // Cut back past the jogs at both ends
+            BOOST_CHECK_GT( bundle.TrimStart(), mm( 3 ) );
+            BOOST_CHECK_GT( bundle.TrimEnd(), mm( 5 ) );
+            checkFans( bundle, 0, style, &c.m_starts, &c.m_ends );
+        }
+    }
+}
+
+
 /// Pads denser than the lanes (the lanes at via pitch, a reversal): the nets fan out to them.
 BOOST_AUTO_TEST_CASE( FanDensePads )
 {

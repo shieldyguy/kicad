@@ -1582,15 +1582,43 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
 
     // Pads further off than this are a long way to go, not a fan: they do not move the body
     const double reach = 4.0 * width + 20.0 * gap;
-    // Never past the user's first vertex, nor into the corner there: the cut is along the end
-    // stretch only, so what the spine does beyond it stays the user's (and an edit there leaves
-    // the cut as it was)
-    const double corner = aSpine.size() > 2 ? aRadius : 0.0;
-    const double most = std::max( 0.0, std::min( { reach, 0.35 * length, cum[1] - corner } ) );
+
+    // The room for the fan comes from wherever along the spine it is: the cut may pass the
+    // user's last vertices, the body then ending before those bends and the fan following them
+    // to the pads.  Never inside a corner's rounding, though: a cut that leaves a corner less
+    // than its fillet's tangent length before it would make the body's end cut that corner.
+    // So the cut lands on a straight with the whole fillet still ahead of it, or right on a
+    // vertex (its corner gone with the stretch cut off).  Only the spine within the fan's reach
+    // of the end decides it.
+    const double most = std::max( 0.0, std::min( reach, 0.35 * length ) );
+    const double step = std::max( m_step, aPitch / 2.0 );
+
+    std::vector<double> cuts;
+
+    for( double t = 0.0; t <= most + S_EPSILON; t += step )
+        cuts.push_back( t );
+
+    for( size_t v = 1; v + 1 < aSpine.size() && cum[v] <= most + S_EPSILON; v++ )
+        cuts.push_back( cum[v] );
+
+    std::sort( cuts.begin(), cuts.end() );
+
+    auto inCorner =
+            [&]( double aT )
+            {
+                for( size_t v = 1; v + 1 < aSpine.size(); v++ )
+                {
+                    const double fillet = tangentOf( turnAt( aSpine, v ), aRadius );
+
+                    if( aT > cum[v] - fillet + S_EPSILON && aT < cum[v] - S_EPSILON )
+                        return true;
+                }
+
+                return false;
+            };
 
     // Neighbouring diagonals closer than the spacing turn one after another: the staircase
     const double stair = lanes / 2.0 * std::max( 0.0, gap * M_SQRT2 - aPitch );
-    const double step = std::max( m_step, aPitch / 2.0 );
 
     std::map<int, int> laneOf;
 
@@ -1617,8 +1645,11 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
     int        deltaSegment = -1;
     double     deltaDepth = std::numeric_limits<double>::max();
 
-    for( double t = 0.0; t <= most + S_EPSILON; t += step )
+    for( double t : cuts )
     {
+        if( inCorner( t ) )
+            continue;
+
         VECTOR2D       tangent;
         const VECTOR2D at = pointAlong( aSpine, cum, t, &tangent );
         const VECTOR2D out = -tangent;
@@ -1739,7 +1770,22 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
         return firstClear;
 
     aCramped = true;
-    return best >= 0.0 ? best : most;
+
+    if( best >= 0.0 )
+        return best;
+
+    // As far as it may go, short of a corner's rounding
+    double cut = most;
+
+    for( size_t v = aSpine.size() - 1; v-- > 1; )
+    {
+        const double fillet = tangentOf( turnAt( aSpine, v ), aRadius );
+
+        if( cut > cum[v] - fillet + S_EPSILON && cut < cum[v] - S_EPSILON )
+            cut = std::max( 0.0, cum[v] - fillet );
+    }
+
+    return cut;
 }
 
 
