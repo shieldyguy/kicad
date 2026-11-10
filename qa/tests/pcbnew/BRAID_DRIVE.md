@@ -75,6 +75,10 @@ Each step is an object with one key.
 | `{"fan_handle": x}` | The fan curves' handles as a share of the distance they span, 0.1 (tight) to 0.5 (loose); 1/3 by default; clamped (`used`). |
 | `{"fan_pad_run": mm}` | The straight run out of a pad before a curved fan turns; 0 by default. |
 | `{"other_layer": "B.Cu"}` | The bundle's other layer (vias span the pair; blind or buried when the board allows). |
+| `{"peel_offs": true}` | Nets leave along the way (on by default): each net goes to its first pad beside the spine (within 12 mm of it) and peels off there, the rest carrying on. `false`: every net rides to its pad nearest the spine's end, as before peel-offs. |
+| `{"exit": {"net": "A3", "at": 20}}` | Where a net leaves: `mm` along the bundle's rounded spine (`exits[].s_mm`; it lands as near as its side's order, its crossing and the spine's ends allow; the result's `s_mm` says where), `"end"` (it rides to the end and fans out there, its destination then its pad nearest the end), or `"auto"` (where the router puts it). One edit step. |
+| `{"narrowing": "far_edge"}` | Where nets leave, the rest carry on and the body is checked as narrower (`far_edge`, the default), or is checked at its full width all the way (`fixed`, the prototype's fixed lanes). |
+| `{"peel_length": mm}` | Same-side exits at least this far apart; 0 (the default) is three track pitches. `used_mm` says what is used. |
 | `{"undo": n}`, `{"redo": n}` | Step back or forward through the edits made while editing. |
 | `{"accept": true}` | Commit. Refused bundles record why and stop. Accepted copper goes into the board as real tracks and vias, and the router's world is synced again, so later bundles see it as obstacles. |
 
@@ -117,7 +121,13 @@ JSON fields (all positions `[x, y]` in board mm, `s_mm` arclength along the bund
 | `counts` | nets, vias, stages, detours, underpasses, left_out |
 | `problems` | `kind` (CORNER, SQUEEZED, BLOCKED_BOTH, NO_VIA_SPOT, OVERRUN, FAN_ROOM, PAD_LAYER), `words`, `from`/`to`/`at`, `s_mm` |
 | `collisions` | `total`, `body`, `fans`, and `list`: where (body/fan), net, piece (segment/via), layer, from/to or at, and `hits` (`what`: "pad J1.3", "hole H2", "track", "via", "bundle piece"; its kind, net, layers) |
-| `left_out` | nets a fan could not reach cleanly: net, end (start/end), lane end, pad. They stay ratsnest; accepting is not refused for them |
+| `left_out` | nets a fan or a peel could not reach cleanly: net, end (start / end / exit), where the copper stops, pad. They stay ratsnest; accepting is not refused for them (but is when no net at all would be connected) |
+| `connected` | `nets` fully connected (both ends reached) `of` the nets asked for: the status's first line says the same |
+| `destinations` | per bundle net: the `pad` it is built to ("U1 pad 3 (P3)"), `at`, `first_beside_spine` (chosen as the first pad along the spine), `sent_to_end`, `leaves_along_the_way` |
+| `not_reached` | nets whose destination lies further than 12 mm from the spine: `net`, `pad`, `off_spine_mm`; not built, named in the status ("B7 ends at R12 pad 1, 31.0 mm from the spine: not reached") |
+| `exits` | per net leaving by a side, in the order they leave (the picture's green numbers): `number`, `net`, `side` (`left` or `right` of the spine's direction as seen on screen), `s_mm` (where it leaves along the spine), `wants_s_mm`, `at` (on the spine), `lane` (where its peel starts), `pad`, `layer`, `drawn` (false: left out at its exit for a problem), `peel` (how it reached its pad: STRAIGHT, SHAPED, HOP, DOWN, WALKED, NONE, LEFT_OUT) |
+| `stretches` | the spine cut where the nets in the bundle change: `s_mm`, `stage` (0: none; else the stage whose window it is), `nets` in lane order (and `nets_after` in a stage window) |
+| `exit_problems` | `kind` (inside, late, crowded, past end), `net`, `s_mm`, `at`, `by_mm`, `outside` (INSIDE: the nets between it and its edge), `words` (the status's sentence); hatched in the picture |
 | `runs` | per net: its pads, how each fan reached its pad (STRAIGHT, SHAPED, HOP, DOWN, WALKED, NONE), whether it dives |
 | `track_mm_per_layer`, `via_count` | copper totals |
 | `width_mm` | `plain` (bundle width on tight stretches), `at_vias` (spread), the two pitches, `lane_gap`, `lane_gap_raised`, `uniform_pitch`, `spreads` |
@@ -170,10 +180,26 @@ plain stretches and 6.4 mm at the vias; accepted as 308 track segments and 8 thr
 eight nets connected; what it does report (footprint library warnings, the board's own
 dangling obstacle tracks and vias, bands B and C unrouted) is the unrouted board's too.
 
+## Worked example: peel-offs on the bus
+
+`qa/data/pcbnew/braid_peel/drive_peel.json` on the peel test board (`make_peel_board.py`): band
+P, J1 -> J2, a 10-net bus; P1-P3 leave on the left (above, as drawn left to right) to U1, P8-P10
+on the right to U2 further along, P4-P7 ride on to J2. Steps: draw, move P1's exit to 20 mm,
+send P10 to the end, undo both, peel-offs off and back on, accept. `BraidDrive/PeelExample`
+runs it as a test (to `BRAID_OUT` when set, else a temporary folder) and checks the snapshots.
+
+    BRAID_OUT=/abs/out BRAID_JOB=$PWD/../qa/data/pcbnew/braid_peel/drive_peel.json \
+        ./qa/tests/pcbnew/qa_pcbnew --run_test=BraidDrive/Job --log_level=message
+
+Result: `p-drawn` has six exits (three a side, the outermost first), "10 of 10 nets connected",
+no collisions and no exit problems; the saved board `braid_peel_bus.kicad_pcb` loads in
+`kicad-cli pcb drc`.
+
 ## What the driver cannot do that the GUI can
 
 - Drag in between: a drag is many frames; the driver makes each edit at once (the end state
-  is the same, and so is the undo step).
+  is the same, and so is the undo step). A peel handle's drag snaps to spots a track pitch
+  apart; `exit` takes the arclength as asked.
 - Choose a regrouping by dropping on a point: it chooses by stage, kind or option index.
 - Draw with the head following the mouse before finishing (no preview frames), or go back to
   drawing from editing; replace the spine with a later `spine` step instead.
