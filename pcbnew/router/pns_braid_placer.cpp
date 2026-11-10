@@ -1527,17 +1527,28 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
         lines.emplace_back( _( "Fanout" ), fans );
 
+        // (trial finding 15) What a fan tried before leaving a net out: a curved fan's last
+        // resort is every 45 degree shape, so the fans' settings cannot bring such a net in
+        wxString tried;
+
+        if( m_fanParams.m_style == BRAID_FAN_PARAMS::STYLE::CURVED && m_fanParams.m_sharpFallback )
+            tried = _( "; every fan shape was tried (curved, 45 degree, by a via, walked): the "
+                       "fan settings will not bring it in, the spine's ends or the pads' way out "
+                       "may" );
+        else if( m_fanParams.m_style == BRAID_FAN_PARAMS::STYLE::STAIRCASE )
+            tried = _( "; 45 degree shapes, vias and walks tried: curved fans may yet" );
+
         if( gaps.size() == 1 )
         {
             lines.emplace_back( _( "Left out" ), _( "1 net stops at its lane's end (marked); "
-                                                    "accepting leaves it as ratsnest" ) );
+                                                    "accepting leaves it as ratsnest" ) + tried );
         }
         else if( !gaps.empty() )
         {
             lines.emplace_back( _( "Left out" ),
                                 wxString::Format( _( "%d nets stop at their lane's end (marked); "
                                                      "accepting leaves them as ratsnest" ),
-                                                  (int) gaps.size() ) );
+                                                  (int) gaps.size() ) + tried );
         }
     }
 
