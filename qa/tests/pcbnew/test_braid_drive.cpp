@@ -2588,6 +2588,16 @@ private:
         out["shape"] = { { "min_bend_radius_mm", toMm( placer->MinBendRadiusAsked() ) },
                          { "own_bend_radius_mm", toMm( placer->OwnBendRadius() ) },
                          { "corner_radius_mm", bundle->CornerRadius() / 1e6 },
+                         { "corner_arcs", [&]()
+                                          {
+                                              json arcs = json::array();
+
+                                              for( const auto& [r, turn] : bundle->CornerArcs() )
+                                                  arcs.push_back( { { "radius_mm", toMm( r ) },
+                                                                    { "turn_deg", turn * 180.0 / M_PI } } );
+
+                                              return arcs;
+                                          }() },
                          { "crossing_slope", placer->CrossingSlope() },
                          { "crossing_lead_mm", toMm( placer->CrossingLead() ) },
                          { "fan", { { "style", sharp ? "45" : "curved" },
@@ -3665,6 +3675,31 @@ BOOST_AUTO_TEST_CASE( HeroAcceptCommitsConnected )
 
 
 /**
+ * Hero finding 8 (run r2): facing rows lost a tie to the body ("it connects 5 nets, no more
+ * than the body") though the body used vias for it.  A tie now goes pad to pad when the body
+ * needs vias: no vias at all.
+ */
+BOOST_AUTO_TEST_CASE( HeroFacingRowsWinTies )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_tie" );
+    const json                  snap = loadJson( out / "t-1.json" );
+
+    BOOST_TEST_MESSAGE( "tie: " << snap["counts"].dump() << ", connected "
+                        << snap["connected"].dump() );
+    BOOST_CHECK_EQUAL( snap["counts"]["vias"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( snap["connected"]["nets"].get<int>(), 5 );
+
+    bool direct = false;
+
+    for( const json& l : snap["status"] )
+        direct |= l["text"].get<std::string>().find( "facing rows: no body" ) != std::string::npos;
+
+    BOOST_CHECK( direct );
+}
+
+
+/**
  * Hero finding 3 (run r5): a hole a little too close to the spine got a 6.8 mm detour that ran
  * the bundle into the next hole and a part: an underpass more, 42 vias.  A detour is now checked
  * for the front layer blocked where the spine was not; such a detour is not taken (a combined
@@ -3717,6 +3752,38 @@ BOOST_AUTO_TEST_CASE( HeroCurlStaysTight )
     BOOST_REQUIRE( !first[0].is_null() );
     BOOST_CHECK_GT( first[0].get<double>(), 5.0 );
     BOOST_CHECK_EQUAL( selfCollisions( snap ), 0 );
+    BOOST_CHECK_EQUAL( snap["collisions"]["total"].get<int>(), 0 );
+}
+
+
+/**
+ * Hero finding 8 (runs r14 to r16): a gentle bend of a narrow bundle was rounded at its own
+ * radius, 1.8 mm: an arc of half a millimetre, a corner to the eye, until min_bend_radius was
+ * raised.  A corner whose arc would be shorter than a bundle width now takes a larger radius
+ * where the straights either side have the room.
+ */
+BOOST_AUTO_TEST_CASE( HeroGentleBendsCurve )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_gentle" );
+    const json                  snap = loadJson( out / "g-1.json" );
+
+    BOOST_TEST_MESSAGE( "gentle: " << snap["shape"]["corner_arcs"].dump() << ", own "
+                        << snap["shape"]["corner_radius_mm"].dump() );
+    BOOST_REQUIRE( !snap["shape"]["corner_arcs"].empty() );
+
+    // Rounded well beyond the bundle's own radius, its arc near a bundle width long
+    const double own = snap["shape"]["corner_radius_mm"].get<double>();
+    const double width = snap["width_mm"]["plain"].get<double>();
+
+    for( const json& arc : snap["shape"]["corner_arcs"] )
+    {
+        const double length = arc["radius_mm"].get<double>() * arc["turn_deg"].get<double>()
+                              * M_PI / 180.0;
+        BOOST_CHECK_GT( arc["radius_mm"].get<double>(), 1.5 * own );
+        BOOST_CHECK_GT( length, 0.4 * width );
+    }
+
     BOOST_CHECK_EQUAL( snap["collisions"]["total"].get<int>(), 0 );
 }
 

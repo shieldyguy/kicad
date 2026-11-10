@@ -2635,7 +2635,8 @@ wxString BRAID_PLACER::DirectWhyText() const
         return _( "not pad to pad: the rows are too close" );
 
     case KIND::NO_BETTER:
-        return wxString::Format( _( "not pad to pad: it connects %d nets, no more than the body" ),
+        return wxString::Format( _( "not pad to pad: it connects %d nets, no more than the body, which needs "
+                                    "no vias" ),
                                  why.m_count );
 
     case KIND::BLOCKED:

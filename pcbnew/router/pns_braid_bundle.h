@@ -806,6 +806,18 @@ public:
     /// Radius the spine's corners are rounded to.
     double CornerRadius() const { return m_radius; }
 
+    /// (hero finding 8) Each corner kept as an arc (BRAID_FAN_PARAMS::m_arcs): its radius and
+    /// turn (radians), in order.  A gentle bend's radius may be larger than CornerRadius().
+    std::vector<std::pair<double, double>> CornerArcs() const
+    {
+        std::vector<std::pair<double, double>> out;
+
+        for( const PATH::ARC& arc : m_sp.m_arcs )
+            out.emplace_back( arc.m_radius, std::abs( arc.m_sweep ) );
+
+        return out;
+    }
+
     /// The point at arclength aS, aOffset to the left of the rounded spine.
     VECTOR2I PointAt( double aS, double aOffset = 0.0 ) const;
 
@@ -885,7 +897,8 @@ public:
         TOO_CLOSE,   ///< The rows are closer than a track's room.
         BLOCKED,     ///< m_net's curve is blocked: by other copper at m_seg on m_layer (m_other)
                      ///< or, m_other false, by the pads or its neighbour's curve.
-        NO_BETTER    ///< m_count nets pad to pad, no more than the body connects.
+        NO_BETTER    ///< m_count nets pad to pad, no more than the body connects (a tie
+                     ///< goes pad to pad when the body uses vias).
     };
 
     struct DIRECT_WHY

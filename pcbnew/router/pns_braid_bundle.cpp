@@ -880,7 +880,17 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
     if( pieces.size() != nets.size() )
         return;
 
-    if( (int) pieces.size() <= bodyConnected )
+    // (hero finding 8) A tie goes pad to pad when the body needs vias for it: no vias at all
+    int bodyVias = 0;
+
+    for( const RUN& run : m_runs )
+    {
+        for( const PIECE& piece : run.m_pieces )
+            bodyVias += piece.m_kind == PIECE_KIND::VIA ? 1 : 0;
+    }
+
+    if( (int) pieces.size() < bodyConnected
+        || ( (int) pieces.size() == bodyConnected && bodyVias == 0 ) )
     {
         refuse( DIRECT_REFUSAL::NO_BETTER );
         m_directWhy.m_count = (int) pieces.size();
@@ -3240,6 +3250,35 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
     for( size_t i = 1; i < last; i++ )
         tangents[i] = tangentOf( turnAt( aSpine, i ), m_radius );
 
+    // (hero finding 8) A gentle bend rounded at the bundle's least radius is a corner to the
+    // eye: its arc a fraction of a millimetre.  A corner whose arc would be shorter than
+    // GENTLE_ARC_WIDTHS bundle widths takes a radius that makes it that long, as far as half
+    // the straight left on each side of it allows (the other half is its neighbour's), never
+    // less than the least radius.  Not with stages: their windows stand on the straights, and
+    // a bundle with stages is rounded for its spread width, its radius larger already.
+    std::vector<double> gentle( aSpine.size(), 0.0 );
+    const bool          gentleOn = m_plan && m_plan->StageCount() == 0;
+
+    for( size_t i = 1; i < last; i++ )
+    {
+        const double theta = turnAt( aSpine, i );
+
+        if( theta < 1e-3 || theta > M_PI - 1e-3 )
+            continue;
+
+        const double slackIn = ( aSpine[i] - aSpine[i - 1] ).EuclideanNorm() - tangents[i - 1]
+                               - tangents[i];
+        const double slackOut = ( aSpine[i + 1] - aSpine[i] ).EuclideanNorm() - tangents[i]
+                                - tangents[i + 1];
+        const double room = tangents[i] + 0.5 * std::max( 0.0, std::min( slackIn, slackOut ) );
+        const double want = GENTLE_ARC_WIDTHS * Width() / theta;
+
+        // (a turn whose arc at the least radius is long enough already keeps it: the straights
+        // between are what the stages stand on)
+        if( gentleOn && want > m_radius && m_radius * theta < GENTLE_ARC_WIDTHS * Width() )
+            gentle[i] = std::min( tangentOf( theta, want ), room );
+    }
+
     for( size_t i = 1; i < last; i++ )
     {
         VECTOR2D tin = unit( aSpine[i] - aSpine[i - 1] );
@@ -3271,6 +3310,11 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
             tangent = avail;
             radius = tangent / std::tan( theta / 2.0 );
             sharpened = true;
+        }
+        else if( gentle[i] > tangent + 1.0 )
+        {
+            tangent = gentle[i];
+            radius = tangent / std::tan( theta / 2.0 );
         }
 
         VECTOR2D a = aSpine[i] - tin * tangent;

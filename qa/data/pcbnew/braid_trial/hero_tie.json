@@ -1,0 +1,28 @@
+{
+ "board": "hero.kicad_pcb",
+ "bundles": [
+  {
+   "name": "F",
+   "pads": [
+    "J9"
+   ],
+   "steps": [
+    {
+     "spine": [
+      [
+       56,
+       107.5
+      ],
+      [
+       58.5,
+       107.8
+      ]
+     ]
+    },
+    {
+     "snapshot": "t-1"
+    }
+   ]
+  }
+ ]
+}
