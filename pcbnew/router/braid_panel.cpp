@@ -25,6 +25,7 @@
 #include <wx/button.h>
 #include <wx/checkbox.h>
 #include <wx/choice.h>
+#include <wx/display.h>
 #include <wx/panel.h>
 #include <wx/settings.h>
 #include <wx/sizer.h>
@@ -120,13 +121,36 @@ const std::vector<BRAID_PARAM>& BraidParams()
           nullptr,
           []( PLACER& p, double v ) { return p.SetRampSlope( degreesToSlope( v ) ); } },
 
-        { "bend_radius", _( "Least bend radius" ), _( "mm" ), KIND::DISABLED, 0.0, 0.0, 0.0, 0.0,
-          wxEmptyString, wxEmptyString, wxEmptyString,
-          _( "Not adjustable yet: the bundle rounds its corners to half its width plus a pitch, "
-             "the least that keeps the inner lane clear." ),
-          []( const PLACER& p ) { return p.Bundle() ? toMm( KiROUND( p.Bundle()->CornerRadius() ) )
-                                                    : 0.0; },
-          nullptr, nullptr },
+        { "bend_radius", _( "Least bend radius" ), _( "mm" ), KIND::LENGTH, 0.0, 100.0, 0.05, 0.0,
+          _( "the bundle's own" ), wxEmptyString, wxEmptyString,
+          _( "The least radius the bundle's corners turn on; never below its own, half its width "
+             "plus a pitch, the least that keeps the inner lane clear." ),
+          []( const PLACER& p )
+          {
+              return toMm( std::max( p.MinBendRadiusAsked(), p.OwnBendRadius() ) );
+          },
+          []( const PLACER& p ) { return toMm( p.OwnBendRadius() ); },
+          []( PLACER& p, double v ) { return p.SetMinBendRadius( fromMm( v ) ); } },
+
+        { "crossing_length", _( "Crossing length" ), _( "%" ), KIND::SLIDER, 100.0,
+          std::floor( 100.0 * PLACER::MAX_CROSSING_SLOPE / PLACER::MIN_CROSSING_SLOPE ), 1.0,
+          100.0, _( "the shortest" ), _( "short" ), _( "long" ),
+          _( "How quickly nets swap lanes in a stage: short is as steep as the spacing allows, "
+             "long crosses more gently over more length." ),
+          []( const PLACER& p ) { return 100.0 * PLACER::MAX_CROSSING_SLOPE / p.CrossingSlope(); },
+          nullptr,
+          []( PLACER& p, double v )
+          {
+              return p.SetCrossingSlope( PLACER::MAX_CROSSING_SLOPE * 100.0 / std::max( v, 1.0 ) );
+          } },
+
+        { "crossing_lead", _( "Lead at stage vias" ), _( "mm" ), KIND::LENGTH, 0.0, 10.0, 0.05,
+          0.0, _( "none" ), wxEmptyString, wxEmptyString,
+          _( "A straight run before and after a stage's vias, beyond what keeps the crossing clear "
+             "of them." ),
+          []( const PLACER& p ) { return toMm( p.CrossingLead() ); },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetCrossingLead( fromMm( v ) ); } },
 
         { "other_layer", _( "Other layer" ), wxEmptyString, KIND::LAYER, 0.0, 0.0, 0.0, -1.0,
           _( "the layer pair's" ), wxEmptyString, wxEmptyString,
@@ -146,13 +170,58 @@ const std::vector<BRAID_PARAM>& BraidParams()
           nullptr,
           []( PLACER& p, double v ) { return p.SetUniformPitch( v != 0.0 ); } },
 
-        // FAN STYLE: the fan's shape (curved / 45 degrees) is a parameter another change adds to
-        // BRAID_BUNDLE.  Wire it here after that merge: a KIND::CHECK or a two-way choice, with
-        // its getter and setter on the placer.
-        { "fan_style", _( "Fan style" ), wxEmptyString, KIND::DISABLED, 0.0, 0.0, 0.0, 0.0,
-          wxEmptyString, wxEmptyString, wxEmptyString,
-          _( "Curved or 45 degrees: coming." ),
-          nullptr, nullptr, nullptr },
+        { "fan_style", _( "Fan style" ), wxEmptyString, KIND::CHOICE, 0.0, 1.0, 1.0, 0.0,
+          _( "curved" ), wxEmptyString, wxEmptyString,
+          _( "How each net turns from its lane into its pad: on a smooth curve, or once at 45 "
+             "degrees." ),
+          []( const PLACER& p )
+          {
+              return p.FanParams().m_style == PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE ? 1.0 : 0.0;
+          },
+          nullptr,
+          []( PLACER& p, double v )
+          {
+              return p.SetFanStyle( KiROUND( v ) == 1 ? PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE
+                                                      : PNS::BRAID_FAN_PARAMS::STYLE::CURVED );
+          },
+          { _( "Curved" ), _( "45 degrees" ) } },
+
+        { "fan_min_radius", _( "Fan least radius" ), _( "mm" ), KIND::LENGTH, 0.0, 20.0, 0.05, 0.0,
+          _( "one track pitch" ), wxEmptyString, wxEmptyString,
+          _( "The tightest a curved fan track bends; by default one track pitch, as the body's "
+             "innermost lane." ),
+          []( const PLACER& p ) { return toMm( p.FanMinRadius() ); },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetFanMinRadius( fromMm( v ) ); } },
+
+        { "fan_stagger", _( "Fan spread" ), _( "%" ), KIND::SLIDER, 0.0,
+          100.0 * PLACER::MAX_FAN_STAGGER, 1.0, 20.0, _( "20%" ), _( "together" ),
+          _( "staggered" ),
+          _( "How early the nets start to spread toward their pads: together, all at once; "
+             "staggered, a net shifting less starts later, leaving its neighbour room first." ),
+          []( const PLACER& p ) { return 100.0 * p.FanParams().m_deltaStagger; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetFanStagger( v / 100.0 ); } },
+
+        { "fan_handle", _( "Fan tightness" ), _( "%" ), KIND::SLIDER,
+          100.0 * PLACER::MIN_FAN_HANDLE, 100.0 * PLACER::MAX_FAN_HANDLE, 1.0, 33.0,
+          _( "a third" ), _( "tight" ), _( "loose" ),
+          _( "The fan curves' handles, as a share of the distance they span: tight turns close to "
+             "the lane and the pad, loose spreads each turn along the curve." ),
+          []( const PLACER& p ) { return 100.0 * p.FanParams().m_handle; },
+          nullptr,
+          []( PLACER& p, double v )
+          {
+              // The slider's 33 is the default third exactly
+              return p.SetFanHandle( KiROUND( v ) == 33 ? 1.0 / 3.0 : v / 100.0 );
+          } },
+
+        { "fan_pad_run", _( "Fan run out of pad" ), _( "mm" ), KIND::LENGTH, 0.0, 10.0, 0.05, 0.0,
+          _( "none" ), wxEmptyString, wxEmptyString,
+          _( "The straight run out of a pad, beyond its clearance, before a curved fan turns." ),
+          []( const PLACER& p ) { return toMm( p.FanParams().m_padRun ); },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetFanPadRun( fromMm( v ) ); } },
     };
 
     return params;
@@ -168,12 +237,14 @@ BRAID_PANEL::BRAID_PANEL( EDA_DRAW_FRAME* aFrame, HANDLER aHandler ) :
         m_viaType( nullptr ),
         m_runTimer( this ),
         m_runParam( -1 ),
-        m_syncing( false )
+        m_syncing( false ),
+        m_placing( false )
 {
     build();
 
     Bind( wxEVT_CHAR_HOOK, &BRAID_PANEL::onCharHook, this );
     Bind( wxEVT_CLOSE_WINDOW, &BRAID_PANEL::onClose, this );
+    Bind( wxEVT_MOVE, &BRAID_PANEL::onMove, this );
     Bind( wxEVT_TIMER, &BRAID_PANEL::onRunTimer, this, m_runTimer.GetId() );
 }
 
@@ -307,6 +378,26 @@ void BRAID_PANEL::build()
             control = row.m_choice;
             break;
 
+        case KIND::CHOICE:
+            row.m_choice = new wxChoice( panel, wxID_ANY );
+
+            for( const wxString& choice : param.m_choices )
+                row.m_choice->Append( choice );
+
+            row.m_choice->Bind( wxEVT_CHOICE,
+                                [this, i]( wxCommandEvent& aEvent )
+                                {
+                                    if( m_syncing || aEvent.GetSelection() < 0 )
+                                        return;
+
+                                    endRun();
+                                    send( i, BRAID_PANEL_CHANGE::PHASE::SET,
+                                          aEvent.GetSelection() );
+                                    giveBackFocus();
+                                } );
+            control = row.m_choice;
+            break;
+
         case KIND::DISABLED:
             // Shown greyed, with why in the notes below
             control = new wxStaticText( panel, wxID_ANY, _( "(not yet)" ) );
@@ -383,10 +474,24 @@ void BRAID_PANEL::build()
 }
 
 
+void BRAID_PANEL::SetKeptPosition( const wxPoint& aPosition )
+{
+    m_position = aPosition;
+}
+
+
 void BRAID_PANEL::Appear()
 {
     if( IsShown() )
         return;
+
+    // A position kept from a screen no longer there (a display unplugged): the canvas's corner
+    if( m_position && wxDisplay::GetFromPoint( *m_position ) == wxNOT_FOUND )
+    {
+        BRAID_TRACE( wxT( "panel: kept position (%d, %d) is on no display; back to the canvas" ),
+                     m_position->x, m_position->y );
+        m_position.reset();
+    }
 
     if( !m_position )
     {
@@ -394,7 +499,9 @@ void BRAID_PANEL::Appear()
         m_position = canvas->GetScreenPosition() + wxPoint( FromDIP( 16 ), FromDIP( 16 ) );
     }
 
+    m_placing = true;
     SetPosition( *m_position );
+    m_placing = false;
 
     BRAID_TRACE( wxT( "panel shown at (%d, %d)" ), m_position->x, m_position->y );
 
@@ -420,6 +527,24 @@ void BRAID_PANEL::Disappear()
     Show( false );
 
     BRAID_TRACE( wxT( "panel hidden; position (%d, %d) kept" ), m_position->x, m_position->y );
+
+    if( m_stateHandler )
+        m_stateHandler( STATE::HIDDEN, *m_position );
+}
+
+
+void BRAID_PANEL::onMove( wxMoveEvent& aEvent )
+{
+    aEvent.Skip();
+
+    // Moved by the user (not placed by Appear()): where it goes, it stays, on disk too
+    if( m_placing || !IsShown() )
+        return;
+
+    m_position = GetPosition();
+
+    if( m_stateHandler )
+        m_stateHandler( STATE::MOVED, *m_position );
 }
 
 
@@ -538,6 +663,19 @@ void BRAID_PANEL::Sync( const PNS::BRAID_PLACER* aPlacer, const LAYER_LIST& aLay
                 }
 
                 m_viaType->SetLabel( text );
+            }
+
+            break;
+        }
+
+        case KIND::CHOICE:
+        {
+            const int choice = KiROUND( value );
+
+            if( choice >= 0 && choice < (int) row.m_choice->GetCount()
+                && row.m_choice->GetSelection() != choice )
+            {
+                row.m_choice->SetSelection( choice );
             }
 
             break;
@@ -673,11 +811,18 @@ void BRAID_PANEL::onCharHook( wxKeyEvent& aEvent )
 
 void BRAID_PANEL::onClose( wxCloseEvent& aEvent )
 {
-    // Closing hides it until Route Braid starts again; it is the router tool's to destroy
+    // Closing hides it (the router tool keeps it closed until shown again from the router's
+    // menu); it is the router tool's to destroy
     if( aEvent.CanVeto() )
     {
         aEvent.Veto();
         Disappear();
+
+        BRAID_TRACE( wxT( "panel closed by the user" ) );
+
+        if( m_stateHandler && m_position )
+            m_stateHandler( STATE::CLOSED, *m_position );
+
         giveBackFocus( true );
         return;
     }

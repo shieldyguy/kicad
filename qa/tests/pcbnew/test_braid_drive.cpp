@@ -98,6 +98,14 @@
  *           {"via_diameter": mm}, {"via_drill": mm},   // 0: the rules'; raised to the minimums
  *           {"ramp_slope": x},                  // rise over run where lanes spread; 1 is 45 deg
  *           {"uniform_pitch": true},            // one pitch throughout
+ *           {"min_bend_radius": mm},            // 0: the bundle's own; less is raised to it
+ *           {"crossing_slope": x},              // 0.15 .. 0.9 (the shortest crossing)
+ *           {"crossing_lead": mm},              // straight lead at a stage's vias; 0: none
+ *           {"fan_style": "curved" | "45"},
+ *           {"fan_min_radius": mm},             // 0: one track pitch
+ *           {"fan_stagger": x},                 // 0 .. 0.9; 0.2 by default
+ *           {"fan_handle": x},                  // 0.1 (tight) .. 0.5 (loose); 1/3 by default
+ *           {"fan_pad_run": mm},                // straight out of the pad first; 0 by default
  *           {"other_layer": "B.Cu"},
  *           {"undo": 1}, {"redo": 1},
  *           {"accept": true}
@@ -878,6 +886,75 @@ private:
             return true;
         }
 
+        // The bundle's shape: bends, crossings and fans, each one edit step
+        if( op == "min_bend_radius" || op == "crossing_lead" || op == "fan_min_radius"
+            || op == "fan_pad_run" )
+        {
+            if( !arg.is_number() || arg.get<double>() < 0.0 )
+            {
+                aWhy = op + " is a length in mm, 0 or more";
+                return false;
+            }
+
+            const int asked = pcbIUScale.mmToIU( arg.get<double>() );
+            bool      changed = op == "min_bend_radius" ? m_placer->SetMinBendRadius( asked )
+                                : op == "crossing_lead" ? m_placer->SetCrossingLead( asked )
+                                : op == "fan_min_radius" ? m_placer->SetFanMinRadius( asked )
+                                                         : m_placer->SetFanPadRun( asked );
+
+            if( !changed )
+                aResult["note"] = "no change";
+
+            if( op == "min_bend_radius" )
+                aResult["used_mm"] = m_placer->Bundle() ? m_placer->Bundle()->CornerRadius() / 1e6
+                                                        : 0.0;
+            else if( op == "fan_min_radius" )
+                aResult["used_mm"] = toMm( m_placer->FanMinRadius() );
+
+            return true;
+        }
+
+        if( op == "crossing_slope" || op == "fan_stagger" || op == "fan_handle" )
+        {
+            if( !arg.is_number() || ( op == "crossing_slope" && arg.get<double>() <= 0.0 ) )
+            {
+                aWhy = op + " is a number" + ( op == "crossing_slope" ? " above 0" : "" );
+                return false;
+            }
+
+            const double asked = arg.get<double>();
+            bool         changed = op == "crossing_slope" ? m_placer->SetCrossingSlope( asked )
+                                   : op == "fan_stagger"  ? m_placer->SetFanStagger( asked )
+                                                          : m_placer->SetFanHandle( asked );
+
+            if( !changed )
+                aResult["note"] = "no change";
+
+            aResult["used"] = op == "crossing_slope" ? m_placer->CrossingSlope()
+                              : op == "fan_stagger"  ? m_placer->FanParams().m_deltaStagger
+                                                     : m_placer->FanParams().m_handle;
+            return true;
+        }
+
+        if( op == "fan_style" )
+        {
+            const std::string style = arg.is_string() ? arg.get<std::string>() : std::string();
+
+            if( style != "curved" && style != "45" )
+            {
+                aWhy = "a fan style is \"curved\" or \"45\"";
+                return false;
+            }
+
+            if( !m_placer->SetFanStyle( style == "45" ? PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE
+                                                      : PNS::BRAID_FAN_PARAMS::STYLE::CURVED ) )
+            {
+                aResult["note"] = "no change";
+            }
+
+            return true;
+        }
+
         if( op == "other_layer" )
         {
             PCB_LAYER_ID layer = layerByName( arg.get<std::string>() );
@@ -1253,6 +1330,44 @@ private:
                                            toMm( placer->MinViaDrill() ) } },
                          { "ramp_slope", placer->RampSlope() },
                          { "ramp_mm", bundle->RampLength() / 1e6 } };
+
+        const PNS::BRAID_FAN_PARAMS& fan = placer->FanParams();
+        const bool                   sharp = fan.m_style == PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE;
+
+        out["shape"] = { { "min_bend_radius_mm", toMm( placer->MinBendRadiusAsked() ) },
+                         { "own_bend_radius_mm", toMm( placer->OwnBendRadius() ) },
+                         { "corner_radius_mm", bundle->CornerRadius() / 1e6 },
+                         { "crossing_slope", placer->CrossingSlope() },
+                         { "crossing_lead_mm", toMm( placer->CrossingLead() ) },
+                         { "fan", { { "style", sharp ? "45" : "curved" },
+                                    { "min_radius_mm", toMm( placer->FanMinRadius() ) },
+                                    { "stagger", fan.m_deltaStagger },
+                                    { "handle", fan.m_handle },
+                                    { "pad_run_mm", toMm( fan.m_padRun ) } } } };
+
+        json arrival = json::array();
+
+        for( const PNS::BRAID_PLACER::ARRIVAL_HINT& hint : placer->ArrivalHints() )
+        {
+            arrival.push_back( { { "end", hint.m_atEnd ? "end" : "start" },
+                                 { "vias", hint.m_vias },
+                                 { "mirrored_vias", hint.m_mirroredVias } } );
+        }
+
+        json underpass = json::array();
+
+        for( const PNS::BRAID_PLACER::UNDERPASS_HINT& hint : placer->UnderpassHints() )
+        {
+            underpass.push_back( { { "underpass", hint.m_underpass },
+                                   { "at", pointJson( hint.m_at ) },
+                                   { "vias", hint.m_vias },
+                                   { "net", netName( hint.m_net ) },
+                                   { "track_end", pointJson( hint.m_trackEnd ) },
+                                   { "end_distance_mm", hint.m_endDistance / 1e6 },
+                                   { "tracks", hint.m_tracks } } );
+        }
+
+        out["hints"] = { { "arrival", arrival }, { "underpass", underpass } };
 
         out["plan"] = { { "text", utf8( placer->PlanText() ) },
                         { "hand_made_groups", placer->UsesHandMadeGroups() },
@@ -1844,6 +1959,98 @@ BOOST_AUTO_TEST_CASE( SizeSteps )
     BOOST_CHECK_CLOSE( undone["width_mm"]["plain"].get<double>(),
                        plain["width_mm"]["plain"].get<double>(), 1e-6 );
     BOOST_CHECK_CLOSE( undone["sizes"]["ramp_slope"].get<double>(), 1.0, 1e-6 );
+}
+
+
+/**
+ * The shape steps of the braid panel's parameters: band B of the 2-layer test board (a reversal,
+ * so it has stages), a larger least bend radius, longer crossings with a lead, and the fans' style
+ * and numbers, each one edit step (all undone together), the snapshot reporting them; a bad
+ * value fails its step.  The reversal reports the arrival hint.
+ */
+BOOST_AUTO_TEST_CASE( ShapeSteps )
+{
+    const std::filesystem::path out =
+            std::filesystem::temp_directory_path() / "braid_drive_shape_steps";
+    const std::filesystem::path board =
+            std::filesystem::path( KI_TEST::GetPcbnewTestDataDir() ) / "braid_test"
+            / "braid_test.kicad_pcb";
+
+    std::filesystem::remove_all( out );
+    std::filesystem::create_directories( out );
+
+    const json spine = json::array( { json::array( { 55, 90.35 } ),
+                                      json::array( { 145, 90.35 } ) } );
+    const json steps = json::array( { { { "spine", spine } },
+                                      { { "snapshot", "b-plain" } },
+                                      { { "min_bend_radius", 5 } },
+                                      { { "crossing_slope", 0.45 } },
+                                      { { "crossing_lead", 0.5 } },
+                                      { { "fan_style", "45" } },
+                                      { { "fan_min_radius", 1 } },
+                                      { { "fan_stagger", 2.0 } },
+                                      { { "fan_handle", 0.4 } },
+                                      { { "fan_pad_run", 0.3 } },
+                                      { { "snapshot", "b-shaped" } },
+                                      { { "undo", 8 } },
+                                      { { "snapshot", "b-undone" } },
+                                      { { "fan_style", "square" } } } );
+    const json bundle = { { "name", "B" }, { "pads", json::array( { "J3" } ) },
+                          { "steps", steps } };
+    const json job = { { "board", board.string() }, { "bundles", json::array( { bundle } ) } };
+
+    const std::filesystem::path jobFile = out / "shape_steps.json";
+
+    {
+        std::ofstream file( jobFile );
+        file << job.dump( 2 );
+    }
+
+    BRAID_DRIVE drive;
+    BOOST_REQUIRE_MESSAGE( drive.Run( jobFile, out ), drive.Error() );
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+
+    // The last step, a fan style there is not, fails; every other went through
+    const BUNDLE_RECORD& b = drive.Records().front();
+    BOOST_CHECK( b.failed );
+    BOOST_CHECK_MESSAGE( b.why.find( "fan style" ) != std::string::npos, b.why );
+    BOOST_CHECK_CLOSE( b.steps[3]["used"].get<double>(), 0.45, 1e-6 );
+    BOOST_CHECK_CLOSE( b.steps[7]["used"].get<double>(), PNS::BRAID_PLACER::MAX_FAN_STAGGER,
+                       1e-6 );
+
+    auto load =
+            [&]( const char* aName )
+            {
+                std::ifstream in( out / aName );
+                return json::parse( in );
+            };
+
+    json plain = load( "b-plain.json" );
+    json shaped = load( "b-shaped.json" );
+    json undone = load( "b-undone.json" );
+
+    BOOST_CHECK_CLOSE( plain["shape"]["corner_radius_mm"].get<double>(),
+                       plain["shape"]["own_bend_radius_mm"].get<double>(), 1e-3 );
+    BOOST_CHECK_CLOSE( shaped["shape"]["corner_radius_mm"].get<double>(), 5.0, 1e-6 );
+    BOOST_CHECK_CLOSE( shaped["shape"]["crossing_slope"].get<double>(), 0.45, 1e-6 );
+    BOOST_CHECK_CLOSE( shaped["shape"]["crossing_lead_mm"].get<double>(), 0.5, 1e-6 );
+    BOOST_CHECK_EQUAL( shaped["shape"]["fan"]["style"].get<std::string>(), "45" );
+    BOOST_CHECK_CLOSE( shaped["shape"]["fan"]["min_radius_mm"].get<double>(), 1.0, 1e-6 );
+    BOOST_CHECK_CLOSE( shaped["shape"]["fan"]["handle"].get<double>(), 0.4, 1e-6 );
+    BOOST_CHECK_CLOSE( shaped["shape"]["fan"]["pad_run_mm"].get<double>(), 0.3, 1e-6 );
+
+    // Eight steps undone: as drawn
+    BOOST_CHECK_EQUAL( undone["shape"]["fan"]["style"].get<std::string>(), "curved" );
+    BOOST_CHECK_CLOSE( undone["shape"]["crossing_slope"].get<double>(),
+                       PNS::BRAID_PLACER::MAX_CROSSING_SLOPE, 1e-6 );
+    BOOST_CHECK_CLOSE( undone["shape"]["corner_radius_mm"].get<double>(),
+                       plain["shape"]["corner_radius_mm"].get<double>(), 1e-6 );
+    BOOST_CHECK_EQUAL( undone["via_count"].get<int>(), plain["via_count"].get<int>() );
+
+    // The reversal: arriving at the end pads from the other side would need fewer vias
+    BOOST_REQUIRE( !plain["hints"]["arrival"].empty() );
+    BOOST_CHECK_LT( plain["hints"]["arrival"][0]["mirrored_vias"].get<int>(),
+                    plain["hints"]["arrival"][0]["vias"].get<int>() );
 }
 
 

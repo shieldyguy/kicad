@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include <wx/event.h>
 #include <wx/frame.h>
 #include <wx/timer.h>
 
@@ -55,6 +56,7 @@ struct BRAID_PARAM
         SLIDER,     ///< A number on a slider between two words.
         CHECK,      ///< On or off.
         LAYER,      ///< A copper layer of the board but the bundle's front layer.
+        CHOICE,     ///< One of m_choices; the value is its index.
         DISABLED    ///< Shown, not yet adjustable: m_note says why.
     };
 
@@ -79,6 +81,9 @@ struct BRAID_PARAM
 
     /// Ask for aValue (m_default resets); true when it changed something.
     std::function<bool( PNS::BRAID_PLACER&, double )>  m_set;
+
+    /// CHOICE: the words of each choice, in value order.
+    std::vector<wxString> m_choices = {};
 };
 
 /// The braid panel's parameters, in the order shown.
@@ -125,6 +130,22 @@ public:
     /// Hide it, keeping its position for the next Appear().
     void Disappear();
 
+    /// What became of the panel, for the state handler.
+    enum class STATE
+    {
+        MOVED,      ///< The user moved it.
+        HIDDEN,     ///< Hidden (Disappear()): Route Braid has no bundle in hand.
+        CLOSED      ///< The user closed it (its close box).
+    };
+
+    using STATE_HANDLER = std::function<void( STATE, const wxPoint& )>;
+
+    /// Told when the panel moves, hides or is closed, with its position: to keep them on disk.
+    void SetStateHandler( STATE_HANDLER aHandler ) { m_stateHandler = std::move( aHandler ); }
+
+    /// Where the next Appear() shows it (kept from an earlier session); on no display, ignored.
+    void SetKeptPosition( const wxPoint& aPosition );
+
     /// The layers the LAYER control offers: PNS layer and name, the front layer left out.
     using LAYER_LIST = std::vector<std::pair<int, wxString>>;
 
@@ -160,6 +181,7 @@ private:
 
     void onCharHook( wxKeyEvent& aEvent );
     void onClose( wxCloseEvent& aEvent );
+    void onMove( wxMoveEvent& aEvent );
     void onRunTimer( wxTimerEvent& aEvent );
 
     EDA_DRAW_FRAME*         m_frame;
@@ -169,6 +191,8 @@ private:
     wxTimer                 m_runTimer;
     int                     m_runParam;      ///< The parameter of the run open, or -1.
     bool                    m_syncing;       ///< Setting controls from the placer: no events.
+    bool                    m_placing;       ///< Appear() placing it: not the user's move.
+    STATE_HANDLER           m_stateHandler;
     std::vector<double>     m_shown;         ///< The values last synced, per parameter.
     std::optional<wxPoint>  m_position;      ///< Where the user left it.
 };

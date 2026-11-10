@@ -66,6 +66,14 @@ Each step is an object with one key.
 | `{"via_diameter": mm}`, `{"via_drill": mm}` | The bundle's vias; 0 is the rules' via. Raised to the rules' minimums, the diameter to the drill plus the board's least annular ring both sides. The lanes spread to the via pitch at the vias, so the diameter moves the spread width. |
 | `{"ramp_slope": x}` | How steeply the lanes spread at vias and close again: the outermost lane's rise over run, 1 (the default) is 45 degrees; taken between 0.05 and 1. Gentler is a longer ramp. |
 | `{"uniform_pitch": true}` | One pitch throughout (the via pitch the whole way, no spreads). |
+| `{"min_bend_radius": mm}` | The least radius the bundle's corners turn on; 0 (the default) is the bundle's own (half its width plus a pitch), and less than that is raised to it. The result's `used_mm` is the corner radius used. |
+| `{"crossing_slope": x}` | How quickly nets swap lanes in a stage: the crossing's steepest slope as a fraction of what the spacing allows, 0.9 (the default, the shortest crossing) down to 0.15; beyond is clamped (`used`). Less is a longer crossing. |
+| `{"crossing_lead": mm}` | A straight lead before and after a stage's vias, beyond what keeps the crossing clear of them; 0 (the default) adds none. |
+| `{"fan_style": "curved"}` or `"45"` | The fans' shape: curved (the default) or once at 45 degrees. |
+| `{"fan_min_radius": mm}` | The tightest a curved fan track bends; 0 is one track pitch (the default). `used_mm` says what is used. |
+| `{"fan_stagger": x}` | How much later a net shifting less starts to spread toward its pad, 0 (all together) to 0.9; 0.2 by default; clamped (`used`). |
+| `{"fan_handle": x}` | The fan curves' handles as a share of the distance they span, 0.1 (tight) to 0.5 (loose); 1/3 by default; clamped (`used`). |
+| `{"fan_pad_run": mm}` | The straight run out of a pad before a curved fan turns; 0 by default. |
 | `{"other_layer": "B.Cu"}` | The bundle's other layer (vias span the pair; blind or buried when the board allows). |
 | `{"undo": n}`, `{"redo": n}` | Step back or forward through the edits made while editing. |
 | `{"accept": true}` | Commit. Refused bundles record why and stop. Accepted copper goes into the board as real tracks and vias, and the router's world is synced again, so later bundles see it as obstacles. |
@@ -73,8 +81,8 @@ Each step is an object with one key.
 ### Failed steps
 
 A step fails on a bad vertex index, a stage that is not there, a regroup option that is closed
-or not offered, an unknown layer, nothing to undo, a refused accept, or any step before the
-first `spine`. The failure goes into `status.json` with its reason, a snapshot
+or not offered, an unknown layer, a negative length or an unknown fan style, nothing to undo, a
+refused accept, or any step before the first `spine`. The failure goes into `status.json` with its reason, a snapshot
 `<bundle>-failed` is written (when there is a bundle to show), the bundle is dropped, and the
 run goes on with the next bundle.
 
@@ -114,6 +122,8 @@ JSON fields (all positions `[x, y]` in board mm, `s_mm` arclength along the bund
 | `track_mm_per_layer`, `via_count` | copper totals |
 | `width_mm` | `plain` (bundle width on tight stretches), `at_vias` (spread), the two pitches, `lane_gap`, `lane_gap_raised`, `uniform_pitch`, `spreads` |
 | `sizes` | `track_width_mm` and `track_width_min_mm` (the rules'), `via_diameter_mm`, `via_drill_mm`, `via_min_mm` (diameter, drill), `ramp_slope`, `ramp_mm` (a spread's ramp length) |
+| `shape` | `min_bend_radius_mm` (asked; 0 the bundle's own), `own_bend_radius_mm`, `corner_radius_mm` (used), `crossing_slope`, `crossing_lead_mm`, and `fan`: `style` ("curved" or "45"), `min_radius_mm` (used), `stagger`, `handle`, `pad_run_mm` |
+| `hints` | `arrival`: per end where arriving from the other side would need fewer stage vias, `end` (start/end), `vias` (now), `mirrored_vias` (BRAID_PLAN with that end's order reversed); `underpass`: per underpass going round the end of its crossing track would avoid, `underpass` (index), `at`, `vias` (two a net), `net`, `track_end`, `end_distance_mm` (from the bundle's edge), `tracks`. Empty when there is no cheaper way; the status says the same in words (`Approach`, `Underpass`) |
 | `plan` | the plan text ("F.Cu A1 A2; B.Cu (A3 A6) (A8)"), hand-made groups in use or dropped |
 | `stages` | per stage: number, window `from`/`to`, `s_mm`, nets diving, `nudge_mm` |
 | `spine` | the drawn vertices with their indices; `length_mm` the bundle's |

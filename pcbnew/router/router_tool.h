@@ -198,6 +198,12 @@ private:
      */
     void showBraidPanel( bool aShow );
 
+    /// The braid panel is wanted (KiCad's settings: the user has not closed it).
+    bool braidPanelWanted() const;
+
+    /// Show the braid panel or hide it, from the menu; it stays so across sessions.
+    void toggleBraidPanel();
+
     /// Bring the braid panel up to date with the bundle in hand (or none) and take the values
     /// into the project's braid settings.
     void syncBraidPanel();

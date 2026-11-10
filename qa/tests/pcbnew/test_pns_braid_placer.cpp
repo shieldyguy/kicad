@@ -54,6 +54,7 @@
 #include <sstream>
 #include <set>
 #include <sstream>
+#include <tuple>
 #include <vector>
 
 
@@ -2707,6 +2708,485 @@ BOOST_AUTO_TEST_CASE( BandARegroupByTarget )
     m_router.AbortPlacement();
     m_router.StopRouting();
     BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
+/// The fans of a bundle in a few numbers: pieces, their track length (IU), the vias among them.
+static std::tuple<int, double, int> fanSignature( const PNS::BRAID_BUNDLE* aBundle )
+{
+    int    pieces = 0;
+    double length = 0.0;
+    int    vias = 0;
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : aBundle->Runs() )
+    {
+        for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( !piece.m_fan )
+                continue;
+
+            pieces++;
+
+            if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA )
+                vias++;
+            else
+                length += piece.m_line.Length();
+        }
+    }
+
+    return { pieces, length, vias };
+}
+
+
+/// The stage windows' length along the spine, all together (IU).
+static double windowsLength( const PNS::BRAID_BUNDLE* aBundle )
+{
+    double length = 0.0;
+
+    for( const PNS::BRAID_BUNDLE::WINDOW& w : aBundle->Windows() )
+        length += w.m_s1 - w.m_s0;
+
+    return length;
+}
+
+
+/**
+ * The least bend radius: the bundle's corners turn on it when it is larger than the bundle's
+ * own, never on less; one edit step, undone and redone as one; the status says when it asked
+ * for less than the bundle's own.
+ */
+BOOST_AUTO_TEST_CASE( BandBBendRadiusIsOneEditStep )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_REQUIRE( placer->Bundle() );
+
+    const int    own = placer->OwnBendRadius();
+    const int    steps = placer->UndoSteps();
+    const int    larger = own + pcbIUScale.mmToIU( 2 );
+    std::string  why;
+
+    BOOST_REQUIRE_GT( own, 0 );
+    BOOST_CHECK_EQUAL( placer->MinBendRadiusAsked(), 0 );
+    BOOST_CHECK_CLOSE( placer->Bundle()->CornerRadius(), (double) own, 1e-3 );
+
+    BOOST_REQUIRE( placer->SetMinBendRadius( larger ) );
+    BOOST_CHECK( !placer->SetMinBendRadius( larger ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_EQUAL( placer->Bundle()->CornerRadius(), (double) larger );
+    BOOST_CHECK_EQUAL( placer->OwnBendRadius(), own );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+    BOOST_CHECK_MESSAGE( braidSpacingViolations( placer, why ) == 0, why );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Spacing" ), wxT( "bends at least" ) ) );
+
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK_EQUAL( placer->MinBendRadiusAsked(), 0 );
+    BOOST_CHECK_CLOSE( placer->Bundle()->CornerRadius(), (double) own, 1e-3 );
+
+    BOOST_REQUIRE( placer->RedoEdit() );
+    BOOST_CHECK_EQUAL( placer->Bundle()->CornerRadius(), (double) larger );
+
+    // Less than the bundle's own: its own, and the status says so
+    BOOST_REQUIRE( placer->SetMinBendRadius( own / 2 ) );
+    BOOST_CHECK_CLOSE( placer->Bundle()->CornerRadius(), (double) own, 1e-3 );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Spacing" ), wxT( "the bundle's own is the "
+                                                                 "least" ) ) );
+
+    // Negative is none
+    BOOST_REQUIRE( placer->SetMinBendRadius( -5 ) );
+    BOOST_CHECK_EQUAL( placer->MinBendRadiusAsked(), 0 );
+
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
+/**
+ * The crossings: a gentler crossing slope and a lead at the vias each make the stage windows
+ * longer; one edit step each; the slope is clamped to what the placer takes, the status saying
+ * so.
+ */
+BOOST_AUTO_TEST_CASE( BandBCrossingLengthIsOneEditStep )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_REQUIRE( !placer->Bundle()->Windows().empty() );
+
+    const double windows = windowsLength( placer->Bundle() );
+    const int    vias = placer->Bundle()->ViaCount();
+    const int    steps = placer->UndoSteps();
+    std::string  why;
+
+    BOOST_CHECK_EQUAL( placer->CrossingSlope(), PNS::BRAID_PLACER::MAX_CROSSING_SLOPE );
+    BOOST_CHECK_EQUAL( placer->CrossingLead(), 0 );
+
+    BOOST_REQUIRE( placer->SetCrossingSlope( 0.45 ) );
+    BOOST_CHECK( !placer->SetCrossingSlope( 0.45 ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_GT( windowsLength( placer->Bundle() ), windows );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), vias );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+    BOOST_CHECK_MESSAGE( braidSpacingViolations( placer, why ) == 0, why );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Spacing" ), wxT( "crossings 2.0 times the "
+                                                                 "shortest" ) ) );
+
+    BOOST_TEST_MESSAGE( "crossing slope 0.9 -> 0.45: windows " << windows / 1e6 << " -> "
+                        << windowsLength( placer->Bundle() ) / 1e6 << " mm" );
+
+    const double gentle = windowsLength( placer->Bundle() );
+
+    // A lead at the vias: longer still, by twice the lead a window
+    const int lead = pcbIUScale.mmToIU( 0.5 );
+
+    BOOST_REQUIRE( placer->SetCrossingLead( lead ) );
+    BOOST_CHECK_EQUAL( placer->CrossingLead(), lead );
+    BOOST_CHECK_GT( windowsLength( placer->Bundle() ), gentle );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 2 );
+    BOOST_CHECK_MESSAGE( braidSpacingViolations( placer, why ) == 0, why );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Spacing" ), wxT( "0.500 mm lead" ) ) );
+
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK_EQUAL( placer->CrossingLead(), 0 );
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK_EQUAL( placer->CrossingSlope(), PNS::BRAID_PLACER::MAX_CROSSING_SLOPE );
+    BOOST_CHECK_EQUAL( windowsLength( placer->Bundle() ), windows );
+
+    // Gentler or steeper than the placer takes: clamped, and said
+    BOOST_REQUIRE( placer->SetCrossingSlope( 0.01 ) );
+    BOOST_CHECK_EQUAL( placer->CrossingSlope(), PNS::BRAID_PLACER::MIN_CROSSING_SLOPE );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Spacing" ), wxT( "(clamped)" ) ) );
+
+    BOOST_REQUIRE( placer->SetCrossingSlope( 3.0 ) );
+    BOOST_CHECK_EQUAL( placer->CrossingSlope(), PNS::BRAID_PLACER::MAX_CROSSING_SLOPE );
+    BOOST_CHECK( !placer->SetCrossingSlope( -1.0 ) );
+    BOOST_CHECK( !placer->SetCrossingLead( -3 ) );
+
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
+/**
+ * The fan controls: the style and each number change the fans, one edit step each, undone as
+ * one; out of range is clamped; the 45 degree style says so in the status.
+ */
+BOOST_AUTO_TEST_CASE( BandBFanControlsAreEditSteps )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_REQUIRE( placer->Bundle() );
+
+    const PNS::BRAID_FAN_PARAMS defaults;
+    const auto                  curved = fanSignature( placer->Bundle() );
+    const int                   steps = placer->UndoSteps();
+
+    BOOST_CHECK( placer->FanParams().m_style == PNS::BRAID_FAN_PARAMS::STYLE::CURVED );
+    BOOST_CHECK_EQUAL( placer->FanMinRadius(), placer->TrackWidth() + placer->Clearance() );
+
+    // The style: a different fan
+    BOOST_REQUIRE( placer->SetFanStyle( PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE ) );
+    BOOST_CHECK( !placer->SetFanStyle( PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE ) );
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK( fanSignature( placer->Bundle() ) != curved );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Fanout" ), wxT( "45 degree fans" ) ) );
+
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_CHECK( placer->FanParams().m_style == PNS::BRAID_FAN_PARAMS::STYLE::CURVED );
+    BOOST_CHECK( fanSignature( placer->Bundle() ) == curved );
+    BOOST_CHECK( !braidStatusSays( placer, wxT( "Fanout" ), wxT( "45 degree fans" ) ) );
+
+    // A run out of the pads: the curves start further out
+    BOOST_REQUIRE( placer->SetFanPadRun( pcbIUScale.mmToIU( 0.5 ) ) );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_padRun, pcbIUScale.mmToIU( 0.5 ) );
+    BOOST_CHECK( fanSignature( placer->Bundle() ) != curved );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 1 );
+
+    // The least radius, the stagger and the handle: each a step, each clamped
+    BOOST_REQUIRE( placer->SetFanMinRadius( pcbIUScale.mmToIU( 0.8 ) ) );
+    BOOST_CHECK_EQUAL( placer->FanMinRadius(), pcbIUScale.mmToIU( 0.8 ) );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 2 );
+
+    BOOST_REQUIRE( placer->SetFanStagger( 5.0 ) );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_deltaStagger, PNS::BRAID_PLACER::MAX_FAN_STAGGER );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 3 );
+
+    BOOST_REQUIRE( placer->SetFanHandle( 0.01 ) );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_handle, PNS::BRAID_PLACER::MIN_FAN_HANDLE );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps + 4 );
+    BOOST_REQUIRE( placer->Bundle() );
+
+    // Every fan control undone: the fans as they were
+    for( int k = 0; k < 4; k++ )
+        BOOST_REQUIRE( placer->UndoEdit() );
+
+    BOOST_CHECK_EQUAL( placer->FanParams().m_padRun, defaults.m_padRun );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_handle, defaults.m_handle );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_deltaStagger, defaults.m_deltaStagger );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_minRadius, defaults.m_minRadius );
+    BOOST_CHECK( fanSignature( placer->Bundle() ) == curved );
+
+    // 0 is the body's own radius again
+    BOOST_REQUIRE( placer->SetFanMinRadius( pcbIUScale.mmToIU( 0.8 ) ) );
+    BOOST_REQUIRE( placer->SetFanMinRadius( 0 ) );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_minRadius, -1 );
+
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
+/**
+ * The new settings round-trip through the project file, and a new bundle starts from them: the
+ * least bend radius, the crossings and the fans.
+ */
+BOOST_AUTO_TEST_CASE( BraidShapeSettingsRoundTripThroughProject )
+{
+    wxFileName dir( wxFileName::CreateTempFileName( wxT( "braid_shape_settings" ) ) );
+    wxRemoveFile( dir.GetFullPath() );
+    dir.AssignDir( dir.GetFullPath() );
+    BOOST_REQUIRE( wxFileName::Mkdir( dir.GetPath(), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) );
+
+    wxFileName pro( dir.GetPath(), wxT( "braid_shape.kicad_pro" ) );
+
+    {
+        wxFFile file( pro.GetFullPath(), wxT( "w" ) );
+        BOOST_REQUIRE( file.IsOpened() );
+        file.Write( wxT( "{ \"meta\": { \"filename\": \"braid_shape.kicad_pro\", "
+                         "\"version\": 1 } }\n" ) );
+    }
+
+    {
+        SETTINGS_MANAGER manager;
+        BOOST_REQUIRE( manager.LoadProject( pro.GetFullPath() ) );
+
+        BRAID_SETTINGS settings( &manager.Prj().GetProjectFile() );
+        BOOST_CHECK_EQUAL( settings.m_minBendRadius, 0.0 );
+        BOOST_CHECK_EQUAL( settings.m_crossingSlope, PNS::BRAID_PLACER::MAX_CROSSING_SLOPE );
+        BOOST_CHECK_EQUAL( settings.m_fanStyle, 0 );
+        BOOST_CHECK_CLOSE( settings.m_fanHandle, 1.0 / 3.0, 1e-9 );
+
+        settings.m_minBendRadius = 4.0;
+        settings.m_crossingSlope = 0.3;
+        settings.m_crossingLead = 0.25;
+        settings.m_fanStyle = 1;
+        settings.m_fanMinRadius = 0.7;
+        settings.m_fanStagger = 0.5;
+        settings.m_fanHandle = 0.4;
+        settings.m_fanPadRun = 0.2;
+
+        BOOST_REQUIRE( manager.SaveProject() );
+        BOOST_REQUIRE( manager.UnloadProject( &manager.Prj(), false ) );
+    }
+
+    {
+        SETTINGS_MANAGER manager;
+        BOOST_REQUIRE( manager.LoadProject( pro.GetFullPath() ) );
+
+        BRAID_SETTINGS settings( &manager.Prj().GetProjectFile() );
+        BOOST_CHECK_CLOSE( settings.m_minBendRadius, 4.0, 1e-9 );
+        BOOST_CHECK_CLOSE( settings.m_crossingSlope, 0.3, 1e-9 );
+        BOOST_CHECK_CLOSE( settings.m_crossingLead, 0.25, 1e-9 );
+        BOOST_CHECK_EQUAL( settings.m_fanStyle, 1 );
+        BOOST_CHECK_CLOSE( settings.m_fanMinRadius, 0.7, 1e-9 );
+        BOOST_CHECK_CLOSE( settings.m_fanStagger, 0.5, 1e-9 );
+        BOOST_CHECK_CLOSE( settings.m_fanHandle, 0.4, 1e-9 );
+        BOOST_CHECK_CLOSE( settings.m_fanPadRun, 0.2, 1e-9 );
+
+        BOOST_REQUIRE( manager.UnloadProject( &manager.Prj(), false ) );
+    }
+
+    wxFileName::Rmdir( dir.GetPath(), wxPATH_RMDIR_RECURSIVE );
+
+    // A new bundle starts from them, and gives them back
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+    BRAID_SETTINGS     settings( nullptr );
+
+    settings.m_minBendRadius = 4.0;
+    settings.m_crossingSlope = 0.3;
+    settings.m_crossingLead = 0.25;
+    settings.m_fanStyle = 1;
+    settings.m_fanMinRadius = 0.7;
+    settings.m_fanStagger = 0.5;
+    settings.m_fanHandle = 0.4;
+    settings.m_fanPadRun = 0.2;
+    settings.ApplyTo( *placer );
+
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK_EQUAL( placer->Bundle()->CornerRadius(), (double) pcbIUScale.mmToIU( 4.0 ) );
+    BOOST_CHECK_EQUAL( placer->CrossingSlope(), 0.3 );
+    BOOST_CHECK_EQUAL( placer->CrossingLead(), pcbIUScale.mmToIU( 0.25 ) );
+    BOOST_CHECK( placer->FanParams().m_style == PNS::BRAID_FAN_PARAMS::STYLE::STAIRCASE );
+    BOOST_CHECK_EQUAL( placer->FanMinRadius(), pcbIUScale.mmToIU( 0.7 ) );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_deltaStagger, 0.5 );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_handle, 0.4 );
+    BOOST_CHECK_EQUAL( placer->FanParams().m_padRun, pcbIUScale.mmToIU( 0.2 ) );
+
+    BRAID_SETTINGS back( nullptr );
+    BOOST_CHECK( back.TakeFrom( *placer ) );
+    BOOST_CHECK( back == settings );
+    BOOST_CHECK( !back.TakeFrom( *placer ) );
+
+    m_router.StopRouting();
+}
+
+
+/**
+ * The arrival hint: band B reverses its six nets onto J4.  Met from its other side, J4's row
+ * gives its lanes in the reverse order, so the plan needs no stage at all; the hint says how many
+ * vias that saves, as BRAID_PLAN gives them.
+ */
+BOOST_AUTO_TEST_CASE( BandBArrivalHint )
+{
+    setUp();
+
+    PNS::BRAID_PLACER*       placer = band( wxT( "J3" ), wxT( "J4" ) );
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    BOOST_REQUIRE( bundle && bundle->Plan() );
+
+    const std::vector<int>& start = bundle->Plan()->StartOrder();
+    std::vector<int>        mirrored = bundle->Plan()->TargetOrder();
+
+    std::reverse( mirrored.begin(), mirrored.end() );
+
+    const int now = PNS::BRAID_PLAN( start, bundle->Plan()->TargetOrder(), {} ).ViaCount();
+    const int then = PNS::BRAID_PLAN( start, mirrored, {} ).ViaCount();
+
+    BOOST_TEST_MESSAGE( "band B: " << now << " stage vias as it arrives, " << then
+                        << " from the other side" );
+
+    const std::vector<PNS::BRAID_PLACER::ARRIVAL_HINT> hints = placer->ArrivalHints();
+    const PNS::BRAID_PLACER::ARRIVAL_HINT*              atEnd = nullptr;
+
+    for( const PNS::BRAID_PLACER::ARRIVAL_HINT& hint : hints )
+    {
+        if( hint.m_atEnd )
+            atEnd = &hint;
+    }
+
+    BOOST_REQUIRE( atEnd );
+    BOOST_CHECK_EQUAL( atEnd->m_vias, now );
+    BOOST_CHECK_EQUAL( atEnd->m_mirroredVias, then );
+    BOOST_CHECK_LT( then, now );
+
+    // A full reversal: from the other side, no crossing at all
+    BOOST_CHECK_EQUAL( then, 0 );
+
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Approach" ),
+                                  wxString::Format( wxT( "arriving at the end pads from the other "
+                                                         "side would need %d fewer vias" ),
+                                                    now - then ) ) );
+
+    m_router.StopRouting();
+}
+
+
+/**
+ * No hint where it would not help: band C keeps its order (no stage, so nothing to save by
+ * arriving from the other side), and its underpass's track runs on far past the bundle both ways.
+ */
+BOOST_AUTO_TEST_CASE( BandCNoHint )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J5" ), wxT( "J6" ) );
+
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_REQUIRE_GE( placer->Bundle()->Underpasses().size(), 1 );
+
+    BOOST_CHECK( placer->ArrivalHints().empty() );
+    BOOST_CHECK( placer->UnderpassHints().empty() );
+    BOOST_CHECK( placer->HintText().empty() );
+    BOOST_CHECK( !braidStatusSays( placer, wxT( "Approach" ), wxEmptyString ) );
+    BOOST_CHECK( !braidStatusSays( placer, wxT( "Underpass" ), wxEmptyString ) );
+
+    m_router.StopRouting();
+}
+
+
+/**
+ * The underpass hint: band C's F.Cu track across, cut short so it ends a little north of the
+ * bundle.  Going round that end saves the underpass's vias, two a net; the hint says where and
+ * which way.
+ */
+BOOST_AUTO_TEST_CASE( BandCUnderpassHint )
+{
+    setUp();
+
+    // The F.Cu track across band C, x 82 mm, from y 108 to 132 mm: now from 3 mm north of the
+    // band's middle
+    FOOTPRINT* j5 = m_board->FindFootprintByReference( wxT( "J5" ) );
+    BOOST_REQUIRE( j5 );
+
+    BOX2I column( j5->Pads().front()->GetPosition() );
+
+    for( PAD* pad : j5->Pads() )
+        column.Merge( pad->GetPosition() );
+
+    PCB_TRACK* across = nullptr;
+
+    for( PCB_TRACK* track : m_board->Tracks() )
+    {
+        if( track->Type() == PCB_TRACE_T && track->GetLayer() == F_Cu
+            && track->GetStart().x == pcbIUScale.mmToIU( 82 ) )
+        {
+            across = track;
+        }
+    }
+
+    BOOST_REQUIRE( across );
+
+    const int top = column.Centre().y - pcbIUScale.mmToIU( 3 );
+
+    across->SetStart( VECTOR2I( across->GetStart().x, top ) );
+    m_router.ClearWorld();
+    m_router.SyncWorld();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J5" ), wxT( "J6" ) );
+
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_REQUIRE_GE( placer->Bundle()->Underpasses().size(), 1 );
+
+    const std::vector<PNS::BRAID_PLACER::UNDERPASS_HINT> hints = placer->UnderpassHints();
+
+    BOOST_REQUIRE_EQUAL( hints.size(), 1 );
+
+    const PNS::BRAID_PLACER::UNDERPASS_HINT& hint = hints.front();
+
+    BOOST_TEST_MESSAGE( "underpass hint: at " << hint.m_at << ", track end " << hint.m_trackEnd
+                        << " " << hint.m_endDistance / 1e6 << " mm from the bundle's edge; "
+                        << hint.m_vias << " vias" );
+
+    BOOST_CHECK_EQUAL( hint.m_vias, 2 * (int) placer->Bundle()->Runs().size() );
+    BOOST_CHECK_EQUAL( hint.m_tracks, 1 );
+    BOOST_CHECK_EQUAL( hint.m_trackEnd, VECTOR2I( pcbIUScale.mmToIU( 82 ), top ) );
+    BOOST_CHECK_LE( hint.m_endDistance,
+                    PNS::BRAID_PLACER::UNDERPASS_HINT_WIDTHS * placer->Bundle()->Width() );
+    BOOST_CHECK_LT( std::abs( hint.m_at.x - pcbIUScale.mmToIU( 82 ) ), pcbIUScale.mmToIU( 1 ) );
+
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Underpass" ),
+                                  wxString::Format( wxT( "costs %d vias: going round the end of "
+                                                         "that track" ),
+                                                    hint.m_vias ) ) );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Underpass" ), wxT( "to the north" ) ) );
+
+    m_router.StopRouting();
 }
 
 

@@ -260,6 +260,25 @@ public:
         double m_rampSlope = 1.0;
 
         /**
+         * The least radius the spine's corners are rounded to (IU).  The bundle's own radius
+         * (half its width plus a pitch, the least that keeps the inner lane clear) when that is
+         * larger: 0 (the default) is the bundle's own.
+         */
+        int m_minCornerRadius = 0;
+
+        /**
+         * How steeply nets cross lanes in a stage window, as a fraction of the steepest slope
+         * the spacing allows (two lanes a pitch apart, both sloped, stay a track width plus the
+         * clearance apart).  0.9 (the default, also the most) keeps a tenth to spare; less is a
+         * longer crossing.
+         */
+        double m_crossingSlope = 0.9;
+
+        /// A stage window's straight lead before and after its vias, beyond what keeps the
+        /// crossing clear of them (IU): 0 (the default) adds nothing.
+        int m_crossingLead = 0;
+
+        /**
          * How much further than a via's clearance to a track (IU) the lanes hold the via
          * pitch before they close.  Negative (the default) is half a track width.
          */
