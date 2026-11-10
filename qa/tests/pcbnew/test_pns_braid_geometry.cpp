@@ -850,21 +850,26 @@ std::string fanStyleAsked( PNS::BRAID_PLACER* aPlacer )
  * band, SPINES seeded spines through the real placer; every one judged.  Prints the rates per
  * band and per kind (tagged aTag); any violation fails.
  */
-void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aTag )
+/// A band of a test board for the stress test: its name, and the parts it runs between.
+struct STRESS_BAND
+{
+    const char* m_name;
+    const char* m_from;
+    const char* m_to;
+};
+
+
+void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aTag,
+             const std::vector<STRESS_BAND>& aBands = { { "A", "J1", "J2" }, { "B", "J3", "J4" },
+                                                        { "C", "J5", "J6" } },
+             int aSpines = 240 )
 {
     using CLOCK = std::chrono::steady_clock;
 
-    const int SPINES = 240;
+    const int SPINES = aSpines;
+    int       exitsSeen = 0;
 
-    struct BAND
-    {
-        const char* m_name;
-        const char* m_from;
-        const char* m_to;
-    };
-
-    for( const BAND& band : { BAND{ "A", "J1", "J2" }, BAND{ "B", "J3", "J4" },
-                              BAND{ "C", "J5", "J6" } } )
+    for( const STRESS_BAND& band : aBands )
     {
         aF.setUp( aBoard );
 
@@ -1017,6 +1022,11 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
             {
                 for( const PNS::BRAID_BUNDLE::PROBLEM& p : placer->Bundle()->Problems() )
                     problemKinds[PNS::BRAID_BUNDLE::ProblemName( p.m_kind )]++;
+
+                for( const PNS::BRAID_EXITS::PROBLEM& p : placer->Bundle()->ExitProblems() )
+                    problemKinds[std::string( "exit " ) + PNS::BRAID_EXITS::ProblemName( p.m_kind )]++;
+
+                exitsSeen += (int) placer->Bundle()->Exits().size();
             }
 
             if( v.Violates() )
@@ -1090,7 +1100,8 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
         }
 
         BOOST_TEST_MESSAGE( "  " << spread << " spread round their vias, " << uniform
-                            << " at one pitch throughout" );
+                            << " at one pitch throughout; " << exitsSeen
+                            << " nets left along the way (peel-offs)" );
 
         BOOST_TEST_MESSAGE( "  vertices per bundle: " << ( built ? bodyVertices / built : 0 )
                             << " in the body, " << ( built ? fanVertices / built : 0 )
@@ -1155,42 +1166,53 @@ constexpr int PURE_SPINES = 36;
 std::vector<std::string> pureDigests( GEOMETRY_FIXTURE& aF, const std::vector<int>& aOrder,
                                       bool aCaching, bool aShortCuts )
 {
-    aF.setUp();
+    // Band A of the 2-layer board, then the peel-offs board's bus (three nets leaving each
+    // side): PURE_SPINES spines each, the digests one after the other
+    std::vector<std::string> out;
 
-    PNS::BRAID_PLACER*          placer = aF.begin( wxT( "J1" ), wxT( "J2" ) );
-    const std::vector<VECTOR2I> holes = aF.throughCopper();
-    RNG                         rng( 20261110u );
-    std::vector<std::vector<VECTOR2I>> spines;
-
-    for( int i = 0; i < PURE_SPINES; i++ )
-        spines.push_back( stressSpine( rng, i, aF.m_spineStart, aF.m_spineEnd, holes ) );
-
-    placer->SetProbeCaching( aCaching );
-    placer->SetShortCuts( aShortCuts );
-
-    std::vector<std::string> out( PURE_SPINES );
-
-    for( int i : aOrder )
+    for( const wxString& board : { wxString( wxT( "braid_test/braid_test" ) ),
+                                   wxString( wxT( "braid_peel/braid_peel" ) ) } )
     {
-        // The detour hints are the bundle on show's (hysteresis, by design): the straight
-        // spine first, which passes nothing, so every spine starts with none
-        BOOST_REQUIRE( placer->SetSpine( { aF.m_spineStart, aF.m_spineEnd } ) );
-        BOOST_REQUIRE( placer->Bundle() && placer->Bundle()->Deflections().empty() );
-        BOOST_REQUIRE( placer->SetSpine( spines[i] ) );
-        out[i] = placer->Bundle() && !placer->IsBundleStale()
-                         ? BRAID_QA::DigestText( *placer->Bundle() )
-                         : "none";
+        aF.setUp( board );
 
-        if( std::getenv( "BRAID_QA_PURE_DUMP" ) && placer->Bundle() )
+        PNS::BRAID_PLACER*          placer = aF.begin( wxT( "J1" ), wxT( "J2" ) );
+        const std::vector<VECTOR2I> holes = aF.throughCopper();
+        RNG                         rng( 20261110u );
+        std::vector<std::vector<VECTOR2I>> spines;
+
+        for( int i = 0; i < PURE_SPINES; i++ )
+            spines.push_back( stressSpine( rng, i, aF.m_spineStart, aF.m_spineEnd, holes ) );
+
+        placer->SetProbeCaching( aCaching );
+        placer->SetShortCuts( aShortCuts );
+
+        std::vector<std::string> digests( PURE_SPINES );
+
+        for( int i : aOrder )
         {
-            std::ofstream dump( std::string( std::getenv( "BRAID_QA_PURE_DUMP" ) ) + "_"
-                                + std::to_string( aOrder.front() ) + "_" + std::to_string( i ) );
-            dump << BRAID_QA::DumpText( *placer->Bundle() );
+            // The detour hints are the bundle on show's (hysteresis, by design): the straight
+            // spine first, which passes nothing, so every spine starts with none
+            BOOST_REQUIRE( placer->SetSpine( { aF.m_spineStart, aF.m_spineEnd } ) );
+            BOOST_REQUIRE( placer->Bundle() && placer->Bundle()->Deflections().empty() );
+            BOOST_REQUIRE( placer->SetSpine( spines[i] ) );
+            digests[i] = placer->Bundle() && !placer->IsBundleStale()
+                                 ? BRAID_QA::DigestText( *placer->Bundle() )
+                                 : "none";
+
+            if( std::getenv( "BRAID_QA_PURE_DUMP" ) && placer->Bundle() )
+            {
+                std::ofstream dump( std::string( std::getenv( "BRAID_QA_PURE_DUMP" ) ) + "_"
+                                    + std::to_string( out.size() ) + "_"
+                                    + std::to_string( aOrder.front() ) + "_" + std::to_string( i ) );
+                dump << BRAID_QA::DumpText( *placer->Bundle() );
+            }
         }
+
+        aF.m_router.AbortPlacement();
+        aF.m_router.StopRouting();
+        out.insert( out.end(), digests.begin(), digests.end() );
     }
 
-    aF.m_router.AbortPlacement();
-    aF.m_router.StopRouting();
     return out;
 }
 
@@ -1207,6 +1229,18 @@ BOOST_FIXTURE_TEST_SUITE( PnsBraidGeometry, GEOMETRY_FIXTURE )
 BOOST_AUTO_TEST_CASE( Stress )
 {
     stress( *this, wxT( "braid_test/braid_test" ), "2 layers" );
+}
+
+
+/**
+ * The stress test on the peel-offs board (braid_peel): seeded spines along the bus (band P, three
+ * nets leaving each side) and band Q (a net crossing before it leaves).  Same invariants: the
+ * peels are fan pieces, judged as the fans are.
+ */
+BOOST_AUTO_TEST_CASE( StressPeel )
+{
+    stress( *this, wxT( "braid_peel/braid_peel" ), "peel-offs",
+            { { "P", "J1", "J2" }, { "Q", "J3", "J4" } }, 120 );
 }
 
 
@@ -1952,7 +1986,7 @@ BOOST_AUTO_TEST_CASE( BuildsArePure )
     {
         const std::vector<std::string> again = pureDigests( *this, order, caching, shortCuts );
 
-        for( int i = 0; i < PURE_SPINES; i++ )
+        for( int i = 0; i < (int) first.size(); i++ )
         {
             if( first[i] != again[i] )
             {
@@ -1980,11 +2014,11 @@ BOOST_AUTO_TEST_CASE( BuildsArePure )
         child.push_back( line );
 
     std::remove( file.c_str() );
-    BOOST_REQUIRE_EQUAL( (int) child.size(), PURE_SPINES );
+    BOOST_REQUIRE_EQUAL( child.size(), first.size() );
 
     int differChild = 0;
 
-    for( int i = 0; i < PURE_SPINES; i++ )
+    for( int i = 0; i < (int) first.size(); i++ )
     {
         if( first[i] != child[i] )
         {
@@ -1996,7 +2030,8 @@ BOOST_AUTO_TEST_CASE( BuildsArePure )
 
     int none = (int) std::count( first.begin(), first.end(), std::string( "none" ) );
 
-    BOOST_TEST_MESSAGE( "pure builds: " << PURE_SPINES << " spines (" << none << " gave no bundle), "
+    BOOST_TEST_MESSAGE( "pure builds: " << first.size() << " spines, band A and the peel bus ("
+                        << none << " gave no bundle), "
                         << differ << " differ reversed (cached or not, short cuts or not), " << differChild
                         << " differ in a fresh process" );
     BOOST_CHECK_EQUAL( differ, 0 );

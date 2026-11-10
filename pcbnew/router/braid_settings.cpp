@@ -81,6 +81,9 @@ BRAID_SETTINGS::BRAID_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath
                                               PNS::BRAID_PLACER::MIN_FAN_HANDLE,
                                               PNS::BRAID_PLACER::MAX_FAN_HANDLE ) );
     m_params.emplace_back( new PARAM<double>( "fan_pad_run", &m_fanPadRun, 0.0, 0.0, 100.0 ) );
+    m_params.emplace_back( new PARAM<bool>( "peel_offs", &m_peelOffs, true ) );
+    m_params.emplace_back( new PARAM<int>( "narrowing", &m_narrowing, 0, 0, 1 ) );
+    m_params.emplace_back( new PARAM<double>( "peel_length", &m_peelLength, 0.0, 0.0, 100.0 ) );
 
     // The params exist only now: load them from the parent
     if( aParent )
@@ -107,6 +110,9 @@ void BRAID_SETTINGS::Reset()
     m_fanStagger = defaultFan.m_deltaStagger;
     m_fanHandle = defaultFan.m_handle;
     m_fanPadRun = 0.0;
+    m_peelOffs = true;
+    m_narrowing = 0;
+    m_peelLength = 0.0;
 }
 
 
@@ -127,6 +133,10 @@ void BRAID_SETTINGS::ApplyTo( PNS::BRAID_PLACER& aPlacer ) const
     aPlacer.SetFanStagger( m_fanStagger );
     aPlacer.SetFanHandle( m_fanHandle );
     aPlacer.SetFanPadRun( pcbIUScale.mmToIU( m_fanPadRun ) );
+    aPlacer.SetPeelOffs( m_peelOffs );
+    aPlacer.SetNarrowing( m_narrowing == 1 ? PNS::BRAID_PLACER::NARROWING::FIXED
+                                           : PNS::BRAID_PLACER::NARROWING::FAR_EDGE );
+    aPlacer.SetPeelLength( pcbIUScale.mmToIU( m_peelLength ) );
 }
 
 
@@ -164,6 +174,9 @@ bool BRAID_SETTINGS::TakeFrom( const PNS::BRAID_PLACER& aPlacer )
     take( m_fanStagger, fan.m_deltaStagger );
     take( m_fanHandle, fan.m_handle );
     take( m_fanPadRun, mm( fan.m_padRun ) );
+    take( m_peelOffs, aPlacer.PeelOffs() );
+    take( m_narrowing, aPlacer.Narrowing() == PNS::BRAID_PLACER::NARROWING::FIXED ? 1 : 0 );
+    take( m_peelLength, mm( aPlacer.PeelLengthAsked() ) );
 
     return changed;
 }
@@ -179,5 +192,6 @@ bool BRAID_SETTINGS::operator==( const BRAID_SETTINGS& aOther ) const
            && same( m_crossingLead, aOther.m_crossingLead ) && m_fanStyle == aOther.m_fanStyle
            && same( m_fanMinRadius, aOther.m_fanMinRadius )
            && same( m_fanStagger, aOther.m_fanStagger ) && same( m_fanHandle, aOther.m_fanHandle )
-           && same( m_fanPadRun, aOther.m_fanPadRun );
+           && same( m_fanPadRun, aOther.m_fanPadRun ) && m_peelOffs == aOther.m_peelOffs
+           && m_narrowing == aOther.m_narrowing && same( m_peelLength, aOther.m_peelLength );
 }

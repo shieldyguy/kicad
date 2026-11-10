@@ -654,14 +654,20 @@ BOOST_AUTO_TEST_CASE( BundleReadsLiveCopper )
         BOOST_CHECK( svg.Write() );
     }
 
-    // Finishing the drawing starts editing and commits nothing; finishing again commits it all
-    // at once
+    // Finishing the drawing starts editing and commits nothing.  On this routed board every
+    // net's fan is left out at one end or the other: the bundle connects no net, so finishing
+    // again is refused, in words, and nothing is committed (it used to commit the stubs)
     BOOST_CHECK( !m_router.FixRoute( end, nullptr, true, false ) );
     BOOST_CHECK( placer->IsEditing() );
     BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
-    BOOST_CHECK( m_router.FixRoute( end, nullptr, true, false ) );
+    BOOST_TEST_MESSAGE( "refusal: " << placer->CommitRefusal() << "; " << placer->ConnectedNets()
+                        << " nets connected" );
+    BOOST_CHECK_EQUAL( placer->ConnectedNets(), 0 );
+    BOOST_CHECK( placer->CommitRefusal().Contains( wxT( "no net would be connected" ) ) );
+    BOOST_CHECK( !m_router.FixRoute( end, nullptr, true, false ) );
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+    m_router.AbortPlacement();
     m_router.StopRouting();
-    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
 }
 
 
@@ -1199,9 +1205,10 @@ BOOST_AUTO_TEST_CASE( BandBEditThenCommit )
     const std::vector<VECTOR2I> rounded = placer->Bundle()->RoundedSpine();
     const int                   vias = placer->Bundle()->ViaCount();
 
-    // The status says it is being edited, first
-    BOOST_REQUIRE( !placer->Status( false ).empty() );
-    BOOST_CHECK( placer->Status( false ).front().first == wxT( "Editing" ) );
+    // The status says how many nets it connects, first, then that it is being edited
+    BOOST_REQUIRE_GE( placer->Status( false ).size(), 2 );
+    BOOST_CHECK( placer->Status( false ).front().first == wxT( "Connected" ) );
+    BOOST_CHECK( placer->Status( false )[1].first == wxT( "Editing" ) );
 
     // The mouse moving changes nothing while editing; drawing's undo does nothing either
     BOOST_CHECK( m_router.Move( m_spineEnd + VECTOR2I( 0, pcbIUScale.mmToIU( 3 ) ), nullptr ) );
@@ -3890,6 +3897,429 @@ BOOST_AUTO_TEST_CASE( FanReusedOnMidSpineEdit )
     m_router.AbortPlacement();
     m_router.StopRouting();
 }
+
+
+BOOST_AUTO_TEST_SUITE_END()
+
+
+/**
+ * Peel-offs on their own test board (qa/data/pcbnew/braid_peel, made by make_peel_board.py):
+ * nets leaving the bundle along the way, each to its pad beside the spine, the rest closing
+ * ranks and riding on to the end.
+ */
+BOOST_FIXTURE_TEST_SUITE( PnsBraidPeel, BRAID_TEST_BOARD_FIXTURE )
+
+
+namespace
+{
+
+const wxString PEEL_BOARD = wxT( "braid_peel/braid_peel" );
+
+
+/// The exits of the bundle on show, by net name: side and arclength, for the log.
+void logExits( PNS::BRAID_PLACER* aPlacer )
+{
+    const PNS::BRAID_BUNDLE* bundle = aPlacer->Bundle();
+
+    for( const PNS::BRAID_BUNDLE::EXIT& e : bundle->Exits() )
+    {
+        BOOST_TEST_MESSAGE( "exit " << aPlacer->NetName( e.m_net ) << " "
+                            << PNS::BRAID_EXITS::SideName( e.m_side ) << " at "
+                            << e.m_s / 1e6 << " mm, drawn " << e.m_drawn << ", how "
+                            << (int) e.m_how );
+    }
+}
+
+
+/// The side net aName leaves by in the bundle on show (END when it rides on).
+PNS::BRAID_EXITS::SIDE sideOf( PNS::BRAID_PLACER* aPlacer, const wxString& aName )
+{
+    for( int i = 0; i < (int) aPlacer->BundleNets().size(); i++ )
+    {
+        if( aPlacer->NetName( i ) != aName )
+            continue;
+
+        const PNS::BRAID_BUNDLE::EXIT* e = aPlacer->Bundle()->ExitOf( i );
+        return e ? e->m_side : PNS::BRAID_EXITS::SIDE::END;
+    }
+
+    BOOST_ERROR( "no net " << aName );
+    return PNS::BRAID_EXITS::SIDE::END;
+}
+
+} // namespace
+
+
+BOOST_AUTO_TEST_CASE( BusBand )
+{
+    setUp( PEEL_BOARD );
+
+    PNS::BRAID_PLACER*       placer = band( wxT( "J1" ), wxT( "J2" ) );
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    logExits( placer );
+    picture( placer );
+
+    using SIDE = PNS::BRAID_EXITS::SIDE;
+
+    for( const char* net : { "P1", "P2", "P3" } )
+        BOOST_CHECK( sideOf( placer, net ) == SIDE::LEFT );
+
+    for( const char* net : { "P8", "P9", "P10" } )
+        BOOST_CHECK( sideOf( placer, net ) == SIDE::RIGHT );
+
+    for( const char* net : { "P4", "P5", "P6", "P7" } )
+        BOOST_CHECK( sideOf( placer, net ) == SIDE::END );
+
+    BOOST_CHECK( bundle->ExitProblems().empty() );
+    BOOST_CHECK( bundle->FanGaps().empty() );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK_EQUAL( placer->ConnectedNets(), 10 );
+
+    // Accepted, in one go
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_CHECK( placer->IsEditing() );
+    BOOST_CHECK( placer->CommitRefusal().IsEmpty() );
+    BOOST_CHECK( m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+}
+
+
+
+BOOST_AUTO_TEST_CASE( CrossingBand )
+{
+    setUp( PEEL_BOARD );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    logExits( placer );
+    picture( placer );
+
+    // Q4, from the middle, crosses Q1-Q3 in a stage that ends before it leaves on the left
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    BOOST_CHECK( sideOf( placer, wxT( "Q4" ) ) == PNS::BRAID_EXITS::SIDE::LEFT );
+    BOOST_REQUIRE_EQUAL( bundle->Exits().size(), 1 );
+    BOOST_REQUIRE_EQUAL( bundle->Windows().size(), 1 );
+    BOOST_CHECK_LT( bundle->Windows().front().m_s1, bundle->Exits().front().m_s );
+    BOOST_CHECK( bundle->ExitProblems().empty() );
+    BOOST_CHECK_EQUAL( placer->ConnectedNets(), 6 );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    m_router.StopRouting();
+}
+
+
+BOOST_AUTO_TEST_CASE( InsideBand )
+{
+    setUp( PEEL_BOARD );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J5" ), wxT( "J6" ) );
+
+    logExits( placer );
+    picture( placer );
+
+    // B.Cu under the bundle leaves room for R4's stage only near the end: R4 would leave from
+    // inside the bundle; it is reported, in words, and left out at its exit, nothing drawn
+    // through the other lanes; the rest is accepted
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+    int                      inside = 0;
+
+    for( const PNS::BRAID_EXITS::PROBLEM& p : bundle->ExitProblems() )
+        inside += p.m_kind == PNS::BRAID_EXITS::PROBLEM_KIND::INSIDE;
+
+    BOOST_CHECK_EQUAL( inside, 1 );
+    BOOST_REQUIRE_EQUAL( bundle->Exits().size(), 1 );
+    BOOST_CHECK( !bundle->Exits().front().m_drawn );
+
+    bool said = false;
+
+    for( const auto& [at, text] : placer->ExitProblemText() )
+    {
+        BOOST_TEST_MESSAGE( "exit problem: " << text );
+        said |= text.Contains( wxT( "R4 would have to leave from inside the bundle: R1, R2 and "
+                                    "R3 are outside it" ) );
+    }
+
+    BOOST_CHECK( said );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK_EQUAL( placer->ConnectedNets(), 4 );
+    BOOST_CHECK( placer->CommitRefusal().IsEmpty() );
+    m_router.StopRouting();
+}
+
+
+BOOST_AUTO_TEST_CASE( HopAndWalledBand )
+{
+    setUp( PEEL_BOARD );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J7" ), wxT( "J8" ) );
+
+    logExits( placer );
+    picture( placer );
+
+    // S4's peel hops the F.Cu wall through B.Cu; S3's pad is walled in on both layers: left out
+    // at its exit, named; nothing collides, and accepting is not refused for it
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    BOOST_CHECK( sideOf( placer, wxT( "S4" ) ) == PNS::BRAID_EXITS::SIDE::RIGHT );
+    BOOST_CHECK( sideOf( placer, wxT( "S3" ) ) == PNS::BRAID_EXITS::SIDE::RIGHT );
+
+    for( const PNS::BRAID_BUNDLE::EXIT& e : bundle->Exits() )
+    {
+        if( placer->NetName( e.m_net ) == wxT( "S4" ) )
+            BOOST_CHECK( e.m_how == PNS::BRAID_BUNDLE::FAN_HOW::HOP );
+        else
+            BOOST_CHECK( e.m_how == PNS::BRAID_BUNDLE::FAN_HOW::NONE );
+    }
+
+    BOOST_REQUIRE_EQUAL( bundle->FanGaps().size(), 1 );
+    BOOST_CHECK( bundle->FanGaps().front().m_peel );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK_EQUAL( placer->ConnectedNets(), 3 );
+    BOOST_CHECK( placer->CommitRefusal().IsEmpty() );
+    m_router.StopRouting();
+}
+
+
+
+/**
+ * A castellated header: each net has two pads on J9.  The far end is J10, never the twin on the
+ * start pad's own part, with peel-offs on or off; every net connected, and the status says so
+ * first.
+ */
+BOOST_AUTO_TEST_CASE( TwinPadsGoToTheFarEnd )
+{
+    setUp( PEEL_BOARD );
+
+    for( bool peel : { true, false } )
+    {
+        BOOST_TEST_CONTEXT( "peel-offs " << peel )
+        {
+            PNS::BRAID_PLACER* placer = band( wxT( "J9" ), wxT( "J10" ) );
+
+            if( !peel )
+            {
+                BOOST_CHECK( placer->SetPeelOffs( false ) );
+                m_router.Move( m_spineEnd, nullptr );
+            }
+
+            BOOST_REQUIRE( placer->Bundle() );
+            BOOST_REQUIRE_EQUAL( placer->Destinations().size(), 4 );
+
+            for( const PNS::BRAID_PLACER::DESTINATION& d : placer->Destinations() )
+            {
+                BOOST_REQUIRE( d.m_pad && d.m_pad->Parent() );
+                const PAD* pad = static_cast<const PAD*>( d.m_pad->Parent() );
+                BOOST_CHECK_EQUAL( pad->GetParentFootprint()->GetReference(), wxT( "J10" ) );
+            }
+
+            BOOST_CHECK_EQUAL( placer->ConnectedNets(), 4 );
+            BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+
+            const auto status = placer->Status();
+            BOOST_REQUIRE( !status.empty() );
+            BOOST_CHECK_EQUAL( status.front().first, wxT( "Connected" ) );
+            BOOST_CHECK_EQUAL( status.front().second, wxT( "4 of 4 nets connected" ) );
+
+            m_router.StopRouting();
+        }
+    }
+}
+
+
+/**
+ * The bus drawn only halfway, past U1: P1-P3 leave there; the rest end at pads the spine passes
+ * nowhere near, said in words ("not reached"), not drawn across the board.
+ */
+BOOST_AUTO_TEST_CASE( DestinationsNotReached )
+{
+    setUp( PEEL_BOARD );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+
+    const VECTOR2I half( pcbIUScale.mmToIU( 105 ), m_spineStart.y );
+
+    BOOST_REQUIRE( placer->SetSpine( { m_spineStart, half } ) );
+    BOOST_REQUIRE( placer->Bundle() );
+
+    BOOST_CHECK_EQUAL( placer->Bundle()->Runs().size(), 3 );
+    BOOST_CHECK_EQUAL( placer->NotReached().size(), 7 );
+    BOOST_CHECK_EQUAL( placer->ConnectedNets(), 3 );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+
+    const wxString text = placer->DestinationText();
+
+    BOOST_TEST_MESSAGE( "destinations: " << text );
+    BOOST_CHECK( text.Contains( wxT( "P10 ends at U2 pad 1" ) ) );
+    BOOST_CHECK( text.Contains( wxT( "not reached" ) ) );
+    BOOST_CHECK( placer->Status().front().second == wxT( "3 of 10 nets connected" ) );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
+
+namespace
+{
+
+/// Net aName's exit in the bundle on show, or null.
+const PNS::BRAID_BUNDLE::EXIT* exitNamed( PNS::BRAID_PLACER* aPlacer, const wxString& aName )
+{
+    for( int i = 0; i < (int) aPlacer->BundleNets().size(); i++ )
+    {
+        if( aPlacer->NetName( i ) == aName )
+            return aPlacer->Bundle()->ExitOf( i );
+    }
+
+    return nullptr;
+}
+
+
+PNS::NET_HANDLE netNamed( PNS::BRAID_PLACER* aPlacer, const wxString& aName )
+{
+    for( int i = 0; i < (int) aPlacer->BundleNets().size(); i++ )
+    {
+        if( aPlacer->NetName( i ) == aName )
+            return aPlacer->BundleNets()[i];
+    }
+
+    return nullptr;
+}
+
+} // namespace
+
+
+/**
+ * The peel handle: P1's exit dragged along the spine is one edit step, the bundle following
+ * every frame; undone, the exit is back.  Dragged past its side's last legal spot toward the
+ * end, P1 rides to the end; undone again.  Escape mid-drag puts it back.
+ */
+BOOST_AUTO_TEST_CASE( PeelHandleIsOneEditStep )
+{
+    setUp( PEEL_BOARD );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+
+    const std::vector<PNS::BRAID_PLACER::PEEL_HANDLE> handles = placer->PeelHandles();
+    BOOST_REQUIRE_EQUAL( handles.size(), 6 );
+
+    const PNS::NET_HANDLE p1 = netNamed( placer, wxT( "P1" ) );
+    const double          s0 = exitNamed( placer, wxT( "P1" ) )->m_s;
+    const int             undos = placer->UndoSteps();
+
+    // The handle is off the bundle's lane-0 edge, near where P1 leaves
+    const PNS::BRAID_PLACER::PEEL_HANDLE* h = nullptr;
+
+    for( const auto& handle : handles )
+        h = handle.m_net == p1 ? &handle : h;
+
+    BOOST_REQUIRE( h );
+    BOOST_CHECK( h->m_side == PNS::BRAID_EXITS::SIDE::LEFT );
+    BOOST_CHECK_LT( h->m_hi, placer->Bundle()->Length() );
+
+    // Drag it 2 mm earlier, a frame per 0.1 mm, the cursor wobbling off the spine (later, it
+    // would stop a peel length short of P2's exit)
+    BOOST_REQUIRE( placer->BeginEditStep() );
+    BOOST_REQUIRE( placer->BeginPeelDrag( p1 ) );
+
+    const PNS::BRAID_BUNDLE* base = placer->Bundle();
+    double                   worstMs = 0.0;
+
+    for( int k = 1; k <= 20; k++ )
+    {
+        const VECTOR2I at = base->PointAt( s0 - pcbIUScale.mmToIU( 0.1 ) * k,
+                                           -pcbIUScale.mmToIU( 2.0 + 0.1 * ( k % 3 ) ) );
+        const auto     t0 = std::chrono::steady_clock::now();
+
+        placer->DragPeelTo( at );
+        worstMs = std::max( worstMs, std::chrono::duration<double, std::milli>(
+                                             std::chrono::steady_clock::now() - t0 ).count() );
+    }
+
+    placer->EndPeelDrag( true );
+    BOOST_CHECK( placer->EndEditStep() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), undos + 1 );
+
+    BOOST_TEST_MESSAGE( "bus band peel drag: worst frame " << worstMs << " ms" );
+
+    BOOST_REQUIRE( exitNamed( placer, wxT( "P1" ) ) );
+
+    const double s1 = exitNamed( placer, wxT( "P1" ) )->m_s;
+    BOOST_CHECK_CLOSE( s0 - s1, pcbIUScale.mmToIU( 2.0 ), 12.0 );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+
+    // Its side's order is kept: P2 still after it
+    BOOST_REQUIRE( exitNamed( placer, wxT( "P2" ) ) );
+    BOOST_CHECK_GE( exitNamed( placer, wxT( "P2" ) )->m_s, s1 );
+
+    BOOST_REQUIRE( placer->UndoEdit() );
+    BOOST_REQUIRE( exitNamed( placer, wxT( "P1" ) ) );
+    BOOST_CHECK_CLOSE( exitNamed( placer, wxT( "P1" ) )->m_s, s0, 1e-9 );
+
+    // To the end: P1 rides on, one step; undone
+    BOOST_REQUIRE( placer->BeginEditStep() );
+    BOOST_REQUIRE( placer->BeginPeelDrag( p1 ) );
+    placer->DragPeelTo( placer->Bundle()->PointAt( placer->Bundle()->Length(), 0 ) );
+    BOOST_CHECK( placer->PeelDragAtEnd() );
+    placer->EndPeelDrag( true );
+    BOOST_CHECK( placer->EndEditStep() );
+    BOOST_CHECK( exitNamed( placer, wxT( "P1" ) ) == nullptr );
+    BOOST_CHECK( placer->UndoEdit() );
+    BOOST_REQUIRE( exitNamed( placer, wxT( "P1" ) ) );
+
+    // Cancelled mid-drag: nothing changes, no step
+    const int steps = placer->UndoSteps();
+
+    BOOST_REQUIRE( placer->BeginEditStep() );
+    BOOST_REQUIRE( placer->BeginPeelDrag( p1 ) );
+    placer->DragPeelTo( placer->Bundle()->PointAt( s0 + pcbIUScale.mmToIU( 1.5 ),
+                                                   -pcbIUScale.mmToIU( 2 ) ) );
+    placer->EndPeelDrag( false );
+    placer->CancelEditStep();
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), steps );
+    BOOST_REQUIRE( exitNamed( placer, wxT( "P1" ) ) );
+    BOOST_CHECK_CLOSE( exitNamed( placer, wxT( "P1" ) )->m_s, s0, 1e-9 );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
+/**
+ * Peel-offs off is the bundle of before: on band A of the 2-layer board (every net to the end
+ * anyway) the bundle on and off is the same, digest for digest; on the bus, off, no net leaves.
+ */
+BOOST_AUTO_TEST_CASE( PeelOffsOffIsToday )
+{
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+    const std::string  on = BRAID_QA::DigestText( *placer->Bundle() );
+
+    BOOST_CHECK( !placer->Bundle()->PeelsOff() );
+    BOOST_CHECK( placer->SetPeelOffs( false ) );
+    BOOST_REQUIRE( m_router.Move( m_spineEnd, nullptr ) );
+    BOOST_CHECK_EQUAL( BRAID_QA::DigestText( *placer->Bundle() ), on );
+    m_router.StopRouting();
+
+    setUp( PEEL_BOARD );
+    placer = band( wxT( "J1" ), wxT( "J2" ) );
+    BOOST_CHECK( placer->Bundle()->PeelsOff() );
+    BOOST_CHECK( placer->SetPeelOffs( false ) );
+    BOOST_REQUIRE( m_router.Move( m_spineEnd, nullptr ) );
+    BOOST_CHECK( !placer->Bundle()->PeelsOff() );
+    BOOST_CHECK( placer->Bundle()->Exits().empty() );
+    m_router.StopRouting();
+}
+
 
 
 BOOST_AUTO_TEST_SUITE_END()

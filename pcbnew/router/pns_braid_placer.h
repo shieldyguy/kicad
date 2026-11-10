@@ -656,6 +656,144 @@ public:
     double LastBundleMs() const { return m_bundleMs; }
     double LastCollisionMs() const { return m_collisionMs; }
 
+    // ---- Peel-offs: nets leaving along the way ----
+
+    using NARROWING = BRAID_BUNDLE::PARAMS::PEEL_PARAMS::NARROWING;
+
+    /**
+     * Nets leave along the way (on by default): each net's destination is its pad beside the
+     * spine that the spine passes first (within DestinationReach() of it), else as before its
+     * pad nearest the spine's end; a net whose destination is beside the spine peels off there
+     * (BRAID_BUNDLE::PARAMS::m_peel).  Off, every net rides to its pad nearest the spine's end,
+     * the bundle as it was before peel-offs.  Rebuilds; one edit step while editing.  False for
+     * no change.
+     */
+    bool SetPeelOffs( bool aOn );
+    bool PeelOffs() const { return m_peelOffs; }
+
+    /// What the nets still in the bundle do where one leaves (BRAID_BUNDLE).  Rebuilds; one
+    /// edit step while editing.  False for no change.
+    bool SetNarrowing( NARROWING aNarrowing );
+    NARROWING Narrowing() const { return m_narrowing; }
+
+    /**
+     * Same-side exits at least this far apart along the spine (IU); 0 (the default) is three
+     * track pitches.  Rebuilds; one edit step while editing.  False for no change.
+     */
+    bool SetPeelLength( int aLength );
+    int  PeelLengthAsked() const { return m_peelLength; }
+
+    /// The peel length in use (IU): as asked, or the bundle's own.
+    int PeelLength() const;
+
+    /// How near the spine a pad must lie to be a destination along the way (IU).
+    static constexpr int DEFAULT_DESTINATION_REACH = 12000000;
+
+    bool SetDestinationReach( int aReach );
+    int  DestinationReach() const { return m_destReach; }
+
+    /// Where a net leaves, as the user asks: where the router puts it, at the spine's end, or
+    /// at an arclength along the bundle's rounded spine.
+    enum class EXIT_AT
+    {
+        AUTO,
+        END,
+        ALONG
+    };
+
+    /**
+     * Ask net aNet to leave as aAt says (ALONG: at aS along the bundle's rounded spine, which it
+     * takes as near as the order of its side's exits allows).  One edit step while editing.
+     * False for no change, a net not in the bundle, or ALONG for a net riding to the end.
+     */
+    bool SetExit( NET_HANDLE aNet, EXIT_AT aAt, double aS = 0.0 );
+
+    /// Each bundle net's destination: the pad it is built to, and whether it lies along the way.
+    struct DESTINATION
+    {
+        ITEM*    m_pad = nullptr;
+        VECTOR2I m_pos;
+        bool     m_beside = false;   ///< Chosen as the first pad beside the spine.
+        bool     m_toEnd = false;    ///< The user sent the net to the end.
+        bool     m_joined = false;   ///< Already joined to its start pad by copper (the net is
+                                     ///< routed: no other pad was left).
+    };
+
+    /// By bundle net index, for the bundle on show.
+    const std::vector<DESTINATION>& Destinations() const { return m_dests; }
+
+    /// A pad in words: "J7 pad 3 (C2)".
+    wxString PadWords( const ITEM* aPad ) const { return padText( aPad ); }
+
+    /// A bundle net's name by its index ("#3" when it has none).
+    wxString NetName( int aIndex ) const;
+
+    /// What the exits cannot have, in words, with where (arclength) for the canvas marks.
+    std::vector<std::pair<double, wxString>> ExitProblemText() const;
+
+    /// The peel handle of a net leaving by a side: where it sits (just off the bundle's edge at
+    /// its exit) and the stretch of spine it may be dragged along.
+    struct PEEL_HANDLE
+    {
+        NET_HANDLE         m_net = nullptr;
+        int                m_index = -1;     ///< Bundle net index.
+        VECTOR2I           m_pos;
+        double             m_s = 0.0;        ///< Its exit.
+        double             m_lo = 0.0;       ///< The earliest it may go: not past the exit of
+        double             m_hi = 0.0;       ///< its side before it; the latest, the next's.
+        BRAID_EXITS::SIDE  m_side = BRAID_EXITS::SIDE::END;
+    };
+
+    /// One per net leaving by a side that may be dragged somewhere (along, or to the end).
+    std::vector<PEEL_HANDLE> PeelHandles() const;
+
+    /**
+     * Start dragging aNet's exit (while editing, in an edit step): what it may snap to is worked
+     * out from the bundle on show.  False for a net with no handle.
+     */
+    bool BeginPeelDrag( NET_HANDLE aNet );
+
+    bool IsPeelDragging() const { return m_peelDragNet != nullptr; }
+
+    NET_HANDLE PeelDragNet() const { return m_peelDragNet; }
+
+    /**
+     * The drag is at aP: the exit snaps to the legal spot along the spine nearest it (every
+     * PEEL_SNAP_PITCHES track pitches, not past its side's exits before and after it), or, at
+     * the spine's end or beyond, to the end; the bundle for each spot is built once and kept
+     * for the drag.  True when the bundle on show changed.
+     */
+    bool DragPeelTo( const VECTOR2I& aP );
+
+    static constexpr double PEEL_SNAP_PITCHES = 1.0;
+
+    /// Where the drag has the exit: along (its arclength) or at the end.
+    bool   PeelDragAtEnd() const { return m_peelDragEnd; }
+    double PeelDragS() const { return m_peelDragS; }
+
+    /// End the drag: keep where it went, or with aKeep false put the exit back.
+    void EndPeelDrag( bool aKeep );
+
+    /// The exits in words for the status: "P1 left 12.3 mm to U1 pad 1, ...".
+    wxString ExitText() const;
+
+    /// Nets of the bundle on show reaching both their pads (neither end left out).
+    int ConnectedNets() const;
+
+    /// A net whose destination lies further than DestinationReach() from the spine: not built.
+    struct NOT_REACHED
+    {
+        NET_HANDLE m_net = nullptr;
+        ITEM*      m_pad = nullptr;
+        double     m_off = 0.0;    ///< Its distance from the spine as drawn (IU).
+    };
+
+    const std::vector<NOT_REACHED>& NotReached() const { return m_notReached; }
+
+    /// Every net's destination in words: "P1 to U1 pad 1 (along the way), ..., B7 ends at R12
+    /// pad 1, 31.0 mm from the spine: not reached".
+    wxString DestinationText() const;
+
 private:
     struct BUNDLE_PAD
     {
@@ -723,6 +861,8 @@ private:
         bool                          m_stale = false;
         double                        m_bundleMs = 0.0;
         double                        m_collisionMs = 0.0;
+        std::vector<DESTINATION>      m_dests;
+        std::vector<NOT_REACHED>      m_notReached;
     };
 
     SHOWN takeShown();
@@ -748,6 +888,12 @@ private:
         int                                                 m_minBendRadius = 0;
         double                                              m_crossingSlope = 0.9;  ///< Asked.
         int                                                 m_crossingLead = 0;
+        bool                                                m_peelOffs = true;
+        NARROWING                                           m_narrowing = NARROWING::FAR_EDGE;
+        int                                                 m_peelLength = 0;
+        int                                                 m_destReach = 0;
+        std::map<NET_HANDLE, double>                        m_peelNudges;
+        std::set<NET_HANDLE>                                m_peelToEnd;
         SHOWN                                               m_shown;
     };
 
@@ -927,6 +1073,53 @@ private:
 
     /// The hints last traced, so a hint is traced once, not every frame.
     mutable wxString                                    m_hintsTraced;
+
+    // Peel-offs
+    bool                                                m_peelOffs = true;
+    NARROWING                                           m_narrowing = NARROWING::FAR_EDGE;
+    int                                                 m_peelLength = 0;
+    int                                                 m_destReach = DEFAULT_DESTINATION_REACH;
+    std::map<NET_HANDLE, double>                        m_peelNudges;   ///< Asked, per net.
+    std::set<NET_HANDLE>                                m_peelToEnd;    ///< Sent to the end.
+    std::vector<DESTINATION>                            m_dests;        ///< Of the bundle on show.
+    std::vector<NOT_REACHED>                            m_notReached;   ///< Of the bundle on show.
+
+    // A peel drag: the net, the bundle it began from, each spot's bundle built so far
+    NET_HANDLE                                          m_peelDragNet = nullptr;
+    std::shared_ptr<BRAID_BUNDLE>                       m_peelDragBase;
+    PEEL_HANDLE                                         m_peelDragHandle;
+    double                                              m_peelDragWanted = 0.0;
+    std::map<long long, SHOWN>                          m_peelDragShown;   ///< By spot; -1 end.
+    std::map<NET_HANDLE, double>                        m_peelDragNudgesBefore;
+    std::set<NET_HANDLE>                                m_peelDragToEndBefore;
+    bool                                                m_peelDragEnd = false;
+    double                                              m_peelDragS = 0.0;
+    long long                                           m_peelDragSpot = 0;
+
+    /**
+     * The pad of aNet, other than aExcept, that is its destination along aSpine: with peel-offs,
+     * the first the spine passes of those within DestinationReach() of it (pads on the front
+     * layer before others); else, or when none is, findEndPad()'s.  aBeside says which.
+     */
+    bool findDestination( NET_HANDLE aNet, const ITEM* aExcept,
+                          const std::vector<VECTOR2I>& aSpine, const LAYERS& aLayers,
+                          VECTOR2I& aPos, ITEM** aItem, bool& aBeside ) const;
+
+    /// A pad that can be no destination for the net leaving aStart: aStart itself, a pad on
+    /// the same part (a twin), one aConnected holds (already joined by copper), or no pad.
+    bool notDestination( const ITEM* aStart, const ITEM* aPad,
+                         const std::set<const ITEM*>& aConnected ) const;
+
+    /// findEndPad() among the pads not in aConnected.
+    bool findEndPadOf( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear, int aLayer,
+                       VECTOR2I& aPos, ITEM** aItem, int aOther,
+                       const std::set<const ITEM*>& aConnected ) const;
+
+    /// The pads the copper touching aStart already joins to it (through the world's joints).
+    std::set<const ITEM*> connectedPads( const ITEM* aStart ) const;
+
+    /// Set a peel-off value: rebuild and an edit step.
+    void peelChanged( const wxString& aWhat );
 
     /// Set aFan as the fans' shape: rebuild and an edit step; false when it is the same.
     bool setFan( const BRAID_FAN_PARAMS& aFan, const wxString& aWhat );

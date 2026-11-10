@@ -73,6 +73,9 @@ public:
     double m_fanStagger;    ///< BRAID_FAN_PARAMS::m_deltaStagger.
     double m_fanHandle;     ///< BRAID_FAN_PARAMS::m_handle.
     double m_fanPadRun;     ///< mm; BRAID_FAN_PARAMS::m_padRun.
+    bool   m_peelOffs;      ///< Nets leave along the way (on by default).
+    int    m_narrowing;     ///< 0 close ranks (the far edge straight), 1 fixed lanes.
+    double m_peelLength;    ///< mm between same-side exits; 0: three track pitches.
 };
 
 #endif // BRAID_SETTINGS_H

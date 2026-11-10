@@ -280,6 +280,9 @@ private:
 
     std::vector<BRAID_VIA_HANDLE>  m_braidVias;
     PNS::NET_HANDLE                m_braidRegroupNet = nullptr; // Net whose via is dragged
+
+    // Peel handles (peel-offs): one per net leaving by a side, after the dive vias
+    std::vector<BRAID_VIA_HANDLE>  m_braidPeels;
     std::unique_ptr<BRAID_OVERLAY> m_braidOverlay;    // Via handles, lit targets, marks
     int                            m_braidMarks = 0;  // Marks last drawn, for the trace
 
