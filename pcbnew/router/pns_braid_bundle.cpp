@@ -1428,24 +1428,82 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
     std::vector<VECTOR2D> fitted = spine;
     fitSpine( fitted, m_radius, nullptr );
 
-    auto orderAcross =
-            []( const std::vector<PAD_END>& aPads, const VECTOR2D& aOrigin, const VECTOR2D& aT )
+    // Pads across the spine: in groups of pads tied across (PARAMS::m_tieAcross), each pad's
+    // distance from the body (aAway: -1 at the start, whose pads are behind it, +1 at the end)
+    struct ACROSS_KEY
+    {
+        double m_across;
+        double m_away;
+        bool   m_back;
+        int    m_net;
+        int    m_group;
+    };
+
+    const double tieAcross = std::max( 0.0, m_params.m_tieAcross ) * trackPitch;
+
+    auto keysAcross =
+            [&]( const std::vector<PAD_END>& aPads, const VECTOR2D& aOrigin, const VECTOR2D& aT,
+                 double aAway )
             {
-                VECTOR2D n = leftNormal( aT );
-                std::vector<std::tuple<double, double, int>> keyed;
+                VECTOR2D                n = leftNormal( aT );
+                std::vector<ACROSS_KEY> keys;
 
                 for( const PAD_END& pad : aPads )
                 {
                     VECTOR2D d = VECTOR2D( pad.m_pos ) - aOrigin;
-                    keyed.emplace_back( d.Dot( n ), d.Dot( aT ), pad.m_net );
+                    keys.push_back( { d.Dot( n ), aAway * d.Dot( aT ), !pad.m_onFront, pad.m_net,
+                                      0 } );
                 }
 
-                std::sort( keyed.begin(), keyed.end() );
+                std::sort( keys.begin(), keys.end(),
+                           []( const ACROSS_KEY& aA, const ACROSS_KEY& aB )
+                           {
+                               return std::tie( aA.m_across, aA.m_away, aA.m_back, aA.m_net )
+                                      < std::tie( aB.m_across, aB.m_away, aB.m_back, aB.m_net );
+                           } );
+
+                // A group runs from its first pad to the last nearer than a tie to it
+                for( size_t i = 1, first = 0; i < keys.size(); i++ )
+                {
+                    if( keys[i].m_across - keys[first].m_across >= tieAcross )
+                        first = i;
+
+                    keys[i].m_group = keys[i - 1].m_group + ( first == i ? 1 : 0 );
+                }
+
+                return keys;
+            };
+
+    // The order across: tied pads as their nets go in aOther (none crossing), else nearest the
+    // body first, the front layer first, then by net: nothing the spine's direction decides
+    auto orderOf =
+            []( std::vector<ACROSS_KEY> aKeys, const std::vector<int>& aOther )
+            {
+                std::map<int, int> rank;
+
+                for( int i = 0; i < (int) aOther.size(); i++ )
+                    rank[aOther[i]] = i;
+
+                auto rankOf =
+                        [&]( int aNet )
+                        {
+                            auto it = rank.find( aNet );
+                            return it == rank.end() ? std::numeric_limits<int>::max() : it->second;
+                        };
+
+                std::stable_sort( aKeys.begin(), aKeys.end(),
+                                  [&]( const ACROSS_KEY& aA, const ACROSS_KEY& aB )
+                                  {
+                                      return std::make_tuple( aA.m_group, rankOf( aA.m_net ),
+                                                              aA.m_away, aA.m_back, aA.m_net )
+                                             < std::make_tuple( aB.m_group, rankOf( aB.m_net ),
+                                                                aB.m_away, aB.m_back, aB.m_net );
+                                  } );
 
                 std::vector<int> order;
 
-                for( const std::tuple<double, double, int>& key : keyed )
-                    order.push_back( std::get<2>( key ) );
+                for( const ACROSS_KEY& key : aKeys )
+                    order.push_back( key.m_net );
 
                 return order;
             };
@@ -1457,9 +1515,16 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
             [&]()
             {
                 PHASE_TIMER timer( PH_PLAN );
-                startOrder = orderAcross( aStart, fitted.front(), unit( fitted[1] - fitted[0] ) );
-                targetOrder = orderAcross( aEnd, fitted.back(),
-                                           unit( fitted.back() - fitted[fitted.size() - 2] ) );
+                const std::vector<ACROSS_KEY> startKeys =
+                        keysAcross( aStart, fitted.front(), unit( fitted[1] - fitted[0] ), -1.0 );
+                const std::vector<ACROSS_KEY> endKeys =
+                        keysAcross( aEnd, fitted.back(),
+                                    unit( fitted.back() - fitted[fitted.size() - 2] ), 1.0 );
+
+                // The end's ties by geometry alone; the start's after the end, the end's after
+                // the start: ties at one end follow the other, ties at both agree
+                startOrder = orderOf( startKeys, orderOf( endKeys, {} ) );
+                targetOrder = orderOf( endKeys, startOrder );
 
                 // Due is uniform for now: stages go in group order
                 m_plan = std::make_unique<BRAID_PLAN>( startOrder, targetOrder,

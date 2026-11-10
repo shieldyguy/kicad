@@ -297,6 +297,14 @@ public:
         bool m_uniformIfItFits = false;
 
         /**
+         * Pads nearer each other across the spine than this many track pitches are tied: their
+         * order is not the spine's direction to decide.  Tied pads go in the order of their nets
+         * at the other end (no crossing between them), else nearest the body first, front layer
+         * first, then by net.  1 (the default) is one track pitch.
+         */
+        double m_tieAcross = 1.0;
+
+        /**
          * Lanes at the via pitch at the body's start ([0]) and end ([1]), the fans meeting them
          * spread.  A fan's hop to the other layer puts a via out of a lane's end, which needs a
          * via's room beside it.  Normally left to the bundle (m_spreadEndsForFans).
