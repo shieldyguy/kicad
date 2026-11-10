@@ -254,6 +254,15 @@ double toMm( double aIU )
 }
 
 
+/// Millimetres in words, to a tenth of a mm
+std::string mmText( double aMm )
+{
+    char buf[32];
+    std::snprintf( buf, sizeof( buf ), "%.1f", aMm );
+    return buf;
+}
+
+
 json pointJson( const VECTOR2I& aP )
 {
     return json::array( { aP.x / 1e6, aP.y / 1e6 } );
@@ -778,7 +787,9 @@ private:
                                     << step.dump() << ": "
                                     << ( !ok                          ? "FAILED: " + stepWhy
                                          : result.contains( "skipped" ) ? std::string( "skipped (accepted)" )
-                                                                        : std::string( "ok" ) ) );
+                                         : result.contains( "warning" )
+                                                 ? "ok, but " + result["warning"].get<std::string>()
+                                                 : std::string( "ok" ) ) );
 
                 if( !ok )
                 {
@@ -1087,6 +1098,30 @@ private:
             }
 
             aResult["nudged_mm"] = toMm( m_placer->Bundle()->StageNudge( stage - 1 ) );
+            aResult["asked_mm"] = mm;
+
+            // (hero finding 1) A nudge that lands short says what stopped it
+            for( const PNS::BRAID_BUNDLE::NUDGE_NOTE& note : m_placer->Bundle()->NudgeNotes() )
+            {
+                if( note.m_stage != stage - 1 )
+                    continue;
+
+                if( note.m_stop != PNS::BRAID_BUNDLE::NUDGE_STOP::NONE )
+                {
+                    aResult["stopped_by"] = PNS::BRAID_BUNDLE::NudgeStopWords( note.m_stop );
+                    aResult["warning"] = "stage " + std::to_string( stage ) + " moved "
+                                         + mmText( toMm( note.m_got ) ) + " mm (" + mmText( mm )
+                                         + " asked); in the way: "
+                                         + aResult["stopped_by"].get<std::string>();
+                }
+
+                aResult["squeezed"] = note.m_squeezed;
+            }
+
+            if( mm != 0.0 && !aResult.contains( "warning" ) && !aResult.contains( "squeezed" ) )
+                aResult["warning"] = "stage " + std::to_string( stage ) + " did not move: the "
+                                     "bundle has no stage windows to nudge as laid out";
+
             return true;
         }
 
@@ -2586,6 +2621,19 @@ private:
                                 { "s_mm", { toMm( w.m_s0 ), toMm( w.m_s1 ) } },
                                 { "nets", stageNets },
                                 { "nudge_mm", toMm( bundle->StageNudge( w.m_stage ) ) } } );
+
+            for( const PNS::BRAID_BUNDLE::NUDGE_NOTE& note : bundle->NudgeNotes() )
+            {
+                if( note.m_stage != w.m_stage )
+                    continue;
+
+                stages.back()["nudge_asked_mm"] = toMm( note.m_asked );
+                stages.back()["nudge_squeezed"] = note.m_squeezed;
+
+                if( note.m_stop != PNS::BRAID_BUNDLE::NUDGE_STOP::NONE )
+                    stages.back()["nudge_stopped_by"] =
+                            PNS::BRAID_BUNDLE::NudgeStopWords( note.m_stop );
+            }
         }
 
         out["stages"] = stages;
@@ -3482,6 +3530,52 @@ BOOST_AUTO_TEST_CASE( TrialThroughViasOnly )
                          board["layers"]["text"].get<std::string>() );
     BOOST_CHECK_EQUAL( allowed["layers"]["via_type"].get<std::string>(), "blind" );
     BOOST_CHECK_EQUAL( again["layers"]["via_type"].get<std::string>(), "through" );
+}
+
+
+/**
+ * Hero finding 1 (run r11): a stage nudge that could not move reported ok, nudged 0.0 mm, no
+ * word why: the stages stood squeezed on what is blocked, and squeezed windows took no nudges.
+ * Now they go as far as the straights allow, and a nudge landing short of the spot asked for
+ * says what is in the way, in the step's result, the snapshot's stages and the status.
+ */
+BOOST_AUTO_TEST_CASE( HeroNudgeSays )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_nudge" );
+    const json                  snap = loadJson( out / "n-1.json" );
+    const json                  far = loadJson( out / "n-2.json" );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+    const BUNDLE_RECORD& rec = drive.Records()[0];
+
+    // Stage 1 asked 6 mm with stage 2 not yet nudged: it stops at stage 2, and says so
+    const json& first = rec.steps[1];
+    BOOST_TEST_MESSAGE( "nudge 1: " << first.dump() );
+    BOOST_CHECK( first["ok"].get<bool>() );
+    BOOST_CHECK( first.contains( "warning" ) );
+    BOOST_CHECK( first.value( "stopped_by", "" ).find( "neighbouring stage" ) != std::string::npos );
+
+    // Both nudged: both moved, stage 1 as asked
+    BOOST_REQUIRE_EQUAL( snap["stages"].size(), 2 );
+    BOOST_TEST_MESSAGE( "stages: " << snap["stages"].dump() );
+    BOOST_CHECK_CLOSE( snap["stages"][0]["nudge_mm"].get<double>(), 6.0, 2.0 );
+    BOOST_CHECK_GT( snap["stages"][1]["nudge_mm"].get<double>(), 5.0 );
+
+    bool line = false;
+
+    for( const json& l : snap["status"] )
+        line |= l["label"].get<std::string>() == "Nudges";
+
+    BOOST_CHECK( line );
+
+    // Far past the end: it goes as far as it can, and says the body's end stopped it
+    const json& past = rec.steps[4];
+    BOOST_TEST_MESSAGE( "nudge to 200: " << past.dump() );
+    BOOST_CHECK( past.contains( "warning" ) );
+    BOOST_CHECK_GT( far["stages"][1]["nudge_mm"].get<double>(),
+                    snap["stages"][1]["nudge_mm"].get<double>() );
+    BOOST_CHECK( far["stages"][1].contains( "nudge_stopped_by" ) );
 }
 
 

@@ -764,6 +764,36 @@ public:
     /// How far stage aStage's window ended up from its base window (IU); 0 for no such stage.
     double StageNudge( int aStage ) const;
 
+    /// (hero finding 1) What stopped a stage nudge short of the spot asked for.
+    enum class NUDGE_STOP
+    {
+        NONE,         ///< It landed where asked (within a step).
+        BODY_START,   ///< The spot is before the room the stages keep from the body's start.
+        BODY_END,     ///< ... past the room they keep from its end.
+        NEIGHBOUR,    ///< A neighbouring stage is there, or the stages after it need the room.
+        CORNER,       ///< The spine bends there: a stage stands on one straight.
+        BLOCKED,      ///< Copper there, on one layer or the other, across the lanes.
+        UNDERPASS,    ///< An underpass and its vias are there.
+        SPREAD,       ///< The lanes' spread for its vias has no straight to open or close on.
+        VIA_SPOT,     ///< Its vias have no clear spot there.
+        NO_ROOM       ///< No legal spot for every stage at once: the nudges were dropped.
+    };
+
+    static const char* NudgeStopWords( NUDGE_STOP aStop );
+
+    /// Per stage nudged (PARAMS::m_stageNudges not zero): asked, got, and what stopped it.
+    struct NUDGE_NOTE
+    {
+        int        m_stage = 0;
+        double     m_asked = 0.0;   ///< IU, from the base window.
+        double     m_got = 0.0;     ///< IU, from the base window.
+        NUDGE_STOP m_stop = NUDGE_STOP::NONE;
+        double     m_at = 0.0;      ///< Where the spot asked for begins, along the spine.
+        bool       m_squeezed = false;   ///< It stands on what is blocked (SQUEEZED).
+    };
+
+    const std::vector<NUDGE_NOTE>& NudgeNotes() const { return m_nudgeNotes; }
+
     /**
      * The arclength of the rounded spine's point nearest aP, and with aDistance, how far aP
      * is from it.  For handles: a cursor along the spine becomes a place on it.
@@ -982,10 +1012,15 @@ private:
     void   findUnderpasses();
     void   layoutWindows();
     bool   placeWindows( const std::vector<double>& aMotion, bool aBeforeUnderpasses );
-    bool   nudgeWindows();
+    /// aLoose: the windows stand on what is blocked already (SQUEEZED): a stage with no clear
+    /// spot near the one asked for takes the nearest spot on a straight regardless.
+    bool   nudgeWindows( bool aLoose = false );
     void   lineBounds( const VECTOR2D& aA, const VECTOR2D& aT, double aLength, double aCoarse,
                        std::vector<double>& aOut ) const;
-    double windowFrom( int aStage, double aS0, double aLength ) const;
+
+    /// The first legal window start at or after aS0; aWhy, when given, says what made it later.
+    double windowFrom( int aStage, double aS0, double aLength,
+                       NUDGE_STOP* aWhy = nullptr ) const;
     bool   viaSpotOk( double aS, const std::vector<std::pair<double, int>>& aLanes ) const;
     void   buildRuns( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                       const std::set<int>& aStayDown );
@@ -1120,6 +1155,7 @@ private:
 
     std::vector<WINDOW>         m_windows;
     std::vector<WINDOW>         m_baseWindows;
+    std::vector<NUDGE_NOTE>     m_nudgeNotes;
     std::vector<RUN>            m_runs;
 
     /// Arcs: per net, its body's track pieces (the stretches between vias) as laneArcs(), in

@@ -1916,6 +1916,33 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
     lines.emplace_back( _( "Problems" ), problems.IsEmpty() ? _( "none" ) : problems );
 
+    // (hero finding 1) The stage nudges: where each landed, and what stopped one short
+    if( !m_bundle->NudgeNotes().empty() )
+    {
+        wxString nudges;
+
+        for( const BRAID_BUNDLE::NUDGE_NOTE& note : m_bundle->NudgeNotes() )
+        {
+            wxString text;
+
+            if( note.m_stop == BRAID_BUNDLE::NUDGE_STOP::NONE )
+                text = wxString::Format( _( "stage %d moved %.1f mm as asked" ), note.m_stage + 1,
+                                         note.m_got / 1e6 );
+            else
+                text = wxString::Format( _( "stage %d moved %.1f mm (%.1f asked); in the way: %s" ),
+                                         note.m_stage + 1, note.m_got / 1e6, note.m_asked / 1e6,
+                                         wxString::FromUTF8( BRAID_BUNDLE::NudgeStopWords(
+                                                 note.m_stop ) ) );
+
+            if( note.m_squeezed )
+                text += wxT( " " ) + _( "(it stands on what is blocked)" );
+
+            nudges += ( nudges.IsEmpty() ? wxString() : wxString( wxT( "; " ) ) ) + text;
+        }
+
+        lines.emplace_back( _( "Nudges" ), nudges );
+    }
+
     // The fans: how they reached the pads, and who was left out (the user decides)
     {
         wxString fans;

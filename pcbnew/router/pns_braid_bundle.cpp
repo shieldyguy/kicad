@@ -3466,6 +3466,7 @@ void BRAID_BUNDLE::spreadUnsettled( const std::vector<VECTOR2D>& aSpine,
     {
         const std::vector<WINDOW> windows = m_windows;
         const std::vector<WINDOW> base = m_baseWindows;
+        const std::vector<NUDGE_NOTE> notes = m_nudgeNotes;
         const double              overrun = m_overrun;
         std::vector<PROBLEM>      overruns;
 
@@ -3481,6 +3482,7 @@ void BRAID_BUNDLE::spreadUnsettled( const std::vector<VECTOR2D>& aSpine,
         layoutWindows();
         m_windows = windows;
         m_baseWindows = base;
+        m_nudgeNotes = notes;
         m_overrun = overrun;
 
         for( const PROBLEM& problem : overruns )
@@ -4358,6 +4360,7 @@ void BRAID_BUNDLE::layoutWindows()
 
     m_windows.clear();
     m_baseWindows.clear();
+    m_nudgeNotes.clear();
     m_overrun = 0.0;
 
     const int stages = m_plan->StageCount();
@@ -4410,6 +4413,11 @@ void BRAID_BUNDLE::layoutWindows()
         return;
     }
 
+    bool nudged = false;
+
+    for( double nudge : m_params.m_stageNudges )
+        nudged |= nudge != 0.0;
+
     // Not clear of the obstacles: on the straights regardless of what is blocked there, each
     // window standing on something reported.  The lanes keep their spacing; what they run
     // through is reported, and the placer will not commit it.
@@ -4424,6 +4432,14 @@ void BRAID_BUNDLE::layoutWindows()
     {
         bool reported = false;
 
+        // (hero finding 1) Windows on what is blocked still take their nudges, as far as the
+        // straights allow: a clear spot near the one asked for when there is one, else the
+        // spot itself regardless; the windows not clear are reported below
+        m_baseWindows = m_windows;
+
+        if( nudged && !nudgeWindows( true ) )
+            m_windows = m_baseWindows;
+
         for( const WINDOW& w : m_windows )
         {
             if( windowFrom( w.m_stage, w.m_s0, w.m_s1 - w.m_s0 ) != w.m_s0 )
@@ -4436,8 +4452,6 @@ void BRAID_BUNDLE::layoutWindows()
         if( !reported )
             addProblem( PROBLEM_KIND::SQUEEZED, begin, std::max( begin, end ) );
 
-        // Windows on what is blocked promise nothing; they take no nudges
-        m_baseWindows = m_windows;
         return;
     }
 
@@ -4486,10 +4500,23 @@ void BRAID_BUNDLE::layoutWindows()
     }
 
     m_baseWindows = m_windows;
+
+    // Squeezed back to back over the whole body: nothing to nudge
+    for( int k = 0; nudged && k < stages; k++ )
+    {
+        const double nudge = k < (int) m_params.m_stageNudges.size() ? m_params.m_stageNudges[k]
+                                                                      : 0.0;
+
+        if( nudge != 0.0 )
+        {
+            m_nudgeNotes.push_back( { k, nudge, 0.0, NUDGE_STOP::NO_ROOM,
+                                      m_windows[k].m_s0 + nudge, true } );
+        }
+    }
 }
 
 
-bool BRAID_BUNDLE::nudgeWindows()
+bool BRAID_BUNDLE::nudgeWindows( bool aLoose )
 {
     const std::vector<WINDOW>& base = m_baseWindows;
     const int                  stages = (int) base.size();
@@ -4538,8 +4565,27 @@ bool BRAID_BUNDLE::nudgeWindows()
     for( int k = stages - 1; k >= 0; k-- )
         after[k] = after[k + 1] + ( base[k].m_s1 - base[k].m_s0 ) + gap;
 
-    std::vector<WINDOW> placed;
-    double              cursor = windowsBegin();
+    std::vector<WINDOW>     placed;
+    std::vector<NUDGE_NOTE> notes;
+    double                  cursor = windowsBegin();
+
+    // Every stage nudged gets a note: where it landed, and what stopped it short
+    auto dropped =
+            [&]()
+            {
+                m_nudgeNotes.clear();
+
+                for( int k = 0; k < stages; k++ )
+                {
+                    if( nudgeOf( k ) != 0.0 )
+                    {
+                        m_nudgeNotes.push_back( { k, nudgeOf( k ), 0.0, NUDGE_STOP::NO_ROOM,
+                                                  base[k].m_s0 + nudgeOf( k ), false } );
+                    }
+                }
+
+                return false;
+            };
 
     for( int k = 0; k < stages; k++ )
     {
@@ -4556,27 +4602,117 @@ bool BRAID_BUNDLE::nudgeWindows()
             stop = std::min( hi, base[k + 1].m_s0 + nudgeOf( k + 1 ) - gap - length );
 
         double at = -1.0;
+        bool   squeezed = false;
 
-        if( stop >= lo )
-            at = nearest( k, target, length, lo, stop );
+        // Loose (the windows on what is blocked already): a clear spot only near the one asked
+        // for, then the spot itself on a straight regardless
+        const double reach = aLoose ? std::max( std::abs( nudgeOf( k ) ), length )
+                                    : std::numeric_limits<double>::infinity();
+        const double nearLo = std::max( lo, target - reach );
+
+        if( stop >= nearLo )
+            at = nearest( k, target, length, nearLo, std::min( stop, target + reach ) );
 
         if( at < 0.0 && hi > stop && hi >= lo )
-            at = nearest( k, target, length, std::max( lo, stop ), hi );
+        {
+            const double from = std::max( lo, stop );
+
+            if( std::min( hi, target + reach ) >= from )
+                at = nearest( k, target, length, from, std::min( hi, target + reach ) );
+        }
+
+        if( at < 0.0 && aLoose )
+        {
+            m_ignoreObstacles = true;
+
+            if( stop >= lo )
+                at = nearest( k, target, length, lo, stop );
+
+            if( at < 0.0 && hi > stop && hi >= lo )
+                at = nearest( k, target, length, std::max( lo, stop ), hi );
+
+            m_ignoreObstacles = false;
+            squeezed = at >= 0.0;
+        }
 
         if( at < 0.0 )
-            return false;
+            return dropped();
 
         placed.push_back( { k, at, at + length } );
         cursor = at + length + gap;
+
+        if( nudgeOf( k ) == 0.0 )
+            continue;
+
+        NUDGE_NOTE note{ k, nudgeOf( k ), at - base[k].m_s0, NUDGE_STOP::NONE, target, squeezed };
+
+        if( std::abs( at - target ) > m_step )
+        {
+            // What is at the spot asked for: the body's ends, a neighbour, else the first rule
+            // the window breaks there
+            // (past them, what is at the last spot inside, when it lands further off)
+            const double inside = std::clamp( target, lo, std::max( lo, hi ) );
+
+            if( target > stop + S_EPSILON && at <= stop + S_EPSILON && target <= hi + S_EPSILON )
+                note.m_stop = NUDGE_STOP::NEIGHBOUR;
+            else if( std::abs( at - inside ) > 2.0 * m_step )
+                windowFrom( k, inside, length, &note.m_stop );
+
+            if( note.m_stop == NUDGE_STOP::NONE )
+            {
+                if( target < lo - S_EPSILON )
+                    note.m_stop = k == 0 ? NUDGE_STOP::BODY_START : NUDGE_STOP::NEIGHBOUR;
+                else if( target > hi + S_EPSILON )
+                    note.m_stop = k + 1 == stages ? NUDGE_STOP::BODY_END : NUDGE_STOP::NEIGHBOUR;
+                else if( target > stop + S_EPSILON && at <= stop + S_EPSILON )
+                    note.m_stop = NUDGE_STOP::NEIGHBOUR;
+            }
+
+            if( note.m_stop == NUDGE_STOP::NONE )
+                note.m_stop = NUDGE_STOP::NEIGHBOUR;
+        }
+
+        notes.push_back( note );
     }
 
     m_windows = std::move( placed );
+    m_nudgeNotes = std::move( notes );
     return true;
 }
 
 
-double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
+const char* BRAID_BUNDLE::NudgeStopWords( NUDGE_STOP aStop )
 {
+    switch( aStop )
+    {
+    case NUDGE_STOP::NONE:       return "";
+    case NUDGE_STOP::BODY_START: return "the body's start (the stages keep a runway and their "
+                                        "spread's ramp from it)";
+    case NUDGE_STOP::BODY_END:   return "the body's end (the stages keep a runway and their "
+                                        "spread's ramp from it)";
+    case NUDGE_STOP::NEIGHBOUR:  return "a neighbouring stage (stages keep their order and a gap)";
+    case NUDGE_STOP::CORNER:     return "a bend in the spine (a stage stands on one straight)";
+    case NUDGE_STOP::BLOCKED:    return "copper in the way there";
+    case NUDGE_STOP::UNDERPASS:  return "an underpass there";
+    case NUDGE_STOP::SPREAD:     return "no room there for the lanes to spread for its vias";
+    case NUDGE_STOP::VIA_SPOT:   return "no clear spot for its vias there";
+    case NUDGE_STOP::NO_ROOM:    return "no legal spot for every stage at once, so the nudges "
+                                        "were dropped";
+    }
+
+    return "";
+}
+
+
+double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength, NUDGE_STOP* aWhy ) const
+{
+    auto why =
+            [&]( NUDGE_STOP aStop )
+            {
+                if( aWhy && *aWhy == NUDGE_STOP::NONE )
+                    *aWhy = aStop;
+            };
+
     const double never = std::numeric_limits<double>::max();
     const double s1 = aS0 + aLength;
     const double gap = m_pitch;
@@ -4595,6 +4731,8 @@ double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
 
     if( !onStraight )
     {
+        why( NUDGE_STOP::CORNER );
+
         for( const SPAN& straight : m_straights )
         {
             if( straight.m_s0 > aS0 + S_EPSILON )
@@ -4613,14 +4751,20 @@ double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
         for( const SPAN& span : *spans )
         {
             if( !m_ignoreObstacles && span.m_s0 <= s1 && span.m_s1 >= aS0 )
+            {
                 past = std::max( past, span.m_s1 + m_step );
+                why( NUDGE_STOP::BLOCKED );
+            }
         }
     }
 
     for( const SPAN& under : m_underpasses )
     {
         if( under.m_s0 - gap < s1 && under.m_s1 + gap > aS0 )
+        {
             past = std::max( past, under.m_s1 + gap );
+            why( NUDGE_STOP::UNDERPASS );
+        }
     }
 
     // Its spread opens and closes on straights inside the body, and, ramps and all, keeps clear
@@ -4632,16 +4776,25 @@ double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
         const double out = rampAfter( s1 + slack ) + m_ramp;
 
         if( !std::isfinite( out ) && !m_params.m_spreadEnds[1] )
+        {
+            why( NUDGE_STOP::SPREAD );
             return never;
+        }
 
         if( !std::isfinite( in ) && !m_params.m_spreadEnds[0] )
+        {
             past = std::max( past, aS0 + m_step );
+            why( NUDGE_STOP::SPREAD );
+        }
 
         for( const SPAN& span : m_spreadBlocked )
         {
             // Past it; or, when only a ramp pushed back past a corner reaches it, a step on
             if( span.m_s0 < out && span.m_s1 > in )
+            {
                 past = std::max( { past, span.m_s1 + m_viaReach + m_ramp, aS0 + m_step } );
+                why( NUDGE_STOP::SPREAD );
+            }
         }
     }
 
@@ -4659,7 +4812,10 @@ double BRAID_BUNDLE::windowFrom( int aStage, double aS0, double aLength ) const
     }
 
     if( !m_ignoreObstacles && ( !viaSpotOk( aS0, before ) || !viaSpotOk( s1, after ) ) )
+    {
+        why( NUDGE_STOP::VIA_SPOT );
         return aS0 + m_step;
+    }
 
     return aS0;
 }
