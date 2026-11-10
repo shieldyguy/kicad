@@ -1,0 +1,38 @@
+{
+ "board": "hero.kicad_pcb",
+ "bundles": [
+  {
+   "name": "V",
+   "pads": [
+    "J13"
+   ],
+   "steps": [
+    {
+     "spine": [
+      [
+       110,
+       101.2
+      ],
+      [
+       117,
+       99.6
+      ],
+      [
+       124,
+       101.2
+      ]
+     ]
+    },
+    {
+     "min_bend_radius": 6
+    },
+    {
+     "snapshot": "v-1"
+    },
+    {
+     "accept": true
+    }
+   ]
+  }
+ ]
+}

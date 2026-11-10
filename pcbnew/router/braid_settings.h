@@ -64,6 +64,7 @@ public:
     double m_rampSlope;     ///< Where lanes spread, the outermost one's rise over run; 1 is
                             ///< 45 degrees.
     bool   m_uniformPitch;  ///< One pitch throughout.
+    bool   m_commitLeftOut; ///< Accept commits the nets left out too, as dead-end stubs.
     double m_minBendRadius; ///< mm; 0: the bundle's own (half its width plus a pitch).
     double m_crossingSlope; ///< How steeply nets cross lanes in a stage, a fraction of what the
                             ///< spacing allows; 0.9 (the shortest crossing) by default.

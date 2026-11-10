@@ -103,6 +103,7 @@
  *           {"via_diameter": mm}, {"via_drill": mm},   // 0: the rules'; raised to the minimums
  *           {"ramp_slope": x},                  // rise over run where lanes spread; 1 is 45 deg
  *           {"uniform_pitch": true},            // one pitch throughout
+ *           {"commit_left_out": true},          // accept commits nets left out too (stubs)
  *           {"min_bend_radius": mm},            // 0: the bundle's own; less is raised to it
  *           {"crossing_slope": x},              // 0.15 .. 0.9 (the shortest crossing)
  *           {"crossing_lead": mm},              // straight lead at a stage's vias; 0: none
@@ -1177,6 +1178,16 @@ private:
             return true;
         }
 
+        // (hero finding 7) Accept commits the nets left out too, as dead-end stubs
+        if( op == "commit_left_out" )
+        {
+            if( m_placer->CommitLeftOut() == arg.get<bool>() )
+                aResult["note"] = "no change";
+
+            m_placer->SetCommitLeftOut( arg.get<bool>() );
+            return true;
+        }
+
         // Through vias only: true, false, or "board" (as the board: on when it has no blind or
         // buried via)
         if( op == "through_vias_only" )
@@ -1619,6 +1630,27 @@ private:
         aRecord.hasLabel = true;
 
         const int commits = m_iface.m_commits;
+
+        // (hero finding 7) What accept commits: the nets that connect; the rest stay ratsnest
+        json committed = json::array();
+        json leftOut = json::array();
+
+        for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+        {
+            const std::string net =
+                    run.m_net >= 0 && run.m_net < (int) m_placer->BundleNets().size()
+                            ? utf8( m_iface.GetNetName( m_placer->BundleNets()[run.m_net] ) )
+                            : std::to_string( run.m_net );
+
+            if( m_placer->CommitLeftOut() || m_placer->RunConnects( run ) )
+                committed.push_back( net );
+            else
+                leftOut.push_back( net );
+        }
+
+        aResult["committed_nets"] = committed;
+        aResult["left_out_nets"] = leftOut;
+        aResult["commit_left_out"] = m_placer->CommitLeftOut();
 
         m_iface.m_made.clear();
 
@@ -3570,6 +3602,65 @@ BOOST_AUTO_TEST_CASE( HeroFanRoomBounded )
                         << snap["connected"].dump() );
     BOOST_CHECK_LT( snap["trim_mm"][0].get<double>(), 12.0 );
     BOOST_CHECK_GT( snap["connected"]["nets"].get<int>(), 0 );
+}
+
+
+/**
+ * Hero finding 7: accept with nets left out committed their copper as dead-end stubs (11 on one
+ * real job).  Accept now commits only the nets that connect and names the rest (they stay
+ * ratsnest); the setting commit_left_out (off by default) commits them too, as before.
+ */
+BOOST_AUTO_TEST_CASE( HeroAcceptCommitsConnected )
+{
+    auto acceptOf =
+            []( const BUNDLE_RECORD& aRecord )
+            {
+                for( const json& step : aRecord.steps )
+                {
+                    if( step["step"].contains( "accept" ) )
+                        return step;
+                }
+
+                return json();
+            };
+
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "hero_leftout" );
+    const json                  snap = loadJson( out / "v-1.json" );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+    const json accept = acceptOf( drive.Records()[0] );
+
+    BOOST_TEST_MESSAGE( "accept: committed " << accept["committed_nets"].dump() << ", left out "
+                        << accept["left_out_nets"].dump() << ", " << accept["tracks"].dump()
+                        << " tracks" );
+    BOOST_REQUIRE( accept["ok"].get<bool>() );
+    BOOST_CHECK( !accept["commit_left_out"].get<bool>() );
+    BOOST_CHECK_EQUAL( (int) accept["committed_nets"].size(),
+                       snap["connected"]["nets"].get<int>() );
+    BOOST_CHECK_EQUAL( accept["committed_nets"].size() + accept["left_out_nets"].size(),
+                       snap["nets"].size() );
+
+    // ... and the status says what accept will commit
+    bool said = accept["left_out_nets"].empty();
+
+    for( const json& l : snap["status"] )
+        said |= l["label"].get<std::string>() == "Commit";
+
+    BOOST_CHECK( said );
+
+    // The setting on: every net committed, stubs and all
+    BRAID_DRIVE                 stubs;
+    const std::filesystem::path out2 = runTrial( stubs, "hero_leftout_stubs" );
+    const json                  all = acceptOf( stubs.Records()[0] );
+
+    BOOST_TEST_MESSAGE( "commit_left_out: " << all["tracks"].dump() << " tracks" );
+    BOOST_CHECK( all["commit_left_out"].get<bool>() );
+    BOOST_CHECK( all["left_out_nets"].empty() );
+    BOOST_CHECK_EQUAL( all["committed_nets"].size(), snap["nets"].size() );
+
+    if( !accept["left_out_nets"].empty() )
+        BOOST_CHECK_GT( all["tracks"].get<int>(), accept["tracks"].get<int>() );
 }
 
 

@@ -71,6 +71,7 @@ BRAID_SETTINGS::BRAID_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath
                                               PNS::BRAID_PLACER::MIN_RAMP_SLOPE,
                                               PNS::BRAID_PLACER::MAX_RAMP_SLOPE ) );
     m_params.emplace_back( new PARAM<bool>( "uniform_pitch", &m_uniformPitch, false ) );
+    m_params.emplace_back( new PARAM<bool>( "commit_left_out", &m_commitLeftOut, false ) );
     m_params.emplace_back( new PARAM<double>( "min_bend_radius", &m_minBendRadius, 0.0, 0.0,
                                               1000.0 ) );
     m_params.emplace_back( new PARAM<double>( "crossing_slope", &m_crossingSlope,
@@ -136,6 +137,7 @@ void BRAID_SETTINGS::Reset()
     m_viaDrill = 0.0;
     m_rampSlope = 1.0;
     m_uniformPitch = false;
+    m_commitLeftOut = false;
 
     const PNS::BRAID_FAN_PARAMS defaultFan;
 
@@ -178,6 +180,7 @@ void BRAID_SETTINGS::ApplyTo( PNS::BRAID_PLACER& aPlacer ) const
     aPlacer.SetViaDrill( pcbIUScale.mmToIU( m_viaDrill ) );
     aPlacer.SetRampSlope( m_rampSlope );
     aPlacer.SetUniformPitch( m_uniformPitch );
+    aPlacer.SetCommitLeftOut( m_commitLeftOut );
     aPlacer.SetMinBendRadius( pcbIUScale.mmToIU( m_minBendRadius ) );
     aPlacer.SetCrossingSlope( m_crossingSlope );
     aPlacer.SetCrossingLead( pcbIUScale.mmToIU( m_crossingLead ) );
@@ -232,6 +235,7 @@ bool BRAID_SETTINGS::TakeFrom( const PNS::BRAID_PLACER& aPlacer )
     take( m_viaDrill, mm( aPlacer.ViaDrillAsked() ) );
     take( m_rampSlope, aPlacer.RampSlope() );
     take( m_uniformPitch, aPlacer.UniformPitch() );
+    take( m_commitLeftOut, aPlacer.CommitLeftOut() );
     take( m_minBendRadius, mm( aPlacer.MinBendRadiusAsked() ) );
     take( m_crossingSlope, aPlacer.CrossingSlope() );
     take( m_crossingLead, mm( aPlacer.CrossingLead() ) );
@@ -273,6 +277,7 @@ bool BRAID_SETTINGS::operator==( const BRAID_SETTINGS& aOther ) const
     return same( m_laneGap, aOther.m_laneGap ) && same( m_trackWidth, aOther.m_trackWidth )
            && same( m_viaDiameter, aOther.m_viaDiameter ) && same( m_viaDrill, aOther.m_viaDrill )
            && same( m_rampSlope, aOther.m_rampSlope ) && m_uniformPitch == aOther.m_uniformPitch
+           && m_commitLeftOut == aOther.m_commitLeftOut
            && same( m_minBendRadius, aOther.m_minBendRadius )
            && same( m_crossingSlope, aOther.m_crossingSlope )
            && same( m_crossingLead, aOther.m_crossingLead ) && m_fanStyle == aOther.m_fanStyle

@@ -428,6 +428,23 @@ public:
     bool UniformPitch() const { return m_uniformPitch; }
 
     /**
+     * (hero finding 7) Accept commits only the nets that connect at both ends: a net left out
+     * (a fan or a peel that did not reach its pad) stays ratsnest, with no dead-end copper.  On,
+     * the nets left out are committed too, their copper stopping where it stops (as before).
+     * Off by default; it changes nothing in the bundle, only what accept commits.
+     */
+    void SetCommitLeftOut( bool aCommit ) { m_commitLeftOut = aCommit; }
+
+    bool CommitLeftOut() const { return m_commitLeftOut; }
+
+    /// Does aRun reach its pads at both ends (and, leaving along the way, its peel's pad)?
+    bool RunConnects( const BRAID_BUNDLE::RUN& aRun ) const;
+
+    /// The bundle's nets accept would leave out (not connecting), in bundle order; none when
+    /// SetCommitLeftOut() is on.
+    std::vector<NET_HANDLE> UncommittedNets() const;
+
+    /**
      * (trial finding 17) Vias through the whole board only, never blind or buried, whatever the
      * layer pair.  Unset (the default) follows the board: through vias only when it has no
      * blind or buried via anywhere, and the layers' status says so.  Rebuilds; one edit step
@@ -1210,6 +1227,7 @@ private:
     bool                                                m_probeCaching;
     bool                                                m_shortCuts;
     bool                                                m_uniformPitch;
+    bool                                                m_commitLeftOut = false;
     BRAID_FAN_PARAMS                                    m_fanParams;
     int                                                 m_laneGap;
 
