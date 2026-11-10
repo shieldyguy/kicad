@@ -229,9 +229,11 @@ public:
         double w = m_max.x - m_min.x + 2 * aMarginMm;
         double h = m_max.y - m_min.y + 2 * aMarginMm;
 
-        // Room above the drawing for a title and caption, sized to the drawing
-        double font = std::max( 0.35, std::min( w / 45.0, std::max( w, h ) / 70.0 ) );
-        double head = font * ( 2.0 + 1.3 * m_caption.size() );
+        // Room above the drawing for a title and caption, sized to the drawing; caption lines
+        // wrapped to the picture's width
+        double                   font = std::max( 0.35, std::min( w / 45.0, std::max( w, h ) / 70.0 ) );
+        std::vector<std::string> caption = Wrapped( m_caption, w, font );
+        double                   head = font * ( 2.0 + 1.3 * caption.size() );
 
         y0 -= head;
         h += head;
@@ -266,7 +268,7 @@ public:
              << " sans-serif\" font-size=\"" << font * 1.2 << "\" font-weight=\"bold\">"
              << escape( m_name ) << "</text>\n";
 
-        for( const std::string& line : m_caption )
+        for( const std::string& line : caption )
         {
             ty += font * 1.3;
             file << "<text x=\"" << x0 + font << "\" y=\"" << ty << "\" font-family=\"Helvetica,"
@@ -276,6 +278,46 @@ public:
 
         file << "</svg>\n";
         return true;
+    }
+
+    /// A caption character's width as a share of the font size (Helvetica's widest run of text,
+    /// generously): lines are wrapped so that this many fit the picture's width.
+    static constexpr double CAPTION_CHAR_WIDTH = 0.6;
+
+    /// aLines wrapped at spaces to fit aWidth (mm) in a font of aFont (mm); continuations indented.
+    static std::vector<std::string> Wrapped( const std::vector<std::string>& aLines, double aWidth,
+                                             double aFont )
+    {
+        const size_t             fit = std::max<size_t>( 20, ( aWidth - 2 * aFont )
+                                                                     / ( CAPTION_CHAR_WIDTH * aFont ) );
+        std::vector<std::string> out;
+
+        for( const std::string& line : aLines )
+        {
+            std::string rest = line;
+            std::string indent;
+
+            while( rest.size() + indent.size() > fit )
+            {
+                const size_t room = fit - indent.size();
+                size_t       cut = rest.rfind( ' ', room );
+
+                if( cut == std::string::npos || cut == 0 )
+                    cut = room;
+
+                out.push_back( indent + rest.substr( 0, cut ) );
+                rest = rest.substr( cut );
+
+                while( !rest.empty() && rest.front() == ' ' )
+                    rest.erase( 0, 1 );
+
+                indent = "    ";
+            }
+
+            out.push_back( indent + rest );
+        }
+
+        return out;
     }
 
 private:

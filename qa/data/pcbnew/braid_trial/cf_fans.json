@@ -1,0 +1,70 @@
+{
+ "board": "cf_nudge.kicad_pcb",
+ "bundles": [
+  {
+   "name": "F",
+   "pads": [
+    "BDM_PORT101.12",
+    "BDM_PORT101.13",
+    "BDM_PORT101.14",
+    "BDM_PORT101.15"
+   ],
+   "layer": "B.Cu",
+   "steps": [
+    {
+     "spine": [
+      [
+       81.3,
+       122.3
+      ],
+      [
+       83.5,
+       120
+      ],
+      [
+       83.5,
+       112.0
+      ],
+      [
+       86,
+       109.4
+      ],
+      [
+       132.5,
+       109.4
+      ],
+      [
+       136.5,
+       106.0
+      ],
+      [
+       137.6,
+       106.0
+      ]
+     ]
+    },
+    {
+     "snapshot": "base"
+    },
+    {
+     "fan_style": "45"
+    },
+    {
+     "snapshot": "s45"
+    },
+    {
+     "undo": 1
+    },
+    {
+     "fan_min_radius": 0.3
+    },
+    {
+     "fan_stagger": 0
+    },
+    {
+     "snapshot": "radius"
+    }
+   ]
+  }
+ ]
+}

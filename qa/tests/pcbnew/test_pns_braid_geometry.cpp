@@ -192,6 +192,8 @@ struct GEOMETRY_FIXTURE
         PNS::BRAID_PLACER* placer = dynamic_cast<PNS::BRAID_PLACER*>( m_router.Placer() );
         BOOST_REQUIRE( placer );
 
+        // Blind and buried vias as the layer pair asks, though the test boards have none
+        placer->SetThroughViasOnly( false );
         placer->SetBundlePads( items );
         BOOST_REQUIRE( placer->IsBundle() );
 

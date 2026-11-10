@@ -22,14 +22,17 @@
 #include <board.h>
 #include <board_design_settings.h>
 #include <drc/drc_engine.h>
+#include <drc/drc_item.h>
 #include <footprint.h>
 #include <netinfo.h>
 #include <pad.h>
+#include <pcb_shape.h>
 #include <pcb_track.h>
 #include <pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h>
 #include <pcbnew_utils/board_file_utils.h>
 #include <pcbnew_utils/board_test_utils.h>
 #include <settings/settings_manager.h>
+#include <zone.h>
 
 #include <router/pns_arc.h>
 #include <router/pns_braid_placer.h>
@@ -248,6 +251,7 @@ const char* problemKind( PNS::BRAID_BUNDLE::PROBLEM_KIND aKind )
     case KIND::NO_VIA_SPOT:  return "NO_VIA_SPOT";
     case KIND::OVERRUN:      return "OVERRUN";
     case KIND::FAN_ROOM:     return "FAN_ROOM";
+    case KIND::UNSETTLED:    return "UNSETTLED";
     }
 
     return "?";
@@ -324,9 +328,42 @@ std::string itemWords( const BOARD_ITEM* aItem )
     case PCB_TRACE_T: return "track";
     case PCB_ARC_T:   return "arc track";
     case PCB_VIA_T:   return "via";
-    case PCB_ZONE_T:  return "zone";
+
+    case PCB_ZONE_T:
+    {
+        const ZONE*       zone = static_cast<const ZONE*>( aItem );
+        const std::string name = utf8( zone->GetZoneName() );
+
+        return std::string( zone->GetIsRuleArea() ? "keepout" : "zone" )
+               + ( name.empty() ? std::string() : " " + name );
+    }
+
+    case PCB_SHAPE_T:
+        if( aItem->GetLayer() == Edge_Cuts )
+            return "board edge";
+
+        return "drawing on " + utf8( LSET::Name( aItem->GetLayer() ) );
+
     default:          return utf8( aItem->GetClass() );
     }
+}
+
+
+/// What a collision hit, as a kind: the router's kind of item, but keepouts and board edges
+/// (which the router holds as solids, as it holds pads) for what they are.
+std::string obstacleKind( PNS::ITEM::PnsKind aKind, const BOARD_ITEM* aParent )
+{
+    if( aParent && aParent->Type() == PCB_ZONE_T )
+        return static_cast<const ZONE*>( aParent )->GetIsRuleArea() ? "keepout" : "zone";
+
+    if( aParent && aParent->Type() == PCB_SHAPE_T )
+        return aParent->GetLayer() == Edge_Cuts ? "board edge" : "drawing";
+
+    // Text, dimensions and the like
+    if( aKind == PNS::ITEM::SOLID_T && aParent && aParent->Type() != PCB_PAD_T )
+        return utf8( aParent->GetClass() );
+
+    return kindName( aKind );
 }
 
 
@@ -517,7 +554,49 @@ private:
                 continue;
             }
 
-            PAD* pad = fp->FindPadByNumber( wxString::FromUTF8( name.substr( dot + 1 ) ) );
+            // One of pads sharing a number: "J1.3@B.Cu" (the one on that layer) or "J1.3#2"
+            // (the second in the footprint's order)
+            std::string  number = name.substr( dot + 1 );
+            std::string  onLayer;
+            int          nth = 1;
+            const size_t at = number.find( '@' );
+            const size_t hash = number.find( '#' );
+
+            if( at != std::string::npos )
+            {
+                onLayer = number.substr( at + 1 );
+                number = number.substr( 0, at );
+            }
+            else if( hash != std::string::npos )
+            {
+                nth = std::atoi( number.c_str() + hash + 1 );
+                number = number.substr( 0, hash );
+            }
+
+            PAD* pad = nullptr;
+            int  seen = 0;
+
+            for( PAD* candidate : fp->Pads() )
+            {
+                if( candidate->GetNumber() != wxString::FromUTF8( number ) )
+                    continue;
+
+                if( !onLayer.empty() )
+                {
+                    const PCB_LAYER_ID layer = layerByName( onLayer );
+
+                    if( layer != UNDEFINED_LAYER && candidate->IsOnLayer( layer ) )
+                    {
+                        pad = candidate;
+                        break;
+                    }
+                }
+                else if( ++seen == nth )
+                {
+                    pad = candidate;
+                    break;
+                }
+            }
 
             if( !pad )
             {
@@ -602,12 +681,25 @@ private:
                 json result = { { "index", index }, { "step", step } };
 
                 using CLOCK = std::chrono::steady_clock;
+
+                // BRAID_PROFILE in the environment: where each step's rebuilds went
+                static const bool profile = std::getenv( "BRAID_PROFILE" ) != nullptr;
+
+                if( profile )
+                {
+                    PNS::BRAID_BUNDLE::SetProfiling( true );
+                    PNS::BRAID_BUNDLE::ResetProfile();
+                }
+
                 CLOCK::time_point t0 = CLOCK::now();
                 std::string       stepWhy;
                 bool              ok = runStep( step, result, stepWhy, record );
 
                 result["ok"] = ok;
                 result["ms"] = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+
+                if( profile )
+                    result["profile"] = PNS::BRAID_BUNDLE::ProfileText();
 
                 if( !ok )
                     result["why"] = stepWhy;
@@ -663,9 +755,11 @@ private:
             return false;
         }
 
+        // The router's sizes hold the last bundle's pair: a bundle naming none has none
+        sizes.ClearLayerPairs();
+
         if( m_pair )
         {
-            sizes.ClearLayerPairs();
             sizes.AddLayerPair( m_iface.GetPNSLayerFromBoardLayer( m_pair->first ),
                                 m_iface.GetPNSLayerFromBoardLayer( m_pair->second ) );
         }
@@ -735,7 +829,26 @@ private:
             }
 
             if( !m_placer )
-                return draw( spine, aWhy );
+            {
+                if( !draw( spine, aWhy ) )
+                    return false;
+
+                // The front layer goes where the start pads are: say so when that is not the
+                // layer the job asked for
+                const PCB_LAYER_ID used =
+                        m_iface.GetBoardLayerFromPNSLayer( m_placer->BundleLayers().m_front );
+
+                aResult["layer"] = utf8( LSET::Name( used ) );
+
+                if( used != m_front )
+                {
+                    aResult["note"] = "the start pads are on " + utf8( LSET::Name( used ) )
+                                      + ", not " + utf8( LSET::Name( m_front ) )
+                                      + ": the bundle starts there";
+                }
+
+                return true;
+            }
 
             if( !m_placer->SetSpine( spine ) )
             {
@@ -745,6 +858,22 @@ private:
 
             return true;
         }
+
+        // The board as a designer would ready it, before a bundle is drawn (or after one is
+        // accepted); DRC of the board as it is, any time (a bundle in hand is not in it)
+        if( op == "unfill_zones" || op == "delete" )
+        {
+            if( m_placer )
+            {
+                aWhy = op + " changes the board: it goes before the bundle's \"spine\" step";
+                return false;
+            }
+
+            return op == "delete" ? deleteItems( arg, aResult, aWhy ) : unfillZones( aResult );
+        }
+
+        if( op == "drc" )
+            return drc( aResult );
 
         if( op != "snapshot" && op != "accept" && ( !m_placer || !m_placer->IsEditing() ) )
         {
@@ -887,6 +1016,24 @@ private:
             if( !m_placer->SetUniformPitch( arg.get<bool>() ) )
                 aResult["note"] = "no change";
 
+            return true;
+        }
+
+        // Through vias only: true, false, or "board" (as the board: on when it has no blind or
+        // buried via)
+        if( op == "through_vias_only" )
+        {
+            std::optional<bool> only;
+
+            if( arg.is_boolean() )
+                only = arg.get<bool>();
+            else if( !arg.is_string() || arg.get<std::string>() != "board" )
+                throw MALFORMED( "through_vias_only is true, false or \"board\"" );
+
+            if( !m_placer->SetThroughViasOnly( only ) )
+                aResult["note"] = "no change";
+
+            aResult["used"] = m_placer->ThroughViasOnly();
             return true;
         }
 
@@ -1245,7 +1392,8 @@ private:
         m_placer = nullptr;
 
         // Into the board as real items, and the world synced again: later bundles see them
-        std::map<std::string, int> perLayer;
+        std::map<std::string, int>         perLayer;     // by standard layer names
+        std::map<std::string, std::string> boardNames;   // the board's own, where it has its own
 
         for( std::unique_ptr<PCB_TRACK>& item : m_iface.m_made )
         {
@@ -1256,7 +1404,13 @@ private:
             else
             {
                 aRecord.tracks++;
-                perLayer[utf8( m_board->GetLayerName( item->GetLayer() ) )]++;
+                perLayer[utf8( LSET::Name( item->GetLayer() ) )]++;
+
+                if( m_board->GetLayerName( item->GetLayer() ) != LSET::Name( item->GetLayer() ) )
+                {
+                    boardNames[utf8( LSET::Name( item->GetLayer() ) )] =
+                            utf8( m_board->GetLayerName( item->GetLayer() ) );
+                }
             }
 
             m_accepted.insert( item.get() );
@@ -1271,6 +1425,161 @@ private:
         aResult["tracks"] = aRecord.tracks;
         aResult["vias"] = aRecord.vias;
         aResult["tracks_per_layer"] = perLayer;
+        aResult["layer_names"] = boardNames;
+        return true;
+    }
+
+    /// After the board changed outside the router: its connectivity and the router's world.
+    void boardChanged()
+    {
+        m_board->BuildConnectivity();
+        m_router.SyncWorld();
+    }
+
+    /// {"unfill_zones": true}: every copper zone's fill dropped, as before a refill.
+    bool unfillZones( json& aResult )
+    {
+        int count = 0;
+
+        for( ZONE* zone : m_board->Zones() )
+        {
+            if( !zone->GetIsRuleArea() && zone->IsFilled() )
+            {
+                zone->UnFill();
+                count++;
+            }
+        }
+
+        boardChanged();
+        aResult["zones"] = count;
+        return true;
+    }
+
+    /**
+     * {"delete": {"via_at": [x, y]}} (the via over the point), {"track_at": [x, y]} (every track
+     * over it) or {"net": "GND", "within": [x0, y0, x1, y1]} (the net's vias standing in the
+     * box and its tracks lying in it): as a designer clears a corridor.
+     */
+    bool deleteItems( const json& aArg, json& aResult, std::string& aWhy )
+    {
+        std::vector<PCB_TRACK*> doomed;
+
+        if( aArg.contains( "via_at" ) || aArg.contains( "track_at" ) )
+        {
+            const bool     via = aArg.contains( "via_at" );
+            const json&    at = via ? aArg["via_at"] : aArg["track_at"];
+            const VECTOR2I p = fromMm( at.at( 0 ).get<double>(), at.at( 1 ).get<double>() );
+
+            for( PCB_TRACK* track : m_board->Tracks() )
+            {
+                if( ( track->Type() == PCB_VIA_T ) == via && track->HitTest( p, 0 ) )
+                    doomed.push_back( track );
+            }
+        }
+        else if( aArg.contains( "net" ) && aArg.contains( "within" ) )
+        {
+            const std::string name = aArg["net"].get<std::string>();
+            const json&       box = aArg["within"];
+            BOX2I             area = BOX2I::ByCorners(
+                    fromMm( box.at( 0 ).get<double>(), box.at( 1 ).get<double>() ),
+                    fromMm( box.at( 2 ).get<double>(), box.at( 3 ).get<double>() ) );
+
+            for( PCB_TRACK* track : m_board->Tracks() )
+            {
+                if( utf8( track->GetNetname() ) != name )
+                    continue;
+
+                if( track->Type() == PCB_VIA_T ? area.Contains( track->GetPosition() )
+                                               : area.Contains( track->GetStart() )
+                                                         && area.Contains( track->GetEnd() ) )
+                {
+                    doomed.push_back( track );
+                }
+            }
+        }
+        else
+        {
+            throw MALFORMED( "delete takes {\"via_at\": [x, y]}, {\"track_at\": [x, y]} or "
+                             "{\"net\": name, \"within\": [x0, y0, x1, y1]}: " + aArg.dump() );
+        }
+
+        if( doomed.empty() )
+        {
+            aWhy = "nothing to delete there";
+            return false;
+        }
+
+        json gone = json::array();
+
+        for( PCB_TRACK* track : doomed )
+        {
+            gone.push_back( { { "kind", track->Type() == PCB_VIA_T ? "via" : "track" },
+                              { "net", utf8( track->GetNetname() ) },
+                              { "at", pointJson( track->GetPosition() ) } } );
+            m_accepted.erase( track );
+            m_board->Remove( track );
+            delete track;
+        }
+
+        boardChanged();
+        aResult["deleted"] = gone;
+        return true;
+    }
+
+    /**
+     * {"drc": true}: KiCad's DRC on the board as it is, in process (accepted bundles in it, a
+     * bundle in hand not): errors counted by kind, warnings counted, and the errors that touch
+     * accepted copper listed.
+     */
+    bool drc( json& aResult )
+    {
+        BOARD_DESIGN_SETTINGS&     bds = m_board->GetDesignSettings();
+        std::map<std::string, int> errors;
+        int                        warnings = 0;
+        json                       ours = json::array();
+
+        bds.m_DRCEngine->SetViolationHandler(
+                [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I& aPos, int aLayer,
+                     const std::function<void( PCB_MARKER* )>& aPathGenerator )
+                {
+                    const SEVERITY severity = bds.GetSeverity( aItem->GetErrorCode() );
+
+                    if( severity == RPT_SEVERITY_WARNING )
+                        warnings++;
+
+                    if( severity != RPT_SEVERITY_ERROR )
+                        return;
+
+                    errors[utf8( aItem->GetSettingsKey() )]++;
+
+                    for( const KIID& id : { aItem->GetMainItemID(), aItem->GetAuxItemID() } )
+                    {
+                        BOARD_ITEM* item = m_board->ResolveItem( id, true );
+                        PCB_TRACK*  track = dynamic_cast<PCB_TRACK*>( item );
+
+                        if( track && m_accepted.count( track ) )
+                        {
+                            ours.push_back( { { "kind", utf8( aItem->GetSettingsKey() ) },
+                                              { "words", utf8( aItem->GetErrorMessage( false ) ) },
+                                              { "at", pointJson( aPos ) },
+                                              { "net", utf8( track->GetNetname() ) } } );
+                            break;
+                        }
+                    }
+                } );
+
+        bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
+        bds.m_DRCEngine->ClearViolationHandler();
+
+        int total = 0;
+
+        for( const auto& [key, count] : errors )
+            total += count;
+
+        aResult["errors"] = total;
+        aResult["by_kind"] = errors;
+        aResult["warnings"] = warnings;
+        aResult["accepted_copper"] = ours;
         return true;
     }
 
@@ -1364,7 +1673,7 @@ private:
             }
 
             entry["hits"] = { { "what", itemWords( c.m_obstacleParent ) },
-                              { "kind", kindName( c.m_obstacleKind ) },
+                              { "kind", obstacleKind( c.m_obstacleKind, c.m_obstacleParent ) },
                               { "net", netName( c.m_obstacleNet ) },
                               { "layers", utf8( placer->LayerName( c.m_obstacleLayers.Start() ) )
                                                   + ( c.m_obstacleLayers.Start()
@@ -1401,7 +1710,10 @@ private:
                               { "end_pad", pointJson( run.m_endPad ) },
                               { "start", fanHow( run.m_startFan ) },
                               { "end", fanHow( run.m_endFan ) },
-                              { "dives", bundle->Plan() && bundle->Plan()->Dives( run.m_net ) } } );
+                              { "dives", bundle->Plan() && bundle->Plan()->Dives( run.m_net ) },
+                              { "width_mm", run.m_net >= 0 && run.m_net < (int) nets.size()
+                                                    ? toMm( placer->NetTrackWidth( nets[run.m_net] ) )
+                                                    : toMm( placer->TrackWidth() ) } } );
         }
 
         out["runs"] = fans;
@@ -1530,9 +1842,13 @@ private:
                             { "lane_gap", toMm( bundle->LaneGap() ) },
                             { "lane_gap_raised", bundle->LaneGapRaised() },
                             { "uniform_pitch", bundle->UniformPitch() },
+                            { "uniform_fallback", bundle->UniformFallback() },
                             { "spreads", (int) bundle->Spreads().size() } };
 
         out["sizes"] = { { "track_width_mm", toMm( placer->TrackWidth() ) },
+                         { "mixed_widths", placer->MixedWidths() },
+                         { "clearance_mm", toMm( placer->Clearance() ) },
+                         { "via_clearance_mm", toMm( placer->ViaClearance() ) },
                          { "track_width_min_mm", toMm( placer->MinTrackWidth() ) },
                          { "via_diameter_mm", toMm( placer->ViaDiameter() ) },
                          { "via_drill_mm", toMm( placer->ViaDrill() ) },
@@ -1656,6 +1972,7 @@ private:
                           { "via_span", { utf8( placer->LayerName( layers.m_viaLayers.Start() ) ),
                                           utf8( placer->LayerName( layers.m_viaLayers.End() ) ) } },
                           { "blind_refused", layers.m_blindRefused },
+                          { "through_only", layers.m_throughOnly },
                           { "text", utf8( placer->LayerPairText() ) } };
 
         out["ms"] = { { "rebuild", placer->LastBundleMs() },
@@ -1985,10 +2302,430 @@ private:
     std::set<const PCB_TRACK*> m_accepted;
 };
 
+/// A job of qa/data/pcbnew/braid_trial (boards cut down from the trial on real boards), run
+/// into a temporary folder; aDrive holds the records.
+std::filesystem::path runTrial( BRAID_DRIVE& aDrive, const std::string& aJob )
+{
+    const std::filesystem::path job =
+            std::filesystem::path( KI_TEST::GetPcbnewTestDataDir() ) / "braid_trial" / ( aJob + ".json" );
+    const std::filesystem::path out =
+            std::filesystem::temp_directory_path() / ( "braid_trial_" + aJob );
+
+    std::filesystem::remove_all( out );
+    BOOST_REQUIRE_MESSAGE( aDrive.Run( job, out ), aDrive.Error() );
+    return out;
+}
+
+
+json loadJson( const std::filesystem::path& aFile )
+{
+    std::ifstream in( aFile );
+    return json::parse( in );
+}
+
 } // namespace
 
 
 BOOST_AUTO_TEST_SUITE( BraidDrive )
+
+
+/**
+ * Trial finding 4, on the boards it was found on: pads tied across the spine (PCI fingers with
+ * A and B sides at one place, a two-row header) made crossings of their own.  Before: 9 vias
+ * (one stage, three nets diving) on the fingers and 18 on the header; now none of the fingers'
+ * vias is a stage's, and the header's stages are only its real crossings (3 nets dive).
+ */
+/**
+ * Trial finding 18: a layer pair named by one bundle stayed in the router's sizes for the next,
+ * which named none.  The second bundle's other layer is now what it is alone (the fallback),
+ * not In2.Cu.
+ */
+BOOST_AUTO_TEST_CASE( TrialLayerPairLeak )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "cf_leak" );
+    const json                  first = loadJson( out / "first.json" );
+    const json                  second = loadJson( out / "second.json" );
+    const json                  alone = loadJson( out / "alone.json" );
+
+    BOOST_CHECK_EQUAL( first["layers"]["other"].get<std::string>(), "In2.Cu" );
+    BOOST_CHECK_EQUAL( second["layers"]["other"].get<std::string>(),
+                       alone["layers"]["other"].get<std::string>() );
+    BOOST_CHECK_EQUAL( second["layers"]["other_from"].get<std::string>(), "fallback" );
+}
+
+
+/**
+ * Trial finding 20: the board steps (unfill zones, delete a via, a track or a net's copper in a
+ * box, DRC) and naming one of two pads with the same number ("SW201.1#2", "SW201.2@B.Cu").
+ */
+BOOST_AUTO_TEST_CASE( TrialBoardSteps )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "cf_steps" );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 3 );
+
+    const BUNDLE_RECORD& board = drive.Records()[0];
+
+    BOOST_REQUIRE_EQUAL( board.steps.size(), 5 );
+    BOOST_CHECK( board.steps[0]["ok"].get<bool>() );
+    BOOST_CHECK( board.steps[1]["ok"].get<bool>() );
+    BOOST_CHECK( board.steps[1].contains( "errors" ) );
+    BOOST_TEST_MESSAGE( "drc: " << board.steps[1]["errors"].dump() << " errors in "
+                        << board.steps[1]["ms"].dump() << " ms" );
+    BOOST_CHECK_EQUAL( board.steps[2]["deleted"].size(), 1 );
+
+    // The GND vias standing in the box (three), and its tracks lying in it
+    int vias = 0;
+
+    for( const json& gone : board.steps[3]["deleted"] )
+    {
+        BOOST_CHECK_EQUAL( gone["net"].get<std::string>(), "GND" );
+        vias += gone["kind"].get<std::string>() == "via" ? 1 : 0;
+    }
+
+    BOOST_CHECK_EQUAL( vias, 3 );
+
+    // Nothing at the last point: the step fails, with its reason
+    BOOST_CHECK( !board.steps[4]["ok"].get<bool>() );
+    BOOST_CHECK_MESSAGE( board.why.find( "nothing to delete" ) != std::string::npos, board.why );
+
+    // Twin pads found (the bundle then fails on its snapshot, there being no bundle yet); a
+    // third pad 1 there is not
+    BOOST_CHECK_MESSAGE( drive.Records()[1].why.find( "no pad" ) == std::string::npos,
+                         drive.Records()[1].why );
+    BOOST_CHECK_MESSAGE( drive.Records()[2].why.find( "no pad SW201.1#3" ) != std::string::npos,
+                         drive.Records()[2].why );
+}
+
+
+/**
+ * Trial finding 22: the router holds keepouts and board edges as solids, as it holds pads, so
+ * collisions with them were labelled "pad".  They are named for what they are now.
+ */
+BOOST_AUTO_TEST_CASE( CollisionKinds )
+{
+    BOARD board;
+    ZONE  keepout( &board );
+    ZONE  zone( &board );
+    PCB_SHAPE edge( &board );
+    PCB_SHAPE silk( &board );
+
+    keepout.SetIsRuleArea( true );
+    keepout.SetZoneName( wxT( "K1" ) );
+    edge.SetLayer( Edge_Cuts );
+    silk.SetLayer( F_SilkS );
+
+    BOOST_CHECK_EQUAL( obstacleKind( PNS::ITEM::SOLID_T, &keepout ), "keepout" );
+    BOOST_CHECK_EQUAL( obstacleKind( PNS::ITEM::SOLID_T, &zone ), "zone" );
+    BOOST_CHECK_EQUAL( obstacleKind( PNS::ITEM::SOLID_T, &edge ), "board edge" );
+    BOOST_CHECK_EQUAL( obstacleKind( PNS::ITEM::SOLID_T, &silk ), "drawing" );
+    BOOST_CHECK_EQUAL( obstacleKind( PNS::ITEM::SOLID_T, nullptr ), "pad" );
+    BOOST_CHECK_EQUAL( itemWords( &keepout ), "keepout K1" );
+    BOOST_CHECK_EQUAL( itemWords( &edge ), "board edge" );
+}
+
+
+/// Trial finding 21: caption lines longer than the picture is wide wrap, none cut off.
+BOOST_AUTO_TEST_CASE( CaptionsWrap )
+{
+    BRAID_QA::SVG svg( "narrow" );
+
+    svg.Include( VECTOR2I( 0, 0 ) );
+    svg.Include( VECTOR2I( pcbIUScale.mmToIU( 10 ), pcbIUScale.mmToIU( 10 ) ) );
+
+    const std::string longLine = "Fits: DOES NOT FIT because the stages need more spine than "
+                                 "there is and the body runs past the end of the spine; lengthen it";
+    svg.Caption( longLine );
+
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / "braid_wrap.svg";
+    BOOST_REQUIRE( svg.WriteTo( file.string() ) );
+
+    std::ifstream in( file );
+    std::string   text( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+    std::string   seen;
+    double        width = 0.0;
+
+    std::sscanf( text.c_str() + text.find( "viewBox=\"" ) + 9, "%*f %*f %lf", &width );
+
+    for( size_t at = text.find( "font-size=\"" ); at != std::string::npos;
+         at = text.find( "font-size=\"", at + 1 ) )
+    {
+        const double font = std::atof( text.c_str() + at + 11 );
+        const size_t open = text.find( '>', at ) + 1;
+        const size_t close = text.find( "</text>", open );
+        const std::string line = text.substr( open, close - open );
+
+        if( line.find( "narrow" ) == 0 )
+            continue;
+
+        BOOST_CHECK_MESSAGE( line.size() * BRAID_QA::SVG::CAPTION_CHAR_WIDTH * font <= width,
+                             "a caption line overruns the picture: " << line );
+        seen += line.substr( line.find_first_not_of( ' ' ) ) + " ";
+    }
+
+    // Every word kept
+    BOOST_CHECK_EQUAL( seen, longLine + " " );
+}
+
+
+/// Collisions of the bundle's copper with its own (another net's piece).
+int selfCollisions( const json& aSnap )
+{
+    int count = 0;
+
+    for( const json& c : aSnap["collisions"]["list"] )
+        count += c["hits"]["what"].get<std::string>() == "bundle piece" ? 1 : 0;
+
+    return count;
+}
+
+
+/**
+ * Trial finding 5: a custom rule (cm5_dru.kicad_dru: 0.3 mm between tracks of the 100 ohm
+ * class) was not used for the lane gap, which came from the net class (0.2 mm), so the lanes
+ * collided with each other: 260 body pieces.  The gap now comes from the rule resolver for the
+ * bundle's nets.  Finding 19: the second bundle asks for F.Cu where the start pads are on
+ * B.Cu, and the step says so.
+ */
+BOOST_AUTO_TEST_CASE( TrialCustomClearance )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "cm5_dru" );
+    const json                  snap = loadJson( out / "r1.json" );
+
+    BOOST_TEST_MESSAGE( "custom clearance: lane gap " << snap["width_mm"]["lane_gap"].dump()
+                        << ", " << snap["collisions"]["total"].dump() << " collisions, "
+                        << selfCollisions( snap ) << " between bundle nets" );
+    BOOST_CHECK_CLOSE( snap["sizes"]["clearance_mm"].get<double>(), 0.3, 1e-6 );
+    BOOST_CHECK_GE( snap["width_mm"]["lane_gap"].get<double>(), 0.3 - 1e-9 );
+    BOOST_CHECK_EQUAL( selfCollisions( snap ), 0 );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 2 );
+    const json& first = drive.Records()[1].steps[0];
+    BOOST_CHECK_EQUAL( first["layer"].get<std::string>(), "B.Cu" );
+    BOOST_CHECK( first.contains( "note" ) );
+}
+
+
+/**
+ * Trial finding 3: nets of several classes in one bundle all took the first net's class width.
+ * Each net now gets its own class's width (the 100 ohm pairs 0.18 mm by the custom rule, the
+ * others their classes'), the lanes spaced for the widest, with no collision between them; a
+ * width asked for applies to every net.  Peel-offs are off in the job: with them on, the
+ * narrower class's nets end more than 12 mm from this spine and are not built (not reached).
+ */
+BOOST_AUTO_TEST_CASE( TrialMixedClasses )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "cm5_mix" );
+    const json                  snap = loadJson( out / "mix-1.json" );
+    const json                  asked = loadJson( out / "mix-asked.json" );
+    std::set<double>            widths;
+
+    for( const json& run : snap["runs"] )
+    {
+        widths.insert( run["width_mm"].get<double>() );
+
+        if( run["net"].get<std::string>().find( "DPHY0" ) != std::string::npos )
+            BOOST_CHECK_CLOSE( run["width_mm"].get<double>(), 0.18, 1e-6 );
+    }
+
+    BOOST_TEST_MESSAGE( "mixed classes: " << widths.size() << " widths, spaced for "
+                        << snap["sizes"]["track_width_mm"].dump() << "; "
+                        << selfCollisions( snap ) << " collisions between bundle nets" );
+    BOOST_CHECK_GT( widths.size(), 1 );
+    BOOST_CHECK( snap["sizes"]["mixed_widths"].get<bool>() );
+    BOOST_CHECK_CLOSE( snap["sizes"]["track_width_mm"].get<double>(), *widths.rbegin(), 1e-6 );
+    BOOST_CHECK_EQUAL( selfCollisions( snap ), 0 );
+
+    for( const json& run : asked["runs"] )
+        BOOST_CHECK_CLOSE( run["width_mm"].get<double>(), 0.2, 1e-6 );
+
+    BOOST_CHECK( !asked["sizes"]["mixed_widths"].get<bool>() );
+}
+
+
+/**
+ * Trial finding 7: a stage nudged where its spreads did not settle made the whole bundle one
+ * pitch throughout, 1.4 mm wide becoming 3.0 mm, with more collisions (30, from 18) and no
+ * fewer problems.  The tight bundle is now kept, spread at its vias all the same (no lane
+ * nearer another than the spacing), the spot that did not settle a problem of its own; one
+ * pitch throughout is taken only with fewer problems, and the status says which is shown.
+ */
+BOOST_AUTO_TEST_CASE( TrialNudgeKeepsTight )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "cf_nudge" );
+    const json                  plain = loadJson( out / "q2-1.json" );
+    const json                  nudged = loadJson( out / "q3-1.json" );
+    int                         unsettled = 0;
+
+    for( const json& p : nudged["problems"] )
+        unsettled += p["kind"].get<std::string>() == "UNSETTLED" ? 1 : 0;
+
+    BOOST_TEST_MESSAGE( "nudged: " << nudged["width_mm"]["plain"].dump() << " mm wide, "
+                        << nudged["collisions"]["total"].dump() << " collisions (not nudged "
+                        << plain["width_mm"]["plain"].dump() << " mm, "
+                        << plain["collisions"]["total"].dump() << ")" );
+    BOOST_CHECK( !nudged["width_mm"]["uniform_pitch"].get<bool>() );
+    BOOST_CHECK_CLOSE( nudged["width_mm"]["plain"].get<double>(),
+                       plain["width_mm"]["plain"].get<double>(), 1e-6 );
+    BOOST_CHECK_EQUAL( unsettled, 1 );
+    BOOST_CHECK_EQUAL( selfCollisions( nudged ), 0 );
+    BOOST_CHECK_LT( nudged["collisions"]["total"].get<int>(), 30 );
+
+    bool said = false;
+
+    for( const json& line : nudged["status"] )
+        said |= line["text"].get<std::string>().find( "did not spread" ) != std::string::npos;
+
+    BOOST_CHECK( said );
+}
+
+
+/**
+ * Trial finding 15: the fans' settings (style, least radius, stagger) gave the same start fan,
+ * every net left out.  They do reach the fan (the snapshot's shape follows them, and a fan is
+ * reused only when its key, which holds every shape number, is the same); the fan fails every
+ * shape: a curved fan's last resort is each 45 degree shape, the hops and the walk.  The status
+ * now says so, so that nobody turns the fan's knobs for nothing.
+ */
+BOOST_AUTO_TEST_CASE( TrialFailedFanSays )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "cf_fans" );
+
+    auto leftOutLine =
+            []( const json& aSnap )
+            {
+                for( const json& line : aSnap["status"] )
+                {
+                    if( line["label"].get<std::string>() == "Left out" )
+                        return line["text"].get<std::string>();
+                }
+
+                return std::string();
+            };
+
+    const json base = loadJson( out / "base.json" );
+    const json sharp = loadJson( out / "s45.json" );
+    const json radius = loadJson( out / "radius.json" );
+
+    BOOST_CHECK_EQUAL( sharp["shape"]["fan"]["style"].get<std::string>(), "45" );
+    BOOST_CHECK_CLOSE( radius["shape"]["fan"]["min_radius_mm"].get<double>(), 0.3, 1e-6 );
+    BOOST_CHECK_EQUAL( base["left_out"].size(), sharp["left_out"].size() );
+    BOOST_REQUIRE( !base["left_out"].empty() );
+    BOOST_CHECK_MESSAGE( leftOutLine( base ).find( "every fan shape was tried" ) != std::string::npos,
+                         leftOutLine( base ) );
+    BOOST_CHECK_MESSAGE( leftOutLine( sharp ).find( "curved fans may yet" ) != std::string::npos,
+                         leftOutLine( sharp ) );
+}
+
+
+/**
+ * Trial finding 17: the layer pair F.Cu + In2.Cu on a board with through vias only silently
+ * made blind vias.  By default the bundle now follows the board (no blind or buried via on it:
+ * through vias, and the layers' status says why); allowed, blind; back to the board's way.
+ */
+BOOST_AUTO_TEST_CASE( TrialThroughViasOnly )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "cf_through" );
+    const json                  board = loadJson( out / "board.json" );
+    const json                  allowed = loadJson( out / "allowed.json" );
+    const json                  again = loadJson( out / "again.json" );
+
+    BOOST_CHECK_EQUAL( board["layers"]["via_type"].get<std::string>(), "through" );
+    BOOST_CHECK( board["layers"]["through_only"].get<bool>() );
+    BOOST_CHECK_MESSAGE( board["layers"]["text"].get<std::string>().find( "no blind or buried" )
+                                 != std::string::npos,
+                         board["layers"]["text"].get<std::string>() );
+    BOOST_CHECK_EQUAL( allowed["layers"]["via_type"].get<std::string>(), "blind" );
+    BOOST_CHECK_EQUAL( again["layers"]["via_type"].get<std::string>(), "through" );
+}
+
+
+/**
+ * Trial finding 16: rebuilds of a blocked bundle were slow.  Profiled on the interf board (8
+ * nets blocked between DIP and PGA pins, three vertex moves): a third of each rebuild was the
+ * one pitch alternative built in full, fans and all, to be judged on its problems and dropped.
+ * It is now built without runs or fans (PARAMS::m_problemsOnly), in full only when taken: the
+ * moves went from 88, 55 and 111 ms to 63, 29 and 79.  Here: with the stage nudged (the spreads
+ * do not settle, so the alternative is built), no uniform build makes fans.
+ */
+BOOST_AUTO_TEST_CASE( TrialUniformAlternativeIsCheap )
+{
+    PNS::BRAID_BUNDLE::SetProfiling( true );
+    PNS::BRAID_BUNDLE::ResetProfile();
+
+    BRAID_DRIVE drive;
+    runTrial( drive, "cf_nudge" );
+
+    const std::string profile = PNS::BRAID_BUNDLE::ProfileText();
+
+    PNS::BRAID_BUNDLE::SetProfiling( false );
+
+    auto calls =
+            [&]( const std::string& aPhase )
+            {
+                std::istringstream in( profile );
+                std::string        line;
+
+                while( std::getline( in, line ) )
+                {
+                    if( line.rfind( aPhase + " ", 0 ) == 0 )
+                    {
+                        std::istringstream fields( line.substr( aPhase.size() ) );
+                        double             ms = 0.0;
+                        long               count = 0;
+
+                        fields >> ms >> count;
+                        return count;
+                    }
+                }
+
+                return 0L;
+            };
+
+    const long uniform = calls( "  uniform build" );
+    const long buildAt = calls( "  buildAt" );
+    const long fans = calls( "  fans" );
+
+    BOOST_TEST_MESSAGE( "builds " << buildAt << ", of them one pitch alternatives " << uniform
+                        << ", fans built " << fans );
+    BOOST_CHECK_GT( uniform, 0 );
+    BOOST_CHECK_LE( fans + uniform, buildAt );
+}
+
+
+BOOST_AUTO_TEST_CASE( TrialTies )
+{
+    {
+        BRAID_DRIVE                 drive;
+        const std::filesystem::path out = runTrial( drive, "video_tie" );
+        const json                  snap = loadJson( out / "p1-1.json" );
+
+        BOOST_TEST_MESSAGE( "fingers: " << snap["counts"].dump() );
+        BOOST_CHECK_EQUAL( snap["counts"]["stages"].get<int>(), 0 );
+        BOOST_CHECK_LE( snap["counts"]["vias"].get<int>(), 3 );
+    }
+
+    {
+        BRAID_DRIVE                 drive;
+        const std::filesystem::path out = runTrial( drive, "cf_tie" );
+        const json                  snap = loadJson( out / "a-1.json" );
+        int                         dive = 0;
+
+        for( const json& run : snap["runs"] )
+            dive += run["dives"].get<bool>() ? 1 : 0;
+
+        BOOST_TEST_MESSAGE( "header: " << snap["counts"].dump() << ", " << dive << " nets dive" );
+        BOOST_CHECK_EQUAL( dive, 3 );
+        BOOST_CHECK_LE( snap["counts"]["vias"].get<int>(), 8 );
+    }
+}
 
 
 /// The job BRAID_JOB names, if any; nothing without it.

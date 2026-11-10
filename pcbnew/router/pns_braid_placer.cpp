@@ -39,6 +39,7 @@
 #include <lset.h>
 #include <netinfo.h>
 #include <pad.h>
+#include <pcb_track.h>
 
 #include "braid_trace.h"
 
@@ -129,7 +130,10 @@ BRAID_PLACER::~BRAID_PLACER() = default;
 void BRAID_PLACER::UpdateSizes( const SIZES_SETTINGS& aSizes )
 {
     m_sizesWidth = aSizes.TrackWidth();
-    m_clearance = std::max( aSizes.Clearance(), aSizes.MinClearance() );
+    m_sizesClearance = std::max( aSizes.Clearance(), aSizes.MinClearance() );
+    m_clearance = m_sizesClearance;
+    m_viaClearance = m_sizesClearance;
+    m_rulesKey.clear();
     m_sizesViaDiameter = aSizes.ViaDiameter();
     m_sizesViaDrill = aSizes.ViaDrill();
     m_viaType = aSizes.ViaType();
@@ -762,7 +766,15 @@ BRAID_PLACER::LAYERS BRAID_PLACER::workOutLayers() const
                                                                     : VIATYPE::BURIED;
         const NET_HANDLE net = m_bundlePads.empty() ? nullptr : m_bundlePads.front().m_net;
 
-        if( Router()->GetInterface()->IsViaTypeAllowed( type, top, bottom, net ) )
+        const bool allowed = Router()->GetInterface()->IsViaTypeAllowed( type, top, bottom, net );
+
+        if( allowed && ThroughViasOnly() )
+        {
+            layers.m_viaType = VIATYPE::THROUGH;
+            layers.m_viaLayers = PNS_LAYER_RANGE( 0, count - 1 );
+            layers.m_throughOnly = true;
+        }
+        else if( allowed )
         {
             layers.m_viaType = type;
             layers.m_viaLayers = PNS_LAYER_RANGE( top, bottom );
@@ -799,6 +811,11 @@ wxString BRAID_PLACER::LayerPairText() const
 
         if( layers.m_blindRefused )
             text += wxT( " " ) + _( "(the board's rules forbid blind and buried vias)" );
+        else if( layers.m_throughOnly && !m_throughOnlyAsked )
+            text += wxT( " " ) + _( "(through vias only: the board has no blind or buried via; "
+                                    "untick to allow them)" );
+        else if( layers.m_throughOnly )
+            text += wxT( " " ) + _( "(through vias only, as asked)" );
 
         break;
     }
@@ -844,6 +861,24 @@ bool BRAID_PLACER::ResetOtherLayer()
 }
 
 
+bool BRAID_PLACER::SetThroughViasOnly( std::optional<bool> aOnly )
+{
+    if( aOnly == m_throughOnlyAsked )
+        return false;
+
+    m_throughOnlyAsked = aOnly;
+
+    BRAID_TRACE( wxT( "through vias only: %s" ),
+                 !aOnly ? wxT( "as the board" ) : *aOnly ? wxT( "on" ) : wxT( "off" ) );
+
+    if( !m_idle )
+        rebuildBranch();
+
+    editDone();
+    return true;
+}
+
+
 bool BRAID_PLACER::SetUniformPitch( bool aUniform )
 {
     if( aUniform == m_uniformPitch )
@@ -882,11 +917,29 @@ void BRAID_PLACER::applySizes()
     {
         const BOARD_DESIGN_SETTINGS& bds = board->GetDesignSettings();
 
+        // (trial finding 17) What vias the board uses
+        m_boardHasBlind = false;
+
+        for( const PCB_TRACK* track : board->Tracks() )
+        {
+            if( track->Type() == PCB_VIA_T
+                && static_cast<const PCB_VIA*>( track )->GetViaType() != VIATYPE::THROUGH )
+            {
+                m_boardHasBlind = true;
+                break;
+            }
+        }
+
         m_minWidth = std::max( m_minWidth, bds.m_TrackMinWidth );
         m_minViaDiameter = bds.m_ViasMinSize;
         m_minViaDrill = bds.m_MinThroughDrill;
         m_minAnnular = bds.m_ViasMinAnnularWidth;
     }
+
+    // Each bundle net's class width, when the widths come from the net classes
+    std::map<NET_HANDLE, int> classWidths;
+    const bool                byClass = board && board->GetDesignSettings().UseNetClassTrack()
+                                        && !board->GetDesignSettings().m_TempOverrideTrackWidth;
 
     if( RULE_RESOLVER* resolver = Router() ? Router()->GetRuleResolver() : nullptr )
     {
@@ -921,11 +974,43 @@ void BRAID_PLACER::applySizes()
             floorOf( CONSTRAINT_TYPE::CT_WIDTH, &track, m_minWidth );
             floorOf( CONSTRAINT_TYPE::CT_VIA_DIAMETER, &via, m_minViaDiameter );
             floorOf( CONSTRAINT_TYPE::CT_VIA_HOLE, &via, m_minViaDrill );
+
+            // As the router's own sizes take a net class's width (ImportSizes)
+            if( byClass
+                && resolver->QueryConstraint( CONSTRAINT_TYPE::CT_WIDTH, &track, nullptr, m_layer,
+                                              &constraint ) )
+            {
+                classWidths[net] = std::max( board->GetDesignSettings().m_TrackMinWidth,
+                                             constraint.m_Value.PinnedOpt() );
+            }
         }
+    }
+
+    // (trial finding 3) Nets of several classes: each is drawn at its own class's width and
+    // the lanes are spaced for the widest; nets of one class all take the sizes' width
+    m_netWidths.clear();
+
+    const bool everyNet = std::all_of( m_bundlePads.begin(), m_bundlePads.end(),
+                                       [&]( const BUNDLE_PAD& aPad )
+                                       {
+                                           return classWidths.count( aPad.m_net ) > 0;
+                                       } );
+
+    if( everyNet && !classWidths.empty() )
+    {
+        auto [narrowest, widest] = std::minmax_element(
+                classWidths.begin(), classWidths.end(),
+                []( const auto& aA, const auto& aB ) { return aA.second < aB.second; } );
+
+        if( narrowest->second != widest->second )
+            m_netWidths = classWidths;
     }
 
     // As asked, raised to the rules; else the sizes'
     m_width = m_widthAsked > 0 ? std::max( m_widthAsked, m_minWidth ) : m_sizesWidth;
+
+    for( const auto& [net, width] : m_netWidths )
+        m_width = m_widthAsked > 0 ? m_width : std::max( m_width, width );
     m_viaDrill = m_viaDrillAsked > 0 ? std::max( m_viaDrillAsked, m_minViaDrill )
                                      : m_sizesViaDrill;
     m_viaDiameter = m_viaDiameterAsked > 0 ? std::max( m_viaDiameterAsked, m_minViaDiameter )
@@ -940,6 +1025,95 @@ void BRAID_PLACER::applySizes()
 }
 
 
+int BRAID_PLACER::NetTrackWidth( NET_HANDLE aNet ) const
+{
+    auto it = m_netWidths.find( aNet );
+
+    return MixedWidths() && it != m_netWidths.end() ? it->second : m_width;
+}
+
+
+void BRAID_PLACER::rulesBetweenNets( const LAYERS& aLayers )
+{
+    std::vector<intptr_t> key = { aLayers.m_front, aLayers.m_other, aLayers.m_viaLayers.Start(),
+                                  aLayers.m_viaLayers.End(), m_sizesClearance, m_viaDiameter,
+                                  m_viaDrill };
+
+    for( const BUNDLE_PAD& pad : m_bundlePads )
+        key.push_back( reinterpret_cast<intptr_t>( pad.m_net ) );
+
+    if( key == m_rulesKey )
+        return;
+
+    m_rulesKey = std::move( key );
+    m_clearance = m_sizesClearance;
+    m_viaClearance = m_sizesClearance;
+
+    RULE_RESOLVER* resolver = Router() ? Router()->GetRuleResolver() : nullptr;
+
+    if( !resolver )
+        return;
+
+    std::vector<NET_HANDLE> nets;
+
+    for( const BUNDLE_PAD& pad : m_bundlePads )
+    {
+        if( std::find( nets.begin(), nets.end(), pad.m_net ) == nets.end() )
+            nets.push_back( pad.m_net );
+    }
+
+    // QueryConstraint, not Clearance(): the latter caches temporary items by their address
+    auto raise =
+            [&]( const ITEM* aA, const ITEM* aB, int aLayer, int& aValue )
+            {
+                CONSTRAINT constraint;
+
+                if( resolver->QueryConstraint( CONSTRAINT_TYPE::CT_CLEARANCE, aA, aB, aLayer,
+                                               &constraint )
+                    && constraint.m_Value.HasMin() )
+                {
+                    aValue = std::max( aValue, constraint.m_Value.Min() );
+                }
+            };
+
+    for( size_t i = 0; i < nets.size(); i++ )
+    {
+        for( size_t j = 0; j < nets.size(); j++ )
+        {
+            if( i == j )
+                continue;
+
+            VIA via( VECTOR2I(), aLayers.m_viaLayers, m_viaDiameter, m_viaDrill, nets[i],
+                     aLayers.m_viaType );
+            VIA other( VECTOR2I(), aLayers.m_viaLayers, m_viaDiameter, m_viaDrill, nets[j],
+                       aLayers.m_viaType );
+
+            for( int layer : { aLayers.m_front, aLayers.m_other } )
+            {
+                SEGMENT a( SEG( VECTOR2I(), VECTOR2I() ), nets[i] );
+                SEGMENT b( SEG( VECTOR2I(), VECTOR2I() ), nets[j] );
+
+                a.SetLayer( layer );
+                a.SetWidth( m_width );
+                b.SetLayer( layer );
+                b.SetWidth( m_width );
+
+                if( i < j )
+                {
+                    raise( &a, &b, layer, m_clearance );
+                    raise( &via, &other, layer, m_viaClearance );
+                }
+
+                raise( &via, &b, layer, m_viaClearance );
+            }
+        }
+    }
+
+    BRAID_TRACE( wxT( "clearances between the bundle nets: tracks %d, vias %d (sizes' %d)" ),
+                 m_clearance, m_viaClearance, m_sizesClearance );
+}
+
+
 wxString BRAID_PLACER::sizesText() const
 {
     auto mm =
@@ -950,11 +1124,24 @@ wxString BRAID_PLACER::sizesText() const
 
     wxString text = wxString::Format( _( "tracks %s mm" ), mm( m_width ) );
 
-    if( m_widthAsked > 0 && m_width != m_widthAsked )
+    if( MixedWidths() )
+    {
+        int narrowest = m_width;
+
+        for( const auto& [net, width] : m_netWidths )
+            narrowest = std::min( narrowest, width );
+
+        text = wxString::Format( _( "tracks %s to %s mm (each net its class's; spaced for the "
+                                    "widest)" ),
+                                 mm( narrowest ), mm( m_width ) );
+    }
+    else if( m_widthAsked > 0 && m_width != m_widthAsked )
         text += wxT( " " ) + wxString::Format( _( "(%s mm asked: the rules' minimum is %s mm)" ),
                                                mm( m_widthAsked ), mm( m_minWidth ) );
     else if( m_widthAsked == 0 )
         text += wxT( " " ) + _( "(the net class's)" );
+    else if( !m_netWidths.empty() )
+        text += wxT( " " ) + _( "(asked: every net, though their classes differ)" );
 
     text += wxT( "; " ) + wxString::Format( _( "vias %s / %s mm" ), mm( m_viaDiameter ),
                                             mm( m_viaDrill ) );
@@ -1358,7 +1545,10 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         spacing += wxT( " " ) + wxString::Format( _( "(%s mm asked: below the clearance)" ),
                                                   wxString::FromCDouble( m_laneGap / 1e6, 3 ) );
 
-    if( m_bundle->UniformPitch() )
+    if( m_bundle->UniformFallback() )
+        spacing += wxT( "; " ) + _( "one pitch throughout (shown: the spreads did not settle, "
+                                    "and this has fewer problems)" );
+    else if( m_bundle->UniformPitch() )
         spacing += wxT( "; " ) + _( "one pitch throughout" );
     else if( !m_bundle->Spreads().empty() )
         spacing += wxT( "; " ) + wxString::Format( _( "spread to %s mm at the vias" ),
@@ -1506,6 +1696,14 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         case BRAID_BUNDLE::PROBLEM_KIND::FAN_ROOM:
             phrase = _( "the spine ends too close to the pads for a clean fan" );
             break;
+
+        case BRAID_BUNDLE::PROBLEM_KIND::UNSETTLED:
+            phrase = count == 1 ? _( "the lanes did not spread at 1 via spot (one pitch "
+                                     "throughout did worse)" )
+                                : wxString::Format( _( "the lanes did not spread at %d via spots "
+                                                       "(one pitch throughout did worse)" ),
+                                                    count );
+            break;
         }
 
         problems += ( problems.IsEmpty() ? wxString() : wxString( wxT( ", " ) ) ) + phrase;
@@ -1574,10 +1772,21 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
         lines.emplace_back( _( "Fanout" ), fans );
 
+        // (trial finding 15) What a fan tried before leaving a net out: a curved fan's last
+        // resort is every 45 degree shape, so the fans' settings cannot bring such a net in
+        wxString tried;
+
+        if( m_fanParams.m_style == BRAID_FAN_PARAMS::STYLE::CURVED && m_fanParams.m_sharpFallback )
+            tried = _( "; every fan shape was tried (curved, 45 degree, by a via, walked): the "
+                       "fan settings will not bring it in, the spine's ends or the pads' way out "
+                       "may" );
+        else if( m_fanParams.m_style == BRAID_FAN_PARAMS::STYLE::STAIRCASE )
+            tried = _( "; 45 degree shapes, vias and walks tried: curved fans may yet" );
+
         if( gaps.size() == 1 )
         {
             lines.emplace_back( _( "Left out" ), _( "1 net stops where its copper ends (marked); "
-                                                    "accepting leaves it as ratsnest" ) );
+                                                    "accepting leaves it as ratsnest" ) + tried );
         }
         else if( !gaps.empty() )
         {
@@ -1585,7 +1794,7 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
                                 wxString::Format( _( "%d nets stop where their copper ends "
                                                      "(marked); accepting leaves them as "
                                                      "ratsnest" ),
-                                                  (int) gaps.size() ) );
+                                                  (int) gaps.size() ) + tried );
         }
     }
 
@@ -2237,6 +2446,9 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     if( starts.empty() )
         return;
 
+    // The rules between the bundle nets on these layers: the lane gap's and the vias' least
+    rulesBetweenNets( layers );
+
     // Cached answers hold while nothing a probe depends on has changed
     PROBE_CONTEXT context;
     context.m_width = m_width;
@@ -2256,6 +2468,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     BRAID_BUNDLE::PARAMS params;
     params.m_trackWidth = m_width;
     params.m_clearance = m_clearance;
+    params.m_viaClearance = m_viaClearance;
     params.m_viaDiameter = m_viaDiameter;
     params.m_viaDrill = m_viaDrill;
     params.m_frontLayer = layers.m_front;
@@ -2535,7 +2748,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
             LINE line;
             line.SetNet( net );
             line.SetLayer( piece.m_layer );
-            line.SetWidth( m_width );
+            line.SetWidth( NetTrackWidth( net ) );
             line.SetShape( piece.m_line );
             m_bundleLines.push_back( line );
         }
@@ -2973,7 +3186,7 @@ void BRAID_PLACER::countCollisions() const
             for( int k = 0; k < line.SegmentCount(); k++ )
             {
                 std::unique_ptr<SEGMENT> item = std::make_unique<SEGMENT>( line.CSegment( k ), net );
-                item->SetWidth( m_width );
+                item->SetWidth( NetTrackWidth( net ) );
                 item->SetLayer( piece.m_layer );
 
                 ITEM* raw = item.get();
@@ -3143,7 +3356,7 @@ bool BRAID_PLACER::commitBundle( bool aWithHead )
             LINE line;
             line.SetNet( net );
             line.SetLayer( piece.m_layer );
-            line.SetWidth( m_width );
+            line.SetWidth( NetTrackWidth( net ) );
             line.SetShape( piece.m_line );
             m_branch->Add( line );
         }
@@ -3340,6 +3553,7 @@ BRAID_PLACER::EDIT_STATE BRAID_PLACER::editState() const
     state.m_destReach = m_destReach;
     state.m_peelNudges = m_peelNudges;
     state.m_peelToEnd = m_peelToEnd;
+    state.m_throughOnly = m_throughOnlyAsked;
     state.m_shown = copyShown();
     return state;
 }
@@ -3367,7 +3581,8 @@ bool BRAID_PLACER::sameEdit( const EDIT_STATE& aState ) const
            && aState.m_crossingLead == m_crossingLead && aState.m_peelOffs == m_peelOffs
            && aState.m_narrowing == m_narrowing && aState.m_peelLength == m_peelLength
            && aState.m_destReach == m_destReach && aState.m_peelNudges == m_peelNudges
-           && aState.m_peelToEnd == m_peelToEnd;
+           && aState.m_peelToEnd == m_peelToEnd
+           && aState.m_throughOnly == m_throughOnlyAsked;
 }
 
 
@@ -3394,6 +3609,7 @@ void BRAID_PLACER::restoreEdit( const EDIT_STATE& aState )
     m_destReach = aState.m_destReach;
     m_peelNudges = aState.m_peelNudges;
     m_peelToEnd = aState.m_peelToEnd;
+    m_throughOnlyAsked = aState.m_throughOnly;
     applySizes();
 
     // The very bundle it showed: no rebuild, so the same detours and the same vias

@@ -761,6 +761,65 @@ BOOST_AUTO_TEST_CASE( MixedOrder )
 }
 
 
+/**
+ * Ties across the spine (trial finding 4): two-row headers at both ends, each pair of a row's
+ * pads at one place across the spine.  Ties were broken by distance along the spine, which
+ * points away from the pads at the start and into them at the end, so every pair sorted in
+ * opposite orders at the two ends: three stages where none is needed.  Tied pads now follow
+ * the other end's order, and a spine turned a little either way (the pairs near-tied) keeps
+ * the same orders.
+ */
+BOOST_AUTO_TEST_CASE( TiedPadsDoNotCross )
+{
+    for( int tilt : { 0, mm( 0.3 ), -mm( 0.3 ) } )
+    {
+        std::vector<VECTOR2I>        spine = { VECTOR2I( 0, 0 ), VECTOR2I( mm( 60 ), tilt ) };
+        std::vector<BUNDLE::PAD_END> starts, ends;
+
+        // Pair k: net 2k in the row nearer the body, 2k + 1 in the row behind it
+        for( int k = 0; k < 3; k++ )
+        {
+            const int across = ( k - 1 ) * mm( 2.54 );
+
+            for( int row = 0; row < 2; row++ )
+            {
+                const int net = 2 * k + row;
+                starts.push_back( { VECTOR2I( -mm( 3 ) - row * mm( 2.54 ), across ), net } );
+                ends.push_back( { VECTOR2I( mm( 63 ) + row * mm( 2.54 ), across ), net } );
+            }
+        }
+
+        BUNDLE bundle( starts, ends, spine, params() );
+        picture( bundle, nullptr, "_" + std::to_string( tilt ) );
+
+        BOOST_REQUIRE( bundle.Plan() );
+        BOOST_TEST_MESSAGE( "tilt " << tilt << ": " << bundle.Plan()->StageCount() << " stages" );
+        BOOST_CHECK_EQUAL( bundle.Plan()->StageCount(), 0 );
+        BOOST_CHECK( bundle.Plan()->StartOrder() == bundle.Plan()->TargetOrder() );
+
+        // Nothing for the spine's direction to decide: the near row first in each pair
+        BOOST_CHECK( bundle.Plan()->StartOrder() == std::vector<int>( { 4, 5, 2, 3, 0, 1 } )
+                     || bundle.Plan()->StartOrder() == std::vector<int>( { 0, 1, 2, 3, 4, 5 } ) );
+    }
+
+    // Tied at one end only: the tie follows the other end, no crossing
+    std::vector<BUNDLE::PAD_END> starts = { { VECTOR2I( -mm( 3 ), 0 ), 0 },
+                                            { VECTOR2I( -mm( 5.54 ), 0 ), 1 } };
+    std::vector<BUNDLE::PAD_END> ends = { { VECTOR2I( mm( 63 ), mm( 1 ) ), 1 },
+                                          { VECTOR2I( mm( 63 ), -mm( 1 ) ), 0 } };
+    std::vector<BUNDLE::PAD_END> ends2 = { { VECTOR2I( mm( 63 ), mm( 1 ) ), 0 },
+                                           { VECTOR2I( mm( 63 ), -mm( 1 ) ), 1 } };
+
+    for( const std::vector<BUNDLE::PAD_END>& e : { ends, ends2 } )
+    {
+        BUNDLE bundle( starts, e, straightSpine(), params() );
+
+        BOOST_REQUIRE( bundle.Plan() );
+        BOOST_CHECK_EQUAL( bundle.Plan()->StageCount(), 0 );
+    }
+}
+
+
 BOOST_AUTO_TEST_CASE( CornerIsRounded )
 {
     // A right-angle corner, the reversal's stages on either side of it

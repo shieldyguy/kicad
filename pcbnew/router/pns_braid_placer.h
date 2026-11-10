@@ -20,6 +20,8 @@
 #ifndef __PNS_BRAID_PLACER_H
 #define __PNS_BRAID_PLACER_H
 
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -170,6 +172,8 @@ public:
         PNS_LAYER_RANGE       m_viaLayers;      ///< What every bundle via spans.
         bool                  m_blindRefused = false;   ///< Through vias only because the rules
                                                         ///< forbid the blind/buried ones.
+        bool                  m_throughOnly = false;    ///< Through vias only, as asked or as
+                                                        ///< the board has no other (finding 17).
         std::vector<wxString> m_problems;       ///< Pads neither layer reaches, in words.
         std::vector<wxString> m_otherLayerPads; ///< End pads on the other layer only, reached
                                                 ///< through a via by the fan, in words.
@@ -206,8 +210,22 @@ public:
     /// The lane gap asked for (0: the clearance).  The bundle's LaneGap() is the one used.
     int LaneGap() const { return m_laneGap; }
 
-    /// The clearance the bundle keeps (the rules'): the least lane gap there is.
+    /// The clearance the bundle keeps (the rules'): the least lane gap there is.  The largest
+    /// the rule resolver asks between two bundle nets on the bundle's layers, never less than
+    /// the sizes' clearance.
     int Clearance() const { return m_clearance; }
+
+    /// As Clearance(), between a bundle via and another bundle net's track or via.
+    int ViaClearance() const { return m_viaClearance; }
+
+    /**
+     * The width aNet's tracks are drawn at: TrackWidth() when a width is asked for or every
+     * bundle net's class gives the same, else the net's own class's.  TrackWidth() is then the
+     * widest of them, which the lanes are spaced for (MixedWidths()).
+     */
+    int NetTrackWidth( NET_HANDLE aNet ) const;
+
+    bool MixedWidths() const { return m_widthAsked == 0 && !m_netWidths.empty(); }
 
     /**
      * The width of every bundle track (IU).  0 (the default) is the width the sizes give (the
@@ -367,6 +385,22 @@ public:
     bool SetUniformPitch( bool aUniform );
 
     bool UniformPitch() const { return m_uniformPitch; }
+
+    /**
+     * (trial finding 17) Vias through the whole board only, never blind or buried, whatever the
+     * layer pair.  Unset (the default) follows the board: through vias only when it has no
+     * blind or buried via anywhere, and the layers' status says so.  Rebuilds; one edit step
+     * while editing.  False for no change.
+     */
+    bool SetThroughViasOnly( std::optional<bool> aOnly );
+
+    std::optional<bool> ThroughViasOnlyAsked() const { return m_throughOnlyAsked; }
+
+    /// Through vias only, as asked or as the board has it.
+    bool ThroughViasOnly() const
+    {
+        return m_throughOnlyAsked ? *m_throughOnlyAsked : !m_boardHasBlind;
+    }
 
     /**
      * The fans' shape (BRAID_BUNDLE::PARAMS::m_fan): curved by default.  Rebuilds; one edit
@@ -894,6 +928,7 @@ private:
         int                                                 m_destReach = 0;
         std::map<NET_HANDLE, double>                        m_peelNudges;
         std::set<NET_HANDLE>                                m_peelToEnd;
+        std::optional<bool>                                 m_throughOnly;
         SHOWN                                               m_shown;
     };
 
@@ -967,6 +1002,14 @@ private:
      * m_viaDiameter, m_viaDrill) from the sizes and what is asked for.  No rebuild.
      */
     void applySizes();
+
+    /**
+     * (trial finding 5) The clearances between the bundle nets as the rule resolver gives them
+     * (custom rules too) on aLayers: m_clearance (track to track) and m_viaClearance (a via to
+     * a track or a via), each the largest over the pairs of bundle nets and never less than the
+     * sizes' clearance.  Worked out again only when the nets, layers or sizes changed.
+     */
+    void rulesBetweenNets( const LAYERS& aLayers );
 
     /// The sizes in words, with what was raised to the rules: for the status.
     wxString sizesText() const;
@@ -1064,6 +1107,19 @@ private:
     int                                                 m_minViaDiameter = 0;
     int                                                 m_minViaDrill = 0;
     int                                                 m_minAnnular = 0;
+
+    // (trial findings 3, 5) The sizes' clearance, the via clearance in use, each bundle net's
+    // class width when the classes differ (empty when they agree), and what the clearances were
+    // last worked out for
+    int                                                 m_sizesClearance = 0;
+    int                                                 m_viaClearance = 0;
+    std::map<NET_HANDLE, int>                           m_netWidths;
+    std::vector<intptr_t>                               m_rulesKey;
+
+    // (trial finding 17) Through vias only: as asked (unset: as the board), and whether the
+    // board has a blind or buried via anywhere
+    std::optional<bool>                                 m_throughOnlyAsked;
+    bool                                                m_boardHasBlind = false;
     double                                              m_rampSlope = 1.0;
     double                                              m_rampSlopeAsked = 1.0;
     int                                                 m_minBendRadius = 0;

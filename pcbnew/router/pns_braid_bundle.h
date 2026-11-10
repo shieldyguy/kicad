@@ -191,6 +191,11 @@ public:
     {
         int m_trackWidth = 0;
         int m_clearance = 0;
+
+        /// (trial finding 5) A via's clearance to another bundle net's track or via, as the
+        /// rules give it; 0 (the default) is m_clearance.  The via pitch keeps it.
+        int m_viaClearance = 0;
+
         int m_viaDiameter = 0;
         int m_viaDrill = 0;
         int m_frontLayer = 0;   ///< The layer every net starts and ends on (PNS layer).
@@ -316,6 +321,21 @@ public:
         bool m_uniformIfItFits = false;
 
         /**
+         * Pads nearer each other across the spine than this many track pitches are tied: their
+         * order is not the spine's direction to decide.  Tied pads go in the order of their nets
+         * at the other end (no crossing between them), else nearest the body first, front layer
+         * first, then by net.  1 (the default) is one track pitch.
+         */
+        double m_tieAcross = 1.0;
+
+        /**
+         * (trial finding 16) Build only as far as the problems, no runs or fans: what the one
+         * pitch alternative is judged on.  Off by default; such a bundle is valid but has no
+         * copper.
+         */
+        bool m_problemsOnly = false;
+
+        /**
          * Lanes at the via pitch at the body's start ([0]) and end ([1]), the fans meeting them
          * spread.  A fan's hop to the other layer puts a via out of a lane's end, which needs a
          * via's room beside it.  Normally left to the bundle (m_spreadEndsForFans).
@@ -419,8 +439,10 @@ public:
         NO_VIA_SPOT,    ///< An underpass found no clear spot for its vias on one side.
         OVERRUN,        ///< The stages need more spine than there is: the body runs on
                         ///< straight past the spine's end (and may not be committed).
-        FAN_ROOM        ///< (milestone 8) The spine ends too close to the pads for a clean
+        FAN_ROOM,       ///< (milestone 8) The spine ends too close to the pads for a clean
                         ///< fan, and is too short to be cut back far enough.
+        UNSETTLED       ///< (trial finding 7) The lanes did not spread to a via's pitch here
+                        ///< (the spreads did not settle), and one pitch throughout did worse.
     };
 
     struct PROBLEM
@@ -609,6 +631,10 @@ public:
     /// Built at one pitch throughout: asked for (PARAMS::m_uniformPitch), or fallen back to.
     bool UniformPitch() const { return m_uniform; }
 
+    /// (trial finding 7) One pitch throughout, fallen back to: the spreads did not settle and
+    /// that had fewer problems.  Unsettled spreads kept instead are UNSETTLED problems.
+    bool UniformFallback() const { return m_uniform && !m_params.m_uniformPitch; }
+
     /// How long a spread takes to open or close along a straight (IU).
     double RampLength() const { return m_ramp; }
 
@@ -793,6 +819,8 @@ private:
     bool   blockedBoth( const PATH& aPath, double aS0, double aS1, double aShift );
     void   flagCuts( const std::vector<VECTOR2D>& aCuts, const std::vector<VECTOR2D>& aLoops );
     int    countProblems( PROBLEM_KIND aKind ) const;
+    void   spreadUnsettled( const std::vector<VECTOR2D>& aSpine, const std::vector<VECTOR2D>& aCuts,
+                            const std::vector<VECTOR2D>& aLoops );
     void   probeObstacles();
     bool   cellBlocked( double aA, double aB, int aLayer );
     void   findUnderpasses();

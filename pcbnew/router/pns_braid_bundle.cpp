@@ -628,6 +628,7 @@ const char* BRAID_BUNDLE::ProblemName( PROBLEM_KIND aKind )
     case PROBLEM_KIND::NO_VIA_SPOT:  return "no via spot for an underpass";
     case PROBLEM_KIND::OVERRUN:      return "stages run past the spine's end";
     case PROBLEM_KIND::FAN_ROOM:     return "too close to the pads for a clean fan";
+    case PROBLEM_KIND::UNSETTLED:    return "lanes not spread at the vias";
     }
 
     return "";
@@ -1384,19 +1385,31 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
 
     // The spreads did not settle (or, when asked, the bundle does not fit with them): the
     // bundle at one pitch, as it was before the pitch followed the vias, goes instead when that
-    // settles it (or fits).  A switch of the whole bundle, so not local: rare by design.
+    // has fewer problems (or fits).  A switch of the whole bundle, so not local: rare by design.
+    // (Trial finding 7: one pitch can be twice as wide and fit no better.)  Where the spreads
+    // did not settle is a problem of the bundle kept (spreadUnsettled()).
     PARAMS params = m_params;
     params.m_uniformPitch = true;
+
+    // Judged on its problems, so built without runs or fans; in full only when taken (trial
+    // finding 16: on a blocked bundle the one pitch alternative cost a third of every rebuild)
+    params.m_problemsOnly = true;
 
     PHASE_TIMER  timer( PH_UNIFORM );
     BRAID_BUNDLE uniform( aStart, aEnd, aSpine, params );
 
     // Both were built: both count
     const int tightProbes = m_probes;
-    const int uniformProbes = uniform.ProbeCount();
+    int       uniformProbes = uniform.ProbeCount();
 
-    if( uniform.IsValid() && ( !m_settled || ( uniform.Fits() && !m_fits ) ) )
+    const bool fewer = uniform.Problems().size() < m_problems.size();
+
+    if( uniform.IsValid() && ( !m_settled ? fewer : ( uniform.Fits() && !m_fits ) ) )
     {
+        params.m_problemsOnly = m_params.m_problemsOnly;
+        uniform = BRAID_BUNDLE( aStart, aEnd, aSpine, params );
+        uniformProbes += uniform.ProbeCount();
+
         *this = std::move( uniform );
         m_params.m_uniformPitch = false;
         m_probes += tightProbes;
@@ -1433,8 +1446,9 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
     m_laneGap = std::max( m_params.m_laneGap, clearance );
     m_laneGapRaised = m_params.m_laneGap > 0 && m_params.m_laneGap < clearance;
 
+    const int viaClearance = std::max( m_params.m_viaClearance, clearance );
     const int trackPitch = width + m_laneGap + PITCH_HEADROOM;
-    const int viaPitch = std::max( m_params.m_viaDiameter + clearance, width + m_laneGap )
+    const int viaPitch = std::max( m_params.m_viaDiameter + viaClearance, width + m_laneGap )
                          + PITCH_HEADROOM;
 
     // Lane orders: across the first direction of the spine as the bundle at its widest would
@@ -1445,24 +1459,82 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
     std::vector<VECTOR2D> fitted = spine;
     fitSpine( fitted, m_radius, nullptr );
 
-    auto orderAcross =
-            []( const std::vector<PAD_END>& aPads, const VECTOR2D& aOrigin, const VECTOR2D& aT )
+    // Pads across the spine: in groups of pads tied across (PARAMS::m_tieAcross), each pad's
+    // distance from the body (aAway: -1 at the start, whose pads are behind it, +1 at the end)
+    struct ACROSS_KEY
+    {
+        double m_across;
+        double m_away;
+        bool   m_back;
+        int    m_net;
+        int    m_group;
+    };
+
+    const double tieAcross = std::max( 0.0, m_params.m_tieAcross ) * trackPitch;
+
+    auto keysAcross =
+            [&]( const std::vector<PAD_END>& aPads, const VECTOR2D& aOrigin, const VECTOR2D& aT,
+                 double aAway )
             {
-                VECTOR2D n = leftNormal( aT );
-                std::vector<std::tuple<double, double, int>> keyed;
+                VECTOR2D                n = leftNormal( aT );
+                std::vector<ACROSS_KEY> keys;
 
                 for( const PAD_END& pad : aPads )
                 {
                     VECTOR2D d = VECTOR2D( pad.m_pos ) - aOrigin;
-                    keyed.emplace_back( d.Dot( n ), d.Dot( aT ), pad.m_net );
+                    keys.push_back( { d.Dot( n ), aAway * d.Dot( aT ), !pad.m_onFront, pad.m_net,
+                                      0 } );
                 }
 
-                std::sort( keyed.begin(), keyed.end() );
+                std::sort( keys.begin(), keys.end(),
+                           []( const ACROSS_KEY& aA, const ACROSS_KEY& aB )
+                           {
+                               return std::tie( aA.m_across, aA.m_away, aA.m_back, aA.m_net )
+                                      < std::tie( aB.m_across, aB.m_away, aB.m_back, aB.m_net );
+                           } );
+
+                // A group runs from its first pad to the last nearer than a tie to it
+                for( size_t i = 1, first = 0; i < keys.size(); i++ )
+                {
+                    if( keys[i].m_across - keys[first].m_across >= tieAcross )
+                        first = i;
+
+                    keys[i].m_group = keys[i - 1].m_group + ( first == i ? 1 : 0 );
+                }
+
+                return keys;
+            };
+
+    // The order across: tied pads as their nets go in aOther (none crossing), else nearest the
+    // body first, the front layer first, then by net: nothing the spine's direction decides
+    auto orderOf =
+            []( std::vector<ACROSS_KEY> aKeys, const std::vector<int>& aOther )
+            {
+                std::map<int, int> rank;
+
+                for( int i = 0; i < (int) aOther.size(); i++ )
+                    rank[aOther[i]] = i;
+
+                auto rankOf =
+                        [&]( int aNet )
+                        {
+                            auto it = rank.find( aNet );
+                            return it == rank.end() ? std::numeric_limits<int>::max() : it->second;
+                        };
+
+                std::stable_sort( aKeys.begin(), aKeys.end(),
+                                  [&]( const ACROSS_KEY& aA, const ACROSS_KEY& aB )
+                                  {
+                                      return std::make_tuple( aA.m_group, rankOf( aA.m_net ),
+                                                              aA.m_away, aA.m_back, aA.m_net )
+                                             < std::make_tuple( aB.m_group, rankOf( aB.m_net ),
+                                                                aB.m_away, aB.m_back, aB.m_net );
+                                  } );
 
                 std::vector<int> order;
 
-                for( const std::tuple<double, double, int>& key : keyed )
-                    order.push_back( std::get<2>( key ) );
+                for( const ACROSS_KEY& key : aKeys )
+                    order.push_back( key.m_net );
 
                 return order;
             };
@@ -1481,8 +1553,12 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
 
     if( m_params.m_peel.m_enabled && fitted.size() >= 2 )
     {
-        const std::vector<int> start = orderAcross( aStart, fitted.front(),
-                                                    unit( fitted[1] - fitted[0] ) );
+        // The start's order as the plan will have it, ties broken the same way
+        const std::vector<int> start = orderOf(
+                keysAcross( aStart, fitted.front(), unit( fitted[1] - fitted[0] ), -1.0 ),
+                orderOf( keysAcross( aEnd, fitted.back(),
+                                     unit( fitted.back() - fitted[fitted.size() - 2] ), 1.0 ),
+                         {} ) );
 
         std::unique_ptr<BRAID_EXITS> drawn = exitsAlong( spine, aEnd, start, nullptr );
 
@@ -1524,9 +1600,16 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
             [&]()
             {
                 PHASE_TIMER timer( PH_PLAN );
-                startOrder = orderAcross( aStart, fitted.front(), unit( fitted[1] - fitted[0] ) );
-                targetOrder = orderAcross( aEnd, fitted.back(),
-                                           unit( fitted.back() - fitted[fitted.size() - 2] ) );
+                const std::vector<ACROSS_KEY> startKeys =
+                        keysAcross( aStart, fitted.front(), unit( fitted[1] - fitted[0] ), -1.0 );
+                const std::vector<ACROSS_KEY> endKeys =
+                        keysAcross( aEnd, fitted.back(),
+                                    unit( fitted.back() - fitted[fitted.size() - 2] ), 1.0 );
+
+                // The end's ties by geometry alone; the start's after the end, the end's after
+                // the start: ties at one end follow the other, ties at both agree
+                startOrder = orderOf( startKeys, orderOf( endKeys, {} ) );
+                targetOrder = orderOf( endKeys, startOrder );
 
                 if( !m_peelOn )
                 {
@@ -1649,7 +1732,7 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
     m_lanes = (int) startOrder.size();
 
     // Keeps the motion in a stage window clear of the window's vias
-    m_lead = m_params.m_viaDiameter / 2.0 + width / 2.0 + clearance + PITCH_HEADROOM
+    m_lead = m_params.m_viaDiameter / 2.0 + width / 2.0 + viaClearance + PITCH_HEADROOM
              + std::max( 0, m_params.m_crossingLead );
     m_step = std::max( 1.0, width / 2.0 );
 
@@ -1722,6 +1805,9 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
         addProblem( PROBLEM_KIND::OVERRUN, before, m_length );
     }
 
+    if( !m_settled && !m_uniform )
+        spreadUnsettled( k, cuts, loops );
+
     m_deflectedSpine.clear();
 
     for( const VECTOR2D& p : k )
@@ -1734,6 +1820,12 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
 
     if( m_cramped[1] )
         addProblem( PROBLEM_KIND::FAN_ROOM, std::max( 0.0, m_length - m_runway ), m_length );
+
+    if( m_params.m_problemsOnly )
+    {
+        m_valid = true;
+        return;
+    }
 
     // The runs, then the fans; a net staying down to its end pad whose fan does not come clean
     // on the other layer surfaces where it did before, and its fan is made again
@@ -2644,6 +2736,75 @@ void BRAID_BUNDLE::cutLoops( std::vector<VECTOR2D>& aSpine, std::vector<VECTOR2D
         aLoops.push_back( aSpine[aSpine.size() / 2] );
         aSpine = { aSpine.front(), aSpine.back() };
     }
+}
+
+
+void BRAID_BUNDLE::spreadUnsettled( const std::vector<VECTOR2D>& aSpine,
+                                    const std::vector<VECTOR2D>& aCuts,
+                                    const std::vector<VECTOR2D>& aLoops )
+{
+    // (trial finding 7) The spreads did not settle: the lanes spread where the vias stand now
+    // all the same, the windows kept where they are, so the lanes keep their spacing at every
+    // via.  What those spreads run into is the probes' to report; the vias they were not made
+    // for in the rounds, and spreads running into an end the body was not cut for, are
+    // UNSETTLED problems.  build() keeps this or one pitch throughout, whichever has fewer.
+    std::vector<SPAN> uncovered;
+    std::vector<SPAN> snapped;
+
+    for( const SPAN& want : viaFlats() )
+    {
+        bool inside = false;
+
+        for( const SPREAD& z : m_spreads )
+            inside |= z.m_s0 <= want.m_s0 + S_EPSILON && want.m_s1 <= z.m_s1 + S_EPSILON;
+
+        if( !inside )
+            uncovered.push_back( want );
+
+        snapped.push_back( { ( std::floor( want.m_s0 / m_step ) - 1.0 ) * m_step,
+                             ( std::ceil( want.m_s1 / m_step ) + 1.0 ) * m_step } );
+    }
+
+    if( !uncovered.empty() )
+    {
+        const std::vector<WINDOW> windows = m_windows;
+        const std::vector<WINDOW> base = m_baseWindows;
+        const double              overrun = m_overrun;
+        std::vector<PROBLEM>      overruns;
+
+        for( const PROBLEM& problem : m_problems )
+        {
+            if( problem.m_kind == PROBLEM_KIND::OVERRUN )
+                overruns.push_back( problem );
+        }
+
+        m_spreads = spreadsFor( snapped );
+        geometry( aSpine );
+        flagCuts( aCuts, aLoops );
+        layoutWindows();
+        m_windows = windows;
+        m_baseWindows = base;
+        m_overrun = overrun;
+
+        for( const PROBLEM& problem : overruns )
+            addProblem( problem.m_kind, problem.m_s0, problem.m_s1 );
+    }
+
+    for( const SPAN& want : uncovered )
+        addProblem( PROBLEM_KIND::UNSETTLED, want.m_s0, want.m_s1 );
+
+    for( const SPREAD& z : m_spreads )
+    {
+        if( !std::isfinite( z.m_s0 ) && !m_params.m_spreadEnds[0] )
+            addProblem( PROBLEM_KIND::UNSETTLED, 0.0, std::min( z.m_s1, m_length ) );
+
+        if( !std::isfinite( z.m_s1 ) && !m_params.m_spreadEnds[1] )
+            addProblem( PROBLEM_KIND::UNSETTLED, std::max( z.m_s0, 0.0 ), m_length );
+    }
+
+    // Unsettled with nothing to point at: the whole body
+    if( countProblems( PROBLEM_KIND::UNSETTLED ) == 0 )
+        addProblem( PROBLEM_KIND::UNSETTLED, 0.0, m_length );
 }
 
 
