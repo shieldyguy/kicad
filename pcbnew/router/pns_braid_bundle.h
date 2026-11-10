@@ -25,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <vector>
 
 #include <geometry/seg.h>
@@ -578,6 +579,15 @@ public:
     /// Board probes the fans made (part of ProbeCount()).
     int FanProbeCount() const { return m_fanProbes; }
 
+    /**
+     * For timing (the tests): while on, every bundle built adds its wall time per phase (the
+     * probes, the settle rounds, the second build for spread ends, the fans, ...) to a table.
+     * Off by default, and then nothing is timed.
+     */
+    static void        SetProfiling( bool aOn );
+    static void        ResetProfile();
+    static std::string ProfileText();
+
 private:
     /// A polyline with per segment tangents, normals and arclengths: the rounded spine.
     struct PATH
@@ -704,6 +714,19 @@ private:
     size_t                                      m_fanKey[2] = { 0, 0 };
     std::vector<std::pair<int, std::vector<PIECE>>> m_fanPieces[2];   ///< Per net, lane first.
     std::vector<std::pair<int, FAN_HOW>>            m_fanHow[2];
+
+    /// Every input of each end's fan as it was built, the reach and the exact origin too.
+    size_t                                      m_fanExact[2] = { 0, 0 };
+
+    /**
+     * The fans of the other build made for the same spine (the lanes tight or spread at the
+     * ends), kept so the next bundle finds both: a drag whose bundle is built twice per frame
+     * would otherwise build one of its fans afresh every frame.  Taken only when every input is
+     * the same (m_fanExact).
+     */
+    size_t                                          m_altFanExact[2] = { 0, 0 };
+    std::vector<std::pair<int, std::vector<PIECE>>> m_altFanPieces[2];
+    std::vector<std::pair<int, FAN_HOW>>            m_altFanHow[2];
 };
 
 } // namespace PNS

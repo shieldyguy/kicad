@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <random>
@@ -854,6 +855,13 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
         std::vector<WORST> worst;
         std::map<std::string, int> problemKinds;
 
+        // Where a rebuild goes: per phase, with BRAID_PROFILE set in the environment
+        const bool profile = getenv( "BRAID_PROFILE" ) != nullptr;
+        std::vector<VECTOR2I> worstSpine;
+
+        PNS::BRAID_BUNDLE::ResetProfile();
+        PNS::BRAID_BUNDLE::SetProfiling( profile );
+
         for( int i = 0; i < SPINES; i++ )
         {
             const std::vector<VECTOR2I> spine = stressSpine( rng, i, aF.m_spineStart,
@@ -862,6 +870,9 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
             CLOCK::time_point t0 = CLOCK::now();
             BOOST_REQUIRE( placer->SetSpine( spine ) );
             const double ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+
+            if( ms > worstMs )
+                worstSpine = spine;
 
             worstMs = std::max( worstMs, ms );
             totalMs += ms;
@@ -983,6 +994,27 @@ void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aT
                             << " spines, " << clean << " clean, " << flagged << " flagged, " << violating
                             << " violating, " << stale << " gave no bundle; rebuild "
                             << totalMs / SPINES << " ms mean, " << worstMs << " ms worst" );
+
+        PNS::BRAID_BUNDLE::SetProfiling( false );
+
+        if( profile )
+        {
+            BOOST_TEST_MESSAGE( PNS::BRAID_BUNDLE::ProfileText() );
+
+            // The slowest spine again, its probes asked afresh, on its own
+            BOOST_REQUIRE( placer->SetSpine( { aF.m_spineStart, aF.m_spineEnd } ) );
+            placer->SetProbeCaching( true );
+            PNS::BRAID_BUNDLE::ResetProfile();
+            PNS::BRAID_BUNDLE::SetProfiling( true );
+
+            CLOCK::time_point t0 = CLOCK::now();
+            BOOST_REQUIRE( placer->SetSpine( worstSpine ) );
+            const double ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+
+            PNS::BRAID_BUNDLE::SetProfiling( false );
+            BOOST_TEST_MESSAGE( "  the slowest spine again: " << ms << " ms\n"
+                                << PNS::BRAID_BUNDLE::ProfileText() );
+        }
 
         BOOST_TEST_MESSAGE( "  " << spread << " spread round their vias, " << uniform
                             << " at one pitch throughout" );

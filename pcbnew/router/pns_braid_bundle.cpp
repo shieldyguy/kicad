@@ -20,7 +20,10 @@
 #include "pns_braid_bundle.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <map>
@@ -326,7 +329,157 @@ double rampLength( int aTight, int aSpread, int aSpacing, int aLanes, double aMa
     return length;
 }
 
+
+/// Phases of a build, for BRAID_BUNDLE::SetProfiling().  Times include what a phase calls.
+enum PHASE
+{
+    PH_BUILD,           ///< A whole bundle, the second builds below included
+    PH_SPREAD_ENDS,     ///< The second build with the lanes spread at an end for the fans
+    PH_UNIFORM,         ///< The build at one pitch the spreads fall back to
+    PH_SHAPE,           ///< Fitted, loops cut, detours found, probed (per pitch tried)
+    PH_DETOUR,
+    PH_GEOMETRY,        ///< Rounded, probed, underpasses found
+    PH_PROBE_CELLS,     ///< probeObstacles
+    PH_UNDERPASSES,
+    PH_SETTLE,
+    PH_SETTLE_ROUND,    ///< A settle round's new geometry for its spreads
+    PH_WINDOWS,
+    PH_RUNS,
+    PH_FANS,
+    PH_TRIM,            ///< Cutting the spine back for the fans
+    PH_PLAN,
+    PH_BUILD_AT,        ///< One build at given spread ends
+    PH_TRACK_PROBE,     ///< The callbacks themselves
+    PH_VIA_PROBE,
+    PH_FAN_PROBE,
+    PH_FAN_WALK,
+    PH_COUNT
+};
+
+const char* const PHASE_NAMES[PH_COUNT] = {
+    "build", "  spread ends build", "  uniform build", "  shape", "  detours", "  geometry",
+    "  probe cells", "  underpasses", "  settle", "    settle round geometry", "  windows",
+    "  runs", "  fans", "  trim", "  plan", "  buildAt", "track probes", "via probes",
+    "fan probes", "fan walks"
+};
+
+struct PROFILE
+{
+    bool   m_on = false;
+    double m_ms[PH_COUNT] = {};
+    long   m_calls[PH_COUNT] = {};
+    long   m_probes[PH_COUNT] = {};   ///< Probes made inside the phase
+    long   m_probeCount = 0;
+    long   m_slowCount = 0;           ///< Probes that took long: the cache missed
+    long   m_slow[PH_COUNT] = {};
+};
+
+PROFILE g_profile;
+
+
+/// Times a phase while profiling is on; nothing otherwise.
+class PHASE_TIMER
+{
+public:
+    explicit PHASE_TIMER( PHASE aPhase ) :
+            m_phase( aPhase ),
+            m_on( g_profile.m_on )
+    {
+        if( m_on )
+        {
+            m_probes = g_profile.m_probeCount;
+            m_slowAt = g_profile.m_slowCount;
+            m_t0 = std::chrono::steady_clock::now();
+        }
+    }
+
+    ~PHASE_TIMER()
+    {
+        if( !m_on )
+            return;
+
+        g_profile.m_ms[m_phase] += std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - m_t0 ).count();
+        g_profile.m_calls[m_phase]++;
+        g_profile.m_probes[m_phase] += g_profile.m_probeCount - m_probes;
+        g_profile.m_slow[m_phase] += g_profile.m_slowCount - m_slowAt;
+    }
+
+private:
+    PHASE                                 m_phase;
+    bool                                  m_on;
+    long                                  m_probes = 0;
+    long                                  m_slowAt = 0;
+    std::chrono::steady_clock::time_point m_t0;
+};
+
+
+/// aF timed as phase aPhase, each call a probe.
+template <typename RET, typename... ARGS>
+std::function<RET( ARGS... )> timed( PHASE aPhase, std::function<RET( ARGS... )> aF )
+{
+    if( !aF )
+        return aF;
+
+    return [aPhase, aF]( ARGS... aArgs )
+           {
+               g_profile.m_probeCount++;
+
+               const auto t0 = std::chrono::steady_clock::now();
+               PHASE_TIMER timer( aPhase );
+               RET         hit = aF( aArgs... );
+
+               // A cached answer takes well under a microsecond; one asked of the world more
+               if( std::chrono::steady_clock::now() - t0 > std::chrono::microseconds( 2 ) )
+                   g_profile.m_slowCount++;
+
+               return hit;
+           };
+}
+
 } // namespace
+
+
+void BRAID_BUNDLE::SetProfiling( bool aOn )
+{
+    g_profile.m_on = aOn;
+}
+
+
+void BRAID_BUNDLE::ResetProfile()
+{
+    const bool on = g_profile.m_on;
+
+    g_profile = PROFILE();
+    g_profile.m_on = on;
+}
+
+
+std::string BRAID_BUNDLE::ProfileText()
+{
+    std::string out;
+    char        line[160];
+
+    snprintf( line, sizeof( line ), "%-26s %10s %8s %10s %9s %9s\n", "phase", "ms", "calls",
+              "ms/call", "probes", "slow" );
+    out += line;
+
+    for( int p = 0; p < PH_COUNT; p++ )
+    {
+        if( g_profile.m_calls[p] == 0 )
+            continue;
+
+        snprintf( line, sizeof( line ), "%-26s %10.2f %8ld %10.4f %9ld %9ld\n", PHASE_NAMES[p],
+                  g_profile.m_ms[p], g_profile.m_calls[p],
+                  g_profile.m_ms[p] / g_profile.m_calls[p], g_profile.m_probes[p],
+                  g_profile.m_slow[p] );
+        out += line;
+    }
+
+    return out;
+}
+
+
 
 
 BRAID_BUNDLE::BRAID_BUNDLE( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
@@ -352,7 +505,26 @@ BRAID_BUNDLE::BRAID_BUNDLE( const std::vector<PAD_END>& aStart, const std::vecto
         m_ignoreObstacles( false ),
         m_overrun( 0.0 )
 {
-    build( aStart, aEnd, aSpine );
+    // The second builds inside build() are bundles too, their callbacks already timed
+    static thread_local int depth = 0;
+
+    if( g_profile.m_on && depth == 0 )
+    {
+        m_params.m_trackBlocked = timed( PH_TRACK_PROBE, m_params.m_trackBlocked );
+        m_params.m_viaBlocked = timed( PH_VIA_PROBE, m_params.m_viaBlocked );
+        m_params.m_fanTrackBlocked = timed( PH_FAN_PROBE, m_params.m_fanTrackBlocked );
+        m_params.m_fanViaBlocked = timed( PH_FAN_PROBE, m_params.m_fanViaBlocked );
+        m_params.m_fanWalk = timed( PH_FAN_WALK, m_params.m_fanWalk );
+    }
+
+    depth++;
+
+    {
+        PHASE_TIMER timer( PH_BUILD );
+        build( aStart, aEnd, aSpine );
+    }
+
+    depth--;
 }
 
 
@@ -1074,6 +1246,7 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
 
         for( int tries = 0; tries < 2 && params.m_spreadEnds != m_params.m_spreadEnds; tries++ )
         {
+            PHASE_TIMER  timer( PH_SPREAD_ENDS );
             BRAID_BUNDLE spread( aStart, aEnd, aSpine, params );
             const int    probes = m_probes;
             bool         better = spread.IsValid() && !spread.UniformPitch()
@@ -1091,8 +1264,21 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
                 }
             }
 
+            // Whichever is kept, the next bundle may find the other's fans
+            auto keepFans =
+                    []( BRAID_BUNDLE& aTo, BRAID_BUNDLE& aFrom )
+                    {
+                        for( int end = 0; end < 2; end++ )
+                        {
+                            aTo.m_altFanExact[end] = aFrom.m_fanExact[end];
+                            aTo.m_altFanPieces[end] = std::move( aFrom.m_fanPieces[end] );
+                            aTo.m_altFanHow[end] = std::move( aFrom.m_fanHow[end] );
+                        }
+                    };
+
             if( better && kept.m_spreadEnds == params.m_spreadEnds )
             {
+                keepFans( spread, *this );
                 *this = std::move( spread );
                 m_params.m_spreadEndsForFans = true;
                 m_probes += probes;
@@ -1100,6 +1286,7 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
             }
 
             m_probes += spread.ProbeCount();
+            keepFans( *this, spread );
             params = kept;
         }
     }
@@ -1113,6 +1300,7 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
     PARAMS params = m_params;
     params.m_uniformPitch = true;
 
+    PHASE_TIMER  timer( PH_UNIFORM );
     BRAID_BUNDLE uniform( aStart, aEnd, aSpine, params );
 
     // Both were built: both count
@@ -1135,6 +1323,7 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
 void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                             const std::vector<VECTOR2I>& aSpine )
 {
+    PHASE_TIMER           timer( PH_BUILD_AT );
     std::vector<VECTOR2D> spine;
 
     for( const VECTOR2I& p : aSpine )
@@ -1196,6 +1385,7 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
     auto makePlan =
             [&]()
             {
+                PHASE_TIMER timer( PH_PLAN );
                 startOrder = orderAcross( aStart, fitted.front(), unit( fitted[1] - fitted[0] ) );
                 targetOrder = orderAcross( aEnd, fitted.back(),
                                            unit( fitted.back() - fitted[fitted.size() - 2] ) );
@@ -1225,6 +1415,7 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
                     return ( m_uniform || m_params.m_spreadEnds[aEnd] ) ? widest : trackPitch;
                 };
 
+        PHASE_TIMER           timer( PH_TRIM );
         const double          radius = ( m_lanes - 1 ) / 2.0 * widest + widest;
         std::vector<VECTOR2D> reversed( spine.rbegin(), spine.rend() );
         std::vector<int>      endAcross( targetOrder.rbegin(), targetOrder.rend() );
@@ -1282,6 +1473,7 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
     auto shape =
             [&]( int aPitch )
             {
+                PHASE_TIMER timer( PH_SHAPE );
                 setPitch( aPitch );
                 m_tight = m_uniform ? aPitch : trackPitch;
                 m_ramp = rampLength( m_tight, m_pitch, width + clearance, m_lanes,
@@ -1582,6 +1774,8 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
                                        const std::vector<PAD_END>& aEnd,
                                        const std::set<int>& aStayDown )
 {
+    PHASE_TIMER timer( PH_FANS );
+
     std::set<int> surface;
 
     m_fanGaps.clear();
@@ -1719,6 +1913,20 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
         }
 
         const BRAID_BUNDLE* previous = m_params.m_previous;
+        const double        reach = 2.0 * fanReach() + m_trim[end];
+
+        // Every input, exactly: what the fans of the other build are taken on
+        HASHER exact = key;
+
+        for( double v : { reach, origin.x, origin.y, out.x, out.y } )
+        {
+            long long bits = 0;
+            std::memcpy( &bits, &v, sizeof( bits ) );
+            exact.Add( bits );
+        }
+
+        exact.Add( region.GetOrigin() );
+        exact.Add( region.GetEnd() );
 
         m_fanReused[end] = false;
 
@@ -1726,10 +1934,21 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
         {
             m_fanPieces[end] = previous->m_fanPieces[end];
             m_fanHow[end] = previous->m_fanHow[end];
+            m_fanExact[end] = previous->m_fanExact[end];
+            m_fanReused[end] = true;
+        }
+        else if( ( m_fanKey[end] != key.m_h || m_fanHow[end].empty() ) && previous
+                 && previous->m_altFanExact[end] == exact.m_h )
+        {
+            m_fanPieces[end] = previous->m_altFanPieces[end];
+            m_fanHow[end] = previous->m_altFanHow[end];
+            m_fanExact[end] = exact.m_h;
             m_fanReused[end] = true;
         }
         else if( m_fanKey[end] != key.m_h || m_fanHow[end].empty() )
         {
+            m_fanExact[end] = exact.m_h;
+
             BRAID_FAN fan( m_params, origin, out );
 
             // As far as a fan reaches: the pads trimFor() looks at, from a body cut back as far
@@ -1818,6 +2037,8 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
 
 void BRAID_BUNDLE::geometry( const std::vector<VECTOR2D>& aSpine )
 {
+    PHASE_TIMER timer( PH_GEOMETRY );
+
     m_problems.clear();
     m_fits = true;
 
@@ -2171,6 +2392,8 @@ int BRAID_BUNDLE::countProblems( PROBLEM_KIND aKind ) const
 
 bool BRAID_BUNDLE::detourAll( std::vector<VECTOR2D>& aSpine )
 {
+    PHASE_TIMER timer( PH_DETOUR );
+
     m_deflections.clear();
 
     if( !m_params.m_trackBlocked )
@@ -2599,6 +2822,8 @@ bool BRAID_BUNDLE::blockedBoth( const PATH& aPath, double aS0, double aS1, doubl
 
 void BRAID_BUNDLE::probeObstacles()
 {
+    PHASE_TIMER timer( PH_PROBE_CELLS );
+
     m_blockedFront.clear();
     m_blockedBack.clear();
 
@@ -2753,6 +2978,8 @@ bool BRAID_BUNDLE::viaSpotOk( double aS, const std::vector<std::pair<double, int
 
 void BRAID_BUNDLE::findUnderpasses()
 {
+    PHASE_TIMER timer( PH_UNDERPASSES );
+
     m_underpasses.clear();
 
     // A via reaches further than a lane-width track: start looking for its spot this far out
@@ -2834,6 +3061,8 @@ void BRAID_BUNDLE::findUnderpasses()
 
 void BRAID_BUNDLE::layoutWindows()
 {
+    PHASE_TIMER timer( PH_WINDOWS );
+
     m_windows.clear();
     m_baseWindows.clear();
     m_overrun = 0.0;
@@ -3497,6 +3726,8 @@ std::vector<BRAID_BUNDLE::SPREAD> BRAID_BUNDLE::spreadsFor( std::vector<SPAN> aF
 bool BRAID_BUNDLE::settle( const std::vector<VECTOR2D>& aSpine, const std::vector<VECTOR2D>& aCuts,
                            const std::vector<VECTOR2D>& aLoops )
 {
+    PHASE_TIMER timer( PH_SETTLE );
+
     // The windows and underpasses decide the spreads, the spreads what the probes see, the
     // probes the windows and underpasses: laid out again until the spreads cover every via.
     // What a spread found blocked on both layers that the lanes were not before (a hole the
@@ -3604,6 +3835,8 @@ bool BRAID_BUNDLE::settle( const std::vector<VECTOR2D>& aSpine, const std::vecto
         const std::vector<SPREAD> spreads = spreadsFor( snapped );
 
         m_spreads = spreads;
+
+        PHASE_TIMER roundTimer( PH_SETTLE_ROUND );
         geometry( aSpine );
         flagCuts( aCuts, aLoops );
         remember();
@@ -3678,6 +3911,8 @@ VECTOR2D BRAID_BUNDLE::PATH::PointAt( double aS, double aOffset ) const
 void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
                               const std::vector<PAD_END>& aEnd, const std::set<int>& aStayDown )
 {
+    PHASE_TIMER timer( PH_RUNS );
+
     m_runs.clear();
 
     // Every net samples the same arclengths: the spine's vertices, the window bounds and the

@@ -48,8 +48,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <set>
 #include <sstream>
 #include <vector>
@@ -263,6 +265,12 @@ void dragTiming( PNS::ROUTER& aRouter, PNS::BRAID_PLACER* aPlacer, const VECTOR2
         aPlacer->SetProbeCaching( caching );
         aPlacer->MoveSpineVertex( vertex, grab );
 
+        // Where a frame goes: per phase, with BRAID_PROFILE set in the environment
+        const bool profile = getenv( "BRAID_PROFILE" ) != nullptr;
+
+        PNS::BRAID_BUNDLE::ResetProfile();
+        PNS::BRAID_BUNDLE::SetProfiling( profile );
+
         const int hits0 = aPlacer->ProbeCacheHits();
         const int misses0 = aPlacer->ProbeCacheMisses();
         double    total = 0.0;
@@ -290,6 +298,15 @@ void dragTiming( PNS::ROUTER& aRouter, PNS::BRAID_PLACER* aPlacer, const VECTOR2
 
         meanMs[caching] = total / frames;
 
+        PNS::BRAID_BUNDLE::SetProfiling( false );
+
+        if( profile )
+        {
+            BOOST_TEST_MESSAGE( aName << ( caching ? ", probe cache on" : ", probe cache off" )
+                                << ", " << frames << " frames:\n"
+                                << PNS::BRAID_BUNDLE::ProfileText() );
+        }
+
         // The collision count is made once the drag is over, at the button's release
         aPlacer->Collisions();
 
@@ -303,6 +320,56 @@ void dragTiming( PNS::ROUTER& aRouter, PNS::BRAID_PLACER* aPlacer, const VECTOR2
 
     BOOST_WARN_MESSAGE( meanMs[1] < 16.0, aName << ": a drag frame took " << meanMs[1]
                                                 << " ms, over the 16 ms target" );
+}
+
+
+/**
+ * What the placer shows, as text: every piece of every run to the nanometre, how each fan
+ * reached its pad, the problems, and the collisions (what hit, where; not which obstacle, as
+ * that follows item addresses).  Two bundles with the same text are the same copper.
+ */
+std::string shownText( PNS::BRAID_PLACER* aPlacer )
+{
+    std::ostringstream out;
+    const PNS::BRAID_BUNDLE* bundle = aPlacer->Bundle();
+
+    if( !bundle )
+        return "no bundle";
+
+    out.precision( 17 );
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+    {
+        out << "net " << run.m_net << " fans " << (int) run.m_startFan << " " << (int) run.m_endFan
+            << ":";
+
+        for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            out << " [" << (int) piece.m_kind << " " << piece.m_layer << " " << piece.m_fan << " "
+                << piece.m_pos.x << "," << piece.m_pos.y;
+
+            for( int k = 0; k < piece.m_line.PointCount(); k++ )
+                out << " " << piece.m_line.CPoint( k ).x << "," << piece.m_line.CPoint( k ).y;
+
+            out << "]";
+        }
+
+        out << "\n";
+    }
+
+    for( const PNS::BRAID_BUNDLE::PROBLEM& problem : bundle->Problems() )
+    {
+        out << "problem " << PNS::BRAID_BUNDLE::ProblemName( problem.m_kind ) << " "
+            << problem.m_s0 << " " << problem.m_s1 << "\n";
+    }
+
+    for( const PNS::BRAID_PLACER::COLLISION& c : aPlacer->CollisionList() )
+    {
+        out << "collision " << c.m_fan << " " << (int) c.m_kind << " " << c.m_layer << " " << c.m_seg.A
+            << " " << c.m_seg.B << "\n";
+    }
+
+    return out.str();
 }
 
 } // namespace
@@ -634,6 +701,115 @@ BOOST_AUTO_TEST_CASE( DragTimingOnFw16 )
 
     dragTiming( m_router, placer, start, end, "fw16" );
 
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
+/**
+ * The placer's short cuts (BRAID_PLACER::SetShortCuts: probes and the collision count passing
+ * over candidates too far off for any clearance, fans taken from the bundle before, the fans of
+ * the other build of the frame among them) change nothing: on the fw16 fixture, whose bundle is
+ * built a second time with spread ends every frame, a vertex in the middle of the spine dragged
+ * with them and without gives the same copper and the same collisions frame by frame.
+ */
+BOOST_AUTO_TEST_CASE( ShortCutsChangeNothingOnFw16 )
+{
+    setUp();
+
+    FOOTPRINT* mcio = m_board->FindFootprintByReference( wxT( "MCIO1" ) );
+    BOOST_REQUIRE( mcio );
+
+    std::vector<PNS::ITEM*> items;
+
+    for( const wxString& number : { wxT( "A3" ), wxT( "A6" ), wxT( "A15" ), wxT( "A18" ) } )
+    {
+        PAD* pad = mcio->FindPadByNumber( number );
+        BOOST_REQUIRE( pad );
+        items.push_back( m_router.GetWorld()->FindItemByParent( pad ) );
+        BOOST_REQUIRE( items.back() );
+    }
+
+    PNS::SIZES_SETTINGS sizes( m_router.Sizes() );
+    BOOST_REQUIRE( m_iface.ImportSizes( sizes, items[0], nullptr, mcio->GetPosition() ) );
+    m_router.UpdateSizes( sizes );
+
+    const VECTOR2I start( pcbIUScale.mmToIU( 47.5 ), pcbIUScale.mmToIU( 68.5 ) );
+    const VECTOR2I end( pcbIUScale.mmToIU( 47.5 ), pcbIUScale.mmToIU( 99 ) );
+
+    BOOST_REQUIRE( m_router.StartRouting( start, nullptr, m_front ) );
+
+    PNS::BRAID_PLACER* placer = dynamic_cast<PNS::BRAID_PLACER*>( m_router.Placer() );
+    BOOST_REQUIRE( placer );
+
+    placer->SetBundlePads( items );
+    BOOST_REQUIRE( m_router.Move( end, nullptr ) );
+    BOOST_CHECK( !m_router.FixRoute( end, nullptr, false, false ) );
+    BOOST_CHECK( !m_router.FixRoute( end, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+
+    // Vertices a quarter from each end hold the end stretches still; the drag is between them
+    const VECTOR2I span = end - start;
+
+    BOOST_REQUIRE_GE( placer->InsertSpineVertex( start + span / 4, pcbIUScale.mmToIU( 0.5 ) ), 1 );
+    BOOST_REQUIRE_GE( placer->InsertSpineVertex( start + span * 3 / 4, pcbIUScale.mmToIU( 0.5 ) ), 1 );
+
+    const VECTOR2I grab = start + span / 2;
+    const int      vertex = placer->InsertSpineVertex( grab, pcbIUScale.mmToIU( 0.5 ) );
+
+    BOOST_REQUIRE_GE( vertex, 1 );
+
+    // Sideways, and also over the tip of the first via row, so the far end gets edits that do
+    // and do not change it
+    std::vector<VECTOR2I> path;
+
+    for( int k = 1; k <= 8; k++ )
+        path.push_back( grab + VECTOR2I( pcbIUScale.mmToIU( 0.1 * k ), pcbIUScale.mmToIU( 0.05 * k ) ) );
+
+    std::vector<std::string> with;
+    int                      reused = 0;
+    int                      probes[2] = { 0, 0 };
+
+    for( bool shortCuts : { true, false } )
+    {
+        placer->SetShortCuts( shortCuts );
+        BOOST_REQUIRE( placer->MoveSpineVertex( vertex, grab + VECTOR2I( 0, 1 ) ) );
+        BOOST_REQUIRE( placer->MoveSpineVertex( vertex, grab ) );
+
+        for( size_t k = 0; k < path.size(); k++ )
+        {
+            BOOST_REQUIRE( placer->MoveSpineVertex( vertex, path[k] ) );
+            BOOST_REQUIRE( placer->Bundle() );
+
+            const std::string text = shownText( placer );
+
+            // Both builds of the frame count (the one with spread ends too)
+            probes[shortCuts] += placer->Bundle()->ProbeCount();
+
+            if( shortCuts )
+            {
+                with.push_back( text );
+                reused += placer->Bundle()->FanReused( 0 );
+                continue;
+            }
+
+            BOOST_CHECK_MESSAGE( text == with[k], "frame " << k << " differs without the short "
+                                                           "cuts:\n" << with[k] << "---\n" << text );
+            BOOST_CHECK( !placer->Bundle()->FanReused( 0 ) && !placer->Bundle()->FanReused( 1 ) );
+        }
+    }
+
+    BOOST_TEST_MESSAGE( "short cuts: " << path.size() << " frames, " << reused
+                        << " with the start fan reused; probes " << probes[1] << " with, "
+                        << probes[0] << " without" );
+
+    // The drag must exercise the fans' reuse: the start's in the bundle shown, and both fans
+    // of the second build (with the lanes spread at the ends), which only the probes show
+    BOOST_CHECK_GT( reused, 0 );
+    BOOST_CHECK_LT( probes[1], probes[0] );
+
+    placer->SetShortCuts( true );
     m_router.AbortPlacement();
     m_router.StopRouting();
     BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
