@@ -1776,12 +1776,15 @@ BOOST_AUTO_TEST_CASE( BandARegroupInvalidatedByEdit )
     BOOST_REQUIRE( chosen );
     BOOST_REQUIRE( placer->UsesHandMadeGroups() );
 
+    // The turned-back end longer than the fan's reach: a shorter hook near the pads is room
+    // the body is cut back through for its fan (the fan then reads the pads across the way
+    // they were drawn to), so it would change nothing
     const VECTOR2I grab = m_spineStart + ( m_spineEnd - m_spineStart ) * 7 / 8;
 
     BOOST_REQUIRE_EQUAL( placer->InsertSpineVertex( grab, pcbIUScale.mmToIU( 1 ) ), 1 );
 
     const VECTOR2I end = placer->Spine().back();
-    const VECTOR2I back = grab - VECTOR2I( pcbIUScale.mmToIU( 8 ), -pcbIUScale.mmToIU( 6 ) );
+    const VECTOR2I back = grab - VECTOR2I( pcbIUScale.mmToIU( 26 ), -pcbIUScale.mmToIU( 6 ) );
 
     BOOST_CHECK( placer->MoveSpineVertex( 2, back ) );
     BOOST_REQUIRE( placer->Bundle() );

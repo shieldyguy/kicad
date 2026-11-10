@@ -93,7 +93,9 @@ namespace PNS {
  *   Fans   (milestone 8) the pieces between the pads and the lanes' ends, at both ends; see
  *           BRAID_FAN.  The body stops short of the pads: the spine is cut back at each end
  *           until the body keeps clear of that end's pads and, when the pads lie ahead of it,
- *           far enough for the fan (TrimStart(), TrimEnd()); where the spine is too
+ *           far enough for the fan (TrimStart(), TrimEnd()), past the spine's last bends if
+ *           that is where the room is (the cut lands on a straight with the next corner's
+ *           rounding whole, or on a vertex, within the fan's reach); where the spine is too
  *           short for that the fan is cramped (FAN_ROOM).  Each fan piece leaves its pad along
  *           the pad's long axis and sweeps into its lane's end on a curve, the lanes opening
  *           toward the pads as a delta (or, PARAMS::m_fan, turns 45 degrees once, the turns
@@ -119,8 +121,10 @@ namespace PNS {
  *           DETOUR_HYSTERESIS_WIDTHS widths), the control points around it are shifted with a
  *           ramp in and out, the spine refitted, and the detour kept when the bundle along it
  *           is not blocked on both layers anywhere between its ramps (probed there, nowhere
- *           else).  Else the next shift, up to MAX_DEFLECT_WIDTHS widths; else the obstacle
- *           stays a problem (BLOCKED_BOTH).  Obstacles are taken from the spine's end back, so
+ *           else).  An obstacle too near an end of the body for a ramp back (or in) is passed
+ *           by the body running shifted to that end, its fan starting from there.  Else the
+ *           next shift, up to MAX_DEFLECT_WIDTHS widths; else the obstacle stays a problem
+ *           (BLOCKED_BOTH).  Obstacles are taken from the spine's end back, so
  *           a detour leaves everything before it as it was.  What the bundle does at an
  *           obstacle therefore depends only on the obstacle and the spine within DetourReach()
  *           of it along the spine: no trial budget, nothing far away.

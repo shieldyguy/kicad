@@ -1737,6 +1737,10 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
 
         spine.push_back( m_spineEnd );
 
+        // BRAID_QA_TRIAL=n: that trial only (the spines before it drawn, not built)
+        if( std::getenv( "BRAID_QA_TRIAL" ) && trial != std::atoi( std::getenv( "BRAID_QA_TRIAL" ) ) )
+            continue;
+
         // Twice, so the detour hints are this spine's own
         std::vector<VECTOR2I> nudged = spine;
         nudged[1] += VECTOR2I( 1, 0 );
@@ -1803,6 +1807,19 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
                 BOOST_REQUIRE( placer->Bundle() );
 
                 const PNS::BRAID_BUNDLE& b = *placer->Bundle();
+
+                if( std::getenv( "BRAID_QA_TRIAL" ) )
+                {
+                    std::ostringstream d;
+                    d << "  k" << k << " ends " << b.EndSpread( 0 ) << b.EndSpread( 1 ) << " trim "
+                      << b.TrimStart() << " " << b.TrimEnd() << " defl";
+
+                    for( const VECTOR2I& q : b.DeflectedSpine() )
+                        d << " " << q.x << "," << q.y;
+
+                    BOOST_TEST_MESSAGE( d.str() );
+                }
+
                 const bool piecesCount = !refSpread && !spreadNear( b, h, r6 )
                                          && stagesBefore( b, h ) == refStages;
 
@@ -1817,6 +1834,29 @@ BOOST_AUTO_TEST_CASE( BandARandomFarEdits )
                     || !sameSpine( spineNear( b, h, 2 * r6 ), refSpine ) )
                 {
                     changes++;
+
+                    if( std::getenv( "BRAID_QA_TRIAL" ) )
+                    {
+                        const auto now = near( b, h, r6 );
+                        const auto nowSpine = spineNear( b, h, 2 * r6 );
+
+                        BOOST_TEST_MESSAGE( "  step " << k << ": spine near " << nowSpine.size()
+                                            << " points (was " << refSpine.size() << "), pieces "
+                                            << now.size() << " (was " << ref.size() << ")" );
+
+                        for( size_t q = 0; q < std::min( now.size(), ref.size() ); q++ )
+                        {
+                            if( !sameNear( { now[q] }, { ref[q] } ) )
+                            {
+                                const auto& [n0, l0, a0, b0] = ref[q];
+                                const auto& [n1, l1, a1, b1] = now[q];
+                                BOOST_TEST_MESSAGE( "    first: net " << n0 << " L" << l0 << " "
+                                                    << a0 << " " << b0 << " now net " << n1 << " L"
+                                                    << l1 << " " << a1 << " " << b1 );
+                                break;
+                            }
+                        }
+                    }
                 }
             }
 

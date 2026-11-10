@@ -53,6 +53,9 @@ constexpr double ARC_STEP = M_PI / 18.0;
 /// Arclengths closer than this are the same place on the spine.
 constexpr double S_EPSILON = 1e-6;
 
+/// Distances to a polyline closer than this (IU) are a tie (arclengthOf()).
+constexpr double ARCLENGTH_TIE = 1.0;
+
 /// Obstacle probes look this many pitches ahead at a time before bisecting a blocked cell.
 constexpr double PROBE_CELL_PITCHES = 2.0;
 
@@ -771,7 +774,10 @@ double arclengthOf( const std::vector<VECTOR2D>& aPts, const std::vector<double>
         const double   u = std::clamp( ( aP - aPts[i] ).Dot( t ), 0.0, len );
         const double   d = ( aPts[i] + t * u - aP ).EuclideanNorm();
 
-        if( d < best )
+        // A point as near two segments as makes no difference (a corner's middle) goes on the
+        // earlier: which is nearer by a hair there would follow the rounding of where the
+        // polyline starts, a far edit away
+        if( d < best - ARCLENGTH_TIE )
         {
             best = d;
             at = aCum[i] + u;
