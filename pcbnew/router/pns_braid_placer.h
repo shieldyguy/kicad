@@ -469,6 +469,10 @@ public:
     bool SetViaInPad( bool aOn );
     bool SetFacingRows( bool aOn );
 
+    /// The copper as arcs and lines where the curves are, or as chords (BRAID_FAN_PARAMS::
+    /// m_arcs).  One edit step.
+    bool SetArcs( bool aOn );
+
     static constexpr int MAX_VIA_FAN_ROWS = 4;
     static constexpr int MAX_VIA_FAN_SHIFTS = 40;
     static constexpr int MAX_VIA_FAN_CANDIDATES = 24;

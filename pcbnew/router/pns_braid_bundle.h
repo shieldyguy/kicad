@@ -30,8 +30,10 @@
 
 #include <geometry/seg.h>
 #include <geometry/shape_line_chain.h>
+#include <math/box2.h>
 #include <math/vector2d.h>
 
+#include "pns_braid_arcs.h"
 #include "pns_braid_fan_params.h"
 #include "pns_braid_plan.h"
 
@@ -155,6 +157,16 @@ namespace PNS {
  *           unless its pad is on the back layer.  With every net riding to the end nothing of
  *           the above runs: the bundle is the one of before.
  *
+ *   Arcs   (BRAID_FAN_PARAMS::m_arcs, on by default) the copper is KiCad's arc tracks where it
+ *           curves.  The rounded spine is lines and the corners' arcs, exactly; lanes offset
+ *           from it are concentric arcs on its corners and lines on its straights; where lanes
+ *           move (ramps, stage windows) they are biarcs within the chord error of their curves,
+ *           joints shared by all the lanes moving together; fans, peels and walks are fitted to
+ *           their chords the same way (no tighter than the fans bend, corners kept sharp, kept
+ *           as chords where the fit would come nearer other copper than the chords did).  The
+ *           bundle is still worked out on its chords (PIECE::m_chords); the placer probes them
+ *           twice the chord error wider each side.
+ *
  * Nets sharing a layer never cross: the nets on the front layer through a stage keep their
  * relative order (BRAID_PLAN guarantees it), so do the nets of the diving group, and the lane
  * motion is a convex blend of two such orders.
@@ -192,6 +204,10 @@ public:
         int m_net = -1;
         int m_layer = -1;
         SEG m_seg;
+
+        /// Arcs: how far the body's arcs bow past this chord (trackCopper()): a fan keeps that
+        /// much further from it (the fan walk keeps a margin of its own).
+        int m_bow = 0;
     };
 
     struct PARAMS
@@ -516,7 +532,13 @@ public:
     {
         PIECE_KIND       m_kind = PIECE_KIND::TRACK;
         int              m_layer = 0;   ///< TRACK only.
-        SHAPE_LINE_CHAIN m_line;        ///< TRACK only, straight segments.
+        /// TRACK only: the copper.  Straight segments, or with BRAID_FAN_PARAMS::m_arcs arcs and
+        /// lines once the bundle is built (its chords while it is being built).
+        SHAPE_LINE_CHAIN m_line;
+
+        /// TRACK only, with BRAID_FAN_PARAMS::m_arcs: the chords m_line stands for, what the
+        /// bundle was worked out on.  Empty without arcs.
+        SHAPE_LINE_CHAIN m_chords;
         VECTOR2I         m_pos;         ///< VIA only.
         bool             m_fan = false; ///< (milestone 8) Part of a fan, not of the body.
     };
@@ -888,14 +910,35 @@ public:
     static std::string ProfileText();
 
 private:
-    /// A polyline with per segment tangents, normals and arclengths: the rounded spine.
+    /**
+     * A polyline with per segment tangents, normals and arclengths: the rounded spine.  With
+     * arcs (BRAID_FAN_PARAMS::m_arcs) its corners are also kept as the arcs they are chords of,
+     * and a point on one (PointAt()) is on the arc, offsets on the concentric arc: the chords
+     * are the arclength's measure and the probes' cells, the arcs where the copper runs.
+     */
     struct PATH
     {
+        /// A corner kept as its arc: from arclength m_s0 to m_s1, spine point m_from (relative
+        /// to m_centre) turning m_sweep (signed, positive left) on m_radius.
+        struct ARC
+        {
+            double   m_s0;
+            double   m_s1;
+            VECTOR2D m_centre;
+            VECTOR2D m_from;
+            double   m_radius;
+            double   m_sweep;
+        };
+
         std::vector<VECTOR2D> m_pts;
         std::vector<VECTOR2D> m_tangent;
         std::vector<VECTOR2D> m_normal;
         std::vector<double>   m_cum;
         std::vector<bool>     m_onArc;
+        std::vector<ARC>      m_arcs;    ///< In arclength order; empty without arcs.
+
+        /// The corner arc aS lies on (its ends included), or null.
+        const ARC* ArcAt( double aS ) const;
 
         double   Length() const { return m_cum.empty() ? 0.0 : m_cum.back(); }
         VECTOR2D PointAt( double aS, double aOffset ) const;
@@ -946,6 +989,32 @@ private:
     bool   viaSpotOk( double aS, const std::vector<std::pair<double, int>>& aLanes ) const;
     void   buildRuns( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                       const std::set<int>& aStayDown );
+
+    // Arcs (BRAID_FAN_PARAMS::m_arcs)
+    /// Where lanes move sideways: the ramps and the stage windows' motion, in order.
+    std::vector<SPAN> motionSpans() const;
+
+    /// Net aNet's lane from aS0 to aS1 as arcs and lines: concentric arcs on the spine's
+    /// corners, lines on its straights, biarcs where it moves (joints at aNodes there).
+    SHAPE_LINE_CHAIN laneArcs( int aNet, double aS0, double aS1,
+                               const std::vector<SPAN>& aMotion,
+                               const std::vector<double>& aNodes ) const;
+
+    /**
+     * The track piece aPiece of aRun as copper for its fans and peels to keep clear of: its
+     * chords cut to aRegion, each with how far a body piece's arcs (its aBody'th track piece)
+     * bow past it (second; 0 without arcs).
+     */
+    std::vector<std::pair<SEG, int>> trackCopper( const RUN& aRun, const PIECE& aPiece,
+                                                  size_t aBody, const BOX2I& aRegion ) const;
+
+    /**
+     * Every track piece's copper as arcs and lines, its chords kept (PIECE::m_chords): the
+     * body's from laneArcs(), the rest (fans, peels, walks) fitted to their chords; such a
+     * piece whose arcs come nearer another net's copper or a pad than the spacing (and than its
+     * chords did) is fitted closer, then left as its chords.
+     */
+    void   arcify( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd );
     std::set<int> stayDownNets( const std::vector<PAD_END>& aEnd ) const;
     std::set<int> buildFans( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                              const std::set<int>& aStayDown );
@@ -1052,6 +1121,13 @@ private:
     std::vector<WINDOW>         m_windows;
     std::vector<WINDOW>         m_baseWindows;
     std::vector<RUN>            m_runs;
+
+    /// Arcs: per net, its body's track pieces (the stretches between vias) as laneArcs(), in
+    /// order, for arcify().
+    std::map<int, std::vector<SHAPE_LINE_CHAIN>> m_bodyArcs;
+
+    /// Arcs: m_bodyArcs measured (trackCopper()), per net and body piece; built when asked.
+    mutable std::map<std::pair<int, size_t>, std::unique_ptr<BRAID_ARCS::STROKES>> m_bodyStrokes;
 
     // Milestone 8: the fans
     double                      m_trim[2] = { 0.0, 0.0 };

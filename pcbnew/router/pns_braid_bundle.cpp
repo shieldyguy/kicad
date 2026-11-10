@@ -35,6 +35,7 @@
 #include <math/box2.h>
 #include <math/util.h>
 
+#include "pns_braid_arcs.h"
 #include "pns_braid_fan.h"
 
 namespace PNS {
@@ -426,6 +427,7 @@ enum PHASE
     PH_FAN_WALK,
     PH_EXITS,           ///< Peel-offs: the exits scheduled, the stages and probes again
     PH_PEELS,           ///< Peel-offs: each leaving net's peel to its pad
+    PH_ARCS,            ///< The copper as arcs and lines (BRAID_FAN_PARAMS::m_arcs)
     PH_COUNT
 };
 
@@ -433,7 +435,7 @@ const char* const PHASE_NAMES[PH_COUNT] = {
     "build", "  spread ends build", "  uniform build", "  fan room build", "  shape", "  detours",
     "  geometry", "  probe cells", "  underpasses", "  settle", "    settle round geometry", "  windows",
     "  runs", "  fans", "  trim", "  plan", "  buildAt", "track probes", "via probes",
-    "fan probes", "fan walks", "  exits", "  peels"
+    "fan probes", "fan walks", "  exits", "  peels", "  arcs"
 };
 
 struct PROFILE
@@ -598,6 +600,9 @@ BRAID_BUNDLE::BRAID_BUNDLE( const std::vector<PAD_END>& aStart, const std::vecto
 
         if( depth == 1 )
             facingRows( aStart, aEnd );
+
+        if( depth == 1 && m_valid && m_params.m_fan.m_arcs )
+            arcify( aStart, aEnd );
     }
 
     depth--;
@@ -2673,6 +2678,60 @@ std::set<int> BRAID_BUNDLE::stayDownNets( const std::vector<PAD_END>& aEnd ) con
 }
 
 
+std::vector<std::pair<SEG, int>> BRAID_BUNDLE::trackCopper( const RUN& aRun, const PIECE& aPiece,
+                                                            size_t aBody,
+                                                            const BOX2I& aRegion ) const
+{
+    std::vector<std::pair<SEG, int>> out;
+
+    const BRAID_ARCS::STROKES* arcs = nullptr;
+
+    if( !aPiece.m_fan )
+    {
+        auto it = m_bodyArcs.find( aRun.m_net );
+
+        if( it != m_bodyArcs.end() && aBody < it->second.size() )
+        {
+            // Measured often (every chord near a fan, every fan built): kept
+            std::unique_ptr<BRAID_ARCS::STROKES>& cached = m_bodyStrokes[{ aRun.m_net, aBody }];
+
+            if( !cached )
+                cached = std::make_unique<BRAID_ARCS::STROKES>( it->second[aBody] );
+
+            arcs = cached.get();
+        }
+    }
+
+    // How far the arcs bow off a chord at most: more than a few chord errors is not looked for
+    const double within = 4.0 * std::max( 1, m_params.m_fan.m_chordError );
+
+    for( int k = 0; k < aPiece.m_line.SegmentCount(); k++ )
+    {
+        SEG seg = aPiece.m_line.CSegment( k );
+
+        if( !clipTo( seg, aRegion ) )
+            continue;
+
+        int bow = 0;
+
+        // Where the body's arcs bow off this chord (most at its middle): what keeps that much
+        // further from the chord keeps clear of them
+        if( arcs && seg.A != seg.B )
+        {
+            const VECTOR2D mid = ( VECTOR2D( seg.A ) + VECTOR2D( seg.B ) ) / 2.0;
+            const double   d = BRAID_ARCS::Distance( *arcs, toGrid( mid ), within );
+
+            if( d >= 1.0 && d < within )
+                bow = (int) std::ceil( d ) + 1;
+        }
+
+        out.emplace_back( seg, bow );
+    }
+
+    return out;
+}
+
+
 std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
                                        const std::vector<PAD_END>& aEnd,
                                        const std::set<int>& aStayDown )
@@ -2737,8 +2796,15 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
 
         for( const RUN& run : m_runs )
         {
+            size_t body = 0;
+
             for( const PIECE& piece : run.m_pieces )
             {
+                const size_t index = body;
+
+                if( piece.m_kind == PIECE_KIND::TRACK && !piece.m_fan )
+                    body++;
+
                 if( piece.m_fan && atEnd == false )
                     continue;
 
@@ -2752,13 +2818,8 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
 
                 // Cut to the region: a lane is the same copper near the fan however far off
                 // it ends
-                for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
-                {
-                    SEG seg = piece.m_line.CSegment( k );
-
-                    if( clipTo( seg, region ) )
-                        copper.push_back( { run.m_net, piece.m_layer, seg } );
-                }
+                for( const auto& [seg, bow] : trackCopper( run, piece, index, region ) )
+                    copper.push_back( { run.m_net, piece.m_layer, seg, bow } );
             }
         }
 
@@ -2800,6 +2861,7 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
         key.Add( shape.m_viaFanShifts );
         key.Add( shape.m_viaFanMargin );
         key.Add( shape.m_escapeSpots );
+        key.Add( shape.m_arcs );
         key.Add( m_params.m_holeClearance );
 
         for( const auto& [p, n] : m_params.m_pairs )
@@ -2837,6 +2899,7 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
             key.Add( c.m_layer );
             key.Add( c.m_seg.A );
             key.Add( c.m_seg.B );
+            key.Add( c.m_bow );
         }
 
         const BRAID_BUNDLE* previous = m_params.m_previous;
@@ -3066,6 +3129,11 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
     aPath = PATH();
     aPath.m_pts = { aSpine.front() };
 
+    // Arcs: each corner's arc, and per segment the corner it is a chord of (-1: none)
+    std::vector<PATH::ARC> corners;
+    std::vector<int>       cornerOf;
+    int                    corner = -1;
+
     auto append =
             [&]( const VECTOR2D& aP, bool aArc )
             {
@@ -3074,6 +3142,7 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
 
                 aPath.m_pts.push_back( aP );
                 aPath.m_onArc.push_back( aArc );
+                cornerOf.push_back( aArc ? corner : -1 );
             };
 
     const size_t last = aSpine.size() - 1;
@@ -3129,6 +3198,15 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
 
         append( a, false );
         int first = (int) aPath.m_pts.size() - 1;
+
+        // An arc whose every lane keeps a radius (a sharpened corner may not) is kept as one
+        corner = -1;
+
+        if( m_params.m_fan.m_arcs && radius > HalfWidth() + 1.0 )
+        {
+            corner = (int) corners.size();
+            corners.push_back( { 0.0, 0.0, centre, a - centre, radius, side * theta } );
+        }
 
         for( int k = 1; k < steps; k++ )
             append( centre + rotate( a - centre, side * theta * k / steps ), true );
@@ -3189,6 +3267,7 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
         aPath.m_pts[j] = merged;
         aPath.m_pts.erase( aPath.m_pts.begin() + j + 1 );
         aPath.m_onArc.erase( aPath.m_onArc.begin() + j );
+        cornerOf.erase( cornerOf.begin() + j );
 
         if( aSharpened )
         {
@@ -3210,6 +3289,52 @@ void BRAID_BUNDLE::roundPath( const std::vector<VECTOR2D>& aSpine, PATH& aPath,
         aPath.m_tangent.push_back( unit( d ) );
         aPath.m_normal.push_back( leftNormal( aPath.m_tangent.back() ) );
         aPath.m_cum.push_back( aPath.m_cum.back() + d.EuclideanNorm() );
+    }
+
+    // The corners kept as arcs: each run of one corner's chords whose ends are still its arc's
+    // (a hair merged next to it moves them: that corner stays chords)
+    for( size_t j = 0; j < cornerOf.size(); )
+    {
+        const int c = cornerOf[j];
+        size_t    k = j;
+
+        while( k < cornerOf.size() && cornerOf[k] == c )
+            k++;
+
+        if( c >= 0 )
+        {
+            PATH::ARC       arc = corners[c];
+            const VECTOR2D  from = arc.m_centre + arc.m_from;
+            const VECTOR2D  to = arc.m_centre + rotate( arc.m_from, arc.m_sweep );
+
+            // ...and the segments either side of it are tangent to it: a lane's offset point at
+            // its end is then on both (else that corner and its neighbours' miters disagree)
+            auto tangentTo =
+                    [&]( const VECTOR2D& aRadial, size_t aSeg )
+                    {
+                        if( aSeg >= aPath.m_tangent.size() )
+                            return true;
+
+                        const VECTOR2D r = unit( aRadial );
+                        const VECTOR2D t = arc.m_sweep > 0.0 ? VECTOR2D( -r.y, r.x )
+                                                             : VECTOR2D( r.y, -r.x );
+                        const VECTOR2D& s = aPath.m_tangent[aSeg];
+
+                        return t.Dot( s ) > 0.0 && std::abs( cross( t, s ) ) < 1e-6;
+                    };
+
+            if( ( aPath.m_pts[j] - from ).EuclideanNorm() < 1e-3
+                && ( aPath.m_pts[k] - to ).EuclideanNorm() < 1e-3
+                && ( j == 0 || tangentTo( arc.m_from, j - 1 ) )
+                && tangentTo( rotate( arc.m_from, arc.m_sweep ), k ) )
+            {
+                arc.m_s0 = aPath.m_cum[j];
+                arc.m_s1 = aPath.m_cum[k];
+                aPath.m_arcs.push_back( arc );
+            }
+        }
+
+        j = k;
     }
 }
 
@@ -5068,8 +5193,34 @@ VECTOR2D BRAID_BUNDLE::PATH::VertexAt( int aVertex, double aOffset ) const
 }
 
 
+const BRAID_BUNDLE::PATH::ARC* BRAID_BUNDLE::PATH::ArcAt( double aS ) const
+{
+    auto it = std::upper_bound( m_arcs.begin(), m_arcs.end(), aS,
+                                []( double aV, const ARC& aArc )
+                                {
+                                    return aV < aArc.m_s0 - S_EPSILON;
+                                } );
+
+    if( it == m_arcs.begin() )
+        return nullptr;
+
+    --it;
+    return aS <= it->m_s1 + S_EPSILON ? &*it : nullptr;
+}
+
+
 VECTOR2D BRAID_BUNDLE::PATH::PointAt( double aS, double aOffset ) const
 {
+    // On a corner kept as its arc: on the arc concentric with it, aOffset to the left
+    if( const ARC* arc = ArcAt( aS ) )
+    {
+        const double u = std::clamp( ( aS - arc->m_s0 ) / ( arc->m_s1 - arc->m_s0 ), 0.0, 1.0 );
+        const double left = arc->m_sweep > 0.0 ? 1.0 : -1.0;
+        const double scale = ( arc->m_radius - left * aOffset ) / arc->m_radius;
+
+        return arc->m_centre + rotate( arc->m_from, arc->m_sweep * u ) * scale;
+    }
+
     const int segs = (int) m_tangent.size();
     int       j = (int) ( std::upper_bound( m_cum.begin(), m_cum.end(), aS ) - m_cum.begin() ) - 1;
 
@@ -5153,6 +5304,61 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
     }
 
     samples = std::move( unique );
+
+    // Arcs: where the lanes move, and where every lane's biarcs meet there (each motion's
+    // joints shared by all its lanes, as the chords' samples are)
+    m_bodyArcs.clear();
+    m_bodyStrokes.clear();
+
+    const bool          arcs = m_params.m_fan.m_arcs;
+    std::vector<SPAN>   motion;
+    std::vector<double> nodes;
+
+    if( arcs )
+    {
+        motion = motionSpans();
+
+        for( const SPAN& span : motion )
+        {
+            // The lanes moving furthest each way: the others move the same way less (a ramp
+            // scales every offset alike, a window blends two lanes by one smoothstep), so where
+            // these fit, they do
+            std::vector<BRAID_ARCS::CURVE> curves;
+            int                            most[2] = { -1, -1 };
+            double                         moves[2] = { 0.0, 0.0 };
+
+            for( int net : m_plan->StartOrder() )
+            {
+                const double move = offsetOf( laneAt( net, span.m_s1 ), span.m_s1 )
+                                    - offsetOf( laneAt( net, span.m_s0 ), span.m_s0 );
+                const int    way = move >= 0.0 ? 0 : 1;
+
+                if( std::abs( move ) > moves[way] )
+                {
+                    moves[way] = std::abs( move );
+                    most[way] = net;
+                }
+            }
+
+            for( int net : most )
+            {
+                if( net < 0 )
+                    continue;
+
+                curves.push_back(
+                        [this, net]( double aS )
+                        {
+                            return pointAt( aS, offsetOf( laneAt( net, aS ), aS ) );
+                        } );
+            }
+
+            for( double s : BRAID_ARCS::Nodes( curves, span.m_s0, span.m_s1,
+                                               m_params.m_fan.m_chordError ) )
+            {
+                nodes.push_back( s );
+            }
+        }
+    }
 
     auto padOf =
             []( const std::vector<PAD_END>& aPads, int aNet )
@@ -5257,9 +5463,472 @@ void BRAID_BUNDLE::buildRuns( const std::vector<PAD_END>& aStart,
             track.m_layer = ( i % 2 == 1 ) ? m_params.m_backLayer : m_params.m_frontLayer;
             track.m_line = chainOf( pts );
             run.m_pieces.push_back( track );
+
+            if( arcs )
+            {
+                m_bodyArcs[net].push_back( laneArcs( net, spans[i].first, spans[i].second,
+                                                     motion, nodes ) );
+            }
         }
 
         m_runs.push_back( std::move( run ) );
+    }
+}
+
+
+std::vector<BRAID_BUNDLE::SPAN> BRAID_BUNDLE::motionSpans() const
+{
+    std::vector<SPAN> out;
+
+    auto add =
+            [&]( double aA, double aB )
+            {
+                aA = std::max( aA, 0.0 );
+                aB = std::min( aB, m_length );
+
+                if( std::isfinite( aA ) && std::isfinite( aB ) && aB - aA > S_EPSILON )
+                    out.push_back( { aA, aB } );
+            };
+
+    for( const SPREAD& z : m_spreads )
+    {
+        add( z.m_in, z.m_s0 );
+        add( z.m_s1, z.m_out );
+    }
+
+    for( const WINDOW& w : m_windows )
+        add( w.m_s0 + m_lead, w.m_s1 - m_lead );
+
+    std::sort( out.begin(), out.end(),
+               []( const SPAN& aA, const SPAN& aB )
+               {
+                   return aA.m_s0 < aB.m_s0;
+               } );
+
+    return out;
+}
+
+
+SHAPE_LINE_CHAIN BRAID_BUNDLE::laneArcs( int aNet, double aS0, double aS1,
+                                         const std::vector<SPAN>& aMotion,
+                                         const std::vector<double>& aNodes ) const
+{
+    auto lane =
+            [this, aNet]( double aS )
+            {
+                return pointAt( aS, offsetOf( laneAt( aNet, aS ), aS ) );
+            };
+
+    auto movingAt =
+            [&]( double aS ) -> const SPAN*
+            {
+                for( const SPAN& span : aMotion )
+                {
+                    if( aS > span.m_s0 && aS < span.m_s1 )
+                        return &span;
+                }
+
+                return nullptr;
+            };
+
+    // Where a piece may end: the stretch's ends, the corners' arcs' ends, the spine's other
+    // vertices (on a straight a vertex is a corner of the lane: its miter), where the lanes
+    // start and stop moving
+    std::vector<double> breaks = { aS0, aS1 };
+
+    auto inside =
+            [&]( double aS )
+            {
+                return aS > aS0 + S_EPSILON && aS < aS1 - S_EPSILON;
+            };
+
+    for( const PATH::ARC& arc : m_sp.m_arcs )
+    {
+        for( double s : { arc.m_s0, arc.m_s1 } )
+        {
+            if( inside( s ) )
+                breaks.push_back( s );
+        }
+    }
+
+    for( size_t j = 1; j + 1 < m_sp.m_cum.size(); j++ )
+    {
+        const double     s = m_sp.m_cum[j];
+        const PATH::ARC* arc = m_sp.ArcAt( s );
+
+        if( inside( s ) && ( !arc || s <= arc->m_s0 + S_EPSILON || s >= arc->m_s1 - S_EPSILON ) )
+            breaks.push_back( s );
+    }
+
+    for( const SPAN& span : aMotion )
+    {
+        for( double s : { span.m_s0, span.m_s1 } )
+        {
+            if( inside( s ) )
+                breaks.push_back( s );
+        }
+    }
+
+    std::sort( breaks.begin(), breaks.end() );
+
+    std::vector<double> unique;
+
+    for( double s : breaks )
+    {
+        if( unique.empty() || s - unique.back() > S_EPSILON )
+            unique.push_back( s );
+    }
+
+    unique.back() = aS1;
+
+    SHAPE_LINE_CHAIN chain;
+    chain.Append( toGrid( lane( aS0 ) ) );
+
+    for( size_t k = 0; k + 1 < unique.size(); k++ )
+    {
+        const double     a = unique[k];
+        const double     b = unique[k + 1];
+        const double     mid = ( a + b ) / 2.0;
+        const VECTOR2I   end = toGrid( lane( b ) );
+        const PATH::ARC* arc = m_sp.ArcAt( mid );
+
+        if( const SPAN* span = movingAt( mid ) )
+        {
+            BRAID_ARCS::AppendCurve( chain, lane, a, b, end, m_params.m_fan.m_chordError, aNodes,
+                                     span->m_s0, span->m_s1 );
+        }
+        else if( arc )
+        {
+            // Concentric with the spine's arc, the lane's offset fixed there
+            BRAID_ARCS::AppendArc( chain, toGrid( lane( mid ) ), end );
+        }
+        else
+        {
+            // A straight, or a corner left as chords: its vertices
+            for( size_t j = 1; j + 1 < m_sp.m_cum.size(); j++ )
+            {
+                if( m_sp.m_cum[j] > a + S_EPSILON && m_sp.m_cum[j] < b - S_EPSILON )
+                    BRAID_ARCS::AppendLine( chain, toGrid( lane( m_sp.m_cum[j] ) ) );
+            }
+
+            BRAID_ARCS::AppendLine( chain, end );
+        }
+    }
+
+    return chain;
+}
+
+
+void BRAID_BUNDLE::arcify( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd )
+{
+    PHASE_TIMER timer( PH_ARCS );
+
+    const double tolerance = std::max( 1, m_params.m_fan.m_chordError );
+    const double corner = 1.5 * m_params.m_fan.m_arcStep;
+
+    // No fitted arc tighter than the fans bend
+    const double least = BRAID_FAN::MinRadius( m_params );
+
+    // A track piece as laid: its fit's level (0 as fitted, 1 fitted closer, 2 its chords)
+    struct LAID
+    {
+        PIECE* m_piece;
+        int    m_net;
+        bool   m_body;
+        int    m_level;
+        BOX2I  m_box;
+    };
+
+    std::vector<LAID>                      laid;
+    std::vector<std::pair<int, VECTOR2I>>  vias;
+
+    for( RUN& run : m_runs )
+    {
+        auto   it = m_bodyArcs.find( run.m_net );
+        size_t body = 0;
+
+        for( PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind == PIECE_KIND::VIA )
+            {
+                vias.emplace_back( run.m_net, piece.m_pos );
+                continue;
+            }
+
+            piece.m_chords = piece.m_line;
+
+            const bool isBody = !piece.m_fan && it != m_bodyArcs.end() && body < it->second.size();
+
+            // Concentric arcs and lines, biarcs where the lanes move (laneArcs())
+            if( isBody )
+                piece.m_line = it->second[body++];
+
+            laid.push_back( { &piece, run.m_net, isBody, 0, BOX2I() } );
+        }
+    }
+
+    // The rest (a fan's, a peel's, a walked piece) fitted to their chords, a walk's corners and
+    // the staircase's turns kept sharp; leaving and joining a lane's straight along it
+    auto endTangent =
+            []( const LAID& aLaid, bool aAtEnd ) -> VECTOR2D
+            {
+                const SHAPE_LINE_CHAIN& line = aLaid.m_piece->m_line;
+                const int               n = line.PointCount();
+
+                if( !aLaid.m_body || n < 2 )
+                    return VECTOR2D();
+
+                const int k = aAtEnd ? n - 2 : 0;
+
+                if( line.IsArcSegment( k ) )
+                    return VECTOR2D();
+
+                const VECTOR2D d = VECTOR2D( line.CPoint( k + 1 ) ) - VECTOR2D( line.CPoint( k ) );
+                return d / d.EuclideanNorm();
+            };
+
+    for( size_t i = 0; i < laid.size(); i++ )
+    {
+        LAID& l = laid[i];
+
+        if( !l.m_body )
+        {
+            PIECE&   piece = *l.m_piece;
+            VECTOR2D in;
+            VECTOR2D out;
+
+            if( i > 0 && laid[i - 1].m_net == l.m_net
+                && laid[i - 1].m_piece->m_line.CLastPoint() == piece.m_chords.CPoint( 0 ) )
+            {
+                in = endTangent( laid[i - 1], true );
+            }
+
+            if( i + 1 < laid.size() && laid[i + 1].m_net == l.m_net
+                && laid[i + 1].m_piece->m_line.CPoint( 0 ) == piece.m_chords.CLastPoint() )
+            {
+                out = endTangent( laid[i + 1], false );
+            }
+
+            piece.m_line = BRAID_ARCS::FromChords( piece.m_chords, tolerance, least, corner, in,
+                                                   out );
+        }
+
+        l.m_box = l.m_piece->m_line.BBox();
+    }
+
+    m_bodyArcs.clear();
+    m_bodyStrokes.clear();
+
+    // The arcs keep every spacing the chords kept: a piece whose fit comes nearer another net's
+    // copper or pad than the spacing, and nearer than its chords did, is fitted closer, then
+    // left as its chords.  (Fitted within the chord error either side, neighbours a spacing
+    // apart on their chords could each stray a little toward the other.)
+    const double trackGap = m_params.m_trackWidth + m_params.m_clearance;
+    const double viaGap = m_params.m_viaDiameter / 2.0 + m_params.m_trackWidth / 2.0
+                          + ( m_params.m_viaClearance > 0 ? m_params.m_viaClearance
+                                                          : m_params.m_clearance );
+    const double padGap = m_params.m_trackWidth / 2.0 + m_params.m_clearance;
+
+    // Nearest points are integers: half a nanometre either way is the same
+    constexpr double SLACK = 0.5;
+
+    // An arc's chords for the pads' distance stand within this of it, inside it (a first look
+    // within the coarser)
+    constexpr int PAD_CHORDS = 100;
+    constexpr int PAD_COARSE = 2000;
+
+    auto onLayer =
+            []( const PAD_END& aPad, int aLayer, int aFront, int aBack )
+            {
+                return ( aPad.m_onFront && aLayer == aFront ) || ( aPad.m_onBack && aLayer == aBack )
+                       || ( aPad.m_ownLayer >= 0 && aLayer == aPad.m_ownLayer );
+            };
+
+    auto padDistance =
+            []( const PAD_END& aPad, const std::vector<SEG>& aSegs )
+            {
+                double best = std::numeric_limits<double>::max();
+
+                for( const SEG& seg : aSegs )
+                    best = std::min( best, BRAID_FAN::PadDistance( aPad, seg ) );
+
+                return best;
+            };
+
+    // Each piece's strokes, as laid and as chords, measured with their boxes
+    std::vector<std::unique_ptr<BRAID_ARCS::STROKES>> strokes( laid.size() );
+    std::vector<std::unique_ptr<BRAID_ARCS::STROKES>> chords( laid.size() );
+
+    auto strokesOf =
+            [&]( size_t aI ) -> const BRAID_ARCS::STROKES&
+            {
+                if( !strokes[aI] )
+                    strokes[aI] = std::make_unique<BRAID_ARCS::STROKES>( laid[aI].m_piece->m_line );
+
+                return *strokes[aI];
+            };
+
+    auto chordsOf =
+            [&]( size_t aI ) -> const BRAID_ARCS::STROKES&
+            {
+                if( !chords[aI] )
+                    chords[aI] = std::make_unique<BRAID_ARCS::STROKES>( laid[aI].m_piece->m_chords );
+
+                return *chords[aI];
+            };
+
+    // Until nothing comes nearer than its chords did: each piece is fitted closer at most once,
+    // then left as its chords, so this ends (a piece made chords can bring a neighbour's arcs
+    // into question: they are looked at again)
+    std::vector<bool> dirty( laid.size(), true );   // To look at: all, then what changed and
+                                                    // what is near it
+
+    for( int round = 0; round < 2 * (int) laid.size() + 2; round++ )
+    {
+        std::vector<bool> bad( laid.size(), false );
+
+        // The body's arcs are its lanes' own, concentric where the spine turns, a spacing apart
+        // as the lanes are (its chords, chords of concentric arcs, are not quite): only the
+        // fans, the peels and the walks are fitted again
+        for( size_t i = 0; i < laid.size(); i++ )
+        {
+            if( laid[i].m_body || laid[i].m_level == 2 || !dirty[i] )
+                continue;
+
+            const PIECE& a = *laid[i].m_piece;
+
+            for( size_t j = 0; j < laid.size(); j++ )
+            {
+                const PIECE& b = *laid[j].m_piece;
+
+                if( j == i || laid[i].m_net == laid[j].m_net || a.m_layer != b.m_layer )
+                    continue;
+
+                BOX2I box = laid[i].m_box;
+                box.Inflate( KiROUND( trackGap ) + 1 );
+
+                if( !box.Intersects( laid[j].m_box ) )
+                    continue;
+
+                const double d = BRAID_ARCS::Distance( strokesOf( i ), strokesOf( j ), trackGap );
+
+                if( d >= trackGap - SLACK )
+                    continue;
+
+                if( d >= BRAID_ARCS::Distance( chordsOf( i ), chordsOf( j ), trackGap ) - SLACK )
+                    continue;
+
+                bad[i] = true;
+                break;
+            }
+
+            if( bad[i] )
+                continue;
+
+            BOX2I box = laid[i].m_box;
+            box.Inflate( KiROUND( std::max( viaGap, padGap ) ) + m_params.m_viaDiameter
+                         + m_params.m_trackWidth );
+
+            for( const auto& [net, pos] : vias )
+            {
+                if( bad[i] || net == laid[i].m_net || !box.Contains( pos ) )
+                    continue;
+
+                const double d = BRAID_ARCS::Distance( strokesOf( i ), pos, viaGap );
+
+                if( d < viaGap - SLACK
+                    && d < BRAID_ARCS::Distance( chordsOf( i ), pos, viaGap ) - SLACK )
+                {
+                    bad[i] = true;
+                }
+            }
+
+            // The pads: measured on the arcs' chords a micrometre inside them, then (near) on
+            // chords within PAD_CHORDS of them
+            std::vector<SEG> coarse;
+            std::vector<SEG> fine;
+
+            for( const std::vector<PAD_END>* list : { &aStart, &aEnd } )
+            {
+                for( const PAD_END& pad : *list )
+                {
+                    // A fan keeps off the other nets' pads
+                    if( bad[i] || pad.m_net == laid[i].m_net
+                        || !onLayer( pad, a.m_layer, m_params.m_frontLayer, m_params.m_backLayer ) )
+                    {
+                        continue;
+                    }
+
+                    BOX2I padBox( pad.m_pos );
+                    padBox.Inflate( std::max( pad.m_size.x, pad.m_size.y ) );
+
+                    if( !box.Intersects( padBox ) )
+                        continue;
+
+                    // Its copper within its half diagonal of its centre: far enough off, done
+                    const double half = std::hypot( pad.m_size.x, pad.m_size.y ) / 2.0;
+
+                    if( BRAID_ARCS::Distance( strokesOf( i ), pad.m_pos, padGap + half + 1.0 )
+                        >= padGap + half )
+                    {
+                        continue;
+                    }
+
+                    if( coarse.empty() )
+                        coarse = BRAID_ARCS::Segments( a.m_line, PAD_COARSE );
+
+                    if( padDistance( pad, coarse ) - PAD_COARSE >= padGap - SLACK )
+                        continue;
+
+                    if( fine.empty() )
+                        fine = BRAID_ARCS::Segments( a.m_line, PAD_CHORDS );
+
+                    const double d = padDistance( pad, fine ) - PAD_CHORDS;
+
+                    if( d < padGap - SLACK
+                        && d < padDistance( pad, BRAID_ARCS::Segments( a.m_chords, 1 ) ) - SLACK )
+                    {
+                        bad[i] = true;
+                    }
+                }
+            }
+        }
+
+        bool any = false;
+
+        std::fill( dirty.begin(), dirty.end(), false );
+
+        for( size_t i = 0; i < laid.size(); i++ )
+        {
+            if( !bad[i] )
+                continue;
+
+            for( size_t j = 0; j < laid.size(); j++ )
+            {
+                BOX2I near = laid[i].m_box;
+                near.Inflate( KiROUND( trackGap ) + 1 );
+                dirty[j] = dirty[j] || near.Intersects( laid[j].m_box );
+            }
+
+            any = true;
+
+            LAID&  l = laid[i];
+            PIECE& piece = *l.m_piece;
+
+            l.m_level++;
+
+            if( l.m_level >= 2 )
+                piece.m_line = piece.m_chords;
+            else
+                piece.m_line = BRAID_ARCS::FromChords( piece.m_chords, tolerance / 4.0, least,
+                                                       corner, VECTOR2D(), VECTOR2D(), tolerance );
+
+            l.m_box = piece.m_line.BBox();
+            strokes[i].reset();
+        }
+
+        if( !any )
+            break;
     }
 }
 
@@ -5832,8 +6501,15 @@ void BRAID_BUNDLE::buildPeels( const std::vector<PAD_END>& aStart, const std::ve
 
                     for( const RUN& other : m_runs )
                     {
+                        size_t body = 0;
+
                         for( const PIECE& piece : other.m_pieces )
                         {
+                            const size_t index = body;
+
+                            if( piece.m_kind == PIECE_KIND::TRACK && !piece.m_fan )
+                                body++;
+
                             // The net's own vias too: a hop's via keeps its hole off theirs
                             if( piece.m_kind == PIECE_KIND::VIA )
                             {
@@ -5846,13 +6522,8 @@ void BRAID_BUNDLE::buildPeels( const std::vector<PAD_END>& aStart, const std::ve
                             if( other.m_net == exit.m_net )
                                 continue;
 
-                            for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
-                            {
-                                SEG s = piece.m_line.CSegment( k );
-
-                                if( clipTo( s, region ) )
-                                    fan->AddCopper( { other.m_net, piece.m_layer, s } );
-                            }
+                            for( const auto& [seg, bow] : trackCopper( other, piece, index, region ) )
+                                fan->AddCopper( { other.m_net, piece.m_layer, seg, bow } );
                         }
                     }
 

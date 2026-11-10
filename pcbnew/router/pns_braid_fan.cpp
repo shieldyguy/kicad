@@ -1305,13 +1305,16 @@ bool BRAID_FAN::geometryClear( const std::vector<PIECE>& aPieces, int aNet ) con
 
                 const BOX2I copperBox = boxOf( aCopper.m_seg );
 
-                if( !near( copperBox, pieceBox, reach ) )
+                // (A body chord its arcs bow past: that much further)
+                const int bow = aCopper.m_bow;
+
+                if( !near( copperBox, pieceBox, reach + bow ) )
                     return false;
 
                 if( aPiece.m_kind == BRAID_BUNDLE::PIECE_KIND::VIA )
                 {
                     const int d = aCopper.m_seg.Distance( aPiece.m_pos );
-                    return d < ( copperVia ? viaViaGap : viaTrackGap );
+                    return d < ( copperVia ? viaViaGap : viaTrackGap + bow );
                 }
 
                 if( !copperVia && aCopper.m_layer != aPiece.m_layer )
@@ -1323,11 +1326,11 @@ bool BRAID_FAN::geometryClear( const std::vector<PIECE>& aPieces, int aNet ) con
                 {
                     const SEG seg = line.CSegment( k );
 
-                    if( !near( boxOf( seg ), copperBox, reach ) )
+                    if( !near( boxOf( seg ), copperBox, reach + bow ) )
                         continue;
 
                     if( copperVia ? seg.Distance( aCopper.m_seg.A ) < viaTrackGap
-                                  : seg.Distance( aCopper.m_seg ) < trackGap )
+                                  : seg.Distance( aCopper.m_seg ) < trackGap + bow )
                     {
                         return true;
                     }
@@ -2432,6 +2435,7 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
 
         if( start )
         {
+            // (The arcs' bow is within the walk's own margin, BRAID_FAN_PARAMS::m_walkTolerance)
             std::vector<COPPER> others = m_copper;
 
             for( const COPPER& c : m_reserved )
