@@ -1279,7 +1279,8 @@ static bool sameFan( const BRAID_FAN_PARAMS& aA, const BRAID_FAN_PARAMS& aB )
            && aA.m_viaFan == aB.m_viaFan && aA.m_viaFanRows == aB.m_viaFanRows
            && aA.m_viaFanShifts == aB.m_viaFanShifts && aA.m_viaFanMargin == aB.m_viaFanMargin
            && aA.m_viaFanCandidates == aB.m_viaFanCandidates
-           && aA.m_escapeSpots == aB.m_escapeSpots && aA.m_viaInPad == aB.m_viaInPad;
+           && aA.m_escapeSpots == aB.m_escapeSpots && aA.m_viaInPad == aB.m_viaInPad
+           && aA.m_facingRows == aB.m_facingRows;
 }
 
 
@@ -1353,6 +1354,71 @@ bool BRAID_PLACER::SetFanPadRun( int aRun )
     BRAID_FAN_PARAMS fan = m_fanParams;
     fan.m_padRun = std::max( aRun, 0 );
     return setFan( fan, wxT( "pad run" ) );
+}
+
+
+bool BRAID_PLACER::SetViaFan( bool aOn )
+{
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_viaFan = aOn;
+    return setFan( fan, aOn ? wxT( "via fan on" ) : wxT( "via fan off" ) );
+}
+
+
+bool BRAID_PLACER::SetViaFanRows( int aRows )
+{
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_viaFanRows = std::clamp( aRows, 1, MAX_VIA_FAN_ROWS );
+    return setFan( fan, wxString::Format( wxT( "via fan rows %d" ), fan.m_viaFanRows ) );
+}
+
+
+bool BRAID_PLACER::SetViaFanShifts( int aShifts )
+{
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_viaFanShifts = std::clamp( aShifts, 0, MAX_VIA_FAN_SHIFTS );
+    return setFan( fan, wxString::Format( wxT( "via fan shifts %d" ), fan.m_viaFanShifts ) );
+}
+
+
+bool BRAID_PLACER::SetViaFanMargin( int aMargin )
+{
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_viaFanMargin = std::max( aMargin, 0 );
+    return setFan( fan, wxString::Format( wxT( "via fan margin %d" ), fan.m_viaFanMargin ) );
+}
+
+
+bool BRAID_PLACER::SetViaFanCandidates( int aCandidates )
+{
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_viaFanCandidates = std::clamp( aCandidates, 1, MAX_VIA_FAN_CANDIDATES );
+    return setFan( fan, wxString::Format( wxT( "via fan candidates %d" ),
+                                          fan.m_viaFanCandidates ) );
+}
+
+
+bool BRAID_PLACER::SetEscapeSpots( int aSpots )
+{
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_escapeSpots = std::clamp( aSpots, 0, MAX_ESCAPE_SPOTS );
+    return setFan( fan, wxString::Format( wxT( "escape spots %d" ), fan.m_escapeSpots ) );
+}
+
+
+bool BRAID_PLACER::SetViaInPad( bool aOn )
+{
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_viaInPad = aOn;
+    return setFan( fan, aOn ? wxT( "via in pad allowed" ) : wxT( "no via in pad" ) );
+}
+
+
+bool BRAID_PLACER::SetFacingRows( bool aOn )
+{
+    BRAID_FAN_PARAMS fan = m_fanParams;
+    fan.m_facingRows = aOn;
+    return setFan( fan, aOn ? wxT( "facing rows on" ) : wxT( "facing rows off" ) );
 }
 
 
@@ -2679,6 +2745,9 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     params.m_peel.m_enabled = m_peelOffs;
     params.m_peel.m_narrowing = m_narrowing;
     params.m_peel.m_peelLength = m_peelLength;
+    params.m_peel.m_rowAlongside = m_rowAlongside;
+    params.m_peel.m_rowPads = m_rowPads;
+    params.m_peel.m_rowAngle = m_rowAngle;
 
     for( int i = 0; i < (int) m_bundleNets.size(); i++ )
     {
@@ -3752,6 +3821,9 @@ BRAID_PLACER::EDIT_STATE BRAID_PLACER::editState() const
     state.m_peelToEnd = m_peelToEnd;
     state.m_throughOnly = m_throughOnlyAsked;
     state.m_layerChange = m_layerChange;
+    state.m_rowAlongside = m_rowAlongside;
+    state.m_rowPads = m_rowPads;
+    state.m_rowAngle = m_rowAngle;
     state.m_shown = copyShown();
     return state;
 }
@@ -3781,7 +3853,9 @@ bool BRAID_PLACER::sameEdit( const EDIT_STATE& aState ) const
            && aState.m_destReach == m_destReach && aState.m_peelNudges == m_peelNudges
            && aState.m_peelToEnd == m_peelToEnd
            && aState.m_throughOnly == m_throughOnlyAsked
-           && aState.m_layerChange == m_layerChange;
+           && aState.m_layerChange == m_layerChange
+           && aState.m_rowAlongside == m_rowAlongside && aState.m_rowPads == m_rowPads
+           && aState.m_rowAngle == m_rowAngle;
 }
 
 
@@ -3810,6 +3884,9 @@ void BRAID_PLACER::restoreEdit( const EDIT_STATE& aState )
     m_peelToEnd = aState.m_peelToEnd;
     m_throughOnlyAsked = aState.m_throughOnly;
     m_layerChange = aState.m_layerChange;
+    m_rowAlongside = aState.m_rowAlongside;
+    m_rowPads = aState.m_rowPads;
+    m_rowAngle = aState.m_rowAngle;
     applySizes();
 
     // The very bundle it showed: no rebuild, so the same detours and the same vias
@@ -4653,6 +4730,47 @@ bool BRAID_PLACER::SetDestinationReach( int aReach )
 
     m_destReach = aReach;
     peelChanged( wxT( "destination reach" ) );
+    return true;
+}
+
+
+bool BRAID_PLACER::SetRowAlongside( bool aOn )
+{
+    if( aOn == m_rowAlongside )
+        return false;
+
+    m_rowAlongside = aOn;
+    peelChanged( aOn ? wxT( "rows alongside drop off by the side" )
+                     : wxT( "rows alongside into the end fan" ) );
+    return true;
+}
+
+
+bool BRAID_PLACER::SetRowPads( int aPads )
+{
+    aPads = std::max( aPads, 2 );
+
+    if( aPads == m_rowPads )
+        return false;
+
+    m_rowPads = aPads;
+    peelChanged( wxString::Format( wxT( "row alongside: %d pads at least" ), aPads ) );
+    return true;
+}
+
+
+bool BRAID_PLACER::SetRowAngle( double aDegrees )
+{
+    if( !std::isfinite( aDegrees ) )
+        return false;
+
+    aDegrees = std::clamp( aDegrees, MIN_ROW_ANGLE, MAX_ROW_ANGLE );
+
+    if( aDegrees == m_rowAngle )
+        return false;
+
+    m_rowAngle = aDegrees;
+    peelChanged( wxString::Format( wxT( "row alongside: within %.1f degrees" ), aDegrees ) );
     return true;
 }
 

@@ -48,10 +48,18 @@ static bool same( int aA, int aB )
 }
 
 
+/// The destination reach by default, in mm.
+static double defaultReach()
+{
+    return pcbIUScale.IUTomm( PNS::BRAID_PLACER::DEFAULT_DESTINATION_REACH );
+}
+
+
 BRAID_SETTINGS::BRAID_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
         NESTED_SETTINGS( "braid", braidSchemaVersion, aParent, aPath, false )
 {
-    const PNS::BRAID_FAN_PARAMS defaultFan;
+    const PNS::BRAID_FAN_PARAMS                         defaultFan;
+    const PNS::BRAID_BUNDLE::PARAMS::PEEL_PARAMS defaultPeel;
 
     Reset();
 
@@ -84,6 +92,34 @@ BRAID_SETTINGS::BRAID_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath
     m_params.emplace_back( new PARAM<bool>( "peel_offs", &m_peelOffs, true ) );
     m_params.emplace_back( new PARAM<int>( "narrowing", &m_narrowing, 0, 0, 1 ) );
     m_params.emplace_back( new PARAM<double>( "peel_length", &m_peelLength, 0.0, 0.0, 100.0 ) );
+    m_params.emplace_back( new PARAM<int>( "through_vias_only", &m_throughViasOnly, -1, -1, 1 ) );
+    m_params.emplace_back( new PARAM<double>( "destination_reach", &m_destinationReach,
+                                              defaultReach(), 0.0, 1000.0 ) );
+    m_params.emplace_back( new PARAM<bool>( "via_fan", &m_viaFan, defaultFan.m_viaFan ) );
+    m_params.emplace_back( new PARAM<int>( "via_fan_rows", &m_viaFanRows, defaultFan.m_viaFanRows,
+                                           1, PNS::BRAID_PLACER::MAX_VIA_FAN_ROWS ) );
+    m_params.emplace_back( new PARAM<double>( "via_fan_margin", &m_viaFanMargin,
+                                              pcbIUScale.IUTomm( defaultFan.m_viaFanMargin ), 0.0,
+                                              100.0 ) );
+    m_params.emplace_back( new PARAM<int>( "via_fan_shifts", &m_viaFanShifts,
+                                           defaultFan.m_viaFanShifts, 0,
+                                           PNS::BRAID_PLACER::MAX_VIA_FAN_SHIFTS ) );
+    m_params.emplace_back( new PARAM<int>( "via_fan_candidates", &m_viaFanCandidates,
+                                           defaultFan.m_viaFanCandidates, 1,
+                                           PNS::BRAID_PLACER::MAX_VIA_FAN_CANDIDATES ) );
+    m_params.emplace_back( new PARAM<int>( "escape_spots", &m_escapeSpots,
+                                           defaultFan.m_escapeSpots, 0,
+                                           PNS::BRAID_PLACER::MAX_ESCAPE_SPOTS ) );
+    m_params.emplace_back( new PARAM<bool>( "via_in_pad", &m_viaInPad, defaultFan.m_viaInPad ) );
+    m_params.emplace_back( new PARAM<bool>( "facing_rows", &m_facingRows,
+                                            defaultFan.m_facingRows ) );
+    m_params.emplace_back( new PARAM<bool>( "row_alongside", &m_rowAlongside,
+                                            defaultPeel.m_rowAlongside ) );
+    m_params.emplace_back( new PARAM<int>( "row_pads", &m_rowPads, defaultPeel.m_rowPads, 2,
+                                           1000 ) );
+    m_params.emplace_back( new PARAM<double>( "row_angle", &m_rowAngle, defaultPeel.m_rowAngle,
+                                              PNS::BRAID_PLACER::MIN_ROW_ANGLE,
+                                              PNS::BRAID_PLACER::MAX_ROW_ANGLE ) );
 
     // The params exist only now: load them from the parent
     if( aParent )
@@ -113,6 +149,22 @@ void BRAID_SETTINGS::Reset()
     m_peelOffs = true;
     m_narrowing = 0;
     m_peelLength = 0.0;
+    m_throughViasOnly = -1;
+    m_destinationReach = defaultReach();
+
+    const PNS::BRAID_BUNDLE::PARAMS::PEEL_PARAMS defaultPeel;
+
+    m_viaFan = defaultFan.m_viaFan;
+    m_viaFanRows = defaultFan.m_viaFanRows;
+    m_viaFanMargin = pcbIUScale.IUTomm( defaultFan.m_viaFanMargin );
+    m_viaFanShifts = defaultFan.m_viaFanShifts;
+    m_viaFanCandidates = defaultFan.m_viaFanCandidates;
+    m_escapeSpots = defaultFan.m_escapeSpots;
+    m_viaInPad = defaultFan.m_viaInPad;
+    m_facingRows = defaultFan.m_facingRows;
+    m_rowAlongside = defaultPeel.m_rowAlongside;
+    m_rowPads = defaultPeel.m_rowPads;
+    m_rowAngle = defaultPeel.m_rowAngle;
 }
 
 
@@ -137,6 +189,20 @@ void BRAID_SETTINGS::ApplyTo( PNS::BRAID_PLACER& aPlacer ) const
     aPlacer.SetNarrowing( m_narrowing == 1 ? PNS::BRAID_PLACER::NARROWING::FIXED
                                            : PNS::BRAID_PLACER::NARROWING::FAR_EDGE );
     aPlacer.SetPeelLength( pcbIUScale.mmToIU( m_peelLength ) );
+    aPlacer.SetThroughViasOnly( m_throughViasOnly < 0 ? std::nullopt
+                                                      : std::optional<bool>( m_throughViasOnly == 1 ) );
+    aPlacer.SetDestinationReach( pcbIUScale.mmToIU( m_destinationReach ) );
+    aPlacer.SetViaFan( m_viaFan );
+    aPlacer.SetViaFanRows( m_viaFanRows );
+    aPlacer.SetViaFanMargin( pcbIUScale.mmToIU( m_viaFanMargin ) );
+    aPlacer.SetViaFanShifts( m_viaFanShifts );
+    aPlacer.SetViaFanCandidates( m_viaFanCandidates );
+    aPlacer.SetEscapeSpots( m_escapeSpots );
+    aPlacer.SetViaInPad( m_viaInPad );
+    aPlacer.SetFacingRows( m_facingRows );
+    aPlacer.SetRowAlongside( m_rowAlongside );
+    aPlacer.SetRowPads( m_rowPads );
+    aPlacer.SetRowAngle( m_rowAngle );
 }
 
 
@@ -178,6 +244,22 @@ bool BRAID_SETTINGS::TakeFrom( const PNS::BRAID_PLACER& aPlacer )
     take( m_narrowing, aPlacer.Narrowing() == PNS::BRAID_PLACER::NARROWING::FIXED ? 1 : 0 );
     take( m_peelLength, mm( aPlacer.PeelLengthAsked() ) );
 
+    const std::optional<bool> through = aPlacer.ThroughViasOnlyAsked();
+
+    take( m_throughViasOnly, through ? ( *through ? 1 : 0 ) : -1 );
+    take( m_destinationReach, mm( aPlacer.DestinationReach() ) );
+    take( m_viaFan, fan.m_viaFan );
+    take( m_viaFanRows, fan.m_viaFanRows );
+    take( m_viaFanMargin, mm( fan.m_viaFanMargin ) );
+    take( m_viaFanShifts, fan.m_viaFanShifts );
+    take( m_viaFanCandidates, fan.m_viaFanCandidates );
+    take( m_escapeSpots, fan.m_escapeSpots );
+    take( m_viaInPad, fan.m_viaInPad );
+    take( m_facingRows, fan.m_facingRows );
+    take( m_rowAlongside, aPlacer.RowAlongside() );
+    take( m_rowPads, aPlacer.RowPads() );
+    take( m_rowAngle, aPlacer.RowAngle() );
+
     return changed;
 }
 
@@ -193,5 +275,14 @@ bool BRAID_SETTINGS::operator==( const BRAID_SETTINGS& aOther ) const
            && same( m_fanMinRadius, aOther.m_fanMinRadius )
            && same( m_fanStagger, aOther.m_fanStagger ) && same( m_fanHandle, aOther.m_fanHandle )
            && same( m_fanPadRun, aOther.m_fanPadRun ) && m_peelOffs == aOther.m_peelOffs
-           && m_narrowing == aOther.m_narrowing && same( m_peelLength, aOther.m_peelLength );
+           && m_narrowing == aOther.m_narrowing && same( m_peelLength, aOther.m_peelLength )
+           && m_throughViasOnly == aOther.m_throughViasOnly
+           && same( m_destinationReach, aOther.m_destinationReach )
+           && m_viaFan == aOther.m_viaFan && m_viaFanRows == aOther.m_viaFanRows
+           && same( m_viaFanMargin, aOther.m_viaFanMargin )
+           && m_viaFanShifts == aOther.m_viaFanShifts
+           && m_viaFanCandidates == aOther.m_viaFanCandidates
+           && m_escapeSpots == aOther.m_escapeSpots && m_viaInPad == aOther.m_viaInPad
+           && m_facingRows == aOther.m_facingRows && m_rowAlongside == aOther.m_rowAlongside
+           && m_rowPads == aOther.m_rowPads && same( m_rowAngle, aOther.m_rowAngle );
 }

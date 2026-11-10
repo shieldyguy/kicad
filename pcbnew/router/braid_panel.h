@@ -53,6 +53,7 @@ struct BRAID_PARAM
     enum class KIND
     {
         LENGTH,     ///< A number in mm, typed or stepped.
+        COUNT,      ///< A whole number, typed or stepped.
         SLIDER,     ///< A number on a slider between two words.
         CHECK,      ///< On or off.
         LAYER,      ///< A copper layer of the board but the bundle's front layer.

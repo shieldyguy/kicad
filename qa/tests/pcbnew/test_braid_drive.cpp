@@ -1936,7 +1936,19 @@ private:
                                     { "min_radius_mm", toMm( placer->FanMinRadius() ) },
                                     { "stagger", fan.m_deltaStagger },
                                     { "handle", fan.m_handle },
-                                    { "pad_run_mm", toMm( fan.m_padRun ) } } } };
+                                    { "pad_run_mm", toMm( fan.m_padRun ) },
+                                    { "via_fan", fan.m_viaFan },
+                                    { "via_fan_rows", fan.m_viaFanRows },
+                                    { "via_fan_margin_mm", toMm( fan.m_viaFanMargin ) },
+                                    { "via_fan_shifts", fan.m_viaFanShifts },
+                                    { "via_fan_candidates", fan.m_viaFanCandidates },
+                                    { "escape_spots", fan.m_escapeSpots },
+                                    { "via_in_pad", fan.m_viaInPad },
+                                    { "facing_rows", fan.m_facingRows } } },
+                         { "row_alongside", { { "on", placer->RowAlongside() },
+                                              { "pads", placer->RowPads() },
+                                              { "angle_deg", placer->RowAngle() } } },
+                         { "destination_reach_mm", toMm( placer->DestinationReach() ) } };
 
         json arrival = json::array();
 

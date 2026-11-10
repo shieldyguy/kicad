@@ -253,6 +253,72 @@ const std::vector<BRAID_PARAM>& BraidParams()
           nullptr,
           []( PLACER& p, double v ) { return p.SetFanPadRun( fromMm( v ) ); } },
 
+        { "via_fan", _( "Via fan" ), wxEmptyString, KIND::CHECK, 0.0, 1.0, 1.0, 1.0, _( "on" ),
+          wxEmptyString, wxEmptyString,
+          _( "The nets that change layer at an end have their vias planned together, in "
+             "staggered rows between the body and the pads.  Off, each net finds its own via." ),
+          []( const PLACER& p ) { return p.FanParams().m_viaFan ? 1.0 : 0.0; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetViaFan( v != 0.0 ); } },
+
+        { "via_fan_rows", _( "Via fan rows" ), wxEmptyString, KIND::COUNT, 1.0,
+          PLACER::MAX_VIA_FAN_ROWS, 1.0, 2.0, _( "two (a zig-zag)" ), wxEmptyString,
+          wxEmptyString,
+          _( "The most rows the via fan staggers its vias in: one row, a zig-zag of two, or "
+             "more." ),
+          []( const PLACER& p ) { return (double) p.FanParams().m_viaFanRows; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetViaFanRows( KiROUND( v ) ); } },
+
+        { "via_fan_margin", _( "Via fan margin" ), _( "mm" ), KIND::LENGTH, 0.0, 2.0, 0.01, 0.0,
+          _( "none" ), wxEmptyString, wxEmptyString,
+          _( "Room kept beyond the spacing between the via fan's vias, and around a track "
+             "passing between two of them." ),
+          []( const PLACER& p ) { return toMm( p.FanParams().m_viaFanMargin ); },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetViaFanMargin( fromMm( v ) ); } },
+
+        { "via_fan_shifts", _( "Via fan tries back" ), wxEmptyString, KIND::COUNT, 0.0,
+          PLACER::MAX_VIA_FAN_SHIFTS, 1.0, 12.0, _( "12" ), wxEmptyString, wxEmptyString,
+          _( "When the via rows do not fit by the pads, how many more times they are tried "
+             "further toward the body." ),
+          []( const PLACER& p ) { return (double) p.FanParams().m_viaFanShifts; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetViaFanShifts( KiROUND( v ) ); } },
+
+        { "via_fan_candidates", _( "Via fan patterns weighed" ), wxEmptyString, KIND::COUNT, 1.0,
+          PLACER::MAX_VIA_FAN_CANDIDATES, 1.0, 6.0, _( "6" ), wxEmptyString, wxEmptyString,
+          _( "Of the via patterns where the most vias fit, how many are weighed further by their "
+             "tracks into the pads.  More may find a better one, and costs time." ),
+          []( const PLACER& p ) { return (double) p.FanParams().m_viaFanCandidates; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetViaFanCandidates( KiROUND( v ) ); } },
+
+        { "escape_spots", _( "Escape via spots" ), wxEmptyString, KIND::COUNT, 0.0,
+          PLACER::MAX_ESCAPE_SPOTS, 1.0, 8.0, _( "8" ), wxEmptyString, wxEmptyString,
+          _( "A pad with no clean way in (deep in a pin field) is reached by a via beside it, "
+             "between its neighbours: how many spots around it are tried, toward the body first.  "
+             "0: none." ),
+          []( const PLACER& p ) { return (double) p.FanParams().m_escapeSpots; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetEscapeSpots( KiROUND( v ) ); } },
+
+        { "via_in_pad", _( "Via in pad" ), wxEmptyString, KIND::CHECK, 0.0, 1.0, 1.0, 0.0,
+          _( "off" ), wxEmptyString, wxEmptyString,
+          _( "A via in the pad itself when nothing beside it is free.  Only where the board has "
+             "filled, capped vias in pads." ),
+          []( const PLACER& p ) { return p.FanParams().m_viaInPad ? 1.0 : 0.0; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetViaInPad( v != 0.0 ); } },
+
+        { "facing_rows", _( "Facing rows pad to pad" ), wxEmptyString, KIND::CHECK, 0.0, 1.0, 1.0,
+          1.0, _( "on" ), wxEmptyString, wxEmptyString,
+          _( "Two rows of pads facing each other, too close for a body: no body, each net one "
+             "curve from pad to pad, when that connects more." ),
+          []( const PLACER& p ) { return p.FanParams().m_facingRows ? 1.0 : 0.0; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetFacingRows( v != 0.0 ); } },
+
         { "peel_offs", _( "Nets leave along the way" ), wxEmptyString, KIND::CHECK, 0.0, 1.0,
           1.0, 1.0, _( "on" ), wxEmptyString, wxEmptyString,
           _( "Each net goes to its first pad beside the spine and peels off there; the rest "
@@ -284,6 +350,38 @@ const std::vector<BRAID_PARAM>& BraidParams()
           []( const PLACER& p ) { return toMm( p.PeelLength() ); },
           nullptr,
           []( PLACER& p, double v ) { return p.SetPeelLength( fromMm( v ) ); } },
+
+        { "destination_reach", _( "Destination reach" ), _( "mm" ), KIND::LENGTH, 0.0, 100.0, 0.5,
+          pcbIUScale.IUTomm( PLACER::DEFAULT_DESTINATION_REACH ), _( "12 mm" ), wxEmptyString,
+          wxEmptyString,
+          _( "How near the spine a net's pad must lie to be its destination along the way; a "
+             "pad further off is not reached." ),
+          []( const PLACER& p ) { return toMm( p.DestinationReach() ); },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetDestinationReach( fromMm( v ) ); } },
+
+        { "row_alongside", _( "Row alongside drops off" ), wxEmptyString, KIND::CHECK, 0.0, 1.0,
+          1.0, 1.0, _( "on" ), wxEmptyString, wxEmptyString,
+          _( "End pads in a row alongside the spine's last stretch drop off one by one by the "
+             "side, as peel-offs, not into an end fan." ),
+          []( const PLACER& p ) { return p.RowAlongside() ? 1.0 : 0.0; },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetRowAlongside( v != 0.0 ); } },
+
+        { "row_pads", _( "Row alongside: pads" ), wxEmptyString, KIND::COUNT, 2.0, 64.0, 1.0, 3.0,
+          _( "3" ), wxEmptyString, wxEmptyString,
+          _( "The fewest end pads in a row that make it a row alongside." ),
+          []( const PLACER& p ) { return (double) p.RowPads(); },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetRowPads( KiROUND( v ) ); } },
+
+        { "row_angle", _( "Row alongside: angle" ), _( "deg" ), KIND::SLIDER,
+          PLACER::MIN_ROW_ANGLE, PLACER::MAX_ROW_ANGLE, 1.0, 30.0, _( "30 degrees" ),
+          _( "strict" ), _( "loose" ),
+          _( "How far from the spine's direction the row may turn and still count as alongside." ),
+          []( const PLACER& p ) { return p.RowAngle(); },
+          nullptr,
+          []( PLACER& p, double v ) { return p.SetRowAngle( v ); } },
     };
 
     return params;
@@ -345,12 +443,13 @@ void BRAID_PANEL::build()
         switch( param.m_kind )
         {
         case KIND::LENGTH:
+        case KIND::COUNT:
             row.m_spin = new wxSpinCtrlDouble( panel, wxID_ANY, wxEmptyString, wxDefaultPosition,
                                                wxSize( FromDIP( 90 ), -1 ),
                                                wxSP_ARROW_KEYS | wxTE_PROCESS_ENTER,
                                                param.m_min, param.m_max, param.m_min,
                                                param.m_step );
-            row.m_spin->SetDigits( 3 );
+            row.m_spin->SetDigits( param.m_kind == KIND::COUNT ? 0 : 3 );
             row.m_spin->Bind( wxEVT_SPINCTRLDOUBLE,
                               [this, i]( wxSpinDoubleEvent& aEvent )
                               {
@@ -646,6 +745,7 @@ void BRAID_PANEL::Sync( const PNS::BRAID_PLACER* aPlacer, const LAYER_LIST& aLay
         switch( param.m_kind )
         {
         case KIND::LENGTH:
+        case KIND::COUNT:
         {
             const double low = std::max( param.m_min, floor );
 

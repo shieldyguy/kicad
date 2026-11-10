@@ -442,6 +442,38 @@ public:
     static constexpr double MIN_FAN_HANDLE = 0.1;
     static constexpr double MAX_FAN_HANDLE = 0.5;
 
+    /**
+     * The pad entry numbers (BRAID_FAN_PARAMS), each a part of FanParams(), the panel's to set.
+     * Each rebuilds and is one edit step while editing; false for no change.  Out of range is
+     * clamped.
+     *
+     * SetViaFan(): the nets that change layer at an end planned together in staggered rows
+     *     (m_viaFan); off, each net's via found on its own.
+     * SetViaFanRows(): the most rows the via fan takes, 1 to MAX_VIA_FAN_ROWS.
+     * SetViaFanShifts(): how many more times the rows are tried toward the body when they do not
+     *     fit by the pads, 0 to MAX_VIA_FAN_SHIFTS.
+     * SetViaFanMargin(): room kept beyond the spacing between the via fan's vias (IU), 0 or more.
+     * SetViaFanCandidates(): how many of the best patterns are scored further, 1 to
+     *     MAX_VIA_FAN_CANDIDATES.
+     * SetEscapeSpots(): spots tried around a pad with no clean way in for a via beside it (the
+     *     dog-bone), 0 (none) to MAX_ESCAPE_SPOTS.
+     * SetViaInPad(): a via in the pad itself when nothing beside it is free.
+     * SetFacingRows(): two rows facing each other close by joined pad to pad, no body.
+     */
+    bool SetViaFan( bool aOn );
+    bool SetViaFanRows( int aRows );
+    bool SetViaFanShifts( int aShifts );
+    bool SetViaFanMargin( int aMargin );
+    bool SetViaFanCandidates( int aCandidates );
+    bool SetEscapeSpots( int aSpots );
+    bool SetViaInPad( bool aOn );
+    bool SetFacingRows( bool aOn );
+
+    static constexpr int MAX_VIA_FAN_ROWS = 4;
+    static constexpr int MAX_VIA_FAN_SHIFTS = 40;
+    static constexpr int MAX_VIA_FAN_CANDIDATES = 24;
+    static constexpr int MAX_ESCAPE_SPOTS = 8;
+
     /// The fans' tightest bend in use (IU): as asked, or the body's own (the track pitch).
     int FanMinRadius() const;
 
@@ -748,6 +780,24 @@ public:
     bool SetDestinationReach( int aReach );
     int  DestinationReach() const { return m_destReach; }
 
+    /**
+     * End pads in a row alongside the spine's last stretch (BRAID_BUNDLE::PARAMS::PEEL_PARAMS::
+     * m_rowAlongside, m_rowPads, m_rowAngle): on (the default), at least RowPads() of them within
+     * RowAngle() degrees of the spine there drop off one by one by the side, as peel-offs, not
+     * into an end fan.  Each rebuilds and is one edit step while editing; false for no change.
+     * The count is at least 2, the angle MIN_ROW_ANGLE to MAX_ROW_ANGLE degrees.
+     */
+    bool SetRowAlongside( bool aOn );
+    bool SetRowPads( int aPads );
+    bool SetRowAngle( double aDegrees );
+
+    bool   RowAlongside() const { return m_rowAlongside; }
+    int    RowPads() const { return m_rowPads; }
+    double RowAngle() const { return m_rowAngle; }
+
+    static constexpr double MIN_ROW_ANGLE = 5.0;
+    static constexpr double MAX_ROW_ANGLE = 85.0;
+
     /// Where a net leaves, as the user asks: where the router puts it, at the spine's end, or
     /// at an arclength along the bundle's rounded spine.
     enum class EXIT_AT
@@ -952,6 +1002,9 @@ private:
         std::set<NET_HANDLE>                                m_peelToEnd;
         std::optional<bool>                                 m_throughOnly;
         std::optional<double>                               m_layerChange;
+        bool                                                m_rowAlongside = true;
+        int                                                 m_rowPads = 3;
+        double                                              m_rowAngle = 30.0;
         SHOWN                                               m_shown;
     };
 
@@ -1163,6 +1216,9 @@ private:
     NARROWING                                           m_narrowing = NARROWING::FAR_EDGE;
     int                                                 m_peelLength = 0;
     int                                                 m_destReach = DEFAULT_DESTINATION_REACH;
+    bool                                                m_rowAlongside = true;
+    int                                                 m_rowPads = 3;
+    double                                              m_rowAngle = 30.0;
     std::map<NET_HANDLE, double>                        m_peelNudges;   ///< Asked, per net.
     std::set<NET_HANDLE>                                m_peelToEnd;    ///< Sent to the end.
     std::vector<DESTINATION>                            m_dests;        ///< Of the bundle on show.

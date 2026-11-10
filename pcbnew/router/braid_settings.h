@@ -76,6 +76,24 @@ public:
     bool   m_peelOffs;      ///< Nets leave along the way (on by default).
     int    m_narrowing;     ///< 0 close ranks (the far edge straight), 1 fixed lanes.
     double m_peelLength;    ///< mm between same-side exits; 0: three track pitches.
+    int    m_throughViasOnly; ///< -1 as the board (the default), 0 blind and buried allowed,
+                              ///< 1 through vias only.
+    double m_destinationReach; ///< mm: how near the spine a destination pad lies; 12 by default.
+
+    // Pad entry (BRAID_FAN_PARAMS), each its default to start with
+    bool   m_viaFan;
+    int    m_viaFanRows;
+    double m_viaFanMargin;      ///< mm.
+    int    m_viaFanShifts;
+    int    m_viaFanCandidates;
+    int    m_escapeSpots;
+    bool   m_viaInPad;
+    bool   m_facingRows;
+
+    // A row alongside the spine's last stretch (PEEL_PARAMS)
+    bool   m_rowAlongside;
+    int    m_rowPads;
+    double m_rowAngle;          ///< Degrees.
 };
 
 #endif // BRAID_SETTINGS_H
