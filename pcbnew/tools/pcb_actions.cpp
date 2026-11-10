@@ -2596,6 +2596,7 @@ TOOL_ACTION PCB_ACTIONS::layerNext( TOOL_ACTION_ARGS()
         .Name( "pcbnew.Control.layerNext" )
         .Scope( AS_GLOBAL )
         .DefaultHotkey( '+' )
+        .DefaultHotkeyAlt( '=' )    // the same key unshifted, where '+' needs Shift
         .LegacyHotkeyName( "Switch to Next Layer" )
         .FriendlyName( _( "Switch to Next Layer" ) )
         .Flags( AF_NOTIFY ) );
