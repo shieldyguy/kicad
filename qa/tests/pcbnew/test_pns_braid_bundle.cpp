@@ -3916,4 +3916,60 @@ BOOST_AUTO_TEST_CASE( ViaFanQfpBehindCapacitors )
 }
 
 
+/**
+ * (Trial 11) Three differential pairs, (0,1) (2,3) (4,5), the first two swapping places: the
+ * pair that crosses dives as one, its nets side by side through the stage.  At the end net 4's
+ * pad is on the back layer only, its partner's on both: net 4 hops through the back layer, and
+ * so does net 5, the pair never split by a hop (before: net 5 went straight on, the pair on two
+ * layers at its pads).
+ */
+BOOST_AUTO_TEST_CASE( PairsDiveAndHopTogether )
+{
+    ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 2, 3, 0, 1, 4, 5 } );
+
+    for( BUNDLE::PAD_END& pad : c.m_ends )
+    {
+        if( pad.m_net == 4 )
+        {
+            pad.m_onFront = false;
+            pad.m_onBack = true;
+        }
+        else if( pad.m_net == 5 )
+        {
+            pad.m_onBack = true;
+        }
+    }
+
+    BUNDLE::PARAMS p = params();
+
+    BUNDLE apart( c.m_starts, c.m_ends, c.m_spine, p );
+
+    p.m_pairs = { { 0, 1 }, { 2, 3 }, { 4, 5 } };
+
+    BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, p );
+
+    checkBundle( bundle, c.m_starts, c.m_ends, params(), bundle.ViaCount() );
+    BOOST_CHECK_EQUAL( bundle.FanGaps().size(), 0 );
+    BOOST_CHECK_EQUAL( bundle.Plan()->PairsKept().size(), 3 );
+
+    // Each pair dives together
+    for( const auto& [pn, nn] : p.m_pairs )
+        BOOST_CHECK_EQUAL( bundle.Plan()->Dives( pn ), bundle.Plan()->Dives( nn ) );
+
+    BOOST_CHECK( bundle.Plan()->Dives( 0 ) || bundle.Plan()->Dives( 2 ) );
+
+    // Both of the last pair through the back layer at the end; before, only net 4
+    BOOST_CHECK( apart.RunOf( 4 )->m_endFan == BUNDLE::FAN_HOW::HOP );
+    BOOST_CHECK( apart.RunOf( 5 )->m_endFan != BUNDLE::FAN_HOW::HOP );
+    BOOST_CHECK( bundle.RunOf( 4 )->m_endFan == BUNDLE::FAN_HOW::HOP );
+    BOOST_CHECK( bundle.RunOf( 5 )->m_endFan == BUNDLE::FAN_HOW::HOP );
+
+    BUNDLE again( c.m_starts, c.m_ends, c.m_spine, p );
+    BOOST_CHECK_EQUAL( BRAID_QA::Digest( again ), BRAID_QA::Digest( bundle ) );
+
+    padsPicture( bundle, params(), c.m_starts, c.m_ends, nullptr, "",
+                 "pairs (0,1) (2,3) (4,5): the crossing pair dives together; 4 and 5 hop together" );
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -344,6 +344,14 @@ public:
         /// (milestone 8) The fans' shape: curved by default (BRAID_FAN_PARAMS).
         BRAID_FAN_PARAMS m_fan;
 
+        /**
+         * Differential pairs among the bundle's nets (P, N): each pair is planned as one unit
+         * (BRAID_PLAN: it dives, surfaces and keeps its lanes together, never split across the
+         * layers by a stage), and a fan hops both of a pair or neither when it can.  Empty by
+         * default.
+         */
+        std::vector<std::pair<int, int>> m_pairs;
+
         /// Peel-offs: nets leaving along the way (see PEEL_PARAMS).
         struct PEEL_PARAMS
         {

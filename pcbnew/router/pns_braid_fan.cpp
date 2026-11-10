@@ -2199,7 +2199,8 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
     auto viaNearPad =
             [&]() -> bool
     {
-        if( viaLayer < 0 || padOn( on ) )
+        // (A pad on this layer too only when the net must hop: its pair's other net did)
+        if( viaLayer < 0 || ( padOn( on ) && !m_escaping ) )
             return false;
 
         auto                  it = m_viaSpots.find( aNet.m_net );
@@ -2746,9 +2747,59 @@ std::vector<BRAID_FAN::RESULT> BRAID_FAN::Build( const std::vector<NET_END>& aNe
             results = std::move( again );
     }
 
+    keepPairsTogether( aNets, results );
     return results;
 }
 
+
+void BRAID_FAN::keepPairsTogether( const std::vector<NET_END>& aNets, std::vector<RESULT>& aResults )
+{
+    // A differential pair is never split by a hop: when one of a pair goes through the other
+    // layer and the other reached its pad on its own, the other goes through it too if it can
+    // (else the pair stays as it is, and the status says so)
+    std::map<int, size_t> index;
+
+    for( size_t i = 0; i < aNets.size(); i++ )
+        index[aNets[i].m_net] = i;
+
+    for( const auto& [p, n] : m_params.m_pairs )
+    {
+        if( !index.count( p ) || !index.count( n ) )
+            continue;
+
+        const size_t ip = index[p];
+        const size_t in = index[n];
+        const bool   hopP = aResults[ip].m_how == FAN_HOW::HOP;
+        const bool   hopN = aResults[in].m_how == FAN_HOW::HOP;
+
+        if( hopP == hopN || aResults[ip].m_how == FAN_HOW::NONE
+            || aResults[in].m_how == FAN_HOW::NONE )
+        {
+            continue;
+        }
+
+        const size_t k = hopP ? in : ip;
+
+        // Everything else as it is
+        m_placed.clear();
+        m_reserved.clear();
+
+        for( const RESULT& r : aResults )
+        {
+            if( r.m_how != FAN_HOW::NONE && r.m_net != aNets[k].m_net )
+                m_placed.push_back( { r.m_net, r.m_pieces } );
+        }
+
+        double stagger = 0.0;
+
+        m_escaping = true;
+        RESULT hop = place( aNets[k], stagger );
+        m_escaping = false;
+
+        if( hop.m_how == FAN_HOW::HOP )
+            aResults[k] = std::move( hop );
+    }
+}
 
 
 std::vector<BRAID_FAN::COPPER> BRAID_FAN::stubsOf( const NET_END& aNet ) const

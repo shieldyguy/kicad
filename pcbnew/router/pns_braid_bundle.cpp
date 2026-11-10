@@ -1551,7 +1551,7 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
                     // Due is uniform: stages go in group order
                     m_plan = std::make_unique<BRAID_PLAN>( startOrder, targetOrder,
                                                            std::map<int, double>(),
-                                                           m_params.m_groups );
+                                                           m_params.m_groups, m_params.m_pairs );
                 }
                 else
                 {
@@ -1570,7 +1570,7 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
                     targetOrder = std::move( target );
 
                     m_plan = std::make_unique<BRAID_PLAN>( startOrder, targetOrder, due,
-                                                           m_params.m_groups );
+                                                           m_params.m_groups, m_params.m_pairs );
                 }
 
                 if( !m_plan->IsValid() )
@@ -2198,6 +2198,12 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
         key.Add( shape.m_viaFanMargin );
         key.Add( shape.m_escapeSpots );
         key.Add( m_params.m_holeClearance );
+
+        for( const auto& [p, n] : m_params.m_pairs )
+        {
+            key.Add( p );
+            key.Add( n );
+        }
         key.Add( m_params.m_viaDrill );
 
         for( const BRAID_FAN::NET_END& net : nets )

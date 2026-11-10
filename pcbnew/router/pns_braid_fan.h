@@ -266,6 +266,10 @@ private:
     /// own (PAD_END::m_ownLayer); -1 for none.
     int viaLayerOf( const NET_END& aNet ) const;
 
+    /// Differential pairs (PARAMS::m_pairs) one of which hops: the other through the other
+    /// layer too, when it can.
+    void keepPairsTogether( const std::vector<NET_END>& aNets, std::vector<RESULT>& aResults );
+
     /// What is kept free for aNet until it is placed: a stub out of its lane's end, and one
     /// out of its pad on each layer the pad is on.
     std::vector<COPPER> stubsOf( const NET_END& aNet ) const;

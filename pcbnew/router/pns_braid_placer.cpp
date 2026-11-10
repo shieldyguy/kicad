@@ -1313,6 +1313,93 @@ int BRAID_PLACER::BodyCollisions() const
 }
 
 
+wxString BRAID_PLACER::PairText() const
+{
+    if( !m_bundle || m_pairs.empty() )
+        return wxEmptyString;
+
+    auto lengthOf =
+            []( const BRAID_BUNDLE::RUN* aRun )
+            {
+                double length = 0.0;
+
+                for( const BRAID_BUNDLE::PIECE& piece : aRun->m_pieces )
+                {
+                    if( piece.m_kind == BRAID_BUNDLE::PIECE_KIND::TRACK )
+                        length += piece.m_line.Length();
+                }
+
+                return length;
+            };
+
+    auto hops =
+            []( const BRAID_BUNDLE::RUN* aRun )
+            {
+                return ( aRun->m_startFan == BRAID_BUNDLE::FAN_HOW::HOP )
+                       + 2 * ( aRun->m_endFan == BRAID_BUNDLE::FAN_HOW::HOP );
+            };
+
+    wxString text;
+
+    for( const auto& [p, n] : m_pairs )
+    {
+        const BRAID_BUNDLE::RUN* runP = m_bundle->RunOf( p );
+        const BRAID_BUNDLE::RUN* runN = m_bundle->RunOf( n );
+
+        if( !runP || !runN )
+            continue;
+
+        wxString name = NetName( p );
+
+        // The pair's name: its P net's without the polarity
+        for( const wxString& suffix : { wxT( "_P" ), wxT( "+" ), wxT( "P" ) } )
+        {
+            if( name.EndsWith( suffix ) )
+            {
+                name = name.Left( name.Length() - suffix.Length() );
+                break;
+            }
+        }
+
+        bool kept = false;
+
+        for( const auto& [kp, kn] : m_bundle->Plan()->PairsKept() )
+            kept |= ( kp == p && kn == n ) || ( kp == n && kn == p );
+
+        if( !text.IsEmpty() )
+            text += wxT( "; " );
+
+        const bool leftOut = runP->m_startFan == BRAID_BUNDLE::FAN_HOW::NONE
+                             || runP->m_endFan == BRAID_BUNDLE::FAN_HOW::NONE
+                             || runN->m_startFan == BRAID_BUNDLE::FAN_HOW::NONE
+                             || runN->m_endFan == BRAID_BUNDLE::FAN_HOW::NONE;
+
+        if( leftOut )
+        {
+            text += wxString::Format( _( "%s: a net left out, no skew" ), name );
+            continue;
+        }
+
+        text += wxString::Format( _( "%s skew %.2f mm" ), name,
+                                  std::abs( lengthOf( runP ) - lengthOf( runN ) ) / 1e6 );
+
+        if( !kept )
+            text += wxT( " " ) + _( "(planned apart: not side by side at both ends)" );
+        else if( hops( runP ) != hops( runN ) )
+            text += wxT( " " ) + _( "(split by a hop at an end)" );
+    }
+
+    if( m_pairGap > 0 && m_pairGap < m_clearance && m_laneGap == 0 )
+    {
+        text += wxString::Format( _( "; lanes %.3f mm apart, wider than the pairs' %.3f mm gap "
+                                     "(the clearance)" ),
+                                  m_clearance / 1e6, m_pairGap / 1e6 );
+    }
+
+    return text;
+}
+
+
 std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountCollisions ) const
 {
     std::vector<std::pair<wxString, wxString>> lines;
@@ -1616,6 +1703,10 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
                                                   (int) gaps.size() ) );
         }
     }
+
+    // Differential pairs: each kept together or not, and its skew
+    if( !m_pairs.empty() )
+        lines.emplace_back( _( "Pairs" ), PairText() );
 
     if( !m_bundleLayers.m_problems.empty() )
     {
@@ -2301,6 +2392,58 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     params.m_minCornerRadius = m_minBendRadius;
     params.m_crossingSlope = m_crossingSlope;
     params.m_crossingLead = m_crossingLead;
+
+    // Differential pairs among the bundle's nets, as KiCad finds them (the _P/_N, +/- names),
+    // and their gap from the rules: each pair planned as one unit, the lanes at its gap
+    m_pairs.clear();
+    m_pairGap = 0;
+
+    if( RULE_RESOLVER* resolver = Router()->GetRuleResolver() )
+    {
+        std::map<NET_HANDLE, int> index;
+
+        for( int i = 0; i < (int) m_bundleNets.size(); i++ )
+            index[m_bundleNets[i]] = i;
+
+        for( int i = 0; i < (int) m_bundleNets.size(); i++ )
+        {
+            NET_HANDLE coupled = resolver->DpCoupledNet( m_bundleNets[i] );
+
+            if( !coupled || !index.count( coupled ) || resolver->DpNetPolarity( m_bundleNets[i] ) <= 0 )
+                continue;
+
+            m_pairs.emplace_back( i, index[coupled] );
+
+            SEGMENT    a, b;
+            CONSTRAINT constraint;
+
+            a.SetNet( m_bundleNets[i] );
+            a.SetLayer( layers.m_front );
+            b.SetNet( coupled );
+            b.SetLayer( layers.m_front );
+
+            if( resolver->QueryConstraint( CONSTRAINT_TYPE::CT_DIFF_PAIR_GAP, &a, &b, layers.m_front,
+                                           &constraint ) )
+            {
+                m_pairGap = std::max( m_pairGap, constraint.m_Value.Opt() );
+            }
+        }
+    }
+
+    params.m_pairs = m_pairs;
+
+    // Lanes one pitch apart: a pair's gap wider than the lane gap widens them all (the pairs at
+    // their gap, the others wider than they need); a narrower one cannot be had, the lanes
+    // keeping the clearance between every two nets (the status says so)
+    if( !m_pairs.empty() && m_laneGap == 0 && m_pairGap > m_clearance )
+        params.m_laneGap = m_pairGap;
+
+    if( !m_pairs.empty() )
+    {
+        BRAID_TRACE( wxT( "pairs: %d, gap %.3f mm (rules), lanes %.3f mm apart" ), (int) m_pairs.size(),
+                     m_pairGap / 1e6,
+                     std::max( m_clearance, params.m_laneGap ) / 1e6 );
+    }
 
     // Peel-offs, the user's exits by bundle net index
     params.m_peel.m_enabled = m_peelOffs;

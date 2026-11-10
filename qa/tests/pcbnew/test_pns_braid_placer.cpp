@@ -4360,4 +4360,36 @@ BOOST_AUTO_TEST_CASE( ViaFanOntoBackPads )
 }
 
 
+/**
+ * (Trial 11) Band D: four differential pairs (D0_P/D0_N ..), the pairs' order changed at the
+ * end.  The placer finds the pairs as KiCad does, by their names; each pair is planned as one
+ * unit, every net connected, and the status gives each pair's skew.
+ */
+BOOST_AUTO_TEST_CASE( PairsFoundAndKept )
+{
+    setUp( wxT( "braid_trial/pads_board" ) );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+
+    picture( placer );
+
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    BOOST_REQUIRE( bundle );
+    BOOST_CHECK_EQUAL( placer->Pairs().size(), 4 );
+    BOOST_CHECK_EQUAL( bundle->Plan()->PairsKept().size(), 4 );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK_EQUAL( placer->ConnectedNets(), 8 );
+
+    for( const auto& [p, n] : placer->Pairs() )
+        BOOST_CHECK_EQUAL( bundle->Plan()->Dives( p ), bundle->Plan()->Dives( n ) );
+
+    BOOST_TEST_MESSAGE( "pairs: " << placer->PairText() );
+    BOOST_CHECK( placer->PairText().Contains( wxT( "skew" ) ) );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -279,6 +279,14 @@ public:
     /// The nets of Bundle(), by its net index.
     const std::vector<NET_HANDLE>& BundleNets() const { return m_bundleNets; }
 
+    /// Differential pairs among the bundle's nets (P, N), bundle net indices, and their gap
+    /// from the rules (IU, 0 when none is set).
+    const std::vector<std::pair<int, int>>& Pairs() const { return m_pairs; }
+    int PairGap() const { return m_pairGap; }
+
+    /// Each pair: kept together or not, and its skew (length difference), in words.
+    wxString PairText() const;
+
     /**
      * Stop drawing and edit the bundle: the head is dropped, the fixed spine stays.  Needs a
      * bundle and at least two spine vertices.  Nothing is committed.
@@ -1000,6 +1008,8 @@ private:
     bool                  m_idle;
 
     std::vector<BUNDLE_PAD>       m_bundlePads;
+    std::vector<std::pair<int, int>> m_pairs;     ///< Differential pairs, bundle nets.
+    int                              m_pairGap = 0;
     std::vector<NET_HANDLE>       m_bundleNets;    ///< Bundle net index -> net, this bundle.
     std::shared_ptr<BRAID_BUNDLE> m_bundle;
     LAYERS                        m_bundleLayers;  ///< The layers m_bundle was built on.
