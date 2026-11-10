@@ -1910,18 +1910,44 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         else if( m_fanParams.m_style == BRAID_FAN_PARAMS::STYLE::STAIRCASE )
             tried = _( "; 45 degree shapes, vias and walks tried: curved fans may yet" );
 
-        if( gaps.size() == 1 )
+        // (trial 2, finding 2) A net can be left out at both its ends: the nets are counted
+        // as nets, and the ends beside them when there are more
+        std::set<int> outNets;
+
+        for( const BRAID_BUNDLE::FAN_GAP& gap : m_bundle->FanGaps() )
+            outNets.insert( gap.m_net );
+
+        const int nets = (int) outNets.size();
+        const int ends = (int) gaps.size();
+
+        if( nets == 1 && ends == 1 )
         {
             lines.emplace_back( _( "Left out" ), _( "1 net stops where its copper ends (marked); "
                                                     "accepting leaves it as ratsnest" ) + tried );
         }
-        else if( !gaps.empty() )
+        else if( nets == 1 )
+        {
+            lines.emplace_back( _( "Left out" ),
+                                wxString::Format( _( "1 net stops where its copper ends, at %d "
+                                                     "ends (marked); accepting leaves it as "
+                                                     "ratsnest" ),
+                                                  ends ) + tried );
+        }
+        else if( nets == ends )
         {
             lines.emplace_back( _( "Left out" ),
                                 wxString::Format( _( "%d nets stop where their copper ends "
                                                      "(marked); accepting leaves them as "
                                                      "ratsnest" ),
-                                                  (int) gaps.size() ) + tried );
+                                                  nets ) + tried );
+        }
+        else if( nets > 1 )
+        {
+            lines.emplace_back( _( "Left out" ),
+                                wxString::Format( _( "%d nets stop where their copper ends, at %d "
+                                                     "ends (marked); accepting leaves them as "
+                                                     "ratsnest" ),
+                                                  nets, ends ) + tried );
         }
     }
 

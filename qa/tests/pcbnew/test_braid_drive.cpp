@@ -1760,7 +1760,16 @@ private:
                           { "stages", (int) bundle->Windows().size() },
                           { "detours", (int) bundle->Deflections().size() },
                           { "underpasses", (int) bundle->Underpasses().size() },
-                          { "left_out", (int) bundle->FanGaps().size() } };
+                          { "left_out", (int) bundle->FanGaps().size() },
+                          { "left_out_nets", (int) [&]()
+                                                    {
+                                                        std::set<int> outNets;
+
+                                                        for( const auto& gap : bundle->FanGaps() )
+                                                            outNets.insert( gap.m_net );
+
+                                                        return outNets.size();
+                                                    }() } };
 
         json problems = json::array();
 
@@ -2554,6 +2563,53 @@ BOOST_AUTO_TEST_CASE( TrialBoardStepsAfter )
     BOOST_CHECK( a.steps[4].contains( "skipped" ) );
     BOOST_CHECK( !a.steps[5].contains( "skipped" ) );
     BOOST_CHECK( a.steps[5].contains( "zones" ) );
+}
+
+
+/**
+ * Trial 2, finding 2: "Left out: 6 nets stop where their copper ends" in a 4 net bundle: it
+ * counted the ends left out, a net left out at both counting twice.  It counts nets now, the
+ * ends beside them when there are more.  cf_leak's second bundle leaves 3 nets out at 6 ends.
+ */
+BOOST_AUTO_TEST_CASE( TrialLeftOutCountsNets )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "cf_leak" );
+
+    for( const char* name : { "first", "second", "alone" } )
+    {
+        const json snap = loadJson( out / ( std::string( name ) + ".json" ) );
+        std::set<std::string> nets;
+        std::string           line;
+
+        for( const json& gap : snap["left_out"] )
+            nets.insert( gap["net"].get<std::string>() );
+
+        for( const json& status : snap["status"] )
+        {
+            if( status["label"].get<std::string>() == "Left out" )
+                line = status["text"].get<std::string>();
+        }
+
+        BOOST_TEST_MESSAGE( name << ": " << line );
+        BOOST_CHECK_EQUAL( snap["counts"]["left_out_nets"].get<int>(), (int) nets.size() );
+
+        if( nets.empty() )
+        {
+            BOOST_CHECK( line.empty() );
+            continue;
+        }
+
+        BOOST_CHECK_LE( nets.size(), snap["nets"].size() );
+        BOOST_CHECK_EQUAL( std::atoi( line.c_str() ), (int) nets.size() );
+
+        if( nets.size() < snap["left_out"].size() )
+        {
+            BOOST_CHECK_MESSAGE( line.find( "at " + std::to_string( snap["left_out"].size() )
+                                            + " ends" ) != std::string::npos,
+                                 line );
+        }
+    }
 }
 
 
