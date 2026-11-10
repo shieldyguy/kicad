@@ -357,6 +357,15 @@ public:
         double m_tieAcross = 1.0;
 
         /**
+         * (hero finding 9) Two pads tied across but one behind the other along the spine's end
+         * and to one side of it (two pads of a row the spine ends beside): the nearer pad's net
+         * takes the lane on the pads' side, whatever the other end's order, so that the fan to
+         * the further pad does not pass over the nearer one.  Off by default (the other end's
+         * order, no crossing); build() tries it when an end fan leaves a net out.
+         */
+        bool m_alongTies = false;
+
+        /**
          * (trial finding 16) Build only as far as the problems, no runs or fans: what the one
          * pitch alternative is judged on.  Off by default; such a bundle is valid but has no
          * copper.
@@ -1173,6 +1182,8 @@ private:
     PARAMS                      m_params;
     bool                        m_valid;
     bool                        m_fits;
+    bool                        m_alongPairs = false;   ///< (hero finding 9) PARAMS::m_alongTies
+                                                        ///< would change an end's order.
     std::unique_ptr<BRAID_PLAN> m_plan;
     int                         m_lanes;
     int                         m_pitch;    ///< Spread (widest) pitch; the corners' too.

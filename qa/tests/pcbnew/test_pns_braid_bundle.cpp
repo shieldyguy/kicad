@@ -827,9 +827,18 @@ BOOST_AUTO_TEST_CASE( TiedPadsDoNotCross )
         BOOST_CHECK_EQUAL( bundle.Plan()->StageCount(), 0 );
         BOOST_CHECK( bundle.Plan()->StartOrder() == bundle.Plan()->TargetOrder() );
 
-        // Nothing for the spine's direction to decide: the near row first in each pair
-        BOOST_CHECK( bundle.Plan()->StartOrder() == std::vector<int>( { 4, 5, 2, 3, 0, 1 } )
-                     || bundle.Plan()->StartOrder() == std::vector<int>( { 0, 1, 2, 3, 4, 5 } ) );
+        // Nothing for the spine's direction to decide: each pair together, in order across.
+        // (Hero finding 9: a pair off to one side may put its near row's net on the pads' side
+        // when that is what lets both fans in.)
+        const std::vector<int>& order = bundle.Plan()->StartOrder();
+
+        BOOST_REQUIRE_EQUAL( order.size(), 6 );
+
+        for( int k = 0; k < 6; k += 2 )
+            BOOST_CHECK_EQUAL( order[k] / 2, order[k + 1] / 2 );
+
+        BOOST_CHECK( ( order[0] / 2 == 2 && order[4] / 2 == 0 )
+                     || ( order[0] / 2 == 0 && order[4] / 2 == 2 ) );
     }
 
     // Tied at one end only: the tie follows the other end, no crossing
@@ -2026,6 +2035,47 @@ struct ROW_CASE
 };
 
 } // namespace
+
+
+/**
+ * Hero finding 9 (g474 jobs/05, dbga2..4: SWCLK to H1.6 beside SWDIO's H1.4): two end pads of
+ * one row, one behind the other along the spine's end and to one side of it, tie across the
+ * spine, and the tie went the start's way: the net to the further pad could then take the lane
+ * on the pads' side, its fan passing over the nearer pad, and the other net found no way in.
+ * Such a pair is not side by side: the nearer pad's net takes the lane on the pads' side,
+ * whatever the start's order.  Both nets connect, for either start order, on either side.
+ */
+BOOST_AUTO_TEST_CASE( FanReachesBothPadsOfARow )
+{
+    for( double side : { 1.0, -1.0 } )
+    {
+        for( bool swapped : { false, true } )
+        {
+            BOOST_TEST_CONTEXT( "side " << side << ( swapped ? ", swapped" : "" ) )
+            {
+                std::vector<VECTOR2I> spine = { VECTOR2I( 0, 0 ), VECTOR2I( mm( 30 ), 0 ) };
+                std::vector<BUNDLE::PAD_END> starts =
+                        padRow( VECTOR2D( -3, -0.635 ), VECTOR2D( 0, 1 ), 1.27, { 0, 1 },
+                                VECTOR2D( 2.0, 0.6 ) );
+
+                // The row across the spine's end, beside it: tall pads 1.27 mm apart
+                std::vector<BUNDLE::PAD_END> ends =
+                        padRow( VECTOR2D( 31.5, 2.5 * side ), VECTOR2D( 1, 0 ), 1.27,
+                                swapped ? std::vector<int>{ 1, 0 } : std::vector<int>{ 0, 1 },
+                                VECTOR2D( 0.6, 2.0 ) );
+
+                BUNDLE bundle( starts, ends, spine, params() );
+
+                BOOST_REQUIRE( bundle.IsValid() );
+                BOOST_TEST_MESSAGE( "gaps " << bundle.FanGaps().size() );
+                BOOST_CHECK( bundle.FanGaps().empty() );
+
+                for( const BUNDLE::RUN& run : bundle.Runs() )
+                    BOOST_CHECK( run.m_endFan != BUNDLE::FAN_HOW::NONE );
+            }
+        }
+    }
+}
 
 
 /**

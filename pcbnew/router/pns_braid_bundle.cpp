@@ -1815,6 +1815,59 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
         }
     }
 
+    // (hero finding 9) An end fan leaving a net out where two of that end's pads stand one
+    // behind the other: the order that puts the nearer one's net on the pads' side is built too,
+    // and kept when it connects more and has no more of the body's own problems
+    if( m_valid && m_alongPairs && !m_params.m_alongTies && !m_params.m_problemsOnly )
+    {
+        bool endGap = false;
+
+        for( const FAN_GAP& gap : m_fanGaps )
+            endGap |= !gap.m_peel;
+
+        if( endGap )
+        {
+            PARAMS params = m_params;
+            params.m_alongTies = true;
+
+            BRAID_BUNDLE along( aStart, aEnd, aSpine, params );
+
+            auto connected =
+                    []( const BRAID_BUNDLE& aBundle )
+                    {
+                        std::set<int> out;
+
+                        for( const FAN_GAP& gap : aBundle.m_fanGaps )
+                            out.insert( gap.m_net );
+
+                        return (int) aBundle.m_runs.size() - (int) out.size();
+                    };
+
+            auto bodyProblems =
+                    []( const BRAID_BUNDLE& aBundle )
+                    {
+                        return std::count_if( aBundle.m_problems.begin(), aBundle.m_problems.end(),
+                                              []( const PROBLEM& aProblem )
+                                              {
+                                                  return aProblem.m_kind != PROBLEM_KIND::FAN_ROOM;
+                                              } );
+                    };
+
+            if( along.IsValid() && connected( along ) > connected( *this )
+                && bodyProblems( along ) <= bodyProblems( *this ) )
+            {
+                const int probes = m_probes;
+
+                *this = std::move( along );
+                m_params.m_alongTies = false;
+                m_probes += probes;
+                return;
+            }
+
+            m_probes += along.ProbeCount();
+        }
+    }
+
     if( m_uniform || !m_valid || ( m_settled && ( m_fits || !m_params.m_uniformIfItFits ) ) )
         return;
 
@@ -1957,7 +2010,7 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
     // The order across: tied pads as their nets go in aOther (none crossing), else nearest the
     // body first, the front layer first, then by net: nothing the spine's direction decides
     auto orderOf =
-            []( std::vector<ACROSS_KEY> aKeys, const std::vector<int>& aOther )
+            [&]( std::vector<ACROSS_KEY> aKeys, const std::vector<int>& aOther )
             {
                 std::map<int, int> rank;
 
@@ -1977,24 +2030,68 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
                     groupOf[key.m_net] = key.m_group;
                 }
 
+                // (hero finding 9) Two pads tied across but one behind the other along the
+                // spine (two pads of a row the spine ends beside, H1.4 and H1.6) are not side by
+                // side: the fan to the further one passes the nearer one, so the nearer one's net
+                // takes the lane on the pads' side, whatever the other end's order.  Per such
+                // group, the side the pads lie on (-1: lane 0's).
+                std::map<int, double> alongSide;
+
+                {
+                    std::map<int, std::vector<const ACROSS_KEY*>> groups;
+
+                    for( const ACROSS_KEY& key : aKeys )
+                        groups[key.m_group].push_back( &key );
+
+                    for( const auto& [g, keys] : groups )
+                    {
+                        if( keys.size() != 2 )
+                            continue;
+
+                        const double along = std::abs( keys[0]->m_away - keys[1]->m_away );
+                        const double across = std::abs( keys[0]->m_across - keys[1]->m_across );
+                        const double side = keys[0]->m_across + keys[1]->m_across;
+
+                        if( along > std::max( across, 2.0 * tieAcross ) && std::abs( side ) > tieAcross )
+                        {
+                            m_alongPairs = true;
+
+                            if( m_params.m_alongTies )
+                                alongSide[g] = side < 0.0 ? -1.0 : 1.0;
+                        }
+                    }
+                }
+
                 auto rankOf =
                         [&]( int aNet )
                         {
                             auto it = rank.find( aNet );
 
-                            if( it == rank.end() || groupSize[groupOf[aNet]] > 2 )
+                            if( it == rank.end() || groupSize[groupOf[aNet]] > 2
+                                || alongSide.count( groupOf[aNet] ) )
+                            {
                                 return std::numeric_limits<int>::max();
+                            }
 
                             return it->second;
+                        };
+
+                // Along such a pair the nearer first on lane 0's side, last on the other
+                auto awayOf =
+                        [&]( const ACROSS_KEY& aKey )
+                        {
+                            auto it = alongSide.find( aKey.m_group );
+                            return it != alongSide.end() && it->second > 0.0 ? -aKey.m_away
+                                                                              : aKey.m_away;
                         };
 
                 std::stable_sort( aKeys.begin(), aKeys.end(),
                                   [&]( const ACROSS_KEY& aA, const ACROSS_KEY& aB )
                                   {
                                       return std::make_tuple( aA.m_group, rankOf( aA.m_net ),
-                                                              aA.m_away, aA.m_back, aA.m_net )
+                                                              awayOf( aA ), aA.m_back, aA.m_net )
                                              < std::make_tuple( aB.m_group, rankOf( aB.m_net ),
-                                                                aB.m_away, aB.m_back, aB.m_net );
+                                                                awayOf( aB ), aB.m_back, aB.m_net );
                                   } );
 
                 std::vector<int> order;
