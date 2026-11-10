@@ -40,7 +40,8 @@ class BRAID_PLACER;
  * would go), and in a regroup drag the via floating under the cursor and the drop target it is
  * over lit.  The collision marks are in a colour no copper has (a magenta band over each
  * stretch blocked on both layers, a ring around what it hits and around each colliding body
- * piece).  No text: what things cost is said in the message panel.  Sizes are in screen pixels
+ * piece).  One line of text, the layer pair by the bundle's start ("F.Cu + In2.Cu, blind vias
+ * F.Cu-In2.Cu"); what things cost is said in the message panel.  Sizes are in screen pixels
  * where they must read at any zoom.
  */
 class BRAID_OVERLAY : public EDA_ITEM
@@ -105,6 +106,8 @@ public:
     std::vector<BAND>       m_bands;
     std::vector<RING>       m_rings;
     int                     m_viaRadius = 0;
+    wxString                m_label;      ///< The layer pair, in words.
+    VECTOR2I                m_labelPos;   ///< Where it goes: the bundle's start.
 };
 
 #endif // __BRAID_OVERLAY_H

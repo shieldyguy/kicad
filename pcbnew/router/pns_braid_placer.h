@@ -36,6 +36,7 @@
 #include "pns_line.h"
 #include "pns_node.h"
 #include "pns_placement_algo.h"
+#include "pns_sizes_settings.h"
 #include "pns_via.h"
 
 namespace PNS {
@@ -88,6 +89,16 @@ class ROUTER;
  * world does not change while a bundle is drawn or edited, so an answer once given holds.
  * The cache is dropped when anything a probe depends on changes (sizes, nets, own pads).
  *
+ * Layers (any copper count): a bundle runs on two copper layers, its front layer and its other
+ * layer (BundleLayers()).  The front layer is one every start pad is on: the active layer when
+ * they all reach it (through-hole pads), else the first they share (SMD pads on F.Cu force
+ * F.Cu).  The other layer is the one KiCad's routing layer pair pairs with the front layer;
+ * without one, B.Cu (F.Cu when the front is B.Cu).  SetOtherLayer() and CycleOtherLayer() choose
+ * another, live, one edit step while editing.  Vias span exactly the pair: through vias when
+ * the pair is the two outer layers or the board's rules forbid blind and buried vias, else
+ * blind or buried vias.  An end pad the front layer does not reach is a named problem and the
+ * bundle is refused; no via is guessed for it.
+ *
  * Without bundle pads it is the milestone 1 spike: finishing commits the spine as one
  * straight-segment track on the start item's net.  No walkaround, no shove; DRC is the
  * board's business.  See braid-router's docs/kicad-native-plan.md.
@@ -131,6 +142,48 @@ public:
 
     /// The bundle as last previewed or committed; null without bundle pads or a spine.
     const BRAID_BUNDLE* Bundle() const { return m_bundle.get(); }
+
+    /// Where the other layer of a bundle came from.
+    enum class OTHER_FROM
+    {
+        CHOSEN,     ///< SetOtherLayer() / CycleOtherLayer()
+        PAIR,       ///< The routing layer pair
+        FALLBACK    ///< No pair for the front layer: the outer layer opposite it
+    };
+
+    /// The layers a bundle is built on, worked out with every rebuild.
+    struct LAYERS
+    {
+        int                   m_front = 0;      ///< PNS layer every net runs on by default.
+        int                   m_other = 0;      ///< PNS layer groups dive to, underpasses run on.
+        OTHER_FROM            m_otherFrom = OTHER_FROM::FALLBACK;
+        VIATYPE               m_viaType = VIATYPE::THROUGH;
+        PNS_LAYER_RANGE       m_viaLayers;      ///< What every bundle via spans.
+        bool                  m_blindRefused = false;   ///< Through vias only because the rules
+                                                        ///< forbid the blind/buried ones.
+        std::vector<wxString> m_problems;       ///< Pads the front layer cannot reach, in words.
+    };
+
+    /// The layers of the bundle on show (or, before there is one, as they would be now).
+    const LAYERS& BundleLayers() const { return m_bundleLayers; }
+
+    /**
+     * Make aLayer (a PNS copper layer) the bundle's other layer and rebuild; one edit step while
+     * editing.  False for the front layer, a layer the board does not have, or no change.
+     */
+    bool SetOtherLayer( int aLayer );
+
+    /// The next (aStep 1) or previous (-1) enabled copper layer but the front as other layer.
+    bool CycleOtherLayer( int aStep );
+
+    /// The other layer set by SetOtherLayer(), if any.
+    std::optional<int> ChosenOtherLayer() const { return m_otherChosen; }
+
+    /// A PNS layer's name, "F.Cu", "In2.Cu".
+    wxString LayerName( int aLayer ) const;
+
+    /// The pair in words: "F.Cu + In2.Cu, through vias", "F.Cu + In2.Cu, blind vias F.Cu-In2.Cu".
+    wxString LayerPairText() const;
 
     /// The nets of Bundle(), by its net index.
     const std::vector<NET_HANDLE>& BundleNets() const { return m_bundleNets; }
@@ -288,7 +341,7 @@ public:
     int RegroupHover() const { return m_regroupHover; }
 
     /// Option aIndex in plain words: "stay as is", "join stage 2", "dive alone (a new stage)"
-    /// or "stay on F.Cu".
+    /// or "stay on F.Cu" (the front layer).
     wxString RegroupWords( int aIndex ) const;
 
     /**
@@ -439,6 +492,7 @@ private:
     struct SHOWN
     {
         std::shared_ptr<BRAID_BUNDLE> m_bundle;
+        LAYERS                        m_layers;
         std::vector<NET_HANDLE>       m_nets;
         std::vector<LINE>             m_lines;
         std::vector<LINE>             m_marks;
@@ -462,6 +516,7 @@ private:
         std::vector<VECTOR2I>                               m_spine;
         std::vector<double>                                 m_nudges;
         std::optional<std::vector<std::vector<NET_HANDLE>>> m_groups;
+        std::optional<int>                                  m_other;
         SHOWN                                               m_shown;
     };
 
@@ -500,9 +555,21 @@ private:
     /// The marks for a stretch blocked on both layers, per lane.
     void markBlocked();
 
-    /// The pad of aNet, other than aExcept, nearest aNear; false if the net has none.
-    bool findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear,
+    /**
+     * The pad of aNet, other than aExcept, nearest aNear: of those reaching layer aLayer when
+     * there is one, else of all.  False if the net has none.
+     */
+    bool findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear, int aLayer,
                      VECTOR2I& aPos, ITEM** aItem = nullptr ) const;
+
+    /// The bundle's layers as the pads, the layer pair and the choice give them now.
+    LAYERS workOutLayers() const;
+
+    /// The copper layer count of the board (PNS layers 0 .. count - 1).
+    int layerCount() const;
+
+    /// A pad in words: "J7 pad 3 (C2)".
+    wxString padText( const ITEM* aPad ) const;
 
     /// Put the whole bundle into a fresh branch and commit it to the board.
     bool commitBundle( bool aWithHead );
@@ -536,6 +603,9 @@ private:
     std::vector<BUNDLE_PAD>       m_bundlePads;
     std::vector<NET_HANDLE>       m_bundleNets;    ///< Bundle net index -> net, this bundle.
     std::shared_ptr<BRAID_BUNDLE> m_bundle;
+    LAYERS                        m_bundleLayers;  ///< The layers m_bundle was built on.
+    std::optional<int>            m_otherChosen;   ///< The other layer, when chosen.
+    SIZES_SETTINGS                m_pairSizes;     ///< The sizes last given: the layer pair.
     std::vector<LINE>             m_bundleLines;   ///< Preview: one line per track piece.
     mutable std::vector<COLLISION> m_collisions;
     mutable bool                  m_collisionsCounted;

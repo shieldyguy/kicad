@@ -29,7 +29,13 @@
 #include <wx/translation.h>
 
 #include <board_item.h>
+#include <footprint.h>
 #include <geometry/shape_line_chain.h>
+#include <layer_ids.h>
+#include <lset.h>
+#include <pad.h>
+
+#include "braid_trace.h"
 
 #include "pns_router.h"
 #include "pns_segment.h"
@@ -82,6 +88,7 @@ void BRAID_PLACER::UpdateSizes( const SIZES_SETTINGS& aSizes )
     m_viaDiameter = aSizes.ViaDiameter();
     m_viaDrill = aSizes.ViaDrill();
     m_viaType = aSizes.ViaType();
+    m_pairSizes = aSizes;
 
     if( !m_idle )
         rebuildBranch();
@@ -110,6 +117,8 @@ bool BRAID_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
     m_stageNudges.clear();
     m_detourHints.clear();
     m_groups.reset();
+    m_otherChosen.reset();
+    m_bundleLayers = LAYERS();
     m_regroupOptions.clear();
     m_regroupShown.clear();
     m_regroupChosen = -1;
@@ -334,12 +343,13 @@ std::vector<VECTOR2I> BRAID_PLACER::spinePoints( bool aWithHead ) const
 
 
 bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTOR2I& aNear,
-                               VECTOR2I& aPos, ITEM** aItem ) const
+                               int aLayer, VECTOR2I& aPos, ITEM** aItem ) const
 {
     std::set<ITEM*> items;
     m_world->AllItemsInNet( aNet, items, ITEM::SOLID_T );
 
     bool   found = false;
+    bool   reaches = false;
     double best = 0.0;
 
     for( ITEM* item : items )
@@ -347,12 +357,19 @@ bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTO
         if( item == aExcept || !item->Parent() || item->Parent()->Type() != PCB_PAD_T )
             continue;
 
+        // A pad on the layer beats any pad off it, however near
+        const bool on = item->Layers().Overlaps( aLayer );
+
+        if( found && reaches && !on )
+            continue;
+
         VECTOR2I pos = static_cast<SOLID*>( item )->Pos();
         double   dist = ( pos - aNear ).EuclideanNorm();
 
-        if( !found || dist < best )
+        if( !found || ( on && !reaches ) || dist < best )
         {
             found = true;
+            reaches = on;
             best = dist;
             aPos = pos;
 
@@ -362,6 +379,208 @@ bool BRAID_PLACER::findEndPad( NET_HANDLE aNet, const ITEM* aExcept, const VECTO
     }
 
     return found;
+}
+
+
+int BRAID_PLACER::layerCount() const
+{
+    return Router()->GetInterface()->GetPNSLayerFromBoardLayer( B_Cu ) + 1;
+}
+
+
+wxString BRAID_PLACER::LayerName( int aLayer ) const
+{
+    PCB_LAYER_ID layer = Router()->GetInterface()->GetBoardLayerFromPNSLayer( aLayer );
+
+    return layer == UNDEFINED_LAYER ? wxString::Format( wxT( "layer %d" ), aLayer )
+                                    : LSET::Name( layer );
+}
+
+
+wxString BRAID_PLACER::padText( const ITEM* aPad ) const
+{
+    if( !aPad || !aPad->Parent() || aPad->Parent()->Type() != PCB_PAD_T )
+        return _( "a pad" );
+
+    const PAD*       pad = static_cast<const PAD*>( aPad->Parent() );
+    const FOOTPRINT* footprint = pad->GetParentFootprint();
+    wxString         text = footprint ? footprint->GetReference() + wxT( " " ) : wxString();
+    wxString         net = Router()->GetInterface()->GetNetName( aPad->Net() );
+
+    if( net.IsEmpty() )
+        net = pad->GetNetname();
+
+    text += wxString::Format( _( "pad %s" ), pad->GetNumber() );
+
+    if( !net.IsEmpty() )
+        text += wxT( " (" ) + net + wxT( ")" );
+
+    return text;
+}
+
+
+BRAID_PLACER::LAYERS BRAID_PLACER::workOutLayers() const
+{
+    LAYERS    layers;
+    const int count = layerCount();
+
+    // The front layer: one every start pad is on.  The active layer when they all reach it
+    // (through-hole pads), else the first they share (SMD pads force their own layer).
+    int lo = 0;
+    int hi = count - 1;
+
+    for( const BUNDLE_PAD& pad : m_bundlePads )
+    {
+        lo = std::max( lo, pad.m_item->Layers().Start() );
+        hi = std::min( hi, pad.m_item->Layers().End() );
+    }
+
+    if( lo <= hi )
+    {
+        layers.m_front = ( m_layer >= lo && m_layer <= hi ) ? m_layer : lo;
+    }
+    else
+    {
+        layers.m_front = m_bundlePads.empty() ? 0 : m_bundlePads.front().m_item->Layers().Start();
+
+        for( const BUNDLE_PAD& pad : m_bundlePads )
+        {
+            if( !pad.m_item->Layers().Overlaps( layers.m_front ) )
+            {
+                layers.m_problems.push_back(
+                        wxString::Format( _( "start pad %s is not on %s" ), padText( pad.m_item ),
+                                          LayerName( layers.m_front ) ) );
+            }
+        }
+    }
+
+    // The other layer: chosen; else the routing layer pair's partner of the front layer; else
+    // the outer layer opposite it (B.Cu, or F.Cu when the front is B.Cu)
+    auto usable =
+            [&]( std::optional<int> aLayer )
+            {
+                return aLayer && *aLayer >= 0 && *aLayer < count && *aLayer != layers.m_front;
+            };
+
+    SIZES_SETTINGS pairs( m_pairSizes );
+
+    if( usable( m_otherChosen ) )
+    {
+        layers.m_other = *m_otherChosen;
+        layers.m_otherFrom = OTHER_FROM::CHOSEN;
+    }
+    else if( std::optional<int> paired = pairs.PairedLayer( layers.m_front ); usable( paired ) )
+    {
+        layers.m_other = *paired;
+        layers.m_otherFrom = OTHER_FROM::PAIR;
+    }
+    else
+    {
+        layers.m_other = layers.m_front == count - 1 ? 0 : count - 1;
+        layers.m_otherFrom = OTHER_FROM::FALLBACK;
+    }
+
+    // The vias span exactly the pair: through vias over the two outer layers, else blind (one
+    // end outer) or buried, when the rules allow them; else through vias
+    const int top = std::min( layers.m_front, layers.m_other );
+    const int bottom = std::max( layers.m_front, layers.m_other );
+
+    if( top == 0 && bottom == count - 1 )
+    {
+        layers.m_viaType = VIATYPE::THROUGH;
+        layers.m_viaLayers = PNS_LAYER_RANGE( 0, count - 1 );
+    }
+    else
+    {
+        const VIATYPE    type = ( top == 0 || bottom == count - 1 ) ? VIATYPE::BLIND
+                                                                    : VIATYPE::BURIED;
+        const NET_HANDLE net = m_bundlePads.empty() ? nullptr : m_bundlePads.front().m_net;
+
+        if( Router()->GetInterface()->IsViaTypeAllowed( type, top, bottom, net ) )
+        {
+            layers.m_viaType = type;
+            layers.m_viaLayers = PNS_LAYER_RANGE( top, bottom );
+        }
+        else
+        {
+            layers.m_viaType = VIATYPE::THROUGH;
+            layers.m_viaLayers = PNS_LAYER_RANGE( 0, count - 1 );
+            layers.m_blindRefused = true;
+        }
+    }
+
+    return layers;
+}
+
+
+wxString BRAID_PLACER::LayerPairText() const
+{
+    const LAYERS& layers = m_bundleLayers;
+    wxString      text = LayerName( layers.m_front ) + wxT( " + " ) + LayerName( layers.m_other );
+
+    switch( layers.m_viaType )
+    {
+    case VIATYPE::BLIND:
+    case VIATYPE::BURIED:
+        text += wxString::Format( layers.m_viaType == VIATYPE::BLIND ? _( ", blind vias %s-%s" )
+                                                                      : _( ", buried vias %s-%s" ),
+                                  LayerName( layers.m_viaLayers.Start() ),
+                                  LayerName( layers.m_viaLayers.End() ) );
+        break;
+
+    default:
+        text += _( ", through vias" );
+
+        if( layers.m_blindRefused )
+            text += wxT( " " ) + _( "(the board's rules forbid blind and buried vias)" );
+
+        break;
+    }
+
+    return text;
+}
+
+
+bool BRAID_PLACER::SetOtherLayer( int aLayer )
+{
+    if( m_idle || !IsBundle() || aLayer < 0 || aLayer >= layerCount() )
+        return false;
+
+    const LAYERS now = workOutLayers();
+
+    if( aLayer == now.m_front || aLayer == now.m_other )
+        return false;
+
+    // Via probes are keyed by the span they ask about: the probe cache stays good
+    m_otherChosen = aLayer;
+
+    BRAID_TRACE( wxT( "other layer: %s (front %s)" ), LayerName( aLayer ),
+                 LayerName( now.m_front ) );
+
+    rebuildBranch();
+    editDone();
+    return true;
+}
+
+
+bool BRAID_PLACER::CycleOtherLayer( int aStep )
+{
+    if( m_idle || !IsBundle() )
+        return false;
+
+    const int    count = layerCount();
+    const LAYERS now = workOutLayers();
+    int          layer = now.m_other;
+
+    if( count < 2 )
+        return false;
+
+    do
+    {
+        layer = ( layer + ( aStep < 0 ? count - 1 : 1 ) ) % count;
+    } while( layer == now.m_front );
+
+    return SetOtherLayer( layer );
 }
 
 
@@ -414,12 +633,14 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         lines.emplace_back( _( "Editing" ),
                             _( "drag points (drag the bundle to add one), drag crossings, drag a "
                                "dive via onto another crossing; double-click a point to remove "
-                               "it; Cmd+Z undo, Shift+Cmd+Z redo; Enter accepts, Esc cancels" ) );
+                               "it; +/- or a layer key picks the other layer; Cmd+Z undo, "
+                               "Shift+Cmd+Z redo; Enter accepts, Esc cancels" ) );
 #else
         lines.emplace_back( _( "Editing" ),
                             _( "drag points (drag the bundle to add one), drag crossings, drag a "
                                "dive via onto another crossing; double-click a point to remove "
-                               "it; Ctrl+Z undo, Ctrl+Y redo; Enter accepts, Esc cancels" ) );
+                               "it; +/- or a layer key picks the other layer; Ctrl+Z undo, "
+                               "Ctrl+Y redo; Enter accepts, Esc cancels" ) );
 #endif
     }
 
@@ -436,6 +657,21 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         bundle += wxString::Format( _( ", %d detours" ), (int) m_bundle->Deflections().size() );
 
     lines.emplace_back( _( "Braid" ), bundle );
+
+    wxString layers = LayerPairText();
+
+    switch( m_bundleLayers.m_otherFrom )
+    {
+    case OTHER_FROM::CHOSEN:   layers += wxT( "; " ) + _( "other layer chosen" ); break;
+    case OTHER_FROM::PAIR:     layers += wxT( "; " ) + _( "other layer from the layer pair" ); break;
+    case OTHER_FROM::FALLBACK:
+        layers += wxT( "; " ) + wxString::Format( _( "the layer pair gives no partner for %s: "
+                                                     "the opposite outer layer" ),
+                                                  LayerName( m_bundleLayers.m_front ) );
+        break;
+    }
+
+    lines.emplace_back( _( "Layers" ), layers );
 
     wxString plan = PlanText();
 
@@ -479,6 +715,10 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
 
     wxString problems;
 
+    // Pads the front layer does not reach, by name: no via is guessed for them
+    for( const wxString& problem : m_bundleLayers.m_problems )
+        problems += ( problems.IsEmpty() ? wxString() : wxString( wxT( ", " ) ) ) + problem;
+
     for( const auto& [kind, count] : kinds )
     {
         wxString phrase;
@@ -515,6 +755,14 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
     }
 
     lines.emplace_back( _( "Problems" ), problems.IsEmpty() ? _( "none" ) : problems );
+
+    if( !m_bundleLayers.m_problems.empty() )
+    {
+        lines.emplace_back( _( "Accept" ),
+                            wxString::Format( _( "refused: the bundle runs on %s and places no via "
+                                                 "for a pad off it" ),
+                                              LayerName( m_bundleLayers.m_front ) ) );
+    }
 
     if( m_bundleStale )
     {
@@ -557,6 +805,7 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
     std::shared_ptr<BRAID_BUNDLE> last = std::move( m_bundle );
     std::vector<LINE>             lastLines = std::move( m_bundleLines );
     std::vector<NET_HANDLE>       lastNets = std::move( m_bundleNets );
+    const LAYERS                  lastLayers = m_bundleLayers;
 
     m_regroupHandlesValid = false;
 
@@ -579,6 +828,7 @@ void BRAID_PLACER::buildBundle( bool aWithHead )
         m_bundle = std::move( last );
         m_bundleLines = std::move( lastLines );
         m_bundleNets = std::move( lastNets );
+        m_bundleLayers = lastLayers;
         m_bundleStale = true;
         markBlocked();
         return;
@@ -594,8 +844,8 @@ void BRAID_PLACER::markBlocked()
     if( !m_bundle )
         return;
 
-    const int front = Router()->GetInterface()->GetPNSLayerFromBoardLayer( F_Cu );
-    const int back = Router()->GetInterface()->GetPNSLayerFromBoardLayer( B_Cu );
+    const int front = m_bundleLayers.m_front;
+    const int back = m_bundleLayers.m_other;
 
     for( const BRAID_BUNDLE::PROBLEM& problem : m_bundle->Problems() )
     {
@@ -635,6 +885,14 @@ wxString BRAID_PLACER::CommitRefusal() const
     {
         return _( "Not accepted: the spine as it is gives no bundle (the last one is shown); "
                   "move the vertex back" );
+    }
+
+    if( !m_bundleLayers.m_problems.empty() )
+    {
+        return wxString::Format( _( "Not accepted: %s; the bundle runs on %s and places no via "
+                                    "for a pad off it" ),
+                                 m_bundleLayers.m_problems.front(),
+                                 LayerName( m_bundleLayers.m_front ) );
     }
 
     for( const BRAID_BUNDLE::PROBLEM& problem : m_bundle->Problems() )
@@ -677,12 +935,18 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
     m_bundleMs = 0.0;
     m_collisionMs = 0.0;
 
+    // The layers first: the status names them even when the spine gives no bundle
+    LAYERS layers = workOutLayers();
+    m_bundleLayers = layers;
+
     std::vector<VECTOR2I> spine = spinePoints( aWithHead );
 
     if( spine.size() < 2 )
         return;
 
-    // Each net's end is its other pad nearest the spine's end; a net with none drops out
+    // Each net's end is its other pad nearest the spine's end, of those on the front layer when
+    // it has any; a net with none drops out.  An end the front layer does not reach is a
+    // problem: no via is guessed for it.
     std::vector<BRAID_BUNDLE::PAD_END> starts;
     std::vector<BRAID_BUNDLE::PAD_END> ends;
     std::set<const ITEM*>              ownPads;
@@ -692,8 +956,15 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
         VECTOR2I endPos;
         ITEM*    endItem = nullptr;
 
-        if( !findEndPad( pad.m_net, pad.m_item, spine.back(), endPos, &endItem ) )
+        if( !findEndPad( pad.m_net, pad.m_item, spine.back(), layers.m_front, endPos, &endItem ) )
             continue;
+
+        if( !endItem->Layers().Overlaps( layers.m_front ) )
+        {
+            layers.m_problems.push_back( wxString::Format( _( "end pad %s is not on %s" ),
+                                                           padText( endItem ),
+                                                           LayerName( layers.m_front ) ) );
+        }
 
         int index = (int) m_bundleNets.size();
         m_bundleNets.push_back( pad.m_net );
@@ -727,8 +998,8 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
     params.m_clearance = m_clearance;
     params.m_viaDiameter = m_viaDiameter;
     params.m_viaDrill = m_viaDrill;
-    params.m_frontLayer = Router()->GetInterface()->GetPNSLayerFromBoardLayer( F_Cu );
-    params.m_backLayer = Router()->GetInterface()->GetPNSLayerFromBoardLayer( B_Cu );
+    params.m_frontLayer = layers.m_front;
+    params.m_backLayer = layers.m_other;
 
     // The probes ask the live world, with the rule resolver's clearances.  A probe carrying a
     // bundle net lets that net's own copper through; without one (-1) every copper counts,
@@ -749,8 +1020,12 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
     const int               width = m_width;
     const int               viaDiameter = m_viaDiameter;
     const int               viaDrill = m_viaDrill;
-    const VIATYPE           viaType = m_viaType;
-    const PNS_LAYER_RANGE   probeVia( params.m_frontLayer, params.m_backLayer );
+    const VIATYPE           viaType = layers.m_viaType;
+    const PNS_LAYER_RANGE   probeVia = layers.m_viaLayers;
+
+    // A via probe is keyed by the span it asks about (no track probe has a negative layer), so
+    // answers for another pair stay good when the other layer changes back
+    const int viaKey = -1 - ( probeVia.Start() * 256 + probeVia.End() );
 
     // The world does not change while a bundle is drawn or edited: an answer once given holds
     auto cached =
@@ -790,12 +1065,12 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
                                } );
             };
 
-    // A via's key has layer -1, which no track probe has
+    // A via is blocked by copper on every layer it spans, and its hole by what such a hole hits
     params.m_viaBlocked =
-            [cached, world, nets, viaDiameter, viaDrill, viaType, probeVia,
+            [cached, world, nets, viaDiameter, viaDrill, viaType, probeVia, viaKey,
              opts]( const VECTOR2I& aPos, int aNet )
             {
-                return cached( { aPos.x, aPos.y, aPos.x, aPos.y, -1, aNet },
+                return cached( { aPos.x, aPos.y, aPos.x, aPos.y, viaKey, aNet },
                                [&]()
                                {
                                    VIA probe( aPos, probeVia, viaDiameter, viaDrill,
@@ -841,6 +1116,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
     CLOCK::time_point t0 = CLOCK::now();
 
     m_bundle = std::make_shared<BRAID_BUNDLE>( starts, ends, spine, params );
+    m_bundleLayers = layers;
 
     m_bundleMs = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
 
@@ -850,7 +1126,13 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
         return;
     }
 
-    const PNS_LAYER_RANGE viaLayers( params.m_frontLayer, params.m_backLayer );
+    BRAID_TRACE( wxT( "rebuild: %d nets, %d vias, %s, %.1f ms" ), (int) m_bundle->Runs().size(),
+                 m_bundle->ViaCount(), LayerPairText(), m_bundleMs );
+
+    for( const wxString& problem : layers.m_problems )
+        BRAID_TRACE( wxT( "  layer problem: %s" ), problem );
+
+    const PNS_LAYER_RANGE viaLayers = layers.m_viaLayers;
 
     for( const BRAID_BUNDLE::RUN& run : m_bundle->Runs() )
     {
@@ -864,7 +1146,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead )
                 if( !m_bundleLines.empty() )
                 {
                     m_bundleLines.back().AppendVia( VIA( piece.m_pos, viaLayers, m_viaDiameter,
-                                                         m_viaDrill, net, m_viaType ) );
+                                                         m_viaDrill, net, layers.m_viaType ) );
                 }
 
                 continue;
@@ -892,9 +1174,9 @@ void BRAID_PLACER::countCollisions() const
     // other as well as the board
     std::unique_ptr<NODE> scratch( m_world->Branch() );
 
-    const int             front = Router()->GetInterface()->GetPNSLayerFromBoardLayer( F_Cu );
-    const int             back = Router()->GetInterface()->GetPNSLayerFromBoardLayer( B_Cu );
-    const PNS_LAYER_RANGE viaLayers( front, back );
+    const int             front = m_bundleLayers.m_front;
+    const PNS_LAYER_RANGE viaLayers = m_bundleLayers.m_viaLayers;
+    const VIATYPE         viaType = m_bundleLayers.m_viaType;
 
     std::vector<std::pair<ITEM*, bool>> added;
 
@@ -910,7 +1192,7 @@ void BRAID_PLACER::countCollisions() const
             {
                 std::unique_ptr<VIA> via = std::make_unique<VIA>( piece.m_pos, viaLayers,
                                                                   m_viaDiameter, m_viaDrill, net,
-                                                                  m_viaType );
+                                                                  viaType );
                 added.emplace_back( via.get(), true );
                 scratch->Add( std::move( via ) );
                 continue;
@@ -1037,9 +1319,11 @@ bool BRAID_PLACER::commitBundle( bool aWithHead )
     m_world->KillChildren();
     m_branch = m_world->Branch();
 
-    const int             front = Router()->GetInterface()->GetPNSLayerFromBoardLayer( F_Cu );
-    const int             back = Router()->GetInterface()->GetPNSLayerFromBoardLayer( B_Cu );
-    const PNS_LAYER_RANGE viaLayers( front, back );
+    const PNS_LAYER_RANGE viaLayers = m_bundleLayers.m_viaLayers;
+    const VIATYPE         viaType = m_bundleLayers.m_viaType;
+
+    BRAID_TRACE( wxT( "commit: %d nets, %d vias, %s" ), (int) m_bundle->Runs().size(),
+                 m_bundle->ViaCount(), LayerPairText() );
 
     for( const BRAID_BUNDLE::RUN& run : m_bundle->Runs() )
     {
@@ -1050,7 +1334,7 @@ bool BRAID_PLACER::commitBundle( bool aWithHead )
             if( piece.m_kind == BRAID_BUNDLE::PIECE_KIND::VIA )
             {
                 m_branch->Add( std::make_unique<VIA>( piece.m_pos, viaLayers, m_viaDiameter,
-                                                      m_viaDrill, net, m_viaType ) );
+                                                      m_viaDrill, net, viaType ) );
                 continue;
             }
 
@@ -1240,6 +1524,7 @@ BRAID_PLACER::EDIT_STATE BRAID_PLACER::editState() const
     state.m_spine = m_spine;
     state.m_nudges = m_stageNudges;
     state.m_groups = m_groups;
+    state.m_other = m_otherChosen;
     state.m_shown = copyShown();
     return state;
 }
@@ -1258,7 +1543,7 @@ bool BRAID_PLACER::sameEdit( const EDIT_STATE& aState ) const
             };
 
     return aState.m_spine == m_spine && trimmed( aState.m_nudges ) == trimmed( m_stageNudges )
-           && aState.m_groups == m_groups;
+           && aState.m_groups == m_groups && aState.m_other == m_otherChosen;
 }
 
 
@@ -1268,6 +1553,7 @@ void BRAID_PLACER::restoreEdit( const EDIT_STATE& aState )
     m_head = m_spine.back();
     m_stageNudges = aState.m_nudges;
     m_groups = aState.m_groups;
+    m_otherChosen = aState.m_other;
 
     // The very bundle it showed: no rebuild, so the same detours and the same vias
     putShown( aState.m_shown );
@@ -1364,6 +1650,7 @@ BRAID_PLACER::SHOWN BRAID_PLACER::takeShown()
 {
     SHOWN shown;
     shown.m_bundle = std::move( m_bundle );
+    shown.m_layers = m_bundleLayers;
     shown.m_nets = std::move( m_bundleNets );
     shown.m_lines = std::move( m_bundleLines );
     shown.m_marks = std::move( m_marks );
@@ -1389,6 +1676,7 @@ BRAID_PLACER::SHOWN BRAID_PLACER::copyShown() const
 {
     SHOWN shown;
     shown.m_bundle = m_bundle;
+    shown.m_layers = m_bundleLayers;
     shown.m_nets = m_bundleNets;
     shown.m_lines = m_bundleLines;
     shown.m_marks = m_marks;
@@ -1406,6 +1694,7 @@ void BRAID_PLACER::putShown( SHOWN aShown )
 {
     m_regroupHandlesValid = false;
     m_bundle = std::move( aShown.m_bundle );
+    m_bundleLayers = std::move( aShown.m_layers );
     m_bundleNets = std::move( aShown.m_nets );
     m_bundleLines = std::move( aShown.m_lines );
     m_marks = std::move( aShown.m_marks );
@@ -1833,7 +2122,8 @@ wxString BRAID_PLACER::RegroupWords( int aIndex ) const
     case BRAID_PLAN::REGROUP_KIND::JOIN:
         return wxString::Format( _( "join stage %d" ), option.m_stage + 1 );
     case BRAID_PLAN::REGROUP_KIND::ALONE:   return _( "dive alone (a new stage)" );
-    case BRAID_PLAN::REGROUP_KIND::SURFACE: return _( "stay on F.Cu" );
+    case BRAID_PLAN::REGROUP_KIND::SURFACE:
+        return wxString::Format( _( "stay on %s" ), LayerName( m_bundleLayers.m_front ) );
     }
 
     return wxEmptyString;
@@ -1927,13 +2217,13 @@ wxString BRAID_PLACER::PlanText() const
                 return netName.IsEmpty() ? wxString::Format( wxT( "#%d" ), aNet ) : netName;
             };
 
-    wxString text = _( "F.Cu" );
+    wxString text = LayerName( m_bundleLayers.m_front );
 
     for( int net : plan.Kept() )
         text += wxT( " " ) + name( net );
 
     if( plan.StageCount() > 0 )
-        text += wxT( "; " ) + _( "B.Cu" );
+        text += wxT( "; " ) + LayerName( m_bundleLayers.m_other );
 
     for( int k = 0; k < plan.StageCount(); k++ )
     {

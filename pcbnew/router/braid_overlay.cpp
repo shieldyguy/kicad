@@ -314,6 +314,23 @@ void BRAID_OVERLAY::ViewDraw( int aLayer, VIEW* aView ) const
         gal->DrawCircle( p, std::max( viaR / 3, 1.5 * px ) );
     }
 
+    // The layer pair, a little above and right of the bundle's start, at a fixed screen size
+    if( !m_label.IsEmpty() )
+    {
+        const int glyph = KiROUND( 11 * px );
+
+        gal->ResetTextAttributes();
+        gal->SetIsFill( false );
+        gal->SetIsStroke( true );
+        gal->SetStrokeColor( aux );
+        gal->SetLineWidth( 1.5 * px );
+        gal->SetGlyphSize( VECTOR2I( glyph, glyph ) );
+        gal->SetHorizontalJustify( GR_TEXT_H_ALIGN_LEFT );
+        gal->SetVerticalJustify( GR_TEXT_V_ALIGN_BOTTOM );
+        gal->BitmapText( m_label, m_labelPos + VECTOR2I( KiROUND( 8 * px ), -KiROUND( 8 * px ) ),
+                         ANGLE_0 );
+    }
+
     // The via in hand, under the cursor: bright and filled over an open target, else a grey
     // ring (dropping there keeps things as they are)
     if( m_floating )

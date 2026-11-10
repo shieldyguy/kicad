@@ -176,6 +176,17 @@ private:
     /// The braid placer while it edits a bundle, else null.
     PNS::BRAID_PLACER* braidEditing() const;
 
+    /// The braid placer while it draws or edits a bundle, else null.
+    PNS::BRAID_PLACER* braidBundle() const;
+
+    /**
+     * A layer or via command while a braid bundle is drawn or edited: the layer keys pick the
+     * bundle's other layer (+/- and the layer toggle cycle through the enabled copper layers
+     * but the front one, a direct layer key names it); via commands mean nothing to a bundle.
+     * True when the command was the bundle's, so the single-track handling must not run.
+     */
+    bool braidLayerCommand( const TOOL_EVENT& aEvent, bool aForceVia );
+
     /// Handles, keys and clicks while a braid bundle is edited (Route Braid after drawing).
     BRAID_EDIT handleBraidEdit( TOOL_EVENT& aEvent );
 

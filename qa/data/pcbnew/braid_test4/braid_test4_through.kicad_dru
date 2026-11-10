@@ -1,0 +1,3 @@
+(version 1)
+(rule "No blind, buried or micro vias"
+  (constraint disallow blind_via buried_via micro_via))

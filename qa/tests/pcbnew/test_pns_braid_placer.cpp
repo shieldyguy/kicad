@@ -23,6 +23,7 @@
 #include <footprint.h>
 #include <netinfo.h>
 #include <pad.h>
+#include <pcb_track.h>
 #include <pcbnew_utils/board_test_utils.h>
 #include <settings/settings_manager.h>
 
@@ -34,6 +35,7 @@
 #include <router/pns_routing_settings.h>
 #include <router/pns_segment.h>
 #include <router/pns_sizes_settings.h>
+#include <router/pns_via.h>
 
 #include "braid_qa_svg.h"
 
@@ -59,13 +61,44 @@ namespace
 
 struct RECORDING_IFACE : public PNS_KICAD_IFACE_BASE
 {
+    /// A committed via as the board gets it.
+    struct BOARD_VIA
+    {
+        VECTOR2I     m_pos;
+        VIATYPE      m_type;
+        PCB_LAYER_ID m_top;
+        PCB_LAYER_ID m_bottom;
+        bool         m_blind;
+        bool         m_buried;
+    };
+
     void AddItem( PNS::ITEM* aItem ) override
     {
         if( aItem->Kind() == PNS::ITEM::SEGMENT_T )
+        {
             m_segments.push_back( static_cast<PNS::SEGMENT*>( aItem )->Seg() );
+            m_segmentLayers.push_back( GetBoardLayerFromPNSLayer( aItem->Layers().Start() ) );
+        }
 
         if( aItem->Kind() == PNS::ITEM::VIA_T )
+        {
             m_vias++;
+
+            // As PNS_KICAD_IFACE::createBoardItem() makes it: the type, then the layer pair
+            PNS::VIA* via = static_cast<PNS::VIA*>( aItem );
+            PCB_VIA   board( GetBoard() );
+
+            board.SetViaType( via->ViaType() );
+            board.SetLayerPair( GetBoardLayerFromPNSLayer( via->Layers().Start() ),
+                                GetBoardLayerFromPNSLayer( via->Layers().End() ) );
+
+            PCB_LAYER_ID top = UNDEFINED_LAYER;
+            PCB_LAYER_ID bottom = UNDEFINED_LAYER;
+            board.LayerPair( &top, &bottom );
+
+            m_boardVias.push_back( { via->Pos(), board.GetViaType(), top, bottom,
+                                     board.IsBlindVia(), board.IsBuriedVia() } );
+        }
 
         m_nets.push_back( aItem->Net() );
         m_added++;
@@ -74,6 +107,8 @@ struct RECORDING_IFACE : public PNS_KICAD_IFACE_BASE
     void Commit() override { m_commits++; }
 
     std::vector<SEG>             m_segments;
+    std::vector<PCB_LAYER_ID>    m_segmentLayers;
+    std::vector<BOARD_VIA>       m_boardVias;
     std::vector<PNS::NET_HANDLE> m_nets;
     int                          m_added = 0;
     int                          m_vias = 0;
@@ -613,9 +648,9 @@ struct BRAID_TEST_BOARD_FIXTURE
 {
     BRAID_TEST_BOARD_FIXTURE() : m_routingSettings( nullptr, "" ) {}
 
-    void setUp()
+    void setUp( const wxString& aBoard = wxT( "braid_test/braid_test" ) )
     {
-        KI_TEST::LoadBoard( m_settingsManager, "braid_test/braid_test", m_board );
+        KI_TEST::LoadBoard( m_settingsManager, aBoard, m_board );
         BOOST_REQUIRE( m_board );
 
         m_iface.SetBoard( m_board.get() );
@@ -661,6 +696,15 @@ struct BRAID_TEST_BOARD_FIXTURE
 
         PNS::SIZES_SETTINGS sizes( m_router.Sizes() );
         BOOST_REQUIRE( m_iface.ImportSizes( sizes, items[0], nullptr, from->GetPosition() ) );
+
+        // The routing layer pair, as the tool sets it from the frame's
+        if( m_pair )
+        {
+            sizes.ClearLayerPairs();
+            sizes.AddLayerPair( m_iface.GetPNSLayerFromBoardLayer( m_pair->first ),
+                                m_iface.GetPNSLayerFromBoardLayer( m_pair->second ) );
+        }
+
         m_router.UpdateSizes( sizes );
 
         const int y = column.Centre().y;
@@ -729,15 +773,19 @@ struct BRAID_TEST_BOARD_FIXTURE
 
     void report( PNS::BRAID_PLACER* aPlacer )
     {
-        const PNS::BRAID_BUNDLE* bundle = aPlacer->Bundle();
+        const PNS::BRAID_BUNDLE*         bundle = aPlacer->Bundle();
+        const PNS::BRAID_PLACER::LAYERS& layers = aPlacer->BundleLayers();
 
         BOOST_TEST_MESSAGE( "bundle: " << bundle->Runs().size() << " nets, " << bundle->ViaCount()
                             << " vias, " << bundle->Windows().size() << " stages, "
                             << bundle->Underpasses().size() << " underpasses, "
                             << bundle->Deflections().size() << " detours, "
-                            << bundle->Blocked( m_front ).size() << " F.Cu and "
-                            << bundle->Blocked( m_back ).size() << " B.Cu blocked spans, pitch "
-                            << bundle->Pitch() << ", fits " << bundle->Fits() );
+                            << bundle->Blocked( layers.m_front ).size() << " "
+                            << aPlacer->LayerName( layers.m_front ) << " and "
+                            << bundle->Blocked( layers.m_other ).size() << " "
+                            << aPlacer->LayerName( layers.m_other ) << " blocked spans, pitch "
+                            << bundle->Pitch() << ", fits " << bundle->Fits() << "; "
+                            << aPlacer->LayerPairText() );
 
         for( const PNS::BRAID_BUNDLE::DEFLECTION& d : bundle->Deflections() )
         {
@@ -798,19 +846,24 @@ struct BRAID_TEST_BOARD_FIXTURE
         // The spine as the user drew it
         svg.Polyline( m_drawn, pcbIUScale.mmToIU( 0.04 ), "#7f7f7f", 0.6 );
 
-        const PNS::SIZES_SETTINGS& sizes = m_router.Sizes();
-        BRAID_QA::DrawBundle( svg, *bundle, m_front, m_back, sizes.TrackWidth(),
-                              sizes.ViaDiameter(), sizes.ViaDrill(), 0 );
+        const PNS::SIZES_SETTINGS&       sizes = m_router.Sizes();
+        const PNS::BRAID_PLACER::LAYERS& layers = aPlacer->BundleLayers();
+
+        BRAID_QA::DrawBundle( svg, *bundle, layers.m_front, layers.m_other, sizes.TrackWidth(),
+                              sizes.ViaDiameter(), sizes.ViaDrill(), 0,
+                              m_iface.GetBoardLayerFromPNSLayer( layers.m_front ),
+                              m_iface.GetBoardLayerFromPNSLayer( layers.m_other ),
+                              aPlacer->LayerPairText().ToStdString() );
 
         for( const PNS::BRAID_PLACER::COLLISION& c : aPlacer->CollisionList() )
         {
             svg.Circle( ( c.m_seg.A + c.m_seg.B ) / 2, pcbIUScale.mmToIU( 0.5 ), "none", 1.0,
-                        c.m_body ? "#ff00ff" : "#ff7f0e", pcbIUScale.mmToIU( 0.05 ) );
+                        c.m_body ? "#ff00ff" : "#7f7f7f", pcbIUScale.mmToIU( 0.05 ) );
         }
 
         std::ostringstream caption;
         caption << "collisions " << aPlacer->Collisions() << ", body " << aPlacer->BodyCollisions()
-                << "; circled: magenta body, orange pad pieces; rebuild " << m_frameMs
+                << "; circled: magenta body, grey pad pieces; rebuild " << m_frameMs
                 << " ms per frame";
         svg.Caption( caption.str() );
 
@@ -831,6 +884,9 @@ struct BRAID_TEST_BOARD_FIXTURE
     VECTOR2I               m_spineEnd;
     std::vector<VECTOR2I>  m_drawn;
     double                 m_frameMs = 0.0;
+
+    /// The routing layer pair band() sets, as the tool does from the frame's; none by default.
+    std::optional<std::pair<PCB_LAYER_ID, PCB_LAYER_ID>> m_pair;
 };
 
 
@@ -1983,6 +2039,437 @@ BOOST_AUTO_TEST_CASE( BandARegroupByTarget )
     m_router.AbortPlacement();
     m_router.StopRouting();
     BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
+BOOST_AUTO_TEST_SUITE_END()
+
+
+/**
+ * Layers: braid-router's 4-layer test board (qa/data/pcbnew/braid_test4, testboard/make_board.py
+ * --layers 4).  braid_test4 lets blind and buried vias be (no rule forbids them);
+ * braid_test4_through is the same board with a .kicad_dru that forbids them.  A bundle still
+ * runs on two layers: its front layer and the other one, from the routing layer pair or chosen.
+ */
+namespace
+{
+
+/// The board track of net aNet (by name), the first; null for none.
+PCB_TRACK* boardTrack( BOARD* aBoard, const wxString& aNet )
+{
+    for( PCB_TRACK* track : aBoard->Tracks() )
+    {
+        if( track->Type() == PCB_TRACE_T && track->GetNetname() == aNet )
+            return track;
+    }
+
+    return nullptr;
+}
+
+
+/// Every via of a bundle, and every track piece's PNS layer.
+std::vector<VECTOR2I> bundleVias( const PNS::BRAID_BUNDLE& aBundle )
+{
+    std::vector<VECTOR2I> vias;
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::VIA )
+                vias.push_back( piece.m_pos );
+        }
+    }
+
+    return vias;
+}
+
+
+std::set<int> bundleTrackLayers( const PNS::BRAID_BUNDLE& aBundle )
+{
+    std::set<int> layers;
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : aBundle.Runs() )
+    {
+        for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind == PNS::BRAID_BUNDLE::PIECE_KIND::TRACK )
+                layers.insert( piece.m_layer );
+        }
+    }
+
+    return layers;
+}
+
+
+/// Distance from aP to a board track's centre line, less its half width: <= 0 on its copper.
+int fromCopper( const PCB_TRACK* aTrack, const VECTOR2I& aP )
+{
+    return SEG( aTrack->GetStart(), aTrack->GetEnd() ).Distance( aP ) - aTrack->GetWidth() / 2;
+}
+
+} // namespace
+
+
+BOOST_FIXTURE_TEST_SUITE( PnsBraidFourLayers, BRAID_TEST_BOARD_FIXTURE )
+
+
+/**
+ * Band B with the layer pair F.Cu + In2.Cu, blind vias allowed: the vias are blind and span
+ * exactly F.Cu..In2.Cu.  The wide B.Cu track under the band's left part is no obstacle to them
+ * (vias stand over it); the wide In1.Cu track under its right part is (no via on it).  The
+ * probe says so directly too.  Committed: tracks on F.Cu and In2.Cu, blind vias F.Cu-In2.Cu.
+ */
+BOOST_AUTO_TEST_CASE( BlindViasFrontIn2 )
+{
+    setUp( wxT( "braid_test4/braid_test4" ) );
+    m_pair = std::make_pair( F_Cu, In2_Cu );
+
+    const int in2 = m_iface.GetPNSLayerFromBoardLayer( In2_Cu );
+
+    BOOST_REQUIRE_EQUAL( m_board->GetCopperLayerCount(), 4 );
+
+    PNS::BRAID_PLACER*               placer = band( wxT( "J3" ), wxT( "J4" ) );
+    const PNS::BRAID_BUNDLE*         bundle = placer->Bundle();
+    const PNS::BRAID_PLACER::LAYERS& layers = placer->BundleLayers();
+
+    picture( placer );
+
+    BOOST_CHECK_EQUAL( layers.m_front, m_front );
+    BOOST_CHECK_EQUAL( layers.m_other, in2 );
+    BOOST_CHECK( layers.m_otherFrom == PNS::BRAID_PLACER::OTHER_FROM::PAIR );
+    BOOST_CHECK( layers.m_viaType == VIATYPE::BLIND );
+    BOOST_CHECK_EQUAL( layers.m_viaLayers.Start(), m_front );
+    BOOST_CHECK_EQUAL( layers.m_viaLayers.End(), in2 );
+    BOOST_CHECK( layers.m_problems.empty() );
+    BOOST_CHECK( placer->LayerPairText() == wxT( "F.Cu + In2.Cu, blind vias F.Cu-In2.Cu" ) );
+
+    BOOST_CHECK( bundleTrackLayers( *bundle ) == std::set<int>( { m_front, in2 } ) );
+    BOOST_CHECK_GT( bundle->ViaCount(), 0 );
+    BOOST_CHECK( bundle->Fits() );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    // Where the vias stand: over the B.Cu track, never on the In1.Cu one
+    const PCB_TRACK* underB = boardTrack( m_board.get(), wxT( "OBS_BB" ) );
+    const PCB_TRACK* underIn1 = boardTrack( m_board.get(), wxT( "OBS_IN1B" ) );
+    BOOST_REQUIRE( underB && underIn1 );
+
+    const int viaR = m_router.Sizes().ViaDiameter() / 2;
+    int       overB = 0;
+
+    for( const VECTOR2I& via : bundleVias( *bundle ) )
+    {
+        if( fromCopper( underB, via ) < 0 )
+            overB++;
+
+        BOOST_CHECK_MESSAGE( fromCopper( underIn1, via ) > viaR,
+                             "a blind via at " << via << " stands on the In1.Cu track" );
+    }
+
+    BOOST_TEST_MESSAGE( overB << " of " << bundle->ViaCount() << " blind vias over the B.Cu track" );
+    BOOST_CHECK_GT( overB, 0 );
+
+    // The probe itself: a blind F.Cu-In2.Cu via on the B.Cu track is clear, on the In1.Cu
+    // track it is not
+    PNS::COLLISION_SEARCH_OPTIONS opts;
+    opts.m_limitCount = 1;
+
+    auto blocked =
+            [&]( const PCB_TRACK* aTrack )
+            {
+                PNS::VIA probe( ( aTrack->GetStart() + aTrack->GetEnd() ) / 2, layers.m_viaLayers,
+                                m_router.Sizes().ViaDiameter(), m_router.Sizes().ViaDrill(),
+                                nullptr, VIATYPE::BLIND );
+                return m_router.GetWorld()->CheckColliding( &probe, opts ).has_value();
+            };
+
+    BOOST_CHECK( !blocked( underB ) );
+    BOOST_CHECK( blocked( underIn1 ) );
+
+    // The status names the pair
+    bool named = false;
+
+    for( const auto& [label, text] : placer->Status() )
+        named |= label == wxT( "Layers" ) && text.Contains( wxT( "F.Cu + In2.Cu" ) );
+
+    BOOST_CHECK( named );
+
+    // Commit: the board gets F.Cu and In2.Cu tracks and blind vias F.Cu-In2.Cu
+    const int vias = bundle->ViaCount();
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_CHECK( m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    m_router.StopRouting();
+
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+    BOOST_REQUIRE_EQUAL( (int) m_iface.m_boardVias.size(), vias );
+
+    for( const RECORDING_IFACE::BOARD_VIA& via : m_iface.m_boardVias )
+    {
+        BOOST_CHECK( via.m_type == VIATYPE::BLIND );
+        BOOST_CHECK( via.m_blind );
+        BOOST_CHECK_EQUAL( via.m_top, F_Cu );
+        BOOST_CHECK_EQUAL( via.m_bottom, In2_Cu );
+    }
+
+    for( PCB_LAYER_ID layer : m_iface.m_segmentLayers )
+        BOOST_CHECK( layer == F_Cu || layer == In2_Cu );
+}
+
+
+/**
+ * Band A with the layer pair F.Cu + B.Cu: through vias, which keep off the wide In1.Cu track
+ * across the band, while the bundle's F.Cu tracks run straight over it.  Committed: through
+ * vias.
+ */
+BOOST_AUTO_TEST_CASE( ThroughViasAvoidIn1Track )
+{
+    setUp( wxT( "braid_test4/braid_test4" ) );
+    m_pair = std::make_pair( F_Cu, B_Cu );
+
+    PNS::BRAID_PLACER*               placer = band( wxT( "J1" ), wxT( "J2" ) );
+    const PNS::BRAID_BUNDLE*         bundle = placer->Bundle();
+    const PNS::BRAID_PLACER::LAYERS& layers = placer->BundleLayers();
+
+    picture( placer );
+
+    BOOST_CHECK_EQUAL( layers.m_other, m_back );
+    BOOST_CHECK( layers.m_viaType == VIATYPE::THROUGH );
+    BOOST_CHECK_EQUAL( layers.m_viaLayers.Start(), m_front );
+    BOOST_CHECK_EQUAL( layers.m_viaLayers.End(), m_back );
+    BOOST_CHECK( placer->LayerPairText() == wxT( "F.Cu + B.Cu, through vias" ) );
+    BOOST_CHECK_GT( bundle->ViaCount(), 0 );
+    BOOST_CHECK( bundle->Fits() );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    const PCB_TRACK* across = boardTrack( m_board.get(), wxT( "OBS_IN1A" ) );
+    BOOST_REQUIRE( across );
+
+    const int viaR = m_router.Sizes().ViaDiameter() / 2;
+
+    for( const VECTOR2I& via : bundleVias( *bundle ) )
+    {
+        BOOST_CHECK_MESSAGE( fromCopper( across, via ) > viaR,
+                             "a through via at " << via << " stands on the In1.Cu track" );
+    }
+
+    // F.Cu tracks of the bundle cross the In1.Cu track's line
+    const SEG line( across->GetStart(), across->GetEnd() );
+    int       over = 0;
+
+    for( const PNS::BRAID_BUNDLE::RUN& run : bundle->Runs() )
+    {
+        for( const PNS::BRAID_BUNDLE::PIECE& piece : run.m_pieces )
+        {
+            if( piece.m_kind != PNS::BRAID_BUNDLE::PIECE_KIND::TRACK || piece.m_layer != m_front )
+                continue;
+
+            for( int k = 0; k < piece.m_line.SegmentCount(); k++ )
+                over += piece.m_line.CSegment( k ).Intersects( line ) ? 1 : 0;
+        }
+    }
+
+    BOOST_TEST_MESSAGE( over << " F.Cu track segments cross the In1.Cu track" );
+    BOOST_CHECK_GT( over, 0 );
+
+    const int vias = bundle->ViaCount();
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_CHECK( m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    m_router.StopRouting();
+
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+    BOOST_REQUIRE_EQUAL( (int) m_iface.m_boardVias.size(), vias );
+
+    for( const RECORDING_IFACE::BOARD_VIA& via : m_iface.m_boardVias )
+    {
+        BOOST_CHECK( via.m_type == VIATYPE::THROUGH );
+        BOOST_CHECK_EQUAL( via.m_top, F_Cu );
+        BOOST_CHECK_EQUAL( via.m_bottom, B_Cu );
+    }
+}
+
+
+/**
+ * Band B with the layer pair F.Cu + In2.Cu on the board whose rules forbid blind and buried
+ * vias: through vias, still tracks on F.Cu and In2.Cu only, clear of the B.Cu and In1.Cu
+ * copper under the band.  Committed: through vias.
+ */
+BOOST_AUTO_TEST_CASE( ThroughViasWhenBlindForbidden )
+{
+    setUp( wxT( "braid_test4/braid_test4_through" ) );
+    m_pair = std::make_pair( F_Cu, In2_Cu );
+
+    const int in2 = m_iface.GetPNSLayerFromBoardLayer( In2_Cu );
+
+    PNS::BRAID_PLACER*               placer = band( wxT( "J3" ), wxT( "J4" ) );
+    const PNS::BRAID_BUNDLE*         bundle = placer->Bundle();
+    const PNS::BRAID_PLACER::LAYERS& layers = placer->BundleLayers();
+
+    picture( placer );
+
+    BOOST_CHECK_EQUAL( layers.m_other, in2 );
+    BOOST_CHECK( layers.m_viaType == VIATYPE::THROUGH );
+    BOOST_CHECK( layers.m_blindRefused );
+    BOOST_CHECK_EQUAL( layers.m_viaLayers.Start(), m_front );
+    BOOST_CHECK_EQUAL( layers.m_viaLayers.End(), m_back );
+    BOOST_CHECK( placer->LayerPairText().StartsWith( wxT( "F.Cu + In2.Cu, through vias" ) ) );
+    BOOST_CHECK( bundleTrackLayers( *bundle ) == std::set<int>( { m_front, in2 } ) );
+    BOOST_CHECK_GT( bundle->ViaCount(), 0 );
+    BOOST_CHECK( bundle->Fits() );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+
+    const int viaR = m_router.Sizes().ViaDiameter() / 2;
+
+    for( const wxString& name : { wxT( "OBS_BB" ), wxT( "OBS_IN1B" ) } )
+    {
+        const PCB_TRACK* under = boardTrack( m_board.get(), name );
+        BOOST_REQUIRE( under );
+
+        for( const VECTOR2I& via : bundleVias( *bundle ) )
+        {
+            BOOST_CHECK_MESSAGE( fromCopper( under, via ) > viaR,
+                                 "a through via at " << via << " stands on "
+                                                     << name.ToStdString() );
+        }
+    }
+
+    const int vias = bundle->ViaCount();
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_CHECK( m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    m_router.StopRouting();
+
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 1 );
+    BOOST_REQUIRE_EQUAL( (int) m_iface.m_boardVias.size(), vias );
+
+    for( const RECORDING_IFACE::BOARD_VIA& via : m_iface.m_boardVias )
+    {
+        BOOST_CHECK( via.m_type == VIATYPE::THROUGH );
+        BOOST_CHECK_EQUAL( via.m_top, F_Cu );
+        BOOST_CHECK_EQUAL( via.m_bottom, B_Cu );
+    }
+
+    for( PCB_LAYER_ID layer : m_iface.m_segmentLayers )
+        BOOST_CHECK( layer == F_Cu || layer == In2_Cu );
+}
+
+
+/**
+ * The other layer changed while editing band A: the bundle rebuilds on the new pair at once,
+ * and the change is one step of the edit history, undone and redone like any other.  Without
+ * a layer pair the other layer is B.Cu (the fallback); +1 from In2.Cu cycles to B.Cu, and from
+ * B.Cu, past F.Cu (the front), to In1.Cu.
+ */
+BOOST_AUTO_TEST_CASE( OtherLayerSwitchMidEdit )
+{
+    setUp( wxT( "braid_test4/braid_test4" ) );
+
+    const int in1 = m_iface.GetPNSLayerFromBoardLayer( In1_Cu );
+    const int in2 = m_iface.GetPNSLayerFromBoardLayer( In2_Cu );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J1" ), wxT( "J2" ) );
+
+    BOOST_CHECK_EQUAL( placer->BundleLayers().m_other, m_back );
+    BOOST_CHECK( placer->BundleLayers().m_otherFrom == PNS::BRAID_PLACER::OTHER_FROM::FALLBACK );
+
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 0 );
+
+    // Kept alive by the edit history, so the pointer says "the very same bundle"
+    const PNS::BRAID_BUNDLE* before = placer->Bundle();
+    const int                viasBefore = placer->Bundle()->ViaCount();
+
+    // The front layer is refused; In2.Cu is taken and rebuilds at once
+    BOOST_CHECK( !placer->SetOtherLayer( m_front ) );
+    BOOST_CHECK( !placer->SetOtherLayer( m_back ) );    // no change
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 0 );
+    BOOST_CHECK( placer->SetOtherLayer( in2 ) );
+
+    BOOST_REQUIRE( placer->Bundle() );
+    BOOST_CHECK( placer->Bundle() != before );
+    BOOST_CHECK_EQUAL( placer->BundleLayers().m_other, in2 );
+    BOOST_CHECK( placer->BundleLayers().m_otherFrom == PNS::BRAID_PLACER::OTHER_FROM::CHOSEN );
+    BOOST_CHECK( placer->BundleLayers().m_viaType == VIATYPE::BLIND );
+    BOOST_CHECK( bundleTrackLayers( *placer->Bundle() ) == std::set<int>( { m_front, in2 } ) );
+    BOOST_CHECK_EQUAL( placer->BodyCollisions(), 0 );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 1 );
+    report( placer );
+    picture( placer );
+
+    // One undo step: back to B.Cu, the very bundle shown before
+    BOOST_CHECK( placer->UndoEdit() );
+    BOOST_CHECK_EQUAL( placer->BundleLayers().m_other, m_back );
+    BOOST_CHECK( placer->Bundle() == before );
+    BOOST_CHECK_EQUAL( placer->Bundle()->ViaCount(), viasBefore );
+    BOOST_CHECK( !placer->ChosenOtherLayer() );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 0 );
+
+    BOOST_CHECK( placer->RedoEdit() );
+    BOOST_CHECK_EQUAL( placer->BundleLayers().m_other, in2 );
+    BOOST_CHECK( placer->BundleLayers().m_viaType == VIATYPE::BLIND );
+
+    // Cycling: In2.Cu -> B.Cu -> (past F.Cu) In1.Cu, a step each
+    BOOST_CHECK( placer->CycleOtherLayer( 1 ) );
+    BOOST_CHECK_EQUAL( placer->BundleLayers().m_other, m_back );
+    BOOST_CHECK( placer->BundleLayers().m_viaType == VIATYPE::THROUGH );
+    BOOST_CHECK( placer->CycleOtherLayer( 1 ) );
+    BOOST_CHECK_EQUAL( placer->BundleLayers().m_other, in1 );
+    BOOST_CHECK( placer->CycleOtherLayer( -1 ) );
+    BOOST_CHECK_EQUAL( placer->BundleLayers().m_other, m_back );
+    BOOST_CHECK_EQUAL( placer->UndoSteps(), 4 );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+}
+
+
+/**
+ * Band D: J8's SMD pads are on B.Cu, which the bundle's front layer (F.Cu, J7's) does not
+ * reach.  Each is a named problem, the status says so, and accepting is refused; no via is
+ * guessed for them.
+ */
+BOOST_AUTO_TEST_CASE( UnreachableEndPadRefused )
+{
+    setUp( wxT( "braid_test4/braid_test4" ) );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J7" ), wxT( "J8" ) );
+
+    picture( placer );
+
+    const PNS::BRAID_PLACER::LAYERS& layers = placer->BundleLayers();
+
+    BOOST_CHECK_EQUAL( layers.m_front, m_front );
+    BOOST_REQUIRE_EQUAL( layers.m_problems.size(), 3 );
+    BOOST_CHECK( layers.m_problems.front().Contains( wxT( "J8" ) ) );
+    BOOST_CHECK( layers.m_problems.front().Contains( wxT( "not on F.Cu" ) ) );
+
+    wxString problems;
+
+    for( const auto& [label, text] : placer->Status() )
+    {
+        if( label == wxT( "Problems" ) )
+            problems = text;
+    }
+
+    BOOST_TEST_MESSAGE( "problems: " << problems.ToStdString() );
+    BOOST_CHECK( problems.Contains( wxT( "end pad J8" ) ) );
+    BOOST_CHECK( !placer->CommitRefusal().IsEmpty() );
+    BOOST_TEST_MESSAGE( "refusal: " << placer->CommitRefusal().ToStdString() );
+
+    // Finishing the drawing starts editing; accepting is refused, editing goes on
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_REQUIRE( placer->IsEditing() );
+    BOOST_CHECK( !m_router.FixRoute( m_spineEnd, nullptr, true, false ) );
+    BOOST_CHECK( placer->IsEditing() );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+    BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+    BOOST_CHECK_EQUAL( m_iface.m_added, 0 );
 }
 
 

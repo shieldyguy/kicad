@@ -161,6 +161,16 @@ enum DRAG_MODE
 
         return PNS_LAYER_RANGE( aSizes.GetLayerTop(), aSizes.GetLayerBottom() );
     }
+
+    /**
+     * True when the board's rules let a via of type @a aType span PNS layers @a aLayerA to
+     * @a aLayerB on net @a aNet: no disallow rule of the design names that kind of via.  Keepout
+     * areas, which depend on where a via is, are the collision check's business, not this.
+     */
+    virtual bool IsViaTypeAllowed( VIATYPE aType, int aLayerA, int aLayerB, NET_HANDLE aNet ) const
+    {
+        return true;
+    }
 };
 
 class ROUTER

@@ -3331,6 +3331,42 @@ bool PNS_KICAD_IFACE_BASE::TouchesCopperZone( const PNS::ITEM* aItem ) const
 }
 
 
+bool PNS_KICAD_IFACE_BASE::IsViaTypeAllowed( VIATYPE aType, int aLayerA, int aLayerB,
+                                             PNS::NET_HANDLE aNet ) const
+{
+    if( !m_board )
+        return true;
+
+    std::shared_ptr<DRC_ENGINE> engine = m_board->GetDesignSettings().m_DRCEngine;
+
+    if( !engine )
+        return true;
+
+    PCB_LAYER_ID layerA = GetBoardLayerFromPNSLayer( aLayerA );
+    PCB_LAYER_ID layerB = GetBoardLayerFromPNSLayer( aLayerB );
+
+    if( layerA == UNDEFINED_LAYER || layerB == UNDEFINED_LAYER || layerA == layerB )
+        return false;
+
+    PCB_VIA dummyVia( m_board );
+    dummyVia.SetFlags( ROUTER_TRANSIENT );
+    dummyVia.SetViaType( aType ); // before SetLayerPair(), which sanitizes by type
+    dummyVia.SetLayerPair( layerA, layerB );
+
+    if( aNet )
+        dummyVia.SetNet( static_cast<NETINFO_ITEM*>( aNet ) );
+
+    DRC_CONSTRAINT constraint = engine->EvalRules( DISALLOW_CONSTRAINT, &dummyVia, nullptr,
+                                                   UNDEFINED_LAYER );
+
+    // A keepout area's rule depends on where the via is: the collision check's business
+    if( constraint.GetParentRule() && constraint.GetParentRule()->IsImplicit() )
+        return true;
+
+    return !constraint.m_DisallowFlags || constraint.GetSeverity() == RPT_SEVERITY_IGNORE;
+}
+
+
 void PNS_KICAD_IFACE_BASE::SetStartLayerFromPCBNew( PCB_LAYER_ID aLayer )
 {
     m_startLayer = GetPNSLayerFromBoardLayer( aLayer );

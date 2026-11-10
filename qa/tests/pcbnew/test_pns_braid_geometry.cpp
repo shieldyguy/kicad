@@ -113,9 +113,9 @@ struct GEOMETRY_FIXTURE
 {
     GEOMETRY_FIXTURE() : m_routingSettings( nullptr, "" ) {}
 
-    void setUp()
+    void setUp( const wxString& aBoard = wxT( "braid_test/braid_test" ) )
     {
-        KI_TEST::LoadBoard( m_settingsManager, "braid_test/braid_test", m_board );
+        KI_TEST::LoadBoard( m_settingsManager, aBoard, m_board );
         BOOST_REQUIRE( m_board );
 
         m_iface.SetBoard( m_board.get() );
@@ -158,6 +158,15 @@ struct GEOMETRY_FIXTURE
 
         PNS::SIZES_SETTINGS sizes( m_router.Sizes() );
         BOOST_REQUIRE( m_iface.ImportSizes( sizes, items[0], nullptr, from->GetPosition() ) );
+
+        // The routing layer pair, as the tool sets it from the frame's
+        if( m_pair )
+        {
+            sizes.ClearLayerPairs();
+            sizes.AddLayerPair( m_iface.GetPNSLayerFromBoardLayer( m_pair->first ),
+                                m_iface.GetPNSLayerFromBoardLayer( m_pair->second ) );
+        }
+
         m_router.UpdateSizes( sizes );
 
         m_spineStart = VECTOR2I( from->GetPosition().x + pcbIUScale.mmToIU( 3 ),
@@ -406,9 +415,14 @@ struct GEOMETRY_FIXTURE
             svg.Circle( p, pcbIUScale.mmToIU( 0.5 ), "none", 1.0, "#7f7f7f",
                         pcbIUScale.mmToIU( 0.06 ) );
 
-        const PNS::SIZES_SETTINGS& sizes = m_router.Sizes();
-        BRAID_QA::DrawBundle( svg, *bundle, m_front, m_back, sizes.TrackWidth(),
-                              sizes.ViaDiameter(), sizes.ViaDrill(), 0 );
+        const PNS::SIZES_SETTINGS&       sizes = m_router.Sizes();
+        const PNS::BRAID_PLACER::LAYERS& layers = aPlacer->BundleLayers();
+
+        BRAID_QA::DrawBundle( svg, *bundle, layers.m_front, layers.m_other, sizes.TrackWidth(),
+                              sizes.ViaDiameter(), sizes.ViaDrill(), 0,
+                              m_iface.GetBoardLayerFromPNSLayer( layers.m_front ),
+                              m_iface.GetBoardLayerFromPNSLayer( layers.m_other ),
+                              aPlacer->LayerPairText().ToStdString() );
 
         for( const PNS::BRAID_PLACER::COLLISION& c : aPlacer->CollisionList() )
         {
@@ -508,6 +522,9 @@ struct GEOMETRY_FIXTURE
     int                    m_back = 0;
     VECTOR2I               m_spineStart;
     VECTOR2I               m_spineEnd;
+
+    /// The routing layer pair begin() sets, as the tool does from the frame's; none by default.
+    std::optional<std::pair<PCB_LAYER_ID, PCB_LAYER_ID>> m_pair;
 };
 
 
@@ -660,17 +677,12 @@ std::string spineText( const std::vector<VECTOR2I>& aSpine )
     return out.str();
 }
 
-} // namespace
-
-
-BOOST_FIXTURE_TEST_SUITE( PnsBraidGeometry, GEOMETRY_FIXTURE )
-
-
 /**
- * The stress test.  Per band, SPINES seeded spines through the real placer; every one judged.
- * Prints the rates per band and per kind; any violation fails.
+ * The stress test on board aBoard (under qa/data/pcbnew), the fixture's layer pair as set.  Per
+ * band, SPINES seeded spines through the real placer; every one judged.  Prints the rates per
+ * band and per kind (tagged aTag); any violation fails.
  */
-BOOST_AUTO_TEST_CASE( Stress )
+void stress( GEOMETRY_FIXTURE& aF, const wxString& aBoard, const std::string& aTag )
 {
     using CLOCK = std::chrono::steady_clock;
 
@@ -686,10 +698,10 @@ BOOST_AUTO_TEST_CASE( Stress )
     for( const BAND& band : { BAND{ "A", "J1", "J2" }, BAND{ "B", "J3", "J4" },
                               BAND{ "C", "J5", "J6" } } )
     {
-        setUp();
+        aF.setUp( aBoard );
 
-        PNS::BRAID_PLACER*          placer = begin( band.m_from, band.m_to );
-        const std::vector<VECTOR2I> holes = throughCopper();
+        PNS::BRAID_PLACER*          placer = aF.begin( band.m_from, band.m_to );
+        const std::vector<VECTOR2I> holes = aF.throughCopper();
         RNG                         rng( 20261109u + band.m_name[0] );
 
         int    clean = 0;
@@ -714,8 +726,8 @@ BOOST_AUTO_TEST_CASE( Stress )
 
         for( int i = 0; i < SPINES; i++ )
         {
-            const std::vector<VECTOR2I> spine = stressSpine( rng, i, m_spineStart, m_spineEnd,
-                                                             holes );
+            const std::vector<VECTOR2I> spine = stressSpine( rng, i, aF.m_spineStart,
+                                                             aF.m_spineEnd, holes );
 
             CLOCK::time_point t0 = CLOCK::now();
             BOOST_REQUIRE( placer->SetSpine( spine ) );
@@ -724,7 +736,7 @@ BOOST_AUTO_TEST_CASE( Stress )
             worstMs = std::max( worstMs, ms );
             totalMs += ms;
 
-            const VERDICT v = judge( placer );
+            const VERDICT v = aF.judge( placer );
 
             padHits += v.m_padHits > 0 ? 1 : 0;
 
@@ -763,8 +775,8 @@ BOOST_AUTO_TEST_CASE( Stress )
                 worst.push_back( { score, i, spine } );
         }
 
-        BOOST_TEST_MESSAGE( "stress band " << band.m_name << ": " << SPINES << " spines, "
-                            << clean << " clean, " << flagged << " flagged, " << violating
+        BOOST_TEST_MESSAGE( "stress " << aTag << " band " << band.m_name << ": " << SPINES
+                            << " spines, " << clean << " clean, " << flagged << " flagged, " << violating
                             << " violating, " << stale << " gave no bundle; rebuild "
                             << totalMs / SPINES << " ms mean, " << worstMs << " ms worst" );
 
@@ -795,21 +807,59 @@ BOOST_AUTO_TEST_CASE( Stress )
             {
                 BOOST_REQUIRE( placer->SetSpine( worst[k].m_spine ) );
 
-                const VERDICT v = judge( placer );
+                const VERDICT v = aF.judge( placer );
                 std::ostringstream name;
                 name << caseName() << "_" << band.m_name << "_" << worst[k].m_index;
 
-                picture( placer, name.str(), worst[k].m_spine,
-                         std::string( KIND_NAMES[worst[k].m_index % 6] ) + ": "
-                                 + ( v.Violates() ? "VIOLATES " + v.m_why : "flagged" )
-                                 + " spine " + spineText( worst[k].m_spine ) );
+                aF.picture( placer, name.str(), worst[k].m_spine,
+                            std::string( KIND_NAMES[worst[k].m_index % 6] ) + ": "
+                                    + ( v.Violates() ? "VIOLATES " + v.m_why : "flagged" )
+                                    + " spine " + spineText( worst[k].m_spine ) );
             }
         }
 
-        m_router.AbortPlacement();
-        m_router.StopRouting();
-        BOOST_CHECK_EQUAL( m_iface.m_commits, 0 );
+        aF.m_router.AbortPlacement();
+        aF.m_router.StopRouting();
+        BOOST_CHECK_EQUAL( aF.m_iface.m_commits, 0 );
     }
+}
+
+} // namespace
+
+
+BOOST_FIXTURE_TEST_SUITE( PnsBraidGeometry, GEOMETRY_FIXTURE )
+
+
+/**
+ * The stress test.  Per band, SPINES seeded spines through the real placer; every one judged.
+ * Prints the rates per band and per kind; any violation fails.
+ */
+BOOST_AUTO_TEST_CASE( Stress )
+{
+    stress( *this, wxT( "braid_test/braid_test" ), "2 layers" );
+}
+
+
+/**
+ * The stress test on the 4-layer board (braid_test4), the layer pair F.Cu + In2.Cu: blind vias
+ * F.Cu-In2.Cu, the In1.Cu copper under bands A and B in their way, the B.Cu copper under band B
+ * not.  Same spines, same invariants.
+ */
+BOOST_AUTO_TEST_CASE( StressFourLayers )
+{
+    m_pair = std::make_pair( F_Cu, In2_Cu );
+    stress( *this, wxT( "braid_test4/braid_test4" ), "4 layers F.Cu + In2.Cu" );
+}
+
+
+/**
+ * The same on the pair F.Cu + In1.Cu: the In1.Cu copper under bands A and B is now on the
+ * bundle's own other layer, where its stages and underpasses run, not only in its vias' way.
+ */
+BOOST_AUTO_TEST_CASE( StressFourLayersIn1 )
+{
+    m_pair = std::make_pair( F_Cu, In1_Cu );
+    stress( *this, wxT( "braid_test4/braid_test4" ), "4 layers F.Cu + In1.Cu" );
 }
 
 

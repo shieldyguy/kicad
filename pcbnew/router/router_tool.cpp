@@ -88,14 +88,10 @@ using namespace std::placeholders;
 #include "router_tool.h"
 #include "router_status_view_item.h"
 #include "braid_overlay.h"
+#include "braid_trace.h"   // BRAID_TRACE=1 (stderr) or a file: every drag, step, accept,
+                           // refusal, layer change and early return of the braid's editing
 #include "pns_block_dragger.h"
 #include "pns_braid_placer.h"
-
-/**
- * Trace mask for the braid's edit handling: set WXTRACE=KICAD_BRAID in the environment to log
- * every drag start, drag step, accept, refusal and early return in handleBraidEdit().
- */
-static const wxChar traceBraid[] = wxT( "KICAD_BRAID" );
 #include "pns_component_dragger.h"
 #include "pns_router.h"
 #include "pns_itemset.h"
@@ -1187,6 +1183,13 @@ int ROUTER_TOOL::onLayerCommand( const TOOL_EVENT& aEvent )
 
 int ROUTER_TOOL::onViaCommand( const TOOL_EVENT& aEvent )
 {
+    // A braid bundle places its own vias
+    if( braidBundle() )
+    {
+        BRAID_TRACE( wxT( "via command ignored: the bundle places its own vias" ) );
+        return 0;
+    }
+
     if( !m_router->IsPlacingVia() )
     {
         return handleLayerSwitch( aEvent, true );
@@ -1409,6 +1412,10 @@ int ROUTER_TOOL::handleLayerSwitch( const TOOL_EVENT& aEvent, bool aForceVia )
     // Ensure PNS_KICAD_IFACE (m_iface) m_board member is up to date
     // For some reason, this is not always the case
     m_iface->SetBoard( board() );
+
+    // A braid bundle takes the layer keys for its other layer
+    if( braidLayerCommand( aEvent, aForceVia ) )
+        return 0;
 
     // First see if this is one of the switch layer commands
     BOARD*       brd           = board();
@@ -1761,6 +1768,12 @@ bool ROUTER_TOOL::prepareInteractive( VECTOR2D aStartPosition )
 
     frame()->GetBoard()->GetDesignSettings().m_TempOverrideTrackWidth = false;
     m_iface->ImportSizes( sizes, m_startItem, nullptr, aStartPosition );
+
+    // A braid bundle reads its other layer from the layer pair: only the pair set now, none
+    // left from a via placed earlier
+    if( m_router->Mode() == PNS::PNS_MODE_ROUTE_BRAID )
+        sizes.ClearLayerPairs();
+
     sizes.AddLayerPair( m_iface->GetPNSLayerFromBoardLayer( frame()->GetScreen()->m_Route_Layer_TOP ),
                         m_iface->GetPNSLayerFromBoardLayer( frame()->GetScreen()->m_Route_Layer_BOTTOM ) );
 
@@ -1955,7 +1968,7 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
 
                     if( !refusal.IsEmpty() )
                     {
-                        wxLogTrace( traceBraid, wxT( "accept refused: %s" ), refusal );
+                        BRAID_TRACE( wxT( "accept refused: %s" ), refusal );
                         frame()->ShowInfoBarError( refusal, true );
                         m_router->Move( m_endSnapPoint, nullptr );
                         updateBraidStatus();
@@ -1963,7 +1976,7 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
                     }
                 }
 
-                wxLogTrace( traceBraid, wxT( "accepted" ) );
+                BRAID_TRACE( wxT( "accepted" ) );
                 break;
             }
 
@@ -3805,6 +3818,95 @@ void ROUTER_TOOL::updateBraidStatus()
 }
 
 
+PNS::BRAID_PLACER* ROUTER_TOOL::braidBundle() const
+{
+    if( m_router->Mode() != PNS::PNS_MODE_ROUTE_BRAID || !m_router->RoutingInProgress() )
+        return nullptr;
+
+    PNS::BRAID_PLACER* placer = dynamic_cast<PNS::BRAID_PLACER*>( m_router->Placer() );
+
+    return placer && placer->IsBundle() ? placer : nullptr;
+}
+
+
+bool ROUTER_TOOL::braidLayerCommand( const TOOL_EVENT& aEvent, bool aForceVia )
+{
+    PNS::BRAID_PLACER* placer = braidBundle();
+
+    if( !placer )
+        return false;
+
+    // Via commands place nothing here: the bundle places its own vias
+    if( aForceVia )
+    {
+        BRAID_TRACE( wxT( "via command ignored: the bundle places its own vias" ) );
+        return true;
+    }
+
+    const int    before = placer->BundleLayers().m_other;
+    const int    front = placer->BundleLayers().m_front;
+    bool         changed = false;
+    wxString     what;
+
+    if( aEvent.IsAction( &PCB_ACTIONS::layerNext ) || aEvent.IsAction( &PCB_ACTIONS::layerToggle ) )
+    {
+        changed = placer->CycleOtherLayer( 1 );
+        what = wxT( "next" );
+    }
+    else if( aEvent.IsAction( &PCB_ACTIONS::layerPrev ) )
+    {
+        changed = placer->CycleOtherLayer( -1 );
+        what = wxT( "previous" );
+    }
+    else if( aEvent.IsActionInGroup( PCB_ACTIONS::layerDirectSwitchActions() ) )
+    {
+        PCB_LAYER_ID target = aEvent.Parameter<PCB_LAYER_ID>();
+        LSET         enabled = LSET::AllCuMask( board()->GetDesignSettings().GetCopperLayerCount() );
+
+        what = LSET::Name( target );
+
+        if( !enabled.test( target ) )
+        {
+            BRAID_TRACE( wxT( "layer key %s: not a copper layer of this board" ), what );
+            return true;
+        }
+
+        if( m_iface->GetPNSLayerFromBoardLayer( target ) == front )
+        {
+            frame()->ShowInfoBarMsg( wxString::Format( _( "%s is the bundle's front layer (its "
+                                                          "pads are there); pick another layer "
+                                                          "for it to dive to." ),
+                                                       what ) );
+            BRAID_TRACE( wxT( "layer key %s: the front layer, refused" ), what );
+            return true;
+        }
+
+        changed = placer->SetOtherLayer( m_iface->GetPNSLayerFromBoardLayer( target ) );
+    }
+    else
+    {
+        // Not a layer key the bundle knows: nothing for the single track either
+        return true;
+    }
+
+    BRAID_TRACE( wxT( "layer key %s: other layer %s -> %s%s" ), what, placer->LayerName( before ),
+                 placer->LayerName( placer->BundleLayers().m_other ),
+                 changed ? wxT( "" ) : wxT( " (no change)" ) );
+
+    if( !changed )
+        return true;
+
+    // Redraw: the placer rebuilt the bundle on the new pair.  Not by updateEndItem(), which would
+    // move the head (and, mid-edit, pin a vertex where a drag began).
+    m_router->Move( m_endSnapPoint, nullptr );
+    m_braidCount = true;
+    updateBraidHandles();
+    updateBraidStatus();
+    UpdateMessagePanel();
+    return true;
+}
+
+
 PNS::BRAID_PLACER* ROUTER_TOOL::braidEditing() const
 {
     if( m_router->Mode() != PNS::PNS_MODE_ROUTE_BRAID || !m_router->RoutingInProgress() )
@@ -4033,12 +4135,16 @@ void ROUTER_TOOL::updateBraidHandles()
 
     overlay.SetMarks( *placer );
 
+    // The layer pair, named by the bundle's start
+    overlay.m_label = placer->LayerPairText();
+    overlay.m_labelPos = bundle->PointAt( 0.0, bundle->HalfWidth() + bundle->Pitch() );
+
     if( overlay.MarkCount() != m_braidMarks )
     {
-        wxLogTrace( traceBraid, wxT( "marks: %d overlay (%d blocked bands, %d rings), %d preview "
-                                     "lines marked" ),
-                    overlay.MarkCount(), (int) overlay.m_bands.size(),
-                    (int) overlay.m_rings.size(), (int) placer->Marks().size() );
+        BRAID_TRACE( wxT( "marks: %d overlay (%d blocked bands, %d rings), %d preview "
+                          "lines marked" ),
+                     overlay.MarkCount(), (int) overlay.m_bands.size(),
+                     (int) overlay.m_rings.size(), (int) placer->Marks().size() );
         m_braidMarks = overlay.MarkCount();
     }
 
@@ -4062,14 +4168,14 @@ void ROUTER_TOOL::braidRegroupTo( PNS::BRAID_PLACER* aPlacer, const VECTOR2I& aP
 
     const int hover = aPlacer->RegroupHover();
 
-    wxLogTrace( traceBraid, wxT( "regroup target: %s%s; showing option %d (%s), %d vias; plan %s" ),
-                hover < 0 ? wxString( wxT( "none" ) ) : aPlacer->RegroupWords( hover ),
-                hover >= 0 && !aPlacer->RegroupOptions()[hover].m_available
-                        ? wxT( " (not open: " ) + aPlacer->RegroupOptions()[hover].m_why
-                                  + wxT( ")" )
-                        : wxString(),
-                chosen, aPlacer->RegroupWords( chosen ),
-                aPlacer->RegroupOptions()[chosen].m_vias, aPlacer->PlanText() );
+    BRAID_TRACE( wxT( "regroup target: %s%s; showing option %d (%s), %d vias; plan %s" ),
+                 hover < 0 ? wxString( wxT( "none" ) ) : aPlacer->RegroupWords( hover ),
+                 hover >= 0 && !aPlacer->RegroupOptions()[hover].m_available
+                         ? wxT( " (not open: " ) + aPlacer->RegroupOptions()[hover].m_why
+                                   + wxT( ")" )
+                         : wxString(),
+                 chosen, aPlacer->RegroupWords( chosen ),
+                 aPlacer->RegroupOptions()[chosen].m_vias, aPlacer->PlanText() );
 }
 
 
@@ -4084,7 +4190,7 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
     // while editing; should there not be, the event is still the edit's, never drawing's
     if( !placer->Bundle() )
     {
-        wxLogTrace( traceBraid, wxT( "editing with no bundle: event swallowed" ) );
+        BRAID_TRACE( wxT( "editing with no bundle: event swallowed" ) );
         return BRAID_EDIT::HANDLED;
     }
 
@@ -4126,8 +4232,8 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
 
                 if( hover != m_braidHover || addAt.has_value() != m_braidAddAt.has_value() )
                 {
-                    wxLogTrace( traceBraid, wxT( "hover: %s %d%s" ), kindOf( hover ), hover,
-                                addAt ? wxT( ", a press adds a point" ) : wxT( "" ) );
+                    BRAID_TRACE( wxT( "hover: %s %d%s" ), kindOf( hover ), hover,
+                                 addAt ? wxT( ", a press adds a point" ) : wxT( "" ) );
                 }
 
                 if( hover != m_braidHover || addAt != m_braidAddAt )
@@ -4163,19 +4269,19 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
 
                     bool moved = placer->MoveSpineVertex( m_braidDrag, m_endSnapPoint );
 
-                    wxLogTrace( traceBraid, wxT( "drag vertex %d to (%d, %d): %s%s" ), m_braidDrag,
-                                m_endSnapPoint.x, m_endSnapPoint.y,
-                                moved ? wxT( "moved" ) : wxT( "not moved" ),
-                                placer->IsBundleStale() ? wxT( ", no bundle there (last shown)" )
-                                                        : wxT( "" ) );
+                    BRAID_TRACE( wxT( "drag vertex %d to (%d, %d): %s%s" ), m_braidDrag,
+                                 m_endSnapPoint.x, m_endSnapPoint.y,
+                                 moved ? wxT( "moved" ) : wxT( "not moved" ),
+                                 placer->IsBundleStale() ? wxT( ", no bundle there (last shown)" )
+                                                         : wxT( "" ) );
                 }
                 else
                 {
                     double s = placer->Bundle()->ArclengthAt( aDrag.Position() );
                     placer->NudgeStage( m_braidDrag - vertices, m_braidDragNudge + s - m_braidDragS );
 
-                    wxLogTrace( traceBraid, wxT( "drag stage %d: nudge %.0f" ), m_braidDrag - vertices,
-                                m_braidDragNudge + s - m_braidDragS );
+                    BRAID_TRACE( wxT( "drag stage %d: nudge %.0f" ), m_braidDrag - vertices,
+                                 m_braidDragNudge + s - m_braidDragS );
                 }
 
                 edited();
@@ -4191,8 +4297,8 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
                 m_braidTouched = aHandle;
                 m_braidAddAt.reset();
 
-                wxLogTrace( traceBraid, wxT( "drag start: handle %d (%s) at (%d, %d)" ), aHandle,
-                            kindOf( aHandle ), aOrigin.x, aOrigin.y );
+                BRAID_TRACE( wxT( "drag start: handle %d (%s) at (%d, %d)" ), aHandle,
+                             kindOf( aHandle ), aOrigin.x, aOrigin.y );
 
                 if( aHandle >= vertices + stages )
                 {
@@ -4204,7 +4310,7 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
 
                     if( !placer->BeginRegroup( via.m_net ) )
                     {
-                        wxLogTrace( traceBraid, wxT( "regroup: nothing to regroup" ) );
+                        BRAID_TRACE( wxT( "regroup: nothing to regroup" ) );
                         m_braidDrag = -1;
                         placer->CancelEditStep();
                         return;
@@ -4213,20 +4319,20 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
                     m_braidRegroupNet = via.m_net;
                     m_braidCursor = aOrigin;
 
-                    wxLogTrace( traceBraid, wxT( "regroup %s: %d options built in %.1f ms" ),
-                                m_iface->GetNetName( via.m_net ),
-                                (int) placer->RegroupOptions().size(), placer->LastRegroupMs() );
+                    BRAID_TRACE( wxT( "regroup %s: %d options built in %.1f ms" ),
+                                 m_iface->GetNetName( via.m_net ),
+                                 (int) placer->RegroupOptions().size(), placer->LastRegroupMs() );
 
                     for( int i = 0; i < (int) placer->RegroupOptions().size(); i++ )
                     {
                         const auto& option = placer->RegroupOptions()[i];
 
-                        wxLogTrace( traceBraid, wxT( "  %s: %d vias, %d stages, fits %d, body "
-                                                     "collisions %d, %s, %.1f ms" ),
-                                    placer->RegroupWords( i ), option.m_vias, option.m_stages,
-                                    option.m_fits ? 1 : 0, option.m_bodyCollisions,
-                                    option.m_available ? wxString( wxT( "open" ) ) : option.m_why,
-                                    option.m_ms );
+                        BRAID_TRACE( wxT( "  %s: %d vias, %d stages, fits %d, body "
+                                          "collisions %d, %s, %.1f ms" ),
+                                     placer->RegroupWords( i ), option.m_vias, option.m_stages,
+                                     option.m_fits ? 1 : 0, option.m_bodyCollisions,
+                                     option.m_available ? wxString( wxT( "open" ) ) : option.m_why,
+                                     option.m_ms );
                     }
                 }
                 else if( aHandle >= vertices )
@@ -4263,21 +4369,21 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
 
         if( aEvent.IsMouseUp( BUT_LEFT ) )
         {
-            wxLogTrace( traceBraid, wxT( "drag end: handle %d" ), m_braidDrag );
+            BRAID_TRACE( wxT( "drag end: handle %d" ), m_braidDrag );
 
             if( m_braidRegroupNet )
             {
-                wxLogTrace( traceBraid, wxT( "regroup dropped: %s; plan %s" ),
-                            placer->RegroupWords( placer->ChosenRegroup() ), placer->PlanText() );
+                BRAID_TRACE( wxT( "regroup dropped: %s; plan %s" ),
+                             placer->RegroupWords( placer->ChosenRegroup() ), placer->PlanText() );
                 placer->EndRegroup( true );
                 m_braidRegroupNet = nullptr;
             }
 
             bool step = placer->EndEditStep();
 
-            wxLogTrace( traceBraid, wxT( "edit step %s: %d to undo, %d to redo" ),
-                        step ? wxT( "recorded" ) : wxT( "not recorded (nothing changed)" ),
-                        placer->UndoSteps(), placer->RedoSteps() );
+            BRAID_TRACE( wxT( "edit step %s: %d to undo, %d to redo" ),
+                         step ? wxT( "recorded" ) : wxT( "not recorded (nothing changed)" ),
+                         placer->UndoSteps(), placer->RedoSteps() );
 
             m_braidDrag = -1;
             m_braidCount = true;
@@ -4289,8 +4395,8 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         // Esc in a drag puts back what was there when it began, and editing goes on
         if( aEvent.IsCancelInteractive() )
         {
-            wxLogTrace( traceBraid, wxT( "drag cancelled: handle %d (%s) put back" ), m_braidDrag,
-                        m_braidRegroupNet ? wxT( "regroup" ) : wxT( "edit" ) );
+            BRAID_TRACE( wxT( "drag cancelled: handle %d (%s) put back" ), m_braidDrag,
+                         m_braidRegroupNet ? wxT( "regroup" ) : wxT( "edit" ) );
             placer->CancelEditStep();
             m_braidRegroupNet = nullptr;
             m_braidDrag = -1;
@@ -4304,7 +4410,7 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         if( undo || redo || accept || remove || aEvent.IsClick( BUT_LEFT )
             || aEvent.IsDblClick( BUT_LEFT ) )
         {
-            wxLogTrace( traceBraid, wxT( "ignored mid-drag" ) );
+            BRAID_TRACE( wxT( "ignored mid-drag" ) );
             return BRAID_EDIT::HANDLED;
         }
     }
@@ -4323,7 +4429,7 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
             m_braidHover = -1;
 
             if( handle >= 0 )
-                wxLogTrace( traceBraid, wxT( "spine point %d added on the bundle" ), handle );
+                BRAID_TRACE( wxT( "spine point %d added on the bundle" ), handle );
         }
 
         if( handle >= 0 )
@@ -4336,8 +4442,8 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         else
         {
             placer->CancelEditStep();
-            wxLogTrace( traceBraid, wxT( "drag at (%d, %d): no handle and not on the bundle" ),
-                        origin.x, origin.y );
+            BRAID_TRACE( wxT( "drag at (%d, %d): no handle and not on the bundle" ),
+                         origin.x, origin.y );
         }
 
         return BRAID_EDIT::HANDLED;
@@ -4353,7 +4459,7 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
     if( aEvent.IsClick( BUT_LEFT ) )
     {
         m_braidTouched = braidHandleAt( pos );
-        wxLogTrace( traceBraid, wxT( "click: %s %d" ), kindOf( m_braidTouched ), m_braidTouched );
+        BRAID_TRACE( wxT( "click: %s %d" ), kindOf( m_braidTouched ), m_braidTouched );
         return BRAID_EDIT::HANDLED;
     }
 
@@ -4366,8 +4472,8 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         {
             bool removed = placer->RemoveSpineVertex( handle );
 
-            wxLogTrace( traceBraid, wxT( "double-click: spine point %d %s" ), handle,
-                        removed ? wxT( "removed" ) : wxT( "kept (two is the least)" ) );
+            BRAID_TRACE( wxT( "double-click: spine point %d %s" ), handle,
+                         removed ? wxT( "removed" ) : wxT( "kept (two is the least)" ) );
 
             if( removed )
             {
@@ -4380,7 +4486,7 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         }
         else
         {
-            wxLogTrace( traceBraid, wxT( "double-click on %s: nothing" ), kindOf( handle ) );
+            BRAID_TRACE( wxT( "double-click on %s: nothing" ), kindOf( handle ) );
         }
 
         return BRAID_EDIT::HANDLED;
@@ -4394,10 +4500,10 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
     {
         bool done = undo ? placer->UndoEdit() : placer->RedoEdit();
 
-        wxLogTrace( traceBraid, wxT( "%s: %s; %d to undo, %d to redo" ),
-                    undo ? wxT( "undo" ) : wxT( "redo" ),
-                    done ? wxT( "stepped" ) : wxT( "nothing to step to" ), placer->UndoSteps(),
-                    placer->RedoSteps() );
+        BRAID_TRACE( wxT( "%s: %s; %d to undo, %d to redo" ),
+                     undo ? wxT( "undo" ) : wxT( "redo" ),
+                     done ? wxT( "stepped" ) : wxT( "nothing to step to" ), placer->UndoSteps(),
+                     placer->RedoSteps() );
 
         if( done )
         {
@@ -4426,8 +4532,8 @@ ROUTER_TOOL::BRAID_EDIT ROUTER_TOOL::handleBraidEdit( TOOL_EVENT& aEvent )
         else if( handle >= vertices && handle < vertices + stages )
             done = placer->NudgeStage( handle - vertices, 0.0 );
 
-        wxLogTrace( traceBraid, wxT( "delete on %s %d: %s" ), kindOf( handle ), handle,
-                    done ? wxT( "done" ) : wxT( "nothing" ) );
+        BRAID_TRACE( wxT( "delete on %s %d: %s" ), kindOf( handle ), handle,
+                     done ? wxT( "done" ) : wxT( "nothing" ) );
 
         if( done )
         {

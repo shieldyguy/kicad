@@ -32,6 +32,7 @@
 
 #include <board.h>
 #include <footprint.h>
+#include <lset.h>
 #include <pad.h>
 #include <pcb_track.h>
 #include <geometry/seg.h>
@@ -48,9 +49,11 @@
  * one SVG there: plain SVG text, millimetres as user units, so every stroke is at true scale;
  * the picture is scaled to fit with a few millimetres of margin.
  *
- * Colours: F.Cu red, B.Cu blue, vias gold rings, pads green, the spine a thin black dash,
- * obstacle copper grey (F.Cu darker, B.Cu lighter), blocked spans as translucent bands along
- * the bundle (pink F.Cu, light blue B.Cu), underpasses outlined purple, problems black hatch.
+ * Colours: F.Cu red, B.Cu blue, In1.Cu olive, In2.Cu orange (LayerColor()), vias gold rings,
+ * pads green, the spine a thin black dash, obstacle copper grey (F.Cu darker, B.Cu lighter,
+ * inner layers tinted their own colour), blocked spans as translucent bands along the bundle
+ * (pink front layer, light blue other layer), underpasses outlined purple, problems black hatch.
+ * The legend names the layers the bundle is on.
  */
 namespace BRAID_QA
 {
@@ -283,6 +286,49 @@ inline const char* OBSTACLE_FRONT = "#6e6e6e";
 inline const char* OBSTACLE_BACK = "#b4b4b4";
 
 
+/// A copper layer's colour for bundle tracks: F.Cu red, B.Cu blue, inner layers their own.
+inline std::string LayerColor( PCB_LAYER_ID aLayer )
+{
+    switch( aLayer )
+    {
+    case F_Cu:   return FRONT_COLOR;
+    case B_Cu:   return BACK_COLOR;
+    case In1_Cu: return "#bcbd22";
+    case In2_Cu: return "#ff7f0e";
+    case In3_Cu: return "#8c564b";
+    case In4_Cu: return "#e377c2";
+    default:     return "#17becf";
+    }
+}
+
+
+/// The colour's name for a legend.
+inline std::string ColorWord( const std::string& aColor )
+{
+    if( aColor == FRONT_COLOR ) return "red";
+    if( aColor == BACK_COLOR )  return "blue";
+    if( aColor == "#bcbd22" )   return "olive";
+    if( aColor == "#ff7f0e" )   return "orange";
+    if( aColor == "#8c564b" )   return "brown";
+    if( aColor == "#e377c2" )   return "pink";
+    return "teal";
+}
+
+
+/// Obstacle copper on a layer: greys for the outer layers, light tints for the inner ones.
+inline const char* ObstacleColor( PCB_LAYER_ID aLayer )
+{
+    switch( aLayer )
+    {
+    case F_Cu:   return OBSTACLE_FRONT;
+    case B_Cu:   return OBSTACLE_BACK;
+    case In1_Cu: return "#d6d68f";
+    case In2_Cu: return "#f7c38f";
+    default:     return "#a8dbe0";
+    }
+}
+
+
 /// The band of the bundle from aS0 to aS1 along its rounded spine.
 inline std::vector<VECTOR2I> bandPoints( const PNS::BRAID_BUNDLE& aBundle, double aS0, double aS1 )
 {
@@ -297,12 +343,15 @@ inline std::vector<VECTOR2I> bandPoints( const PNS::BRAID_BUNDLE& aBundle, doubl
 
 
 /**
- * Draw a bundle: blocked spans, underpasses and problems as bands under it, then B.Cu tracks,
- * F.Cu tracks, vias, the spine and the pads.
+ * Draw a bundle: blocked spans, underpasses and problems as bands under it, then the other
+ * layer's tracks, the front layer's tracks, vias, the spine and the pads.  aFrontLayer and
+ * aBackLayer are PNS layers; aFront and aBack the board layers they are, for colours and the
+ * legend (F.Cu and B.Cu unless said).
  */
 inline void DrawBundle( SVG& aSvg, const PNS::BRAID_BUNDLE& aBundle, int aFrontLayer,
                         int aBackLayer, int aTrackWidth, int aViaDiameter, int aViaDrill,
-                        int aPadDiameter )
+                        int aPadDiameter, PCB_LAYER_ID aFront = F_Cu, PCB_LAYER_ID aBack = B_Cu,
+                        const std::string& aViaWords = "" )
 {
     if( !aBundle.IsValid() )
         return;
@@ -332,8 +381,8 @@ inline void DrawBundle( SVG& aSvg, const PNS::BRAID_BUNDLE& aBundle, int aFrontL
 
     for( int pass = 0; pass < 2; pass++ )
     {
-        int         layer = pass == 0 ? aBackLayer : aFrontLayer;
-        const char* color = pass == 0 ? BACK_COLOR : FRONT_COLOR;
+        int               layer = pass == 0 ? aBackLayer : aFrontLayer;
+        const std::string color = LayerColor( pass == 0 ? aBack : aFront );
 
         for( const PNS::BRAID_BUNDLE::RUN& run : aBundle.Runs() )
         {
@@ -402,19 +451,35 @@ inline void DrawBundle( SVG& aSvg, const PNS::BRAID_BUNDLE& aBundle, int aFrontL
         aSvg.Caption( line.str() );
     }
 
-    aSvg.Caption( "F.Cu red, B.Cu blue, vias gold, pads green, obstacles grey" );
-    aSvg.Caption( "bands: pink F.Cu blocked, blue B.Cu blocked, purple underpass, hatch problem" );
+    const std::string front = LSET::Name( aFront ).ToStdString();
+    const std::string back = LSET::Name( aBack ).ToStdString();
+
+    if( !aViaWords.empty() )
+        aSvg.Caption( "layers: " + aViaWords );
+
+    aSvg.Caption( front + " " + ColorWord( LayerColor( aFront ) ) + ", " + back + " "
+                  + ColorWord( LayerColor( aBack ) )
+                  + ", vias gold, pads green, obstacles grey (inner layers tinted)" );
+    aSvg.Caption( "bands: pink " + front + " blocked, blue " + back
+                  + " blocked, purple underpass, hatch problem" );
 }
 
 /**
- * The board's own copper on F.Cu and B.Cu inside aArea, grey: tracks, vias and pads.  B.Cu
- * first and lighter, so F.Cu reads on top.
+ * The board's own copper on every copper layer inside aArea, grey: tracks, vias and pads.  B.Cu
+ * first and lighter, then the inner layers from the bottom up, tinted, so F.Cu reads on top.
  */
 inline void DrawBoardCopper( SVG& aSvg, BOARD* aBoard, const BOX2I& aArea )
 {
-    for( PCB_LAYER_ID layer : { B_Cu, F_Cu } )
+    std::vector<PCB_LAYER_ID> layers = { B_Cu };
+
+    for( int k = aBoard->GetCopperLayerCount() - 2; k >= 1; k-- )
+        layers.push_back( static_cast<PCB_LAYER_ID>( In1_Cu + 2 * ( k - 1 ) ) );
+
+    layers.push_back( F_Cu );
+
+    for( PCB_LAYER_ID layer : layers )
     {
-        const char* color = layer == F_Cu ? OBSTACLE_FRONT : OBSTACLE_BACK;
+        const char* color = ObstacleColor( layer );
 
         for( PCB_TRACK* track : aBoard->Tracks() )
         {
