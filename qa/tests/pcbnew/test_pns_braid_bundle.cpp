@@ -4032,6 +4032,43 @@ BOOST_AUTO_TEST_CASE( PairsDiveAndHopTogether )
 
 
 /**
+ * (Trial 2, finding 5) A pair never ends half connected: net 4's end pad is on neither layer (no
+ * fan reaches it), its partner's is reachable.  Apart, net 5 connects alone; as a pair, net 5 is
+ * left out with it at the end, both left out together.
+ */
+BOOST_AUTO_TEST_CASE( PairsLeftOutTogether )
+{
+    ROW_CASE c( { 0, 1, 2, 3, 4, 5 }, { 0, 1, 2, 3, 4, 5 } );
+
+    for( BUNDLE::PAD_END& pad : c.m_ends )
+    {
+        if( pad.m_net == 4 )
+        {
+            pad.m_onFront = false;
+            pad.m_onBack = false;
+        }
+    }
+
+    BUNDLE::PARAMS p = params();
+
+    BUNDLE apart( c.m_starts, c.m_ends, c.m_spine, p );
+
+    p.m_pairs = { { 0, 1 }, { 2, 3 }, { 4, 5 } };
+
+    BUNDLE bundle( c.m_starts, c.m_ends, c.m_spine, p );
+
+    BOOST_CHECK( apart.RunOf( 4 )->m_endFan == BUNDLE::FAN_HOW::NONE );
+    BOOST_CHECK( apart.RunOf( 5 )->m_endFan != BUNDLE::FAN_HOW::NONE );
+    BOOST_CHECK( bundle.RunOf( 4 )->m_endFan == BUNDLE::FAN_HOW::NONE );
+    BOOST_CHECK( bundle.RunOf( 5 )->m_endFan == BUNDLE::FAN_HOW::NONE );
+
+    // The other pairs as they were
+    for( int net = 0; net < 4; net++ )
+        BOOST_CHECK( bundle.RunOf( net )->m_endFan != BUNDLE::FAN_HOW::NONE );
+}
+
+
+/**
  * (Trial 10a) Two rows of pads facing each other 9 mm apart, in the same order (ISA fingers to a
  * 74LS245): a body there has no room for its fans, and before most nets were left out.  No body:
  * each net one curve from pad to pad, the curves nested, every net connected, nothing closer

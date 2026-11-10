@@ -1,0 +1,20 @@
+// Trial 2, finding 1: a board step before the spine syncs the router's world again (the pads
+// found at the bundle's start were freed: the spine step crashed), and steps after an accept
+// (they were passed over in silence).  Band A of the 2-layer test board, as drive_example.json.
+{
+ "board": "../braid_test/braid_test.kicad_pcb",
+ "bundles": [
+  {
+   "name": "A",
+   "pads": ["J1"],
+   "steps": [
+    {"unfill_zones": true},
+    {"spine": [[55, 60.89], [145, 60.89]]},
+    {"accept": true},
+    {"drc": {"refill_zones": true}},
+    {"snapshot": "too late"},
+    {"unfill_zones": true}
+   ]
+  }
+ ]
+}

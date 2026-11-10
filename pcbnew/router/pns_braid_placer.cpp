@@ -1629,7 +1629,22 @@ wxString BRAID_PLACER::PairText() const
 
         if( leftOut )
         {
-            text += wxString::Format( _( "%s: a net left out, no skew" ), name );
+            using HOW = BRAID_BUNDLE::FAN_HOW;
+
+            // (trial 2, finding 5) Out together at an end: the pair is out, not half of it
+            const bool startOut = runP->m_startFan == HOW::NONE && runN->m_startFan == HOW::NONE;
+            const bool endOut = runP->m_endFan == HOW::NONE && runN->m_endFan == HOW::NONE;
+            const bool half = ( ( runP->m_startFan == HOW::NONE ) != ( runN->m_startFan == HOW::NONE ) )
+                              || ( ( runP->m_endFan == HOW::NONE ) != ( runN->m_endFan == HOW::NONE ) );
+
+            if( half )
+                text += wxString::Format( _( "%s: one net left out, the pair split" ), name );
+            else
+                text += wxString::Format( _( "%s: the pair is out at %s (both nets left out)" ),
+                                          name, startOut && endOut ? _( "both ends" )
+                                                : startOut         ? _( "the start" )
+                                                                   : _( "the end" ) );
+
             continue;
         }
 
@@ -1980,19 +1995,52 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
         else if( m_fanParams.m_style == BRAID_FAN_PARAMS::STYLE::STAIRCASE )
             tried = _( "; 45 degree shapes, vias and walks tried: curved fans may yet" );
 
-        if( gaps.size() == 1 )
+        // (trial 2, finding 2) A net can be left out at both its ends: the nets are counted
+        // as nets, and the ends beside them when there are more
+        std::set<int> outNets;
+
+        for( const BRAID_BUNDLE::FAN_GAP& gap : m_bundle->FanGaps() )
+            outNets.insert( gap.m_net );
+
+        const int nets = (int) outNets.size();
+        const int ends = (int) gaps.size();
+
+        if( nets == 1 && ends == 1 )
         {
             lines.emplace_back( _( "Left out" ), _( "1 net stops where its copper ends (marked); "
                                                     "accepting leaves it as ratsnest" ) + tried );
         }
-        else if( !gaps.empty() )
+        else if( nets == 1 )
+        {
+            lines.emplace_back( _( "Left out" ),
+                                wxString::Format( _( "1 net stops where its copper ends, at %d "
+                                                     "ends (marked); accepting leaves it as "
+                                                     "ratsnest" ),
+                                                  ends ) + tried );
+        }
+        else if( nets == ends && nets > 0 )
         {
             lines.emplace_back( _( "Left out" ),
                                 wxString::Format( _( "%d nets stop where their copper ends "
                                                      "(marked); accepting leaves them as "
                                                      "ratsnest" ),
-                                                  (int) gaps.size() ) + tried );
+                                                  nets ) + tried );
         }
+        else if( nets > 1 )
+        {
+            lines.emplace_back( _( "Left out" ),
+                                wxString::Format( _( "%d nets stop where their copper ends, at %d "
+                                                     "ends (marked); accepting leaves them as "
+                                                     "ratsnest" ),
+                                                  nets, ends ) + tried );
+        }
+    }
+
+    // (trial 2, finding 4) Facing rows that did not go pad to pad, and why
+    if( m_bundle && !m_bundle->Direct()
+        && m_bundle->DirectWhy().m_kind != BRAID_BUNDLE::DIRECT_REFUSAL::NONE )
+    {
+        lines.emplace_back( _( "Facing rows" ), DirectWhyText() );
     }
 
     // Differential pairs: each kept together or not, and its skew
@@ -2488,6 +2536,100 @@ int BRAID_PLACER::FanCollisions() const
     }
 
     return count;
+}
+
+
+wxString BRAID_PLACER::DirectWhyText() const
+{
+    using KIND = BRAID_BUNDLE::DIRECT_REFUSAL;
+
+    if( !m_bundle )
+        return wxEmptyString;
+
+    const BRAID_BUNDLE::DIRECT_WHY& why = m_bundle->DirectWhy();
+    const wxString net = why.m_net >= 0 ? NetName( why.m_net ) : wxString();
+
+    switch( why.m_kind )
+    {
+    case KIND::NONE:
+        return wxEmptyString;
+
+    case KIND::STAGES:
+        return wxString::Format( _( "not pad to pad: the rows' orders cross (%d stages)" ),
+                                 why.m_count );
+
+    case KIND::PEELS:
+        return _( "not pad to pad: nets leave along the way (peel-offs)" );
+
+    case KIND::NOT_FACING:
+        return wxString::Format( _( "not pad to pad: %s's pads do not face each other (%.0f "
+                                    "degrees off)" ),
+                                 net, why.m_angle );
+
+    case KIND::OFF_FRONT:
+        return wxString::Format( _( "not pad to pad: %s's pads are not both on %s" ), net,
+                                 LayerName( m_bundleLayers.m_front ) );
+
+    case KIND::UNPAIRED:
+        return _( "not pad to pad: not every net has a pad in each row" );
+
+    case KIND::ORDER:
+        return _( "not pad to pad: the rows are not in the same order across" );
+
+    case KIND::TOO_CLOSE:
+        return _( "not pad to pad: the rows are too close" );
+
+    case KIND::NO_BETTER:
+        return wxString::Format( _( "not pad to pad: it connects %d nets, no more than the body" ),
+                                 why.m_count );
+
+    case KIND::BLOCKED:
+    {
+        wxString what = _( "the pads or the next net's curve" );
+
+        if( why.m_other )
+        {
+            // What the probe hit, by name
+            SEGMENT probe( why.m_seg, why.m_net >= 0 && why.m_net < (int) m_bundleNets.size()
+                                              ? m_bundleNets[why.m_net]
+                                              : nullptr );
+            probe.SetWidth( m_width );
+            probe.SetLayer( why.m_layer );
+
+            COLLISION_SEARCH_OPTIONS opts;
+            opts.m_limitCount = 1;
+
+            what = wxString::Format( _( "other copper at (%.2f, %.2f) on %s" ),
+                                     ( why.m_seg.A.x + why.m_seg.B.x ) / 2e6,
+                                     ( why.m_seg.A.y + why.m_seg.B.y ) / 2e6,
+                                     LayerName( why.m_layer ) );
+
+            if( std::optional<OBSTACLE> hit = m_world->CheckColliding( &probe, opts ) )
+            {
+                const ITEM*    item = hit->m_item;
+                const wxString itemNet = item ? Router()->GetInterface()->GetNetName( item->Net() )
+                                              : wxString();
+
+                if( item && item->Parent() && item->Parent()->Type() == PCB_PAD_T )
+                    what = padText( item );
+                else if( item && item->Kind() == ITEM::VIA_T )
+                    what = wxString::Format( _( "a via of %s" ), itemNet );
+                else if( item && ( item->Kind() == ITEM::SEGMENT_T || item->Kind() == ITEM::ARC_T ) )
+                    what = wxString::Format( _( "a track of %s" ), itemNet );
+
+                what += wxString::Format( _( " at (%.2f, %.2f) on %s" ),
+                                          ( why.m_seg.A.x + why.m_seg.B.x ) / 2e6,
+                                          ( why.m_seg.A.y + why.m_seg.B.y ) / 2e6,
+                                          LayerName( why.m_layer ) );
+            }
+        }
+
+        return wxString::Format( _( "not pad to pad: %d of the nets' curves blocked, %s's by %s" ),
+                                 why.m_blocked, net, what );
+    }
+    }
+
+    return wxEmptyString;
 }
 
 

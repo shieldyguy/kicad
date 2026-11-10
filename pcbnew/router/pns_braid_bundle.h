@@ -361,6 +361,20 @@ public:
          */
         bool m_spreadEndsForFans = true;
 
+        /**
+         * (trial 2, finding 3) The body cut back at the start ([0]) and end ([1]) for the fans'
+         * room: a 45 degree fan's depth, the via fan's rows.  Off: only as far as keeps the body
+         * clear of the pads.
+         */
+        std::array<bool, 2> m_fanRoom = { true, true };
+
+        /**
+         * When the room cut back for a fan leaves nets out at that end: build again without that
+         * room and keep whichever leaves fewer ends out (the room must never leave the bundle
+         * worse than without it).
+         */
+        bool m_fanRoomFallback = true;
+
         /// (milestone 8) The fans' shape: curved by default (BRAID_FAN_PARAMS).
         BRAID_FAN_PARAMS m_fan;
 
@@ -806,6 +820,36 @@ public:
      */
     bool Direct() const { return m_direct; }
 
+    /// (trial 2, finding 4) Why facing rows did not go pad to pad, when the body left nets out.
+    enum class DIRECT_REFUSAL
+    {
+        NONE,        ///< Not tried: every net connects through the body, or no rows.
+        STAGES,      ///< The rows' orders cross: m_count stages.
+        PEELS,       ///< Nets leave along the way.
+        NOT_FACING,  ///< m_net's pads do not face each other (m_angle degrees off).
+        OFF_FRONT,   ///< m_net's pads are not both on the front layer.
+        UNPAIRED,    ///< Not every net has one pad in each row.
+        ORDER,       ///< The rows are not in the same order across.
+        TOO_CLOSE,   ///< The rows are closer than a track's room.
+        BLOCKED,     ///< m_net's curve is blocked: by other copper at m_seg on m_layer (m_other)
+                     ///< or, m_other false, by the pads or its neighbour's curve.
+        NO_BETTER    ///< m_count nets pad to pad, no more than the body connects.
+    };
+
+    struct DIRECT_WHY
+    {
+        DIRECT_REFUSAL m_kind = DIRECT_REFUSAL::NONE;
+        int            m_net = -1;
+        int            m_count = 0;
+        int            m_blocked = 0;   ///< BLOCKED: how many nets' curves are.
+        double         m_angle = 0.0;
+        SEG            m_seg;
+        int            m_layer = -1;
+        bool           m_other = false;
+    };
+
+    const DIRECT_WHY& DirectWhy() const { return m_directWhy; }
+
     /// Where the bundle changes layer as a whole (PARAMS::m_layerChange, clamped to the body),
     /// or unset.
     std::optional<double> LayerChange() const
@@ -907,9 +951,12 @@ private:
                              const std::set<int>& aStayDown );
     double fanReach() const;
     /// aShift: the lanes' middle off the spine, to its left (peel-offs: the narrowed body).
+    /// aRoom false: only as far as keeps the body clear of the pads; aClear, when given, says
+    /// how far that is (-1: never clear).
     double trimFor( const std::vector<VECTOR2D>& aSpine, const std::vector<PAD_END>& aPads,
                     const std::vector<int>& aOrder, int aPitch, double aRadius,
-                    bool& aCramped, double aShift = 0.0 ) const;
+                    bool& aCramped, double aShift = 0.0, bool aRoom = true,
+                    double* aClear = nullptr ) const;
     std::vector<SPAN> backSpansOf( int aNet ) const;
     bool   overlaps( const std::vector<SPAN>& aSpans, double aA, double aB ) const;
 
@@ -1009,10 +1056,13 @@ private:
     // Milestone 8: the fans
     double                      m_trim[2] = { 0.0, 0.0 };
     bool                        m_cramped[2] = { false, false };
+    bool                        m_roomTrim[2] = { false, false };   ///< Cut back further than
+                                                                     ///< clear of the pads
     std::vector<FAN_GAP>        m_fanGaps;
     bool                        m_fanReused[2] = { false, false };
     int                         m_viaFanRows[2] = { 0, 0 };
     bool                        m_direct = false;
+    DIRECT_WHY                  m_directWhy;
     int                         m_altViaFanRows[2] = { 0, 0 };
     int                         m_fanProbes = 0;
 

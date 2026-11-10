@@ -1,0 +1,7 @@
+{
+ "board": "pads_board.kicad_pcb",
+ "bundles": [
+  { "name": "FREE", "pads": ["J5"],
+    "steps": [ {"spine": [[53.5, 115], [59.5, 115]]}, {"snapshot": "free"} ] }
+ ]
+}

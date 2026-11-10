@@ -406,6 +406,7 @@ enum PHASE
     PH_BUILD,           ///< A whole bundle, the second builds below included
     PH_SPREAD_ENDS,     ///< The second build with the lanes spread at an end for the fans
     PH_UNIFORM,         ///< The build at one pitch the spreads fall back to
+    PH_FAN_ROOM,        ///< The build without the fans' room cut back at an end
     PH_SHAPE,           ///< Fitted, loops cut, detours found, probed (per pitch tried)
     PH_DETOUR,
     PH_GEOMETRY,        ///< Rounded, probed, underpasses found
@@ -429,8 +430,8 @@ enum PHASE
 };
 
 const char* const PHASE_NAMES[PH_COUNT] = {
-    "build", "  spread ends build", "  uniform build", "  shape", "  detours", "  geometry",
-    "  probe cells", "  underpasses", "  settle", "    settle round geometry", "  windows",
+    "build", "  spread ends build", "  uniform build", "  fan room build", "  shape", "  detours",
+    "  geometry", "  probe cells", "  underpasses", "  settle", "    settle round geometry", "  windows",
     "  runs", "  fans", "  trim", "  plan", "  buildAt", "track probes", "via probes",
     "fan probes", "fan walks", "  exits", "  peels"
 };
@@ -605,11 +606,10 @@ BRAID_BUNDLE::BRAID_BUNDLE( const std::vector<PAD_END>& aStart, const std::vecto
 
 void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd )
 {
-    if( !m_valid || !m_plan || !m_params.m_fan.m_facingRows || m_plan->StageCount() > 0
-        || !m_exits.empty() || aStart.size() < 2 )
-    {
+    m_directWhy = DIRECT_WHY();
+
+    if( !m_valid || !m_plan || !m_params.m_fan.m_facingRows || aStart.size() < 2 )
         return;
-    }
 
     // Only where the body has no room for its fans
     int bodyConnected = 0;
@@ -619,6 +619,24 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
 
     if( !m_cramped[0] && !m_cramped[1] && bodyConnected == (int) m_runs.size() )
         return;
+
+    // (trial 2, finding 4) From here on, a refusal is said (DirectWhy())
+    auto refuse =
+            [&]( DIRECT_REFUSAL aKind, int aNet = -1 )
+            {
+                m_directWhy.m_kind = aKind;
+                m_directWhy.m_net = aNet;
+            };
+
+    if( m_plan->StageCount() > 0 )
+    {
+        refuse( DIRECT_REFUSAL::STAGES );
+        m_directWhy.m_count = m_plan->StageCount();
+        return;
+    }
+
+    if( !m_exits.empty() )
+        return refuse( DIRECT_REFUSAL::PEELS );
 
     auto centre =
             []( const std::vector<PAD_END>& aPads )
@@ -667,8 +685,16 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
             const VECTOR2D ex = BRAID_FAN::ExitOf( e, from - VECTOR2D( e.m_pos ), sx );
 
             // Rows facing: each pad leaves toward the other row
-            if( sx.Dot( out ) < 0.7 || ex.Dot( -out ) < 0.7 || !s.m_onFront || !e.m_onFront )
+            if( !s.m_onFront || !e.m_onFront )
+                return refuse( DIRECT_REFUSAL::OFF_FRONT, s.m_net );
+
+            if( sx.Dot( out ) < 0.7 || ex.Dot( -out ) < 0.7 )
+            {
+                refuse( DIRECT_REFUSAL::NOT_FACING, s.m_net );
+                m_directWhy.m_angle = std::acos( std::clamp( std::min( sx.Dot( out ), ex.Dot( -out ) ),
+                                                             -1.0, 1.0 ) ) * 180.0 / M_PI;
                 return;
+            }
 
             nets.push_back( { s.m_net,
                               VECTOR2D( s.m_pos ) + sx * ( BRAID_FAN::PadExtent( s, sx ) + escape ),
@@ -678,7 +704,7 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
     }
 
     if( nets.size() != aStart.size() )
-        return;
+        return refuse( DIRECT_REFUSAL::UNPAIRED );
 
     // The same order across at both ends, or no nested curves
     std::sort( nets.begin(), nets.end(),
@@ -690,7 +716,7 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
     for( size_t i = 1; i < nets.size(); i++ )
     {
         if( nets[i].m_endExit.Dot( left ) <= nets[i - 1].m_endExit.Dot( left ) )
-            return;
+            return refuse( DIRECT_REFUSAL::ORDER );
     }
 
     // The delta from row to row: leaving the start row along its pads' way out, arriving along
@@ -719,7 +745,7 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
     }
 
     if( ( end - origin ).Dot( leave ) < m_params.m_trackWidth + m_params.m_clearance )
-        return;
+        return refuse( DIRECT_REFUSAL::TOO_CLOSE );
 
     // Each net's own curve, tangent to its pads' runs at both ends: where the rows are shifted
     // alike the curves are copies of each other, nested at the rows' pitch (offsets of one
@@ -794,7 +820,28 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
             }
         }
 
-        if( spaced && fan.Clear( { piece }, nets[i].m_net ) )
+        const bool clear = spaced && fan.Clear( { piece }, nets[i].m_net );
+
+        // What blocks the first curve that does not come clear: the board's copper (the probe
+        // says where), else the pads or its neighbour
+        if( !clear && m_directWhy.m_blocked++ == 0 )
+        {
+            refuse( DIRECT_REFUSAL::BLOCKED, nets[i].m_net );
+
+            for( int k = 0; k < piece.m_line.SegmentCount() && m_params.m_fanTrackBlocked; k++ )
+            {
+                if( m_params.m_fanTrackBlocked( piece.m_line.CSegment( k ), piece.m_layer,
+                                                nets[i].m_net ) )
+                {
+                    m_directWhy.m_seg = piece.m_line.CSegment( k );
+                    m_directWhy.m_layer = piece.m_layer;
+                    m_directWhy.m_other = true;
+                    break;
+                }
+            }
+        }
+
+        if( clear )
         {
             last.clear();
 
@@ -810,8 +857,17 @@ void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::ve
     }
 
     // Every net, and more than the body connects
-    if( pieces.size() != nets.size() || (int) pieces.size() <= bodyConnected )
+    if( pieces.size() != nets.size() )
         return;
+
+    if( (int) pieces.size() <= bodyConnected )
+    {
+        refuse( DIRECT_REFUSAL::NO_BETTER );
+        m_directWhy.m_count = (int) pieces.size();
+        return;
+    }
+
+    m_directWhy = DIRECT_WHY();
 
     // No body: one curve each.  The fans built for the body are not these: none to reuse
     m_direct = true;
@@ -1595,8 +1651,10 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
                 };
 
         // The bundle built again does not try again itself
-        PARAMS params = m_params;
+        const bool fallback = m_params.m_fanRoomFallback;
+        PARAMS     params = m_params;
         params.m_spreadEndsForFans = false;
+        params.m_fanRoomFallback = false;
 
         for( int end = 0; end < 2; end++ )
             params.m_spreadEnds[end] = params.m_spreadEnds[end] || trouble( *this, end ) > 0;
@@ -1639,6 +1697,7 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
                 keepFans( spread, *this );
                 *this = std::move( spread );
                 m_params.m_spreadEndsForFans = true;
+                m_params.m_fanRoomFallback = fallback;
                 m_probes += probes;
                 break;
             }
@@ -1646,6 +1705,83 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
             m_probes += spread.ProbeCount();
             keepFans( *this, spread );
             params = kept;
+        }
+    }
+
+    // (trial 2, finding 3) The room cut back for the fans (a 45 degree fan's depth, the via
+    // fan's rows) can take the body so far from pads beside the spine that no fan reaches them:
+    // where that end leaves nets out, the bundle without that room is built too, and the one
+    // leaving fewer ends out kept (as the via fan falls back when its vias find no room)
+    if( !m_uniform && m_valid && !m_params.m_problemsOnly && m_params.m_fanRoomFallback )
+    {
+        auto leftOut =
+                []( const BRAID_BUNDLE& aBundle, int aEnd )
+                {
+                    int count = 0;
+
+                    // A peel left out along the way is not the end fan's room's doing
+                    for( const FAN_GAP& gap : aBundle.m_fanGaps )
+                        count += !gap.m_peel && ( gap.m_atEnd ? 1 : 0 ) == aEnd;
+
+                    return count;
+                };
+
+        PARAMS params = m_params;
+        params.m_fanRoomFallback = false;
+
+        for( int end = 0; end < 2; end++ )
+        {
+            if( m_roomTrim[end] && leftOut( *this, end ) > 0 )
+                params.m_fanRoom[end] = false;
+        }
+
+        if( params.m_fanRoom != m_params.m_fanRoom )
+        {
+            PHASE_TIMER  timer( PH_FAN_ROOM );
+            BRAID_BUNDLE bare( aStart, aEnd, aSpine, params );
+
+            // Better: more nets connected at both ends, or as many with fewer ends left out
+            auto connected =
+                    []( const BRAID_BUNDLE& aBundle )
+                    {
+                        std::set<int> out;
+
+                        for( const FAN_GAP& gap : aBundle.m_fanGaps )
+                            out.insert( gap.m_net );
+
+                        return (int) aBundle.m_runs.size() - (int) out.size();
+                    };
+
+            // ... and never with more of the body's own problems (the body run on into the
+            // pads' copper, blocked or squeezed where it stopped short before)
+            auto bodyProblems =
+                    []( const BRAID_BUNDLE& aBundle )
+                    {
+                        return std::count_if( aBundle.m_problems.begin(), aBundle.m_problems.end(),
+                                              []( const PROBLEM& aProblem )
+                                              {
+                                                  return aProblem.m_kind != PROBLEM_KIND::FAN_ROOM;
+                                              } );
+                    };
+
+            const int  was = connected( *this );
+            const int  now = bare.IsValid() ? connected( bare ) : -1;
+            const bool better = now > was
+                                || ( now == was && bare.m_fanGaps.size() < m_fanGaps.size() );
+
+            if( bare.IsValid() && !bare.UniformPitch() && ( bare.Fits() || !m_fits ) && better
+                && bodyProblems( bare ) <= bodyProblems( *this ) )
+            {
+                const int probes = m_probes;
+
+                *this = std::move( bare );
+                m_params.m_fanRoomFallback = true;
+                m_probes += probes;
+            }
+            else
+            {
+                m_probes += bare.ProbeCount();
+            }
         }
     }
 
@@ -1798,11 +1934,28 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
                 for( int i = 0; i < (int) aOther.size(); i++ )
                     rank[aOther[i]] = i;
 
+                // (trial 2, finding 3) Ties are pads side by side across the spine's way (a
+                // two-row header end on, fingers' A and B sides): two at a place.  More in one
+                // group is a row along the spine, which its fan sweeps: those keep their order
+                // along it, whatever the other end's
+                std::map<int, int> groupSize;
+                std::map<int, int> groupOf;
+
+                for( const ACROSS_KEY& key : aKeys )
+                {
+                    groupSize[key.m_group]++;
+                    groupOf[key.m_net] = key.m_group;
+                }
+
                 auto rankOf =
                         [&]( int aNet )
                         {
                             auto it = rank.find( aNet );
-                            return it == rank.end() ? std::numeric_limits<int>::max() : it->second;
+
+                            if( it == rank.end() || groupSize[groupOf[aNet]] > 2 )
+                                return std::numeric_limits<int>::max();
+
+                            return it->second;
                         };
 
                 std::stable_sort( aKeys.begin(), aKeys.end(),
@@ -1844,6 +1997,58 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
                          {} ) );
 
         std::unique_ptr<BRAID_EXITS> drawn = exitsAlong( spine, aEnd, start, nullptr );
+
+        // (trial 2, finding 3) Side exits near the spine's end that crowd each other (no peel
+        // length between them before the end) would all leave from one spot: their pads lie at
+        // the end, so they ride to it and the end fan takes them, every end zone exit of that
+        // side together
+        if( drawn && drawn->IsValid() )
+        {
+            std::map<int, BRAID_EXITS::SIDE> toEnd;
+            const double endZone = drawn->Length() - drawn->Params().m_endZone;
+
+
+            for( const BRAID_EXITS::PROBLEM& p : drawn->Problems() )
+            {
+                const BRAID_EXITS::EXIT* crowded = drawn->PreferredExit( p.m_net );
+
+                if( p.m_kind != BRAID_EXITS::PROBLEM_KIND::CROWDED || !crowded
+                    || crowded->m_side == BRAID_EXITS::SIDE::END )
+                {
+                    continue;
+                }
+
+                // The end's share of the spine: the end zone, or as long as that side's exits
+                // would need a peel length each
+                int sameSide = 0;
+
+                for( const BRAID_EXITS::EXIT& e : drawn->Preferred() )
+                    sameSide += e.m_side == crowded->m_side ? 1 : 0;
+
+                const double zone = std::min( endZone, drawn->Length()
+                                                             - sameSide * drawn->Params().m_peelLength );
+
+                if( crowded->m_close < zone )
+                    continue;
+
+                for( const BRAID_EXITS::EXIT& e : drawn->Preferred() )
+                {
+                    if( e.m_side == crowded->m_side && e.m_close >= zone
+                        && !m_params.m_peel.m_nudges.count( e.m_net ) )
+                    {
+                        toEnd[e.m_net] = BRAID_EXITS::SIDE::END;
+                    }
+                }
+            }
+
+            if( !toEnd.empty() )
+            {
+                std::unique_ptr<BRAID_EXITS> again = exitsAlong( spine, aEnd, start, &toEnd );
+
+                if( again && again->IsValid() )
+                    drawn = std::move( again );
+            }
+        }
 
         if( drawn && drawn->IsValid() )
         {
@@ -1948,11 +2153,15 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
         std::vector<int>      endAcross( targetOrder.rbegin(), targetOrder.rend() );
         const double          total = arclengths( spine ).back();
 
-        m_trim[0] = trimFor( spine, aStart, startOrder, fanPitch( 0 ), radius, m_cramped[0] );
+        double clear[2] = { -1.0, -1.0 };
+
+        m_trim[0] = trimFor( spine, aStart, startOrder, fanPitch( 0 ), radius, m_cramped[0], 0.0,
+                             m_params.m_fanRoom[0], &clear[0] );
 
         if( !m_peelOn )
         {
-            m_trim[1] = trimFor( reversed, aEnd, endAcross, fanPitch( 1 ), radius, m_cramped[1] );
+            m_trim[1] = trimFor( reversed, aEnd, endAcross, fanPitch( 1 ), radius, m_cramped[1],
+                                 0.0, m_params.m_fanRoom[1], &clear[1] );
         }
         else
         {
@@ -1979,8 +2188,13 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
             m_cramped[1] = false;
             m_trim[1] = endPads.empty() ? 0.0
                                         : trimFor( reversed, endPads, endNets, fanPitch( 1 ),
-                                                   radius, m_cramped[1], -gone * fanPitch( 1 ) );
+                                                   radius, m_cramped[1], -gone * fanPitch( 1 ),
+                                                   m_params.m_fanRoom[1], &clear[1] );
         }
+
+        // Where the fans' room took the body further back than clear of the pads
+        for( int end = 0; end < 2; end++ )
+            m_roomTrim[end] = clear[end] >= 0.0 && m_trim[end] > clear[end] + S_EPSILON;
 
         // Never more than most of the spine between them
         const double most = 0.7 * total;
@@ -2146,9 +2360,12 @@ double BRAID_BUNDLE::fanReach() const
 
 double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::vector<PAD_END>& aPads,
                               const std::vector<int>& aOrder, int aPitch, double aRadius,
-                              bool& aCramped, double aShift ) const
+                              bool& aCramped, double aShift, bool aRoom, double* aClear ) const
 {
     aCramped = false;
+
+    if( aClear )
+        *aClear = -1.0;
 
     if( aSpine.size() < 2 || aPads.empty() || aOrder.empty() )
         return 0.0;
@@ -2278,7 +2495,16 @@ double BRAID_BUNDLE::trimFor( const std::vector<VECTOR2D>& aSpine, const std::ve
             continue;
 
         if( firstClear < 0.0 )
+        {
             firstClear = t;
+
+            if( aClear )
+                *aClear = t;
+
+            // No room asked for: the body only keeps clear of the pads
+            if( !aRoom )
+                return t;
+        }
 
         // Pads not ahead are only waited for along the stretch the body is first clear on:
         // past a corner the spine is the user's way, not the fan's room

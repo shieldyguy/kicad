@@ -1,0 +1,17 @@
+// Trial 2, finding 3: coldfire's BDM job (bdm_final.json) unchanged, on the cut-down board.  Its
+// four end pads lie in a row beside the spine's end: they peeled off all at one spot (crowded)
+// and the row, tied across, took the start's order; nothing connected.
+{
+ "board": "cf_nudge.kicad_pcb",
+ "bundles": [
+  {
+   "name": "PST",
+   "pads": ["BDM_PORT101.12", "BDM_PORT101.13", "BDM_PORT101.14", "BDM_PORT101.15"],
+   "layer": "B.Cu",
+   "steps": [
+    {"spine": [[81.3, 122.3], [83.5, 120], [83.5, 112.0], [86, 109.4], [132.5, 109.4], [135.2, 106.7], [138.3, 106.7]]},
+    {"snapshot": "final"}
+   ]
+  }
+ ]
+}

@@ -121,6 +121,10 @@
  *           {"accept": true}
  *         ] } ] }
  *
+ * The board's own steps ({"unfill_zones": true}, {"delete": {...}}, {"drc": true} or
+ * {"drc": {"refill_zones": true}}) go before the spine or after the accept (drc anywhere); after
+ * an accept only they run, any other step is recorded as skipped.
+ *
  * A step that fails (a bad index, a closed regroup option, a refused accept, a step before the
  * spine) is recorded with its reason in status.json, a snapshot "<bundle>-failed" is written,
  * and the run goes on with the next bundle.  The test fails only on a malformed job or an
@@ -635,13 +639,15 @@ private:
         m_name = record.name;
         m_placer = nullptr;
         m_items.clear();
+        m_pads = json();
         m_iface.m_made.clear();
 
         std::string why;
 
         try
         {
-            m_items = findPads( aBundle.at( "pads" ), why );
+            m_pads = aBundle.at( "pads" );
+            m_items = findPads( m_pads, why );
 
             if( m_items.size() < 2 && why.empty() )
                 why = "fewer than two pads found";
@@ -696,7 +702,15 @@ private:
 
                 CLOCK::time_point t0 = CLOCK::now();
                 std::string       stepWhy;
-                bool              ok = runStep( step, result, stepWhy, record );
+                bool              ok = true;
+
+                // After an accept the bundle is in the board: the board's steps still run, the
+                // bundle's are passed over, and the result says so
+                if( record.accepted && !isBoardStep( step ) )
+                    result["skipped"] = "the bundle is accepted: after an accept only the board's "
+                                        "steps (drc, unfill_zones, delete) run";
+                else
+                    ok = runStep( step, result, stepWhy, record );
 
                 result["ok"] = ok;
                 result["ms"] = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
@@ -709,7 +723,10 @@ private:
 
                 record.steps.push_back( result );
                 BOOST_TEST_MESSAGE( "BraidDrive " << m_name << " step " << index << " "
-                                    << step.dump() << ": " << ( ok ? "ok" : "FAILED: " + stepWhy ) );
+                                    << step.dump() << ": "
+                                    << ( !ok                          ? "FAILED: " + stepWhy
+                                         : result.contains( "skipped" ) ? std::string( "skipped (accepted)" )
+                                                                        : std::string( "ok" ) ) );
 
                 if( !ok )
                 {
@@ -721,9 +738,6 @@ private:
 
                     break;
                 }
-
-                if( record.accepted )
-                    break;
 
                 index++;
             }
@@ -746,10 +760,33 @@ private:
         m_records.push_back( record );
     }
 
+    /// A step on the board itself, which runs with or without a bundle in hand.
+    static bool isBoardStep( const json& aStep )
+    {
+        if( !aStep.is_object() || aStep.size() != 1 )
+            return false;
+
+        const std::string op = aStep.begin().key();
+        return op == "drc" || op == "unfill_zones" || op == "delete";
+    }
+
     /// Start the placement and draw aSpine: click its vertices, finish, edit.
     bool draw( const std::vector<VECTOR2I>& aSpine, std::string& aWhy )
     {
         PNS::SIZES_SETTINGS sizes( m_router.Sizes() );
+
+        // The pads as the router's world holds them now: a board step before this one (unfill,
+        // delete) synced the world again, which freed the items found at the bundle's start
+        m_items = findPads( m_pads, aWhy );
+
+        if( m_items.size() < 2 )
+        {
+            if( aWhy.empty() )
+                aWhy = "fewer than two pads found";
+
+            return false;
+        }
+
         m_iface.SetStartLayerFromPCBNew( m_front );
 
         if( !m_iface.ImportSizes( sizes, m_items[0], nullptr, aSpine.front() ) )
@@ -876,7 +913,19 @@ private:
         }
 
         if( op == "drc" )
+        {
+            bool refill = false;
+
+            if( arg.is_object() )
+                refill = arg.value( "refill_zones", false );
+            else if( !arg.is_boolean() )
+                throw MALFORMED( "drc is true or {\"refill_zones\": true}" );
+
+            if( refill )
+                refillZones( aResult );
+
             return drc( aResult );
+        }
 
         if( op != "snapshot" && op != "accept" && ( !m_placer || !m_placer->IsEditing() ) )
         {
@@ -1497,10 +1546,26 @@ private:
     }
 
     /// After the board changed outside the router: its connectivity and the router's world.
+    /// The world's items are new: the pads found before are gone (draw() finds them again).
     void boardChanged()
     {
         m_board->BuildConnectivity();
         m_router.SyncWorld();
+        m_items.clear();
+    }
+
+    /// Every copper zone filled again, as before a DRC in pcbnew (stale fills give false
+    /// errors).  The router's world holds no fills, so a bundle in hand is not disturbed.
+    void refillZones( json& aResult )
+    {
+        int count = 0;
+
+        for( ZONE* zone : m_board->Zones() )
+            count += zone->GetIsRuleArea() ? 0 : 1;
+
+        KI_TEST::FillZones( m_board.get() );
+        m_board->BuildConnectivity();
+        aResult["refilled_zones"] = count;
     }
 
     /// {"unfill_zones": true}: every copper zone's fill dropped, as before a refill.
@@ -1701,7 +1766,16 @@ private:
                           { "stages", (int) bundle->Windows().size() },
                           { "detours", (int) bundle->Deflections().size() },
                           { "underpasses", (int) bundle->Underpasses().size() },
-                          { "left_out", (int) bundle->FanGaps().size() } };
+                          { "left_out", (int) bundle->FanGaps().size() },
+                          { "left_out_nets", (int) [&]()
+                                                    {
+                                                        std::set<int> outNets;
+
+                                                        for( const auto& gap : bundle->FanGaps() )
+                                                            outNets.insert( gap.m_net );
+
+                                                        return outNets.size();
+                                                    }() } };
 
         json problems = json::array();
 
@@ -2385,6 +2459,7 @@ private:
     std::string               m_name;
     PNS::BRAID_PLACER*        m_placer = nullptr;
     std::vector<PNS::ITEM*>   m_items;
+    json                      m_pads;      ///< The bundle's "pads", to find them again
     PCB_LAYER_ID              m_front = F_Cu;
     std::optional<std::pair<PCB_LAYER_ID, PCB_LAYER_ID>> m_pair;
 
@@ -2487,6 +2562,148 @@ BOOST_AUTO_TEST_CASE( TrialBoardSteps )
                          drive.Records()[1].why );
     BOOST_CHECK_MESSAGE( drive.Records()[2].why.find( "no pad SW201.1#3" ) != std::string::npos,
                          drive.Records()[2].why );
+}
+
+
+/**
+ * Trial 2, finding 1: a board step (unfill_zones, delete) syncs the router's world again, which
+ * freed the pads found at the bundle's start: the spine step after it crashed.  The pads are
+ * found again when the spine is drawn.  Steps after an accept were passed over in silence: the
+ * board's steps run now (drc, refilling the zones first when asked), the bundle's are recorded
+ * as skipped.
+ */
+BOOST_AUTO_TEST_CASE( TrialBoardStepsAfter )
+{
+    BRAID_DRIVE drive;
+    runTrial( drive, "board_steps_after" );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+
+    const BUNDLE_RECORD& a = drive.Records()[0];
+
+    BOOST_CHECK_MESSAGE( a.accepted, a.why );
+    BOOST_REQUIRE_EQUAL( a.steps.size(), 6 );
+
+    for( const json& step : a.steps )
+        BOOST_CHECK_MESSAGE( step["ok"].get<bool>(), step.dump() );
+
+    BOOST_CHECK( a.steps[3].contains( "refilled_zones" ) );
+    BOOST_CHECK( a.steps[3].contains( "errors" ) );
+    BOOST_CHECK( a.steps[4].contains( "skipped" ) );
+    BOOST_CHECK( !a.steps[5].contains( "skipped" ) );
+    BOOST_CHECK( a.steps[5].contains( "zones" ) );
+}
+
+
+/**
+ * Trial 2, finding 2: "Left out: 6 nets stop where their copper ends" in a 4 net bundle: it
+ * counted the ends left out, a net left out at both counting twice.  It counts nets now, the
+ * ends beside them when there are more.  cf_leak's second bundle leaves 3 nets out at 6 ends.
+ */
+BOOST_AUTO_TEST_CASE( TrialLeftOutCountsNets )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "cf_leak" );
+
+    for( const char* name : { "first", "second", "alone" } )
+    {
+        const json snap = loadJson( out / ( std::string( name ) + ".json" ) );
+        std::set<std::string> nets;
+        std::string           line;
+
+        for( const json& gap : snap["left_out"] )
+            nets.insert( gap["net"].get<std::string>() );
+
+        for( const json& status : snap["status"] )
+        {
+            if( status["label"].get<std::string>() == "Left out" )
+                line = status["text"].get<std::string>();
+        }
+
+        BOOST_TEST_MESSAGE( name << ": " << line );
+        BOOST_CHECK_EQUAL( snap["counts"]["left_out_nets"].get<int>(), (int) nets.size() );
+
+        if( nets.empty() )
+        {
+            BOOST_CHECK( line.empty() );
+            continue;
+        }
+
+        BOOST_CHECK_LE( nets.size(), snap["nets"].size() );
+        BOOST_CHECK_EQUAL( std::atoi( line.c_str() ), (int) nets.size() );
+
+        if( nets.size() < snap["left_out"].size() )
+        {
+            BOOST_CHECK_MESSAGE( line.find( "at " + std::to_string( snap["left_out"].size() )
+                                            + " ends" ) != std::string::npos,
+                                 line );
+        }
+    }
+}
+
+
+/**
+ * Trial 2, finding 3: coldfire's BDM job, unchanged (cut-down board).  Its end pads lie in a row
+ * beside the spine's end: all four peeled off at one spot ("crowded"), and the row, as pads tied
+ * across, took the start's order, so the end fan could not reach them: 0 of 4 connected.  The
+ * crowded exits now ride to the end and the end fan takes them; a row of more than two pads keeps
+ * its order along the spine (the plan of the first trial: PST0 and PST1 dive); the fans' room
+ * cut back at an end is dropped when the bundle without it connects more.
+ */
+BOOST_AUTO_TEST_CASE( TrialRowAtTheEnd )
+{
+    BRAID_DRIVE                 drive;
+    const std::filesystem::path out = runTrial( drive, "cf_bdm" );
+    const json                  snap = loadJson( out / "final.json" );
+    std::map<double, int>       sideExitsAt;
+
+    BOOST_TEST_MESSAGE( "bdm: " << snap["connected"].dump() << ", plan "
+                        << snap["plan"]["text"].get<std::string>() );
+    BOOST_CHECK_GE( snap["connected"]["nets"].get<int>(), 1 );
+    BOOST_CHECK_EQUAL( snap["counts"]["stages"].get<int>(), 1 );
+    BOOST_CHECK_EQUAL( snap["collisions"]["total"].get<int>(), 0 );
+
+    for( const json& e : snap["exits"] )
+        BOOST_CHECK_LE( ++sideExitsAt[e["s_mm"].get<double>()], 1 );
+}
+
+
+/**
+ * Trial 2, finding 4: facing rows (D1 on the interf board, W1 on the video board) never went pad
+ * to pad, and no status line said why.  The test for facing holds there (same order, the pads'
+ * ways toward each other); other copper between the rows blocks the curves (a via of /PC-A9, a
+ * track of 14MHZOUT).  The "Facing rows" line now says what blocks them.  pads_wall is
+ * pads_board with a V1 track between J5 and J6.
+ */
+BOOST_AUTO_TEST_CASE( TrialFacingRowsSay )
+{
+    auto line =
+            []( const json& aSnap, const std::string& aLabel )
+            {
+                for( const json& status : aSnap["status"] )
+                {
+                    if( status["label"].get<std::string>() == aLabel )
+                        return status["text"].get<std::string>();
+                }
+
+                return std::string();
+            };
+
+    BRAID_DRIVE free;
+    const json  open = loadJson( runTrial( free, "facing_free" ) / "free.json" );
+
+    BOOST_CHECK( line( open, "Fanout" ).find( "facing rows: no body" ) != std::string::npos );
+    BOOST_CHECK( line( open, "Facing rows" ).empty() );
+
+    BRAID_DRIVE       walled;
+    const json        wall = loadJson( runTrial( walled, "facing_wall" ) / "wall.json" );
+    const std::string why = line( wall, "Facing rows" );
+
+    BOOST_TEST_MESSAGE( "facing rows: " << why );
+    BOOST_CHECK( line( wall, "Fanout" ).find( "facing rows: no body" ) == std::string::npos );
+    BOOST_CHECK_MESSAGE( why.find( "blocked" ) != std::string::npos
+                                 && why.find( "a track of V1" ) != std::string::npos,
+                         why );
 }
 
 

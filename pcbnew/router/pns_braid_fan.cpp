@@ -2206,6 +2206,22 @@ BRAID_FAN::RESULT BRAID_FAN::place( const NET_END& aNet, double& aStagger )
         auto                  it = m_viaSpots.find( aNet.m_net );
         std::vector<VECTOR2D> spots = it != m_viaSpots.end() ? it->second : EscapeSpots( pad );
 
+        // (trial 2, finding 3) The via fan's planned spots first, then the pad's own escape
+        // spots: a via fan whose spots are taken leaves the net no worse than without it
+        if( it != m_viaSpots.end() )
+        {
+            for( const VECTOR2D& spot : EscapeSpots( pad ) )
+            {
+                bool seen = false;
+
+                for( const VECTOR2D& s : spots )
+                    seen |= ( s - spot ).EuclideanNorm() < 1.0;
+
+                if( !seen )
+                    spots.push_back( spot );
+            }
+        }
+
         for( const VECTOR2D& v : spots )
         {
             if( !viaSpotClear( v, aNet ) )
@@ -2798,6 +2814,78 @@ void BRAID_FAN::keepPairsTogether( const std::vector<NET_END>& aNets, std::vecto
 
         if( hop.m_how == FAN_HOW::HOP )
             aResults[k] = std::move( hop );
+    }
+
+    // (trial 2, finding 5) Nor is a pair left half connected: when one of a pair reached its pad
+    // and the other did not, the one left out is placed first, then its partner beside it; when
+    // that fails too, the one left out goes through the other layer if it can, and else the
+    // pair is left out together (the status says the pair is out)
+    for( const auto& [p, n] : m_params.m_pairs )
+    {
+        if( !index.count( p ) || !index.count( n ) )
+            continue;
+
+        const size_t ip = index[p];
+        const size_t in = index[n];
+        const bool   outP = aResults[ip].m_how == FAN_HOW::NONE;
+        const bool   outN = aResults[in].m_how == FAN_HOW::NONE;
+
+        if( outP == outN )
+            continue;
+
+        const size_t missing = outP ? ip : in;
+        const size_t partner = outP ? in : ip;
+
+        auto placeWith =
+                [&]( const std::set<size_t>& aWithout )
+                {
+                    m_placed.clear();
+                    m_reserved.clear();
+
+                    for( size_t i = 0; i < aResults.size(); i++ )
+                    {
+                        if( !aWithout.count( i ) && aResults[i].m_how != FAN_HOW::NONE )
+                            m_placed.push_back( { aResults[i].m_net, aResults[i].m_pieces } );
+                    }
+                };
+
+        // The one left out first, its partner after it
+        placeWith( { missing, partner } );
+
+        double stagger = 0.0;
+        RESULT first = place( aNets[missing], stagger );
+
+        if( first.m_how != FAN_HOW::NONE )
+        {
+            m_placed.push_back( { first.m_net, first.m_pieces } );
+
+            stagger = 0.0;
+            RESULT second = place( aNets[partner], stagger );
+
+            if( second.m_how != FAN_HOW::NONE )
+            {
+                aResults[missing] = std::move( first );
+                aResults[partner] = std::move( second );
+                continue;
+            }
+        }
+
+        // Through the other layer, beside its partner as it is
+        placeWith( { missing } );
+        stagger = 0.0;
+        m_escaping = true;
+        RESULT hop = place( aNets[missing], stagger );
+        m_escaping = false;
+
+        if( hop.m_how != FAN_HOW::NONE )
+        {
+            aResults[missing] = std::move( hop );
+            continue;
+        }
+
+        // Out together
+        aResults[partner].m_how = FAN_HOW::NONE;
+        aResults[partner].m_pieces.clear();
     }
 }
 

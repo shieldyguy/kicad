@@ -831,6 +831,10 @@ public:
     /// A pad in words: "J7 pad 3 (C2)".
     wxString PadWords( const ITEM* aPad ) const { return padText( aPad ); }
 
+    /// (trial 2, finding 4) Why facing rows did not go pad to pad, in words; empty when they did
+    /// or were not tried.
+    wxString DirectWhyText() const;
+
     /// A bundle net's name by its index ("#3" when it has none).
     wxString NetName( int aIndex ) const;
 
