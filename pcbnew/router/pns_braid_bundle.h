@@ -172,6 +172,11 @@ public:
     {
         int m_trackWidth = 0;
         int m_clearance = 0;
+
+        /// (trial finding 5) A via's clearance to another bundle net's track or via, as the
+        /// rules give it; 0 (the default) is m_clearance.  The via pitch keeps it.
+        int m_viaClearance = 0;
+
         int m_viaDiameter = 0;
         int m_viaDrill = 0;
         int m_frontLayer = 0;   ///< The layer every net starts and ends on (PNS layer).

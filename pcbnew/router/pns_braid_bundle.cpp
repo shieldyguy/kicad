@@ -1416,8 +1416,9 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
     m_laneGap = std::max( m_params.m_laneGap, clearance );
     m_laneGapRaised = m_params.m_laneGap > 0 && m_params.m_laneGap < clearance;
 
+    const int viaClearance = std::max( m_params.m_viaClearance, clearance );
     const int trackPitch = width + m_laneGap + PITCH_HEADROOM;
-    const int viaPitch = std::max( m_params.m_viaDiameter + clearance, width + m_laneGap )
+    const int viaPitch = std::max( m_params.m_viaDiameter + viaClearance, width + m_laneGap )
                          + PITCH_HEADROOM;
 
     // Lane orders: across the first direction of the spine as the bundle at its widest would
@@ -1593,7 +1594,7 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
     m_lanes = (int) startOrder.size();
 
     // Keeps the motion in a stage window clear of the window's vias
-    m_lead = m_params.m_viaDiameter / 2.0 + width / 2.0 + clearance + PITCH_HEADROOM
+    m_lead = m_params.m_viaDiameter / 2.0 + width / 2.0 + viaClearance + PITCH_HEADROOM
              + std::max( 0, m_params.m_crossingLead );
     m_step = std::max( 1.0, width / 2.0 );
 

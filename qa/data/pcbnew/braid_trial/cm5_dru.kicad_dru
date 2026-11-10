@@ -1,0 +1,7 @@
+(version 1)
+(rule "dphy track spacing"
+  (condition "A.Type == 'Track' && B.Type == 'Track' && A.hasNetclass('100ohm') && B.hasNetclass('100ohm')")
+  (constraint clearance (min 0.3mm)))
+(rule "dphy width"
+  (condition "A.Type == 'Track' && A.hasNetclass('100ohm')")
+  (constraint track_width (min 0.16mm) (opt 0.18mm)))

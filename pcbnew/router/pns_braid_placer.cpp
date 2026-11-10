@@ -129,7 +129,10 @@ BRAID_PLACER::~BRAID_PLACER() = default;
 void BRAID_PLACER::UpdateSizes( const SIZES_SETTINGS& aSizes )
 {
     m_sizesWidth = aSizes.TrackWidth();
-    m_clearance = std::max( aSizes.Clearance(), aSizes.MinClearance() );
+    m_sizesClearance = std::max( aSizes.Clearance(), aSizes.MinClearance() );
+    m_clearance = m_sizesClearance;
+    m_viaClearance = m_sizesClearance;
+    m_rulesKey.clear();
     m_sizesViaDiameter = aSizes.ViaDiameter();
     m_sizesViaDrill = aSizes.ViaDrill();
     m_viaType = aSizes.ViaType();
@@ -706,6 +709,11 @@ void BRAID_PLACER::applySizes()
         m_minAnnular = bds.m_ViasMinAnnularWidth;
     }
 
+    // Each bundle net's class width, when the widths come from the net classes
+    std::map<NET_HANDLE, int> classWidths;
+    const bool                byClass = board && board->GetDesignSettings().UseNetClassTrack()
+                                        && !board->GetDesignSettings().m_TempOverrideTrackWidth;
+
     if( RULE_RESOLVER* resolver = Router() ? Router()->GetRuleResolver() : nullptr )
     {
         std::vector<NET_HANDLE> nets;
@@ -739,11 +747,43 @@ void BRAID_PLACER::applySizes()
             floorOf( CONSTRAINT_TYPE::CT_WIDTH, &track, m_minWidth );
             floorOf( CONSTRAINT_TYPE::CT_VIA_DIAMETER, &via, m_minViaDiameter );
             floorOf( CONSTRAINT_TYPE::CT_VIA_HOLE, &via, m_minViaDrill );
+
+            // As the router's own sizes take a net class's width (ImportSizes)
+            if( byClass
+                && resolver->QueryConstraint( CONSTRAINT_TYPE::CT_WIDTH, &track, nullptr, m_layer,
+                                              &constraint ) )
+            {
+                classWidths[net] = std::max( board->GetDesignSettings().m_TrackMinWidth,
+                                             constraint.m_Value.PinnedOpt() );
+            }
         }
+    }
+
+    // (trial finding 3) Nets of several classes: each is drawn at its own class's width and
+    // the lanes are spaced for the widest; nets of one class all take the sizes' width
+    m_netWidths.clear();
+
+    const bool everyNet = std::all_of( m_bundlePads.begin(), m_bundlePads.end(),
+                                       [&]( const BUNDLE_PAD& aPad )
+                                       {
+                                           return classWidths.count( aPad.m_net ) > 0;
+                                       } );
+
+    if( everyNet && !classWidths.empty() )
+    {
+        auto [narrowest, widest] = std::minmax_element(
+                classWidths.begin(), classWidths.end(),
+                []( const auto& aA, const auto& aB ) { return aA.second < aB.second; } );
+
+        if( narrowest->second != widest->second )
+            m_netWidths = classWidths;
     }
 
     // As asked, raised to the rules; else the sizes'
     m_width = m_widthAsked > 0 ? std::max( m_widthAsked, m_minWidth ) : m_sizesWidth;
+
+    for( const auto& [net, width] : m_netWidths )
+        m_width = m_widthAsked > 0 ? m_width : std::max( m_width, width );
     m_viaDrill = m_viaDrillAsked > 0 ? std::max( m_viaDrillAsked, m_minViaDrill )
                                      : m_sizesViaDrill;
     m_viaDiameter = m_viaDiameterAsked > 0 ? std::max( m_viaDiameterAsked, m_minViaDiameter )
@@ -758,6 +798,95 @@ void BRAID_PLACER::applySizes()
 }
 
 
+int BRAID_PLACER::NetTrackWidth( NET_HANDLE aNet ) const
+{
+    auto it = m_netWidths.find( aNet );
+
+    return MixedWidths() && it != m_netWidths.end() ? it->second : m_width;
+}
+
+
+void BRAID_PLACER::rulesBetweenNets( const LAYERS& aLayers )
+{
+    std::vector<intptr_t> key = { aLayers.m_front, aLayers.m_other, aLayers.m_viaLayers.Start(),
+                                  aLayers.m_viaLayers.End(), m_sizesClearance, m_viaDiameter,
+                                  m_viaDrill };
+
+    for( const BUNDLE_PAD& pad : m_bundlePads )
+        key.push_back( reinterpret_cast<intptr_t>( pad.m_net ) );
+
+    if( key == m_rulesKey )
+        return;
+
+    m_rulesKey = std::move( key );
+    m_clearance = m_sizesClearance;
+    m_viaClearance = m_sizesClearance;
+
+    RULE_RESOLVER* resolver = Router() ? Router()->GetRuleResolver() : nullptr;
+
+    if( !resolver )
+        return;
+
+    std::vector<NET_HANDLE> nets;
+
+    for( const BUNDLE_PAD& pad : m_bundlePads )
+    {
+        if( std::find( nets.begin(), nets.end(), pad.m_net ) == nets.end() )
+            nets.push_back( pad.m_net );
+    }
+
+    // QueryConstraint, not Clearance(): the latter caches temporary items by their address
+    auto raise =
+            [&]( const ITEM* aA, const ITEM* aB, int aLayer, int& aValue )
+            {
+                CONSTRAINT constraint;
+
+                if( resolver->QueryConstraint( CONSTRAINT_TYPE::CT_CLEARANCE, aA, aB, aLayer,
+                                               &constraint )
+                    && constraint.m_Value.HasMin() )
+                {
+                    aValue = std::max( aValue, constraint.m_Value.Min() );
+                }
+            };
+
+    for( size_t i = 0; i < nets.size(); i++ )
+    {
+        for( size_t j = 0; j < nets.size(); j++ )
+        {
+            if( i == j )
+                continue;
+
+            VIA via( VECTOR2I(), aLayers.m_viaLayers, m_viaDiameter, m_viaDrill, nets[i],
+                     aLayers.m_viaType );
+            VIA other( VECTOR2I(), aLayers.m_viaLayers, m_viaDiameter, m_viaDrill, nets[j],
+                       aLayers.m_viaType );
+
+            for( int layer : { aLayers.m_front, aLayers.m_other } )
+            {
+                SEGMENT a( SEG( VECTOR2I(), VECTOR2I() ), nets[i] );
+                SEGMENT b( SEG( VECTOR2I(), VECTOR2I() ), nets[j] );
+
+                a.SetLayer( layer );
+                a.SetWidth( m_width );
+                b.SetLayer( layer );
+                b.SetWidth( m_width );
+
+                if( i < j )
+                {
+                    raise( &a, &b, layer, m_clearance );
+                    raise( &via, &other, layer, m_viaClearance );
+                }
+
+                raise( &via, &b, layer, m_viaClearance );
+            }
+        }
+    }
+
+    BRAID_TRACE( wxT( "clearances between the bundle nets: tracks %d, vias %d (sizes' %d)" ),
+                 m_clearance, m_viaClearance, m_sizesClearance );
+}
+
+
 wxString BRAID_PLACER::sizesText() const
 {
     auto mm =
@@ -768,11 +897,24 @@ wxString BRAID_PLACER::sizesText() const
 
     wxString text = wxString::Format( _( "tracks %s mm" ), mm( m_width ) );
 
-    if( m_widthAsked > 0 && m_width != m_widthAsked )
+    if( MixedWidths() )
+    {
+        int narrowest = m_width;
+
+        for( const auto& [net, width] : m_netWidths )
+            narrowest = std::min( narrowest, width );
+
+        text = wxString::Format( _( "tracks %s to %s mm (each net its class's; spaced for the "
+                                    "widest)" ),
+                                 mm( narrowest ), mm( m_width ) );
+    }
+    else if( m_widthAsked > 0 && m_width != m_widthAsked )
         text += wxT( " " ) + wxString::Format( _( "(%s mm asked: the rules' minimum is %s mm)" ),
                                                mm( m_widthAsked ), mm( m_minWidth ) );
     else if( m_widthAsked == 0 )
         text += wxT( " " ) + _( "(the net class's)" );
+    else if( !m_netWidths.empty() )
+        text += wxT( " " ) + _( "(asked: every net, though their classes differ)" );
 
     text += wxT( "; " ) + wxString::Format( _( "vias %s / %s mm" ), mm( m_viaDiameter ),
                                             mm( m_viaDrill ) );
@@ -1968,6 +2110,9 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     if( starts.empty() )
         return;
 
+    // The rules between the bundle nets on these layers: the lane gap's and the vias' least
+    rulesBetweenNets( layers );
+
     // Cached answers hold while nothing a probe depends on has changed
     PROBE_CONTEXT context;
     context.m_width = m_width;
@@ -1987,6 +2132,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     BRAID_BUNDLE::PARAMS params;
     params.m_trackWidth = m_width;
     params.m_clearance = m_clearance;
+    params.m_viaClearance = m_viaClearance;
     params.m_viaDiameter = m_viaDiameter;
     params.m_viaDrill = m_viaDrill;
     params.m_frontLayer = layers.m_front;
@@ -2225,7 +2371,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
             LINE line;
             line.SetNet( net );
             line.SetLayer( piece.m_layer );
-            line.SetWidth( m_width );
+            line.SetWidth( NetTrackWidth( net ) );
             line.SetShape( piece.m_line );
             m_bundleLines.push_back( line );
         }
@@ -2663,7 +2809,7 @@ void BRAID_PLACER::countCollisions() const
             for( int k = 0; k < line.SegmentCount(); k++ )
             {
                 std::unique_ptr<SEGMENT> item = std::make_unique<SEGMENT>( line.CSegment( k ), net );
-                item->SetWidth( m_width );
+                item->SetWidth( NetTrackWidth( net ) );
                 item->SetLayer( piece.m_layer );
 
                 ITEM* raw = item.get();
@@ -2833,7 +2979,7 @@ bool BRAID_PLACER::commitBundle( bool aWithHead )
             LINE line;
             line.SetNet( net );
             line.SetLayer( piece.m_layer );
-            line.SetWidth( m_width );
+            line.SetWidth( NetTrackWidth( net ) );
             line.SetShape( piece.m_line );
             m_branch->Add( line );
         }
