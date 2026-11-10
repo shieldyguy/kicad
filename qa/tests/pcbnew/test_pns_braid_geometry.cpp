@@ -2024,5 +2024,70 @@ BOOST_AUTO_TEST_CASE( PureBuildsChild )
 }
 
 
+/**
+ * What a rebuild costs (problem 5 of the robustness round): band A's first 120 stress spines,
+ * each built once as the stress test builds them, must average no more than the staircase fans
+ * did before the curved ones came (33 ms), and none take a frame of 100 ms or more.  The
+ * slowest three are built twice more and judged on their best (the machine is shared: a spike
+ * of its own is not the bundle's).  Before: 70 ms mean, the worst over a second (fan walks of
+ * 70 ms and more, each up to three per fan).
+ */
+BOOST_AUTO_TEST_CASE( BandARebuildBudget )
+{
+    using CLOCK = std::chrono::steady_clock;
+
+    setUp();
+
+    PNS::BRAID_PLACER*          placer = begin( wxT( "J1" ), wxT( "J2" ) );
+    const std::vector<VECTOR2I> holes = throughCopper();
+    RNG                         rng( 20261109u + 'A' );
+    const int                   SPINES = 120;
+
+    std::vector<std::pair<double, std::vector<VECTOR2I>>> timed;
+    double                                                total = 0.0;
+
+    for( int i = 0; i < SPINES; i++ )
+    {
+        const std::vector<VECTOR2I> spine = stressSpine( rng, i, m_spineStart, m_spineEnd, holes );
+        CLOCK::time_point           t0 = CLOCK::now();
+
+        BOOST_REQUIRE( placer->SetSpine( spine ) );
+
+        const double ms = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+        total += ms;
+        timed.emplace_back( ms, spine );
+    }
+
+    std::sort( timed.begin(), timed.end(),
+               []( const auto& aA, const auto& aB ) { return aA.first > aB.first; } );
+
+    double worst = 0.0;
+
+    for( size_t k = 0; k < 3 && k < timed.size(); k++ )
+    {
+        double best = timed[k].first;
+
+        for( int again = 0; again < 2; again++ )
+        {
+            BOOST_REQUIRE( placer->SetSpine( { m_spineStart, m_spineEnd } ) );
+
+            CLOCK::time_point t0 = CLOCK::now();
+            BOOST_REQUIRE( placer->SetSpine( timed[k].second ) );
+            best = std::min( best, std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count() );
+        }
+
+        worst = std::max( worst, best );
+    }
+
+    BOOST_TEST_MESSAGE( "band A rebuilds: " << total / SPINES << " ms mean over " << SPINES
+                        << " spines, the slowest " << worst << " ms" );
+    BOOST_CHECK_LE( total / SPINES, 33.0 );
+    BOOST_CHECK_LT( worst, 100.0 );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()
 

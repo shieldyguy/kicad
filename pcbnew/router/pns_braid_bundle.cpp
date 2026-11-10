@@ -949,6 +949,18 @@ std::vector<VECTOR2D> cutSpine( const std::vector<VECTOR2D>& aPts, double aS0, d
 }
 
 
+/// Whether arclength aS lies on a chord of a rounded corner (aOnArc per segment of aCum).
+bool onArc( const std::vector<double>& aCum, const std::vector<bool>& aOnArc, double aS )
+{
+    if( aCum.size() < 2 || aOnArc.empty() )
+        return false;
+
+    const int j = segmentAt( aCum, aS );
+
+    return j >= 0 && j < (int) aOnArc.size() && aOnArc[j];
+}
+
+
 /**
  * aSeg cut to aBox (Liang-Barsky); false when none of it is inside.  A fan only meets the
  * copper near it, and a long lane cut to the fan's region is the same there however far away it
@@ -1992,6 +2004,9 @@ std::set<int> BRAID_BUNDLE::buildFans( const std::vector<PAD_END>& aStart,
         key.Add( shape.m_walkSteps );
         key.Add( shape.m_walkHulls );
         key.Add( KiROUND( shape.m_walkLength * 1e6 ) );
+        key.Add( shape.m_walkMargin );
+        key.Add( shape.m_walkShortcuts );
+        key.Add( shape.m_walkTolerance );
 
         for( const BRAID_FAN::NET_END& net : nets )
         {
@@ -2929,7 +2944,11 @@ bool BRAID_BUNDLE::blockedBoth( const PATH& aPath, double aS0, double aS1, doubl
         bool front = false;
         bool back = false;
 
-        for( int half = 0; half <= 2 * ( m_lanes - 1 ); half++ )
+        // Every lane and half lane, as in the body; on an arc the lanes only (as there)
+        const int every =
+                onArc( aPath.m_cum, aPath.m_onArc, ( cuts[c] + cuts[c + 1] ) / 2.0 ) ? 2 : 1;
+
+        for( int half = 0; half <= 2 * ( m_lanes - 1 ); half += every )
         {
             const SEG seg( toGrid( aPath.PointAt( cuts[c], offsetOf( half / 2.0, cuts[c] ) + aShift ) ),
                            toGrid( aPath.PointAt( cuts[c + 1],
@@ -3082,8 +3101,10 @@ bool BRAID_BUNDLE::cellBlocked( double aA, double aB, int aLayer )
     }
 
     // In the body any net may ride any lane, and lanes move inside stage windows: every lane
-    // and half lane, every copper.  On a ramp no lane moves across: the lanes only.
-    const int every = inRamp( ( aA + aB ) / 2.0 ) ? 2 : 1;
+    // and half lane, every copper.  On a ramp no lane moves across, nor on a corner's arc (the
+    // windows stand on straights only): the lanes only.
+    const double mid = ( aA + aB ) / 2.0;
+    const int    every = ( inRamp( mid ) || onArc( m_sp.m_cum, m_sp.m_onArc, mid ) ) ? 2 : 1;
 
     for( int half = 0; half <= 2 * ( m_lanes - 1 ); half += every )
     {

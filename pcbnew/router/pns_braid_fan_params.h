@@ -146,6 +146,19 @@ struct BRAID_FAN_PARAMS
 
     /// A walk that grows longer than this many times the path it started from is given up.
     double m_walkLength = 10.0;
+
+    /// The walk sees the bundle's copper within this far of the path it starts from (IU: 2 mm).
+    int m_walkMargin = 2000000;
+
+    /// A walked path is straightened where a shortcut is clear: at most this many tried.
+    int m_walkShortcuts = 24;
+
+    /**
+     * The walk sees the bundle's tracks simplified within this (IU: 10 micrometres) and that much
+     * wider each side: a curve's many short chords become a few.  The walked path is checked
+     * against the copper as it is.
+     */
+    int m_walkTolerance = 10000;
 };
 
 } // namespace PNS

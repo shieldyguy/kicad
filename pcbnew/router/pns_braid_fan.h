@@ -20,6 +20,7 @@
 #ifndef __PNS_BRAID_FAN_H
 #define __PNS_BRAID_FAN_H
 
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -235,6 +236,14 @@ private:
     std::vector<FAN_PATH> paths( const VECTOR2D& aFrom, const VECTOR2D& aTarget,
                                   const VECTOR2D& aExit, double aTmin, double aSFirst,
                                   bool aPrimaryOnly, bool aFromVia = false ) const;
+
+    /**
+     * As paths(), handing each candidate to aVisit as soon as it is drawn, the next drawn only
+     * while aVisit returns false.  True when aVisit took one.
+     */
+    bool visitPaths( const VECTOR2D& aFrom, const VECTOR2D& aTarget, const VECTOR2D& aExit,
+                     double aTmin, double aSFirst, bool aPrimaryOnly, bool aFromVia,
+                     const std::function<bool( FAN_PATH& )>& aVisit ) const;
 
     RESULT place( const NET_END& aNet, double& aStagger );
 
