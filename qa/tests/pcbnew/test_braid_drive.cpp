@@ -121,6 +121,10 @@
  *           {"accept": true}
  *         ] } ] }
  *
+ * The board's own steps ({"unfill_zones": true}, {"delete": {...}}, {"drc": true} or
+ * {"drc": {"refill_zones": true}}) go before the spine or after the accept (drc anywhere); after
+ * an accept only they run, any other step is recorded as skipped.
+ *
  * A step that fails (a bad index, a closed regroup option, a refused accept, a step before the
  * spine) is recorded with its reason in status.json, a snapshot "<bundle>-failed" is written,
  * and the run goes on with the next bundle.  The test fails only on a malformed job or an
@@ -635,13 +639,15 @@ private:
         m_name = record.name;
         m_placer = nullptr;
         m_items.clear();
+        m_pads = json();
         m_iface.m_made.clear();
 
         std::string why;
 
         try
         {
-            m_items = findPads( aBundle.at( "pads" ), why );
+            m_pads = aBundle.at( "pads" );
+            m_items = findPads( m_pads, why );
 
             if( m_items.size() < 2 && why.empty() )
                 why = "fewer than two pads found";
@@ -696,7 +702,15 @@ private:
 
                 CLOCK::time_point t0 = CLOCK::now();
                 std::string       stepWhy;
-                bool              ok = runStep( step, result, stepWhy, record );
+                bool              ok = true;
+
+                // After an accept the bundle is in the board: the board's steps still run, the
+                // bundle's are passed over, and the result says so
+                if( record.accepted && !isBoardStep( step ) )
+                    result["skipped"] = "the bundle is accepted: after an accept only the board's "
+                                        "steps (drc, unfill_zones, delete) run";
+                else
+                    ok = runStep( step, result, stepWhy, record );
 
                 result["ok"] = ok;
                 result["ms"] = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
@@ -709,7 +723,10 @@ private:
 
                 record.steps.push_back( result );
                 BOOST_TEST_MESSAGE( "BraidDrive " << m_name << " step " << index << " "
-                                    << step.dump() << ": " << ( ok ? "ok" : "FAILED: " + stepWhy ) );
+                                    << step.dump() << ": "
+                                    << ( !ok                          ? "FAILED: " + stepWhy
+                                         : result.contains( "skipped" ) ? std::string( "skipped (accepted)" )
+                                                                        : std::string( "ok" ) ) );
 
                 if( !ok )
                 {
@@ -721,9 +738,6 @@ private:
 
                     break;
                 }
-
-                if( record.accepted )
-                    break;
 
                 index++;
             }
@@ -746,10 +760,33 @@ private:
         m_records.push_back( record );
     }
 
+    /// A step on the board itself, which runs with or without a bundle in hand.
+    static bool isBoardStep( const json& aStep )
+    {
+        if( !aStep.is_object() || aStep.size() != 1 )
+            return false;
+
+        const std::string op = aStep.begin().key();
+        return op == "drc" || op == "unfill_zones" || op == "delete";
+    }
+
     /// Start the placement and draw aSpine: click its vertices, finish, edit.
     bool draw( const std::vector<VECTOR2I>& aSpine, std::string& aWhy )
     {
         PNS::SIZES_SETTINGS sizes( m_router.Sizes() );
+
+        // The pads as the router's world holds them now: a board step before this one (unfill,
+        // delete) synced the world again, which freed the items found at the bundle's start
+        m_items = findPads( m_pads, aWhy );
+
+        if( m_items.size() < 2 )
+        {
+            if( aWhy.empty() )
+                aWhy = "fewer than two pads found";
+
+            return false;
+        }
+
         m_iface.SetStartLayerFromPCBNew( m_front );
 
         if( !m_iface.ImportSizes( sizes, m_items[0], nullptr, aSpine.front() ) )
@@ -876,7 +913,19 @@ private:
         }
 
         if( op == "drc" )
+        {
+            bool refill = false;
+
+            if( arg.is_object() )
+                refill = arg.value( "refill_zones", false );
+            else if( !arg.is_boolean() )
+                throw MALFORMED( "drc is true or {\"refill_zones\": true}" );
+
+            if( refill )
+                refillZones( aResult );
+
             return drc( aResult );
+        }
 
         if( op != "snapshot" && op != "accept" && ( !m_placer || !m_placer->IsEditing() ) )
         {
@@ -1491,10 +1540,26 @@ private:
     }
 
     /// After the board changed outside the router: its connectivity and the router's world.
+    /// The world's items are new: the pads found before are gone (draw() finds them again).
     void boardChanged()
     {
         m_board->BuildConnectivity();
         m_router.SyncWorld();
+        m_items.clear();
+    }
+
+    /// Every copper zone filled again, as before a DRC in pcbnew (stale fills give false
+    /// errors).  The router's world holds no fills, so a bundle in hand is not disturbed.
+    void refillZones( json& aResult )
+    {
+        int count = 0;
+
+        for( ZONE* zone : m_board->Zones() )
+            count += zone->GetIsRuleArea() ? 0 : 1;
+
+        KI_TEST::FillZones( m_board.get() );
+        m_board->BuildConnectivity();
+        aResult["refilled_zones"] = count;
     }
 
     /// {"unfill_zones": true}: every copper zone's fill dropped, as before a refill.
@@ -2356,6 +2421,7 @@ private:
     std::string               m_name;
     PNS::BRAID_PLACER*        m_placer = nullptr;
     std::vector<PNS::ITEM*>   m_items;
+    json                      m_pads;      ///< The bundle's "pads", to find them again
     PCB_LAYER_ID              m_front = F_Cu;
     std::optional<std::pair<PCB_LAYER_ID, PCB_LAYER_ID>> m_pair;
 
@@ -2458,6 +2524,36 @@ BOOST_AUTO_TEST_CASE( TrialBoardSteps )
                          drive.Records()[1].why );
     BOOST_CHECK_MESSAGE( drive.Records()[2].why.find( "no pad SW201.1#3" ) != std::string::npos,
                          drive.Records()[2].why );
+}
+
+
+/**
+ * Trial 2, finding 1: a board step (unfill_zones, delete) syncs the router's world again, which
+ * freed the pads found at the bundle's start: the spine step after it crashed.  The pads are
+ * found again when the spine is drawn.  Steps after an accept were passed over in silence: the
+ * board's steps run now (drc, refilling the zones first when asked), the bundle's are recorded
+ * as skipped.
+ */
+BOOST_AUTO_TEST_CASE( TrialBoardStepsAfter )
+{
+    BRAID_DRIVE drive;
+    runTrial( drive, "board_steps_after" );
+
+    BOOST_REQUIRE_EQUAL( drive.Records().size(), 1 );
+
+    const BUNDLE_RECORD& a = drive.Records()[0];
+
+    BOOST_CHECK_MESSAGE( a.accepted, a.why );
+    BOOST_REQUIRE_EQUAL( a.steps.size(), 6 );
+
+    for( const json& step : a.steps )
+        BOOST_CHECK_MESSAGE( step["ok"].get<bool>(), step.dump() );
+
+    BOOST_CHECK( a.steps[3].contains( "refilled_zones" ) );
+    BOOST_CHECK( a.steps[3].contains( "errors" ) );
+    BOOST_CHECK( a.steps[4].contains( "skipped" ) );
+    BOOST_CHECK( !a.steps[5].contains( "skipped" ) );
+    BOOST_CHECK( a.steps[5].contains( "zones" ) );
 }
 
 
