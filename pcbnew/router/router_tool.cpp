@@ -1880,6 +1880,15 @@ bool ROUTER_TOOL::prepareInteractive( VECTOR2D aStartPosition )
                              settings->m_uniformPitch ? 1 : 0 );
             }
 
+            // The words show lengths in the frame's units, as they are when shown
+            placer->SetLengthText(
+                    [this]( double aIU, int aMmDigits )
+                    {
+                        return PNS::BRAID_PLACER::LengthIn( frame() ? frame()->GetUserUnits()
+                                                                    : EDA_UNITS::MM,
+                                                            aIU, aMmDigits );
+                    } );
+
             placer->SetBundlePads( pads );
 
             // Edited again: straight into editing, the spine and everything on it as accepted

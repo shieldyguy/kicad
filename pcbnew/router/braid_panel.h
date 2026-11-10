@@ -21,6 +21,7 @@
 #define BRAID_PANEL_H
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -30,6 +31,8 @@
 #include <wx/scrolwin.h>
 #include <wx/timer.h>
 
+#include <eda_units.h>
+
 class EDA_DRAW_FRAME;
 class wxButton;
 class wxCheckBox;
@@ -38,6 +41,8 @@ class wxSlider;
 class wxSpinCtrlDouble;
 class wxSpinDoubleEvent;
 class wxStaticText;
+class wxTextCtrl;
+class UNIT_BINDER;
 
 namespace PNS
 {
@@ -90,6 +95,13 @@ struct BRAID_PARAM
 
 /// The braid panel's parameters, in the order shown.
 const std::vector<BRAID_PARAM>& BraidParams();
+
+/**
+ * The step of a length (the arrow keys on it) in aUnits, in internal units: the parameter's
+ * own step in mm (aStepMm); in mils or inches a round step there, whole mils, or half a mil
+ * for a fine one, a thousandth or half a thousandth of an inch.
+ */
+long long BraidLengthStep( EDA_UNITS aUnits, double aStepMm );
 
 /// A control of the braid panel moved: what it asks of the bundle.
 struct BRAID_PANEL_CHANGE
@@ -197,7 +209,14 @@ public:
 private:
     struct ROW
     {
-        wxSpinCtrlDouble* m_spin = nullptr;
+        ROW();
+        ROW( ROW&& );
+        ~ROW();
+
+        wxSpinCtrlDouble* m_spin = nullptr;    ///< COUNT.
+        wxTextCtrl*       m_text = nullptr;    ///< LENGTH, in the frame's units (m_binder).
+        std::unique_ptr<UNIT_BINDER> m_binder; ///< LENGTH: the frame's units, typed units.
+        double            m_floorMm = 0.0;     ///< The rules' floor last shown, in mm.
         wxSlider*         m_slider = nullptr;
         wxCheckBox*       m_check = nullptr;
         wxChoice*         m_choice = nullptr;
@@ -220,6 +239,17 @@ private:
 
     /// The groups opened or closed, or labels grew: the scrolled area follows.
     void relayout();
+
+    /// The frame's units changed (or at first): floors and reset tips in them.
+    void relabel();
+
+    /// A length typed (Enter, or the focus left it) or stepped: sent when it changed.
+    void sendLength( int aParam, bool aInRun );
+
+    /// The row whose control (or a part of it) aWindow is, or -1.
+    int rowOf( wxWindow* aWindow ) const;
+
+    void onUnitsChanged( wxCommandEvent& aEvent );
 
     void onCharHook( wxKeyEvent& aEvent );
     void onRunTimer( wxTimerEvent& aEvent );

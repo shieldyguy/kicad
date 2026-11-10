@@ -3065,6 +3065,77 @@ BOOST_AUTO_TEST_CASE( BraidShapeSettingsRoundTripThroughProject )
 
 
 /**
+ * Lengths in the frame's units: the words (Status()) and the panel's floors show a length in mm,
+ * mils or inches with the unit; what they print parses back to the same length, as a typed
+ * value with units does ("8mil", "0.2mm") whatever the units shown; the arrow keys step a
+ * length in round steps of the units shown.  Millimetres by default, as before.
+ */
+BOOST_AUTO_TEST_CASE( LengthsInTheFramesUnits )
+{
+    using PLACER = PNS::BRAID_PLACER;
+
+    const int eightMils = pcbIUScale.mmToIU( 8 * 0.0254 );
+
+    BOOST_CHECK_EQUAL( PLACER::LengthIn( EDA_UNITS::MM, pcbIUScale.mmToIU( 0.2 ), 3 ),
+                       wxT( "0.200 mm" ) );
+    BOOST_CHECK_EQUAL( PLACER::LengthIn( EDA_UNITS::MILS, eightMils, 3 ), wxT( "8.0 mils" ) );
+    BOOST_CHECK_EQUAL( PLACER::LengthIn( EDA_UNITS::MILS, pcbIUScale.mmToIU( 2.0 ), 1 ),
+                       wxT( "79 mils" ) );
+    BOOST_CHECK_EQUAL( PLACER::LengthIn( EDA_UNITS::INCH, eightMils, 3 ), wxT( "0.0080 in" ) );
+
+    // Printed, then read back (as typed into the panel): the same length
+    using EDA_UNIT_UTILS::UI::ValueFromString;
+
+    for( EDA_UNITS units : { EDA_UNITS::MM, EDA_UNITS::MILS, EDA_UNITS::INCH } )
+    {
+        for( int iu : { eightMils, pcbIUScale.mmToIU( 0.2 ), pcbIUScale.mmToIU( 1.27 ) } )
+        {
+            const wxString text = PLACER::LengthIn( units, iu, 3 );
+            const long long back = ValueFromString( pcbIUScale, units, text );
+
+            // To the digits shown: a tenth of a mil, a micrometre, a tenth of a thousandth
+            BOOST_CHECK_MESSAGE( std::abs( back - iu ) <= pcbIUScale.mmToIU( 0.0013 ),
+                                 text << " reads back as " << back << ", not " << iu );
+        }
+    }
+
+    // Typed with units: the units typed win over the units shown
+    BOOST_CHECK_EQUAL( ValueFromString( pcbIUScale, EDA_UNITS::MM, wxT( "8mil" ) ), eightMils );
+    BOOST_CHECK_EQUAL( ValueFromString( pcbIUScale, EDA_UNITS::MILS, wxT( "8" ) ), eightMils );
+    BOOST_CHECK_EQUAL( ValueFromString( pcbIUScale, EDA_UNITS::MILS, wxT( "0.2mm" ) ),
+                       pcbIUScale.mmToIU( 0.2 ) );
+
+    // Steps: the parameter's in mm; whole or half mils; thousandths or half of one
+    const int halfMil = pcbIUScale.mmToIU( 0.0127 );
+
+    BOOST_CHECK_EQUAL( BraidLengthStep( EDA_UNITS::MM, 0.005 ), pcbIUScale.mmToIU( 0.005 ) );
+    BOOST_CHECK_EQUAL( BraidLengthStep( EDA_UNITS::MILS, 0.005 ), halfMil );
+    BOOST_CHECK_EQUAL( BraidLengthStep( EDA_UNITS::MILS, 0.05 ), 4 * halfMil );
+    BOOST_CHECK_EQUAL( BraidLengthStep( EDA_UNITS::MILS, 0.5 ), 40 * halfMil );
+    BOOST_CHECK_EQUAL( BraidLengthStep( EDA_UNITS::INCH, 0.005 ), halfMil );
+
+    // The words in mils, when the tool says so; in mm by default
+    setUp();
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J3" ), wxT( "J4" ) );
+    BOOST_REQUIRE( placer->SetLaneGap( pcbIUScale.mmToIU( 20 * 0.0254 ) ) );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Spacing" ), wxT( "lane gap 0.508 mm" ) ) );
+
+    placer->SetLengthText(
+            []( double aIU, int aMmDigits )
+            {
+                return PLACER::LengthIn( EDA_UNITS::MILS, aIU, aMmDigits );
+            } );
+
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Spacing" ), wxT( "lane gap 20.0 mils" ) ) );
+    BOOST_CHECK( braidStatusSays( placer, wxT( "Sizes" ), wxT( " mils" ) ) );
+    BOOST_CHECK( !braidStatusSays( placer, wxT( "Sizes" ), wxT( " mm" ) ) );
+
+    m_router.StopRouting();
+}
+
+
+/**
  * The braid panel's changes reach the bundle at once, through the path the panel uses
  * (BRAID_PANEL_LINK, BRAID_PANEL_APPLY): delivered while the routing loop waits, a change is run
  * straight away (not queued for the next canvas event), the bundle is rebuilt with it and the

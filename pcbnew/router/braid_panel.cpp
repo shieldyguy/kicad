@@ -33,12 +33,15 @@
 #include <wx/slider.h>
 #include <wx/spinctrl.h>
 #include <wx/stattext.h>
+#include <wx/textctrl.h>
 #include <wx/textentry.h>
 #include <wx/utils.h>
 
 #include <base_units.h>
 #include <class_draw_panel_gal.h>
 #include <eda_draw_frame.h>
+#include <ui_events.h>
+#include <widgets/unit_binder.h>
 
 #include "braid_trace.h"
 #include "pns_braid_placer.h"
@@ -436,6 +439,39 @@ const std::vector<BRAID_PARAM>& BraidParams()
 }
 
 
+long long BraidLengthStep( EDA_UNITS aUnits, double aStepMm )
+{
+    switch( aUnits )
+    {
+    case EDA_UNITS::MILS:
+    {
+        // Whole mils; half a mil for a step finer than a mil
+        const double mils = aStepMm / 0.0254;
+        const double step = mils < 1.0 ? 0.5 : std::round( mils );
+
+        return KiROUND( step * 0.0254 * pcbIUScale.IU_PER_MM );
+    }
+
+    case EDA_UNITS::INCH:
+    {
+        // Thousandths; half of one for a step finer than a thousandth
+        const double thou = aStepMm / 0.0254;
+        const double step = thou < 1.0 ? 0.5 : std::round( thou );
+
+        return KiROUND( step * 0.0254 * pcbIUScale.IU_PER_MM );
+    }
+
+    default:
+        return KiROUND( aStepMm * pcbIUScale.IU_PER_MM );
+    }
+}
+
+
+BRAID_PANEL::ROW::ROW() = default;
+BRAID_PANEL::ROW::ROW( ROW&& ) = default;
+BRAID_PANEL::ROW::~ROW() = default;
+
+
 BRAID_PANEL_APPLY::OUTCOME BRAID_PANEL_APPLY::Apply( PNS::BRAID_PLACER&        aPlacer,
                                                      const BRAID_PANEL_CHANGE& aChange )
 {
@@ -540,11 +576,19 @@ BRAID_PANEL::BRAID_PANEL( wxWindow* aParent, EDA_DRAW_FRAME* aFrame ) :
 
     Bind( wxEVT_CHAR_HOOK, &BRAID_PANEL::onCharHook, this );
     Bind( wxEVT_TIMER, &BRAID_PANEL::onRunTimer, this, m_runTimer.GetId() );
+
+    // The frame's units changed: the floors and tips follow (the lengths' binders follow
+    // on their own)
+    if( m_frame )
+        m_frame->Bind( EDA_EVT_UNITS_CHANGED, &BRAID_PANEL::onUnitsChanged, this );
 }
 
 
 BRAID_PANEL::~BRAID_PANEL()
 {
+    if( m_frame )
+        m_frame->Unbind( EDA_EVT_UNITS_CHANGED, &BRAID_PANEL::onUnitsChanged, this );
+
     m_runTimer.Stop();
 }
 
@@ -618,13 +662,37 @@ void BRAID_PANEL::build()
         switch( param.m_kind )
         {
         case KIND::LENGTH:
+            // In the frame's units; typed with units too ("8mil", "0.2mm"); the arrow keys step
+            row.m_text = new wxTextCtrl( panel, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                         wxSize( FromDIP( 90 ), -1 ), wxTE_PROCESS_ENTER );
+            row.m_text->Bind( wxEVT_TEXT_ENTER,
+                              [this, i]( wxCommandEvent& )
+                              {
+                                  if( m_syncing )
+                                      return;
+
+                                  // Typed and entered: the value now, the keys back
+                                  sendLength( i, false );
+                                  giveBackFocus( true );
+                              } );
+            row.m_text->Bind( wxEVT_KILL_FOCUS,
+                              [this, i]( wxFocusEvent& aEvent )
+                              {
+                                  aEvent.Skip();
+
+                                  if( !m_syncing )
+                                      CallAfter( [this, i]() { sendLength( i, false ); } );
+                              } );
+            control = row.m_text;
+            break;
+
         case KIND::COUNT:
             row.m_spin = new wxSpinCtrlDouble( panel, wxID_ANY, wxEmptyString, wxDefaultPosition,
                                                wxSize( FromDIP( 90 ), -1 ),
                                                wxSP_ARROW_KEYS | wxTE_PROCESS_ENTER,
                                                param.m_min, param.m_max, param.m_min,
                                                param.m_step );
-            row.m_spin->SetDigits( param.m_kind == KIND::COUNT ? 0 : 3 );
+            row.m_spin->SetDigits( 0 );
             row.m_spin->Bind( wxEVT_SPINCTRLDOUBLE,
                               [this, i]( wxSpinDoubleEvent& aEvent )
                               {
@@ -756,6 +824,13 @@ void BRAID_PANEL::build()
         row.m_value = new wxStaticText( panel, wxID_ANY, param.m_unit );
         grid->Add( row.m_value, 0, wxALIGN_CENTER_VERTICAL );
 
+        // A length: the frame's units, following a change of them (the unit label too)
+        if( param.m_kind == KIND::LENGTH )
+        {
+            row.m_binder = std::make_unique<UNIT_BINDER>( m_frame, nullptr, row.m_text,
+                                                          row.m_value, true, false );
+        }
+
         row.m_floor = new wxStaticText( panel, wxID_ANY, wxEmptyString );
         row.m_floor->SetForegroundColour( wxSystemSettings::GetColour( wxSYS_COLOUR_GRAYTEXT ) );
         grid->Add( row.m_floor, 0, wxALIGN_CENTER_VERTICAL );
@@ -817,6 +892,91 @@ void BRAID_PANEL::build()
 }
 
 
+void BRAID_PANEL::onUnitsChanged( wxCommandEvent& aEvent )
+{
+    aEvent.Skip();
+    relabel();
+    relayout();
+}
+
+
+void BRAID_PANEL::relabel()
+{
+    using KIND = BRAID_PARAM::KIND;
+
+    const std::vector<BRAID_PARAM>& params = BraidParams();
+    const EDA_UNITS                 units = m_frame ? m_frame->GetUserUnits() : EDA_UNITS::MM;
+
+    for( int i = 0; i < (int) params.size() && i < (int) m_rows.size(); i++ )
+    {
+        const BRAID_PARAM& param = params[i];
+        ROW&               row = m_rows[i];
+
+        if( param.m_kind != KIND::LENGTH )
+            continue;
+
+        if( row.m_floor )
+        {
+            row.m_floor->SetLabel( row.m_floorMm >= 0.0 && param.m_floor
+                                           ? wxString::Format( _( "min %s" ),
+                                                               PNS::BRAID_PLACER::LengthIn(
+                                                                       units,
+                                                                       fromMm( row.m_floorMm ),
+                                                                       3 ) )
+                                           : wxString() );
+        }
+
+        // A length's default, when it is one, in the units shown
+        if( row.m_reset && param.m_default > 0.0 )
+        {
+            row.m_reset->SetToolTip( wxString::Format(
+                    _( "Back to %s" ),
+                    PNS::BRAID_PLACER::LengthIn( units, fromMm( param.m_default ), 1 ) ) );
+        }
+    }
+}
+
+
+void BRAID_PANEL::sendLength( int aParam, bool aInRun )
+{
+    if( aParam < 0 || aParam >= (int) m_rows.size() || !m_rows[aParam].m_binder )
+        return;
+
+    const double value = toMm( (int) m_rows[aParam].m_binder->GetValue() );
+
+    // Unchanged (the focus left a number not touched): nothing to send
+    if( !aInRun && std::abs( value - m_shown[aParam] ) < 1e-7 )
+        return;
+
+    if( aInRun )
+    {
+        sendInRun( aParam, value );
+    }
+    else
+    {
+        endRun();
+        send( aParam, BRAID_PANEL_CHANGE::PHASE::SET, value );
+    }
+}
+
+
+int BRAID_PANEL::rowOf( wxWindow* aWindow ) const
+{
+    for( int i = 0; aWindow && i < (int) m_rows.size(); i++ )
+    {
+        const ROW& row = m_rows[i];
+
+        for( wxWindow* w : std::initializer_list<wxWindow*>{ row.m_spin, row.m_text } )
+        {
+            if( w && ( aWindow == w || aWindow->GetParent() == w ) )
+                return i;
+        }
+    }
+
+    return -1;
+}
+
+
 void BRAID_PANEL::relayout()
 {
     if( !m_scroll )
@@ -848,8 +1008,9 @@ void BRAID_PANEL::Sync( const PNS::BRAID_PLACER* aPlacer, const LAYER_LIST& aLay
         ROW&               row = m_rows[i];
         const bool         enable = aPlacer && param.m_kind != KIND::DISABLED;
 
-        for( wxWindow* w : std::initializer_list<wxWindow*>{ row.m_spin, row.m_slider, row.m_check,
-                                                             row.m_choice, row.m_reset } )
+        for( wxWindow* w : std::initializer_list<wxWindow*>{ row.m_spin, row.m_text, row.m_slider,
+                                                             row.m_check, row.m_choice,
+                                                             row.m_reset } )
         {
             if( w && w->IsEnabled() != enable )
                 w->Enable( enable );
@@ -864,6 +1025,17 @@ void BRAID_PANEL::Sync( const PNS::BRAID_PLACER* aPlacer, const LAYER_LIST& aLay
         switch( param.m_kind )
         {
         case KIND::LENGTH:
+        {
+            // Never overwrite a number being typed
+            const bool typing = wxWindow::FindFocus() == row.m_text;
+
+            if( !typing && value != m_shown[i] )
+                row.m_binder->SetValue( fromMm( value ) );
+
+            row.m_floorMm = param.m_floor ? floor : -1.0;
+            break;
+        }
+
         case KIND::COUNT:
         {
             const double low = std::max( param.m_min, floor );
@@ -879,9 +1051,6 @@ void BRAID_PANEL::Sync( const PNS::BRAID_PLACER* aPlacer, const LAYER_LIST& aLay
             if( !typing && value != m_shown[i] )
                 row.m_spin->SetValue( value );
 
-            row.m_floor->SetLabel( param.m_floor ? wxString::Format( _( "min %s" ),
-                                                                     mmText( floor ) )
-                                                 : wxString() );
             break;
         }
 
@@ -964,7 +1133,11 @@ void BRAID_PANEL::Sync( const PNS::BRAID_PLACER* aPlacer, const LAYER_LIST& aLay
 
         case KIND::DISABLED:
             if( value > 0.0 )
-                row.m_value->SetLabel( mmText( value ) + wxT( " " ) + param.m_unit );
+                row.m_value->SetLabel( param.m_unit == wxT( "mm" )
+                                               ? PNS::BRAID_PLACER::LengthIn( m_frame->GetUserUnits(),
+                                                                              fromMm( value ),
+                                                                              3 )
+                                               : mmText( value ) + wxT( " " ) + param.m_unit );
 
             break;
         }
@@ -974,7 +1147,8 @@ void BRAID_PANEL::Sync( const PNS::BRAID_PLACER* aPlacer, const LAYER_LIST& aLay
 
     m_syncing = false;
 
-    // Labels may have grown
+    // The floors in the frame's units; labels may have grown
+    relabel();
     relayout();
 }
 
@@ -1063,6 +1237,22 @@ void BRAID_PANEL::onCharHook( wxKeyEvent& aEvent )
 
     if( typing )
     {
+        // Up and down step a length in the units shown, as one run (one edit step)
+        const int key = aEvent.GetKeyCode();
+        const int row = rowOf( focus );
+
+        if( ( key == WXK_UP || key == WXK_DOWN ) && row >= 0 && m_rows[row].m_binder )
+        {
+            const EDA_UNITS units = m_frame ? m_frame->GetUserUnits() : EDA_UNITS::MM;
+            long long       step = BraidLengthStep( units, BraidParams()[row].m_step );
+            long long       value = m_rows[row].m_binder->GetValue();
+
+            value = std::max( 0LL, value + ( key == WXK_UP ? step : -step ) );
+            m_rows[row].m_binder->SetValue( value );
+            sendLength( row, true );
+            return;
+        }
+
         // Esc leaves the number as it is and gives the keys back; everything else is typing
         if( aEvent.GetKeyCode() == WXK_ESCAPE )
         {
