@@ -310,6 +310,13 @@ public:
         double m_tieAcross = 1.0;
 
         /**
+         * (trial finding 16) Build only as far as the problems, no runs or fans: what the one
+         * pitch alternative is judged on.  Off by default; such a bundle is valid but has no
+         * copper.
+         */
+        bool m_problemsOnly = false;
+
+        /**
          * Lanes at the via pitch at the body's start ([0]) and end ([1]), the fans meeting them
          * spread.  A fan's hop to the other layer puts a via out of a lane's end, which needs a
          * via's room beside it.  Normally left to the bundle (m_spreadEndsForFans).

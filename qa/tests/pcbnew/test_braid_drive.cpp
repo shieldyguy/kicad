@@ -2436,6 +2436,59 @@ BOOST_AUTO_TEST_CASE( TrialThroughViasOnly )
 }
 
 
+/**
+ * Trial finding 16: rebuilds of a blocked bundle were slow.  Profiled on the interf board (8
+ * nets blocked between DIP and PGA pins, three vertex moves): a third of each rebuild was the
+ * one pitch alternative built in full, fans and all, to be judged on its problems and dropped.
+ * It is now built without runs or fans (PARAMS::m_problemsOnly), in full only when taken: the
+ * moves went from 88, 55 and 111 ms to 63, 29 and 79.  Here: with the stage nudged (the spreads
+ * do not settle, so the alternative is built), no uniform build makes fans.
+ */
+BOOST_AUTO_TEST_CASE( TrialUniformAlternativeIsCheap )
+{
+    PNS::BRAID_BUNDLE::SetProfiling( true );
+    PNS::BRAID_BUNDLE::ResetProfile();
+
+    BRAID_DRIVE drive;
+    runTrial( drive, "cf_nudge" );
+
+    const std::string profile = PNS::BRAID_BUNDLE::ProfileText();
+
+    PNS::BRAID_BUNDLE::SetProfiling( false );
+
+    auto calls =
+            [&]( const std::string& aPhase )
+            {
+                std::istringstream in( profile );
+                std::string        line;
+
+                while( std::getline( in, line ) )
+                {
+                    if( line.rfind( aPhase + " ", 0 ) == 0 )
+                    {
+                        std::istringstream fields( line.substr( aPhase.size() ) );
+                        double             ms = 0.0;
+                        long               count = 0;
+
+                        fields >> ms >> count;
+                        return count;
+                    }
+                }
+
+                return 0L;
+            };
+
+    const long uniform = calls( "  uniform build" );
+    const long buildAt = calls( "  buildAt" );
+    const long fans = calls( "  fans" );
+
+    BOOST_TEST_MESSAGE( "builds " << buildAt << ", of them one pitch alternatives " << uniform
+                        << ", fans built " << fans );
+    BOOST_CHECK_GT( uniform, 0 );
+    BOOST_CHECK_LE( fans + uniform, buildAt );
+}
+
+
 BOOST_AUTO_TEST_CASE( TrialTies )
 {
     {

@@ -1374,17 +1374,25 @@ void BRAID_BUNDLE::build( const std::vector<PAD_END>& aStart, const std::vector<
     PARAMS params = m_params;
     params.m_uniformPitch = true;
 
+    // Judged on its problems, so built without runs or fans; in full only when taken (trial
+    // finding 16: on a blocked bundle the one pitch alternative cost a third of every rebuild)
+    params.m_problemsOnly = true;
+
     PHASE_TIMER  timer( PH_UNIFORM );
     BRAID_BUNDLE uniform( aStart, aEnd, aSpine, params );
 
     // Both were built: both count
     const int tightProbes = m_probes;
-    const int uniformProbes = uniform.ProbeCount();
+    int       uniformProbes = uniform.ProbeCount();
 
     const bool fewer = uniform.Problems().size() < m_problems.size();
 
     if( uniform.IsValid() && ( !m_settled ? fewer : ( uniform.Fits() && !m_fits ) ) )
     {
+        params.m_problemsOnly = m_params.m_problemsOnly;
+        uniform = BRAID_BUNDLE( aStart, aEnd, aSpine, params );
+        uniformProbes += uniform.ProbeCount();
+
         *this = std::move( uniform );
         m_params.m_uniformPitch = false;
         m_probes += tightProbes;
@@ -1676,6 +1684,12 @@ void BRAID_BUNDLE::buildAt( const std::vector<PAD_END>& aStart, const std::vecto
 
     if( m_cramped[1] )
         addProblem( PROBLEM_KIND::FAN_ROOM, std::max( 0.0, m_length - m_runway ), m_length );
+
+    if( m_params.m_problemsOnly )
+    {
+        m_valid = true;
+        return;
+    }
 
     // The runs, then the fans; a net staying down to its end pad whose fan does not come clean
     // on the other layer surfaces where it did before, and its fan is made again
