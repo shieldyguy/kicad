@@ -189,6 +189,13 @@ struct BRAID_FAN_PARAMS
     int m_escapeSpots = 8;
 
     /**
+     * Two rows of pads facing each other, in the same order, too close for a body with a fan
+     * at each end (the body cramped, or a fan leaving nets out): no body, each net one curve
+     * from pad to pad, the curves nested (a delta from row to row), when that connects more.
+     */
+    bool m_facingRows = true;
+
+    /**
      * A via in the pad itself, when nothing beside it is free.  Off by default: allow it only
      * when the board already does it (filled, capped vias in pads).
      */

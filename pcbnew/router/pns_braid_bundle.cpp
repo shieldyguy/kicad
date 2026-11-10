@@ -594,9 +594,268 @@ BRAID_BUNDLE::BRAID_BUNDLE( const std::vector<PAD_END>& aStart, const std::vecto
     {
         PHASE_TIMER timer( PH_BUILD );
         build( aStart, aEnd, aSpine );
+
+        if( depth == 1 )
+            facingRows( aStart, aEnd );
     }
 
     depth--;
+}
+
+
+void BRAID_BUNDLE::facingRows( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd )
+{
+    if( !m_valid || !m_plan || !m_params.m_fan.m_facingRows || m_plan->StageCount() > 0
+        || !m_exits.empty() || aStart.size() < 2 )
+    {
+        return;
+    }
+
+    // Only where the body has no room for its fans
+    int bodyConnected = 0;
+
+    for( const RUN& run : m_runs )
+        bodyConnected += run.m_startFan != FAN_HOW::NONE && run.m_endFan != FAN_HOW::NONE;
+
+    if( !m_cramped[0] && !m_cramped[1] && bodyConnected == (int) m_runs.size() )
+        return;
+
+    auto centre =
+            []( const std::vector<PAD_END>& aPads )
+            {
+                VECTOR2D c( 0, 0 );
+
+                for( const PAD_END& pad : aPads )
+                    c += VECTOR2D( pad.m_pos ) / (double) aPads.size();
+
+                return c;
+            };
+
+    const VECTOR2D from = centre( aStart );
+    const VECTOR2D to = centre( aEnd );
+
+    if( ( to - from ).EuclideanNorm() < 1.0 )
+        return;
+
+    const VECTOR2D out = ( to - from ) / ( to - from ).EuclideanNorm();
+    const VECTOR2D left( -out.y, out.x );
+    const double   escape = m_params.m_trackWidth / 2.0 + m_params.m_clearance
+                          + std::max( 0, m_params.m_fan.m_padRun );
+
+    struct NET
+    {
+        int      m_net;
+        VECTOR2D m_startExit;
+        VECTOR2D m_endExit;
+        VECTOR2I m_startPad;
+        VECTOR2I m_endPad;
+    };
+
+    std::vector<NET> nets;
+
+    for( const PAD_END& s : aStart )
+    {
+        for( const PAD_END& e : aEnd )
+        {
+            if( e.m_net != s.m_net )
+                continue;
+
+            // Each pad's way out toward the other row, its run straight out of it
+            const VECTOR2D sx = BRAID_FAN::ExitOf( s, to - VECTOR2D( s.m_pos ), out );
+            const VECTOR2D ex = BRAID_FAN::ExitOf( e, from - VECTOR2D( e.m_pos ), -out );
+
+            // Rows facing: each pad leaves toward the other row
+            if( sx.Dot( out ) < 0.7 || ex.Dot( -out ) < 0.7 || !s.m_onFront || !e.m_onFront )
+                return;
+
+            nets.push_back( { s.m_net,
+                              VECTOR2D( s.m_pos ) + sx * ( BRAID_FAN::PadExtent( s, sx ) + escape ),
+                              VECTOR2D( e.m_pos ) + ex * ( BRAID_FAN::PadExtent( e, ex ) + escape ),
+                              s.m_pos, e.m_pos } );
+        }
+    }
+
+    if( nets.size() != aStart.size() )
+        return;
+
+    // The same order across at both ends, or no nested curves
+    std::sort( nets.begin(), nets.end(),
+               [&]( const NET& aA, const NET& aB )
+               {
+                   return aA.m_startExit.Dot( left ) < aB.m_startExit.Dot( left );
+               } );
+
+    for( size_t i = 1; i < nets.size(); i++ )
+    {
+        if( nets[i].m_endExit.Dot( left ) <= nets[i - 1].m_endExit.Dot( left ) )
+            return;
+    }
+
+    // The delta from row to row: leaving the start row along its pads' way out, arriving along
+    // the end row's way in, every net an offset of the centre curve blending from its start
+    // exit's to its end exit's
+    const PAD_END& firstStart = *std::find_if( aStart.begin(), aStart.end(),
+                                               [&]( const PAD_END& aP )
+                                               {
+                                                   return aP.m_net == nets.front().m_net;
+                                               } );
+    const PAD_END& firstEnd = *std::find_if( aEnd.begin(), aEnd.end(),
+                                             [&]( const PAD_END& aP )
+                                             {
+                                                 return aP.m_net == nets.front().m_net;
+                                             } );
+    const VECTOR2D leave = BRAID_FAN::ExitOf( firstStart, to - VECTOR2D( firstStart.m_pos ), out );
+    const VECTOR2D arrive = -BRAID_FAN::ExitOf( firstEnd, from - VECTOR2D( firstEnd.m_pos ), -out );
+
+    VECTOR2D origin( 0, 0 );
+    VECTOR2D end( 0, 0 );
+
+    for( const NET& net : nets )
+    {
+        origin += net.m_startExit / (double) nets.size();
+        end += net.m_endExit / (double) nets.size();
+    }
+
+    // Every start exit on one line across the way out, every end exit on one across the way in
+    for( const NET& net : nets )
+    {
+        if( std::abs( ( net.m_startExit - origin ).Dot( leave ) ) > 1.0
+            || std::abs( ( net.m_endExit - end ).Dot( arrive ) ) > 1.0 )
+        {
+            return;
+        }
+    }
+
+    if( ( end - origin ).Dot( leave ) < m_params.m_trackWidth + m_params.m_clearance )
+        return;
+
+    // Each net's own curve, tangent to its pads' runs at both ends: where the rows are shifted
+    // alike the curves are copies of each other, nested at the rows' pitch (offsets of one
+    // curve would fold on its inside)
+    std::vector<std::vector<VECTOR2D>> curves;
+
+    for( const NET& net : nets )
+    {
+        curves.push_back( BRAID_FAN::DeltaCurves( m_params.m_fan, BRAID_FAN::MinRadius( m_params ),
+                                                  net.m_startExit, leave, net.m_endExit, arrive,
+                                                  { 0.0 }, { 0.0 } )[0] );
+    }
+
+    // Each net's piece: out of its pad, the curve, into the other; clean of the pads and the
+    // board, a spacing from its neighbours'
+    BRAID_FAN fan( m_params, origin, out );
+
+    for( const std::vector<PAD_END>* list : { &aStart, &aEnd } )
+    {
+        for( const PAD_END& pad : *list )
+            fan.AddPad( pad );
+    }
+
+    std::map<int, PIECE>  pieces;
+    std::vector<VECTOR2D> last;
+
+    for( size_t i = 0; i < nets.size(); i++ )
+    {
+        if( curves[i].empty() )
+        {
+            last.clear();
+            continue;
+        }
+
+        std::vector<VECTOR2D> pts = { VECTOR2D( nets[i].m_startPad ), nets[i].m_startExit };
+
+        for( size_t k = 1; k + 1 < curves[i].size(); k++ )
+            pts.push_back( curves[i][k] );
+
+        pts.push_back( nets[i].m_endExit );
+        pts.push_back( VECTOR2D( nets[i].m_endPad ) );
+
+        PIECE piece;
+        piece.m_kind = PIECE_KIND::TRACK;
+        piece.m_layer = m_params.m_frontLayer;
+        piece.m_fan = true;
+
+        for( const VECTOR2D& q : pts )
+        {
+            const VECTOR2I g( KiROUND( q.x ), KiROUND( q.y ) );
+
+            if( piece.m_line.PointCount() == 0 || piece.m_line.CLastPoint() != g )
+                piece.m_line.Append( g );
+        }
+
+        piece.m_line.Simplify();
+
+        bool spaced = true;
+
+        if( !last.empty() )
+        {
+            for( int k = 0; k < piece.m_line.SegmentCount() && spaced; k++ )
+            {
+                const SEG a = piece.m_line.CSegment( k );
+
+                for( size_t j = 0; j + 1 < last.size() && spaced; j++ )
+                {
+                    const SEG b( VECTOR2I( KiROUND( last[j].x ), KiROUND( last[j].y ) ),
+                                 VECTOR2I( KiROUND( last[j + 1].x ), KiROUND( last[j + 1].y ) ) );
+                    spaced = a.Distance( b ) >= m_params.m_trackWidth + m_params.m_clearance;
+                }
+            }
+        }
+
+        if( spaced && fan.Clear( { piece }, nets[i].m_net ) )
+        {
+            last.clear();
+
+            for( int k = 0; k < piece.m_line.PointCount(); k++ )
+                last.emplace_back( piece.m_line.CPoint( k ) );
+
+            pieces[nets[i].m_net] = piece;
+        }
+        else
+        {
+            last.clear();
+        }
+    }
+
+    // Every net, and more than the body connects
+    if( pieces.size() != nets.size() || (int) pieces.size() <= bodyConnected )
+        return;
+
+    // No body: one curve each.  The fans built for the body are not these: none to reuse
+    m_direct = true;
+
+    for( int e = 0; e < 2; e++ )
+    {
+        m_fanPieces[e].clear();
+        m_fanHow[e].clear();
+        m_fanKey[e] = 0;
+        m_viaFanRows[e] = 0;
+    }
+
+    m_fanGaps.clear();
+
+    for( RUN& run : m_runs )
+    {
+        run.m_pieces.clear();
+        run.m_backSpans.clear();
+        run.m_bodyStart = run.m_startPad;
+        run.m_bodyEnd = run.m_startPad;
+
+        run.m_pieces = { pieces[run.m_net] };
+        run.m_startFan = FAN_HOW::STRAIGHT;
+        run.m_endFan = FAN_HOW::STRAIGHT;
+    }
+
+    // The body's problems were its own
+    m_problems.erase( std::remove_if( m_problems.begin(), m_problems.end(),
+                                      []( const PROBLEM& aP )
+                                      {
+                                          return aP.m_kind == PROBLEM_KIND::FAN_ROOM;
+                                      } ),
+                      m_problems.end() );
+
+    m_cramped[0] = m_cramped[1] = false;
+    m_fits = m_problems.empty();
 }
 
 
@@ -4619,6 +4878,71 @@ void BRAID_BUNDLE::LaneOffsets( double aS, double& aLo, double& aHi ) const
 }
 
 
+bool BRAID_BUNDLE::parallelRow( const std::vector<VECTOR2D>& aPts, const std::vector<PAD_END>& aEnd,
+                                const std::vector<int>& aStart ) const
+{
+    const PARAMS::PEEL_PARAMS& peel = m_params.m_peel;
+
+    if( !peel.m_rowAlongside || aPts.size() < 2 )
+        return false;
+
+    std::vector<VECTOR2D> centres;
+
+    for( int net : aStart )
+    {
+        for( const PAD_END& pad : aEnd )
+        {
+            if( pad.m_net == net && !peel.m_toEnd.count( net ) )
+                centres.emplace_back( pad.m_pos );
+        }
+    }
+
+    if( (int) centres.size() < std::max( 2, peel.m_rowPads ) )
+        return false;
+
+    VECTOR2D mean( 0, 0 );
+
+    for( const VECTOR2D& c : centres )
+        mean += c / (double) centres.size();
+
+    double sxx = 0.0, syy = 0.0, sxy = 0.0;
+
+    for( const VECTOR2D& c : centres )
+    {
+        sxx += ( c.x - mean.x ) * ( c.x - mean.x );
+        syy += ( c.y - mean.y ) * ( c.y - mean.y );
+        sxy += ( c.x - mean.x ) * ( c.y - mean.y );
+    }
+
+    const double   theta = 0.5 * std::atan2( 2.0 * sxy, sxx - syy );
+    const VECTOR2D axis( std::cos( theta ), std::sin( theta ) );
+    const VECTOR2D normal( -axis.y, axis.x );
+    double         spread = 0.0, thick = 0.0;
+
+    for( const VECTOR2D& c : centres )
+    {
+        spread = std::max( spread, std::abs( ( c - mean ).Dot( axis ) ) );
+        thick = std::max( thick, std::abs( ( c - mean ).Dot( normal ) ) );
+    }
+
+    // A row (not a field), along the spine's last stretch, all of it to one side of it
+    const VECTOR2D a = aPts[aPts.size() - 2];
+    const VECTOR2D b = aPts.back();
+    const VECTOR2D t = ( b - a ) / std::max( 1.0, ( b - a ).EuclideanNorm() );
+    const VECTOR2D n( -t.y, t.x );
+    int            sides[2] = { 0, 0 };
+
+    for( const VECTOR2D& c : centres )
+        sides[( c - b ).Dot( n ) > 0.0 ? 1 : 0]++;
+
+    const bool row = thick < 0.25 * spread;
+    const bool along = std::abs( axis.Dot( t ) ) >= std::cos( peel.m_rowAngle * M_PI / 180.0 );
+    const bool oneSide = sides[0] == 0 || sides[1] == 0;
+
+    return row && along && oneSide;
+}
+
+
 std::unique_ptr<BRAID_EXITS> BRAID_BUNDLE::exitsAlong( const std::vector<VECTOR2D>& aPts,
                                                        const std::vector<PAD_END>& aEnd,
                                                        const std::vector<int>& aStart,
@@ -4666,8 +4990,15 @@ std::unique_ptr<BRAID_EXITS> BRAID_BUNDLE::exitsAlong( const std::vector<VECTOR2
     params.m_endMargin = std::max( params.m_endMargin,
                                    peel.m_endRoom > 0 ? room : room + 2.0 * peelLength );
     params.m_exitMargin = std::max( params.m_exitMargin, m_viaReach );
-    params.m_aheadRatio = peel.m_peelNearEnd ? peel.m_aheadRatio
-                                             : -std::numeric_limits<double>::max();
+
+    // A row alongside: its last nets leave right up to the end (no end fan to keep clear of)
+    const bool row = parallelRow( aPts, aEnd, aStart );
+
+    if( row && peel.m_endRoom <= 0 )
+        params.m_endMargin = std::min( params.m_endMargin, room );
+
+    params.m_aheadRatio = peel.m_peelNearEnd || row ? peel.m_aheadRatio
+                                                    : -std::numeric_limits<double>::max();
     params.m_endZone = peel.m_endZone > 0 ? (double) peel.m_endZone
                                           : std::max( params.m_endZone,
                                                       params.m_endMargin + 2.0 * pitch );

@@ -400,6 +400,16 @@ public:
             double m_aheadRatio = 0.7;
 
             /**
+             * The end pads a row alongside the spine's last stretch, to one side of it (a DIP
+             * row the bundle runs along), at least m_rowPads of them within m_rowAngle degrees
+             * of it: they drop off one by one by the side, as peel-offs (m_peelNearEnd for
+             * that bundle), not into an end fan.  Off, as before.
+             */
+            bool   m_rowAlongside = true;
+            int    m_rowPads = 3;
+            double m_rowAngle = 30.0;
+
+            /**
              * A peel with no clean way from its lane tries again from a lead out of the bundle:
              * a turn outward of each of these angles (degrees) on a radius of this many least
              * fan radii, so that a hop's via stands clear of the lanes beside it.
@@ -756,6 +766,12 @@ public:
     /// Vias of the fans at both ends (the via fans' and the hops'), peels not counted.
     int ViaFanVias() const;
 
+    /**
+     * Facing rows (BRAID_FAN_PARAMS::m_facingRows): no body, each net one curve from its start
+     * pad to its end pad.
+     */
+    bool Direct() const { return m_direct; }
+
     /// The most rows of the via fans at the two ends (BRAID_FAN::PlanVias()); 0 for none.
     int ViaFanRows() const { return std::max( m_viaFanRows[0], m_viaFanRows[1] ); }
 
@@ -797,6 +813,9 @@ private:
                   const std::vector<VECTOR2I>& aSpine );
     void   buildAt( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                     const std::vector<VECTOR2I>& aSpine );
+
+    /// Facing rows: the runs replaced by one curve each, pad to pad, when that connects more.
+    void   facingRows( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd );
     void   setPitch( int aPitch );
     bool   settle( const std::vector<VECTOR2D>& aSpine, const std::vector<VECTOR2D>& aCuts,
                    const std::vector<VECTOR2D>& aLoops );
@@ -849,6 +868,11 @@ private:
      * 0 on its left; the bundle's lane 0 is on the right of the spine, so it is handed the
      * mirror image (x negated), the same arclengths.
      */
+    /// The end pads of the nets aStart a row alongside the end of aPts, to one side of it
+    /// (PEEL_PARAMS::m_rowAlongside)?
+    bool parallelRow( const std::vector<VECTOR2D>& aPts, const std::vector<PAD_END>& aEnd,
+                      const std::vector<int>& aStart ) const;
+
     std::unique_ptr<BRAID_EXITS> exitsAlong( const std::vector<VECTOR2D>& aPts,
                                              const std::vector<PAD_END>& aEnd,
                                              const std::vector<int>& aStart,
@@ -936,6 +960,7 @@ private:
     std::vector<FAN_GAP>        m_fanGaps;
     bool                        m_fanReused[2] = { false, false };
     int                         m_viaFanRows[2] = { 0, 0 };
+    bool                        m_direct = false;
     int                         m_altViaFanRows[2] = { 0, 0 };
     int                         m_fanProbes = 0;
 

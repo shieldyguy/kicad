@@ -4392,4 +4392,29 @@ BOOST_AUTO_TEST_CASE( PairsFoundAndKept )
 }
 
 
+/**
+ * (Trial 10a) Band F: two rows facing each other 9 mm apart, in the same order: no body, each
+ * net one curve from pad to pad, every net connected, nothing colliding.
+ */
+BOOST_AUTO_TEST_CASE( FacingRowsOnTheBoard )
+{
+    setUp( wxT( "braid_trial/pads_board" ) );
+
+    PNS::BRAID_PLACER* placer = band( wxT( "J5" ), wxT( "J6" ) );
+
+    picture( placer );
+
+    const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+
+    BOOST_REQUIRE( bundle );
+    BOOST_CHECK( bundle->Direct() );
+    BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+    BOOST_CHECK_EQUAL( placer->ConnectedNets(), 8 );
+    BOOST_CHECK( placer->CommitRefusal().IsEmpty() );
+
+    m_router.AbortPlacement();
+    m_router.StopRouting();
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

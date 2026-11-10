@@ -1672,9 +1672,14 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
             add( wxString::Format( _( "%d end pads on neither layer, reached by a via beside each" ),
                                    (int) m_bundleLayers.m_ownLayerPads.size() ) );
 
-        if( m_bundle->ViaFanVias() > 0 )
-            add( wxString::Format( _( "%d vias near the pads in %d staggered rows" ),
+        if( m_bundle->Direct() )
+            add( _( "facing rows: no body, every net one curve from pad to pad" ) );
+
+        if( m_bundle->ViaFanVias() > 0 && m_bundle->ViaFanRows() > 1 )
+            add( wxString::Format( _( "%d vias near the pads, staggered in %d rows" ),
                                    m_bundle->ViaFanVias(), m_bundle->ViaFanRows() ) );
+        else if( m_bundle->ViaFanVias() > 0 )
+            add( wxString::Format( _( "%d vias near the pads" ), m_bundle->ViaFanVias() ) );
 
         const std::vector<wxString> gaps = FanGapText();
 
@@ -2651,6 +2656,9 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
     for( const wxString& pad : layers.m_otherLayerPads )
         BRAID_TRACE( wxT( "  end pad on %s only, a via near it: %s" ), LayerName( layers.m_other ),
                      pad );
+
+    if( m_bundle->Direct() )
+        BRAID_TRACE( wxT( "  facing rows: no body, every net one curve from pad to pad" ) );
 
     BRAID_TRACE( wxT( "  fans: body cut back %.2f mm at the start, %.2f mm at the end; %d hops, "
                       "%d walked, %d vias saved, %d left out; %d fan probes; reused %s/%s" ),

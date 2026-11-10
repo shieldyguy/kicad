@@ -3972,4 +3972,100 @@ BOOST_AUTO_TEST_CASE( PairsDiveAndHopTogether )
 }
 
 
+/**
+ * (Trial 10a) Two rows of pads facing each other 9 mm apart, in the same order (ISA fingers to a
+ * 74LS245): a body there has no room for its fans, and before most nets were left out.  No body:
+ * each net one curve from pad to pad, the curves nested, every net connected, nothing closer
+ * than the spacing.
+ */
+BOOST_AUTO_TEST_CASE( FacingRowsPadToPad )
+{
+    const std::vector<int> nets = { 0, 1, 2, 3, 4, 5, 6, 7 };
+
+    // Fingers 2.54 mm apart on the left, the part's row 2.54 mm apart, shifted, on the right
+    std::vector<BUNDLE::PAD_END> starts = padRow( VECTOR2D( 0, -8.89 ), VECTOR2D( 0, 1 ), 2.54,
+                                                  nets, VECTOR2D( 2.0, 1.2 ) );
+    std::vector<BUNDLE::PAD_END> ends = padRow( VECTOR2D( 9, -6.35 ), VECTOR2D( 0, 1 ), 2.54,
+                                                nets, VECTOR2D( 2.0, 1.2 ) );
+    const std::vector<VECTOR2I>  spine = { VECTOR2I( mm( 3 ), mm( 0 ) ), VECTOR2I( mm( 6 ), mm( 0 ) ) };
+
+    BUNDLE::PARAMS p = params();
+
+    p.m_fan.m_facingRows = false;
+    BUNDLE old( starts, ends, spine, p );
+
+    p.m_fan.m_facingRows = true;
+    BUNDLE bundle( starts, ends, spine, p );
+
+    int connectedBefore = 0;
+
+    for( const BUNDLE::RUN& run : old.Runs() )
+        connectedBefore += run.m_startFan != BUNDLE::FAN_HOW::NONE && run.m_endFan != BUNDLE::FAN_HOW::NONE;
+
+    BOOST_TEST_MESSAGE( "before: " << connectedBefore << " of 8 connected" );
+
+    BOOST_CHECK_LT( connectedBefore, 8 );
+    BOOST_REQUIRE( bundle.Direct() );
+    BOOST_CHECK_EQUAL( bundle.FanGaps().size(), 0 );
+    BOOST_CHECK_EQUAL( bundle.ViaCount(), 0 );
+    checkBundle( bundle, starts, ends, p, 0 );
+
+    BUNDLE again( starts, ends, spine, p );
+    BOOST_CHECK_EQUAL( BRAID_QA::Digest( again ), BRAID_QA::Digest( bundle ) );
+
+    padsPicture( old, p, starts, ends, nullptr, "_before" );
+    padsPicture( bundle, p, starts, ends, nullptr, "", "facing rows: no body, nested curves" );
+}
+
+
+/**
+ * (Trial 10b) A pad row parallel to the route (a DIP row the bundle runs along, interf_u): six
+ * pads beside the spine's last 13 mm, to one side.  Before, those within the end's reach rode to
+ * the end and its fan, which could not turn back along the row; now the row is recognised and
+ * every net drops off by the side, one by one, as peel-offs.
+ */
+BOOST_AUTO_TEST_CASE( ParallelRowPeelsOff )
+{
+    // The first to leave (net 0) rides on the row's side of the bundle
+    const std::vector<int>       nets = { 0, 1, 2, 3, 4, 5 };
+    std::vector<BUNDLE::PAD_END> starts = startColumn( { 5, 4, 3, 2, 1, 0 } );
+    std::vector<BUNDLE::PAD_END> ends = padRow( VECTOR2D( 27.3, 4.0 ), VECTOR2D( 1, 0 ), 2.54, nets,
+                                                VECTOR2D( 0.6, 1.6 ) );
+    const std::vector<VECTOR2I>  spine = { VECTOR2I( 0, 0 ), VECTOR2I( mm( 40 ), 0 ) };
+
+    BUNDLE::PARAMS p = params();
+    p.m_peel.m_enabled = true;
+    p.m_peel.m_rowAlongside = false;
+
+    BUNDLE old( starts, ends, spine, p );
+
+    p.m_peel.m_rowAlongside = true;
+
+    BUNDLE bundle( starts, ends, spine, p );
+
+    auto sideExits =
+            []( const BUNDLE& aBundle )
+            {
+                int count = 0;
+
+                for( const BUNDLE::EXIT& e : aBundle.Exits() )
+                    count += e.m_side != PNS::BRAID_EXITS::SIDE::END;
+
+                return count;
+            };
+
+    BOOST_TEST_MESSAGE( "before: " << sideExits( old ) << " side exits, " << old.FanGaps().size()
+                        << " left out; now " << sideExits( bundle ) << ", "
+                        << bundle.FanGaps().size() );
+
+    BOOST_CHECK_LT( sideExits( old ), (int) nets.size() );
+    BOOST_CHECK_EQUAL( sideExits( bundle ), (int) nets.size() );
+    BOOST_CHECK_LE( bundle.FanGaps().size(), old.FanGaps().size() );
+    checkBundle( bundle, starts, ends, params(), bundle.ViaCount() );
+
+    padsPicture( old, params(), starts, ends, nullptr, "_before" );
+    padsPicture( bundle, params(), starts, ends, nullptr, "", "a pad row alongside: peel-offs" );
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()
