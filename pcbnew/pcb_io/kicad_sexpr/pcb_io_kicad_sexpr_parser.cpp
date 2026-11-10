@@ -1709,7 +1709,26 @@ void PCB_IO_KICAD_SEXPR_PARSER::resolveGroups( BOARD_ITEM* aParent )
         }
         else
         {
-            group = new PCB_GROUP( groupInfo->parent );
+            // A braid is kept as a plain group, its definition in a custom property (so KiCad
+            // without the braid router reads its copper as a group): a braid again here
+            auto braid = groupInfo->customProperties.find( wxT( "kicad_braid" ) );
+
+            if( braid != groupInfo->customProperties.end()
+                && groupInfo->parent->Type() != PCB_FOOTPRINT_T )
+            {
+                if( PCB_GENERATOR* gen = GENERATORS_MGR::Instance().CreateFromType( wxT( "braid" ) ) )
+                {
+                    STRING_ANY_MAP props( pcbIUScale.IU_PER_MM );
+                    props.emplace( "braid", wxAny( braid->second ) );
+                    gen->SetProperties( props );
+                    groupInfo->customProperties.erase( braid );
+                    group = gen;
+                }
+            }
+
+            if( !group )
+                group = new PCB_GROUP( groupInfo->parent );
+
             group->SetName( groupInfo->name );
         }
 
