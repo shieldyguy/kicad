@@ -63,12 +63,16 @@ Scene scene_from_json(const js::Value &j) {
     s.chart = chart_spec_from_json(j["chart"]);
     if (j.has("field")) s.field = field_spec_from_json(j["field"]);
     for (auto &m : j["marked"].a) s.marked.push_back(m.str());
+    if (j.has("swappable")) for (auto &g : j["swappable"].a) { SwapGroup sg; sg.ref = g["ref"].str(); for (auto &x : g["pins"].a) sg.pins.push_back(x.str()); s.swappable.push_back(sg); }
     const js::Value &o = j["options"];
     s.opt.front_join = o["front_join"].num(3.0); s.opt.dogleg = o["dogleg"].boolean(true); s.opt.either = o["either"].boolean(true);
     s.opt.front_hops = o["front_hops"].boolean(true); s.opt.fan = o["fan"].boolean(true); s.opt.tree = o["tree"].boolean(true);
     s.opt.radius = o["radius"].num(0.5); s.opt.fan_radius = o["fan_radius"].num(0.3); s.opt.fan_slope = o["fan_slope"].num(0.6);
     s.opt.rounds = (int)o["rounds"].num(2); s.opt.tail_bias = o["tail_bias"].num(0); s.opt.tail_ref = o["tail_ref"].str();
     s.opt.via_cost = o["via_cost"].num(2.0);
+    s.opt.incremental = (int)o["incremental"].num(0); s.opt.field_rounds = (int)o["field_rounds"].num(6); s.opt.ground_learned = o.has("ground_learned") ? o["ground_learned"].b : true; s.opt.retry_margin = o["retry_margin"].num(3.0);
+    s.opt.lazy_either = o.has("lazy_either") ? o["lazy_either"].b : true; s.opt.steady = o["steady"].num(4.0); s.opt.spine_budget = (int)o["spine_budget"].num(120);
+    s.opt.round_joins = o.has("round_joins") ? o["round_joins"].b : true; s.opt.join_radius = o["join_radius"].num(0.5); s.opt.drag_rounds = (int)o["drag_rounds"].num(1); s.opt.rescue = o.has("rescue") ? o["rescue"].b : true; s.opt.rescue_rounds = (int)o["rescue_rounds"].num(3); if (!s.opt.rescue) s.opt.rescue_rounds = 0;
     return s;
 }
 
@@ -91,7 +95,7 @@ js::Value plan_to_json(const Plan &p, const Scene &s) {
     j.set("chart", p.chart_name);
     js::Value sum = js::Value::object();
     sum.set("connections", p.done + p.joined); sum.set("done", p.done); sum.set("joined", p.joined);
-    sum.set("signal_connections_of", p.signal_conn_of); sum.set("rounds", p.rounds); sum.set("retried", p.retried);
+    sum.set("signal_connections_of", p.signal_conn_of); sum.set("rounds", p.rounds); sum.set("retried", p.retried); sum.set("copper_unjoined", p.copper_unjoined); sum.set("joins", p.joins); sum.set("joins_rounded", p.joins_rounded);
     j.set("summary", sum);
     js::Value room = js::Value::object();
     room.set("lanes_busiest_cut", p.lanes_busiest_cut); room.set("lanes_room_there", p.lanes_room_there);
@@ -104,6 +108,7 @@ js::Value plan_to_json(const Plan &p, const Scene &s) {
         o.set("terminals", n.terminals); o.set("joined", n.joined); o.set("attached", n.attached);
         o.set("spines", n.spines); o.set("branches", n.branches); o.set("doglegs", n.doglegs);
         if (n.marked) { o.set("marked", true); o.set("marked_ok", n.marked_ok); }
+        if (n.spine_view >= 0) { o.set("spine", n.spine_view ? "hop" : "lane"); o.set("spine_level", n.spine_level); }
         js::Value tr = js::Value::array();
         for (auto &t : n.tracks) {
             js::Value x = js::Value::object(); x.set("layer", s.layer_names[t.layer]); x.set("width", t.width);
@@ -152,10 +157,26 @@ js::Value plan_to_json(const Plan &p, const Scene &s) {
             js::Value o = js::Value::object(); o.set("band", b.band); o.set("from", b.from); o.set("to", b.to); o.set("lanes", b.lanes); o.set("pitch", b.pitch);
             js::Value pd = js::Value::array(); pd.push(b.alpha_plus); pd.push(b.alpha_minus); o.set("peel_deg", pd);
             o.set("ring_pitch", b.ring_pitch); o.set("first_ring", b.first_ring); o.set("arc_r_min", b.r_min); o.set("arc_r_max", b.r_max);
-            o.set("funnel_mm", b.funnel_len); o.set("hub_order_crossings", b.hub_order_crossings); o.set("fan_order_crossings", b.fan_order_crossings); o.set("fan_far_row", b.fan_far);
-            js::Value nt = js::Value::array(); for (auto &x : b.notes) nt.push(x); o.set("notes", nt); bs.push(o);
+            o.set("funnel_mm", b.funnel_len); o.set("hub_order_crossings", b.hub_order_crossings); o.set("fan_order_crossings", b.fan_order_crossings); o.set("fan_far_row", b.fan_far); if (b.peeled) o.set("peeled", b.peeled);
+            js::Value nt = js::Value::array(); for (auto &x : b.notes) nt.push(x); o.set("notes", nt);
+            js::Value cr = js::Value::array();
+            for (auto &c : b.crossings) { js::Value x = js::Value::object(); x.set("over", c.over); x.set("under", c.under); x.set("at", P2(c.at)); x.set("resolved", "spoke under the band"); cr.push(x); }
+            o.set("crossings", cr);
+            auto sw = [&](const std::vector<PinSwap> &v) {
+                js::Value a = js::Value::array();
+                for (auto &w : v) { js::Value x = js::Value::object(); x.set("kind", w.kind); x.set("ref", w.ref); js::Value pp = js::Value::array(); pp.push(w.pin_a); pp.push(w.pin_b); x.set("pins", pp);
+                    js::Value nn = js::Value::array(); nn.push(w.net_a); nn.push(w.net_b); x.set("nets", nn); x.set("removes", w.removes); x.set("after", w.after); a.push(x); }
+                return a;
+            };
+            o.set("swaps", sw(b.swaps)); o.set("swap_plan", sw(b.swap_plan)); o.set("crossings_after_plan", b.crossings_after_plan);
+            bs.push(o);
         }
         if (!p.bands.empty()) j.set("bands", bs);
+    }
+    {
+        js::Value pl = js::Value::object(); pl.set("removed_pct", p.plane.removed_pct); pl.set("longest_run_mm", p.plane.longest_run_mm);
+        pl.set("run_from", P2(p.plane.run_from)); pl.set("run_to", P2(p.plane.run_to)); pl.set("antipads", p.plane.antipads); pl.set("merged_groups", p.plane.merged_groups);
+        pl.set("layer", s.layer_names[3]); j.set("plane", pl);
     }
     js::Value tm = js::Value::object();
     for (auto &[k, v] : p.timing) tm.set(k, v);

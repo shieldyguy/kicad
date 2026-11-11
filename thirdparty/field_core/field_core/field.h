@@ -44,6 +44,18 @@ struct Options {
     int rounds = 2;
     double tail_bias = 0.0; std::string tail_ref;
     double via_cost = 2.0;
+    int field_rounds = 6;       // a field's rounds (its rounds cost more, and gain more); 0: `rounds`
+    int incremental = 0;        // retries re-plan only the nets near what failed (1), or everything, failed nets first (0)
+    double retry_margin = 3.0;  // incremental: mm round the failed nets' pads within which planned nets are re-planned
+    bool ground_learned = true; // a field: ground pads left without a via get theirs first, only the nets near re-planned
+    bool lazy_either = true;    // a field tries spines on hops only for a net whose spines on lanes miss a terminal
+    int spine_budget = 120;     // a field: lanes tried per view once a spine is found (0: all)
+    int rescue_rounds = 3;      // a field still missing nets after its rounds: up to this many more, with the full search
+    bool rescue = true;         // a field still missing nets after its rounds: one more, with the full search
+    int drag_rounds = 1;        // a warm re-plan (dragging): at most this many rounds
+    double steady = 4.0;        // warm start: how much better (mm) a new lane or dot must be to replace the old one
+    bool round_joins = true;    // a fillet at each hop-to-lane and stub-to-dot join where clearance allows
+    double join_radius = 0.5;   // its radius (half of it where that does not fit)
 };
 
 struct Scene {
@@ -59,6 +71,7 @@ struct Scene {
     FieldSpec field;                      // several shapes and a blend; when it has shapes it is used, not the chart
     std::vector<std::string> marked;
     Options opt;
+    std::vector<SwapGroup> swappable;     // pins that may trade nets (a band's crossings are scored against swaps of them)
 };
 
 struct Track { int layer = F; Path path; double width = 0; };
@@ -69,6 +82,7 @@ struct NetPlan {
     std::vector<Via> vias;
     int terminals = 0, joined = 0, attached = 0, spines = 0, branches = 0, doglegs = 0;
     bool marked = false, marked_ok = false;
+    int spine_view = -1; double spine_level = 0;   // its first spine: on a lane (0) or a hop (1), at this level/hop
 };
 struct LeftOut { std::string net, ref, pad, reason; int missing = 0; };
 struct FanGroup { std::string ref; std::vector<std::string> pins, nets; double sg = 0, s = 0, slide = 0; int fits = 0, depths = 0; };
@@ -84,6 +98,12 @@ struct Plan {
     std::vector<Problem> problems;          // a field's: saddles, fold arcs, pads in an inner zone
     std::vector<BandReport> bands;            // a field's bands and gathers: peel angles, radii, order crossings
     int lanes_built = 0; double lane_build_s = 0;   // a field's lanes built while planning, and the time
+    // the ground plane's integrity (the ground layer under everything): the share of it the planned copper removes
+    // (antipads round other nets' vias and through-hole pads, clearance included), and the longest run of antipads
+    // merged into one slot (where the return current must go round), with where it is
+    struct PlaneReport { double removed_pct = 0, longest_run_mm = 0; V run_from, run_to; int antipads = 0, merged_groups = 0; } plane;
+    int joins = 0, joins_rounded = 0;         // hop-to-lane and stub-to-dot joins at a via, and how many got a fillet
+    int copper_unjoined = 0;                  // joins the planner counted that the self-check did not find in the copper
     uint64_t digest = 0;
 };
 
@@ -97,6 +117,9 @@ public:
     void set_placement(V at, double rotate_deg, double scale);   // the chart's, or the whole field's
     void set_field(const FieldSpec &field);                       // several shapes and a blend (replaces the chart)
     const Grid *grid() const;                                     // what the planner plans on
+    // warm start, for dragging: each plan after this tries every net's previous lane and dots first and keeps them
+    // unless another is better by more than Options::steady mm (a cold plan is unchanged; off by default)
+    void set_warm(bool on);
     Plan plan();
     struct Impl;
 private:
@@ -106,6 +129,10 @@ private:
 inline Plan plan(const Scene &s) { Planner p(s); return p.plan(); }
 
 uint64_t plan_digest(const Plan &p);
+// the self-check, by geometry alone: per net, how many joins between its pads its copper in the plan really makes
+// (pads less the groups its pads, tracks and vias form; a via joins every layer).  Planner::plan counts a net only
+// for what this finds (the shortfall goes to left_out and Plan::copper_unjoined).
+std::map<std::string, int> copper_joins(const Scene &s, const Plan &p);
 FieldSpec place_field(const FieldSpec &f, V at, double rot_deg, double scale);
 
 }  // namespace fp
