@@ -19,7 +19,9 @@
 
 #include "field_def.h"
 
+#include <algorithm>
 #include <limits>
+#include <set>
 
 #include <nlohmann/json.hpp>
 
@@ -68,6 +70,16 @@ VECTOR2I point( const json& aJson )
 } // namespace
 
 
+const FIELD_SNAP* FIELD_SHAPE::EndSnap() const
+{
+    if( m_kind != KIND::STROKE || m_points.size() < 2 )
+        return nullptr;
+
+    auto it = m_snaps.find( (int) m_points.size() - 1 );
+    return it != m_snaps.end() ? &it->second : nullptr;
+}
+
+
 const FIELD_SHAPE* FIELD_DEF::Planned() const
 {
     for( const FIELD_SHAPE& shape : m_shapes )
@@ -77,6 +89,102 @@ const FIELD_SHAPE* FIELD_DEF::Planned() const
     }
 
     return nullptr;
+}
+
+
+int FIELD_DEF::Complete() const
+{
+    int n = 0;
+
+    for( const FIELD_SHAPE& shape : m_shapes )
+        n += shape.Complete() ? 1 : 0;
+
+    return n;
+}
+
+
+int FIELD_DEF::Find( const wxString& aId ) const
+{
+    for( int k = 0; k < (int) m_shapes.size(); k++ )
+    {
+        if( m_shapes[k].m_id == aId )
+            return k;
+    }
+
+    return -1;
+}
+
+
+wxString FIELD_DEF::NewId( FIELD_SHAPE::KIND aKind ) const
+{
+    const wxString stem = aKind == FIELD_SHAPE::KIND::HUB ? wxS( "hub" ) : wxS( "stroke" );
+
+    for( int n = 1;; n++ )
+    {
+        const wxString id = wxString::Format( wxS( "%s%d" ), stem, n );
+
+        if( Find( id ) < 0 )
+            return id;
+    }
+}
+
+
+void FIELD_DEF::Tidy()
+{
+    // Ids: given where missing, made unique where repeated
+    std::set<wxString> seen;
+
+    for( FIELD_SHAPE& shape : m_shapes )
+    {
+        if( shape.m_id.IsEmpty() || seen.count( shape.m_id ) )
+        {
+            shape.m_id.clear();
+
+            const wxString stem = shape.IsHub() ? wxS( "hub" ) : wxS( "stroke" );
+
+            for( int n = 1;; n++ )
+            {
+                const wxString id = wxString::Format( wxS( "%s%d" ), stem, n );
+
+                if( !seen.count( id ) && Find( id ) < 0 )
+                {
+                    shape.m_id = id;
+                    break;
+                }
+            }
+        }
+
+        seen.insert( shape.m_id );
+    }
+
+    for( FIELD_SHAPE& shape : m_shapes )
+    {
+        if( shape.IsHub() )
+        {
+            shape.m_from.clear();
+            shape.m_band = false;
+            continue;
+        }
+
+        if( shape.IsTail() )
+        {
+            const int hub = Find( shape.m_from );
+
+            if( hub < 0 || !m_shapes[hub].IsHub() || m_shapes[hub].m_points.empty() )
+            {
+                shape.m_from.clear();
+            }
+            else if( !shape.m_points.empty() )
+            {
+                // The tail leaves from its hub: its first point is the hub's (no snap of its own)
+                shape.m_points.front() = m_shapes[hub].m_points.front();
+                shape.m_snaps.erase( 0 );
+            }
+        }
+
+        if( !shape.CanBand() )
+            shape.m_band = false;
+    }
 }
 
 
@@ -185,6 +293,10 @@ bool FIELD_DEF::FollowSnaps( const BOARD* aBoard )
         }
     }
 
+    // Tails follow their hubs
+    if( moved )
+        Tidy();
+
     return moved;
 }
 
@@ -229,6 +341,23 @@ std::string FIELD_DEF::ToJson() const
         }
 
         s["snaps"] = snaps;
+        s["id"] = utf8( shape.m_id );
+
+        if( shape.m_kind == FIELD_SHAPE::KIND::STROKE )
+        {
+            s["round"] = json::array( { shape.m_roundStart, shape.m_roundEnd } );
+            s["from"] = utf8( shape.m_from );
+            s["band"] = shape.m_band;
+            s["bend"] = shape.m_bend;
+            s["band_pitch"] = shape.m_bandPitch;
+            s["ring_pitch"] = shape.m_ringPitch;
+            s["first_ring"] = shape.m_firstRing;
+            s["peel"] = shape.m_peel;
+            s["approach"] = shape.m_approach;
+            s["fan"] = shape.m_fan;
+        }
+
+        s["inner"] = shape.m_inner;
         shapes.push_back( s );
     }
 
@@ -294,6 +423,31 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
                 shape.m_snaps[sn.value( "index", 0 )] = snap;
             }
 
+            // Version 2: ids, ends, tails, bands and per-shape lengths (version 1 had none)
+            const FIELD_SHAPE dfltShape;
+
+            shape.m_id = str( s, "id" );
+            if( auto it = s.find( "round" ); it != s.end() && it->is_array() && it->size() == 2 )
+            {
+                shape.m_roundStart = ( *it )[0].get<bool>();
+                shape.m_roundEnd = ( *it )[1].get<bool>();
+            }
+            else if( it != s.end() && it->is_boolean() )
+            {
+                shape.m_roundStart = shape.m_roundEnd = it->get<bool>();
+            }
+
+            shape.m_from = str( s, "from" );
+            shape.m_band = s.value( "band", false );
+            shape.m_bend = num( s, "bend", dfltShape.m_bend );
+            shape.m_inner = num( s, "inner", dfltShape.m_inner );
+            shape.m_bandPitch = num( s, "band_pitch", dfltShape.m_bandPitch );
+            shape.m_ringPitch = num( s, "ring_pitch", dfltShape.m_ringPitch );
+            shape.m_firstRing = num( s, "first_ring", dfltShape.m_firstRing );
+            shape.m_peel = num( s, "peel", dfltShape.m_peel );
+            shape.m_approach = num( s, "approach", dfltShape.m_approach );
+            shape.m_fan = num( s, "fan", dfltShape.m_fan );
+
             def.m_shapes.push_back( shape );
         }
 
@@ -335,6 +489,7 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
         return false;
     }
 
+    def.Tidy();
     *this = def;
     return true;
 }
@@ -343,10 +498,54 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
 // ---- The editor ----
 
 
-void FIELD_EDITOR::DropHub( const VECTOR2I& aPos, const FOOTPRINT* aOn )
+namespace
+{
+
+/// The distance from aP to the segment aA-aB.
+double segDist( const VECTOR2I& aP, const VECTOR2I& aA, const VECTOR2I& aB )
+{
+    const VECTOR2D p( aP ), a( aA ), b( aB );
+    const VECTOR2D ab = b - a;
+    const double   l2 = ab.SquaredEuclideanNorm();
+    double         t = l2 > 0 ? ( p - a ).Dot( ab ) / l2 : 0.0;
+
+    t = std::clamp( t, 0.0, 1.0 );
+    return ( p - ( a + ab * t ) ).EuclideanNorm();
+}
+
+} // namespace
+
+
+int FIELD_EDITOR::HubAt( const VECTOR2I& aPos ) const
+{
+    int    best = -1;
+    double bestDist = std::numeric_limits<double>::max();
+
+    for( int s = 0; s < (int) m_def.m_shapes.size(); s++ )
+    {
+        const FIELD_SHAPE& shape = m_def.m_shapes[s];
+
+        if( !shape.IsHub() || shape.m_points.empty() )
+            continue;
+
+        const double d = ( shape.m_points.front() - aPos ).EuclideanNorm();
+
+        if( d <= m_reach && d < bestDist )
+        {
+            best = s;
+            bestDist = d;
+        }
+    }
+
+    return best;
+}
+
+
+int FIELD_EDITOR::DropHub( const VECTOR2I& aPos, const FOOTPRINT* aOn )
 {
     FIELD_SHAPE hub;
     hub.m_kind = FIELD_SHAPE::KIND::HUB;
+    hub.m_id = m_def.NewId( FIELD_SHAPE::KIND::HUB );
 
     if( aOn )
     {
@@ -358,29 +557,45 @@ void FIELD_EDITOR::DropHub( const VECTOR2I& aPos, const FOOTPRINT* aOn )
         hub.m_points.push_back( aPos );
     }
 
-    m_def.m_shapes = { hub };
-    m_drawing = false;
+    m_def.m_shapes.push_back( hub );
+    m_drawing = -1;
+    m_selected = (int) m_def.m_shapes.size() - 1;
+    return m_selected;
 }
 
 
 void FIELD_EDITOR::PenClick( const VECTOR2I& aPos, const FOOTPRINT* aOn )
 {
-    if( !m_drawing )
+    if( m_drawing < 0 || m_drawing >= (int) m_def.m_shapes.size() )
     {
         FIELD_SHAPE stroke;
         stroke.m_kind = FIELD_SHAPE::KIND::STROKE;
-        stroke.m_points.push_back( aPos );
+        stroke.m_id = m_def.NewId( FIELD_SHAPE::KIND::STROKE );
 
-        // The first end on a footprint (a connector): it follows the footprint
-        if( aOn )
-            stroke.m_snaps[0] = FieldMakeSnap( aOn, aPos );
+        const int hub = HubAt( aPos );
 
-        m_def.m_shapes = { stroke };
-        m_drawing = true;
+        if( hub >= 0 )
+        {
+            // Pulled out of a hub: its tail
+            stroke.m_points.push_back( m_def.m_shapes[hub].m_points.front() );
+            stroke.m_from = m_def.m_shapes[hub].m_id;
+        }
+        else
+        {
+            stroke.m_points.push_back( aPos );
+
+            // The first end on a footprint (a connector): it follows the footprint
+            if( aOn )
+                stroke.m_snaps[0] = FieldMakeSnap( aOn, aPos );
+        }
+
+        m_def.m_shapes.push_back( stroke );
+        m_drawing = (int) m_def.m_shapes.size() - 1;
+        m_selected = m_drawing;
         return;
     }
 
-    FIELD_SHAPE& stroke = m_def.m_shapes.front();
+    FIELD_SHAPE& stroke = m_def.m_shapes[m_drawing];
 
     // A second click on the same spot (a double-click's first half lands twice) adds nothing
     if( !stroke.m_points.empty() && stroke.m_points.back() == aPos )
@@ -390,29 +605,77 @@ void FIELD_EDITOR::PenClick( const VECTOR2I& aPos, const FOOTPRINT* aOn )
 }
 
 
+void FIELD_EDITOR::PenBack()
+{
+    if( m_drawing < 0 || m_drawing >= (int) m_def.m_shapes.size() )
+        return;
+
+    FIELD_SHAPE& stroke = m_def.m_shapes[m_drawing];
+
+    if( stroke.m_points.size() > 1 )
+    {
+        stroke.m_snaps.erase( (int) stroke.m_points.size() - 1 );
+        stroke.m_points.pop_back();
+    }
+}
+
+
+void FIELD_EDITOR::PenCancel()
+{
+    if( m_drawing >= 0 && m_drawing < (int) m_def.m_shapes.size() )
+        erase( m_drawing );
+
+    m_drawing = -1;
+    m_hover.reset();
+}
+
+
 bool FIELD_EDITOR::PenFinish( const FOOTPRINT* aLastOn )
 {
-    if( !m_drawing )
+    if( m_drawing < 0 || m_drawing >= (int) m_def.m_shapes.size() )
+    {
+        m_drawing = -1;
         return false;
+    }
 
-    m_drawing = false;
+    const int shapeIndex = m_drawing;
+    m_drawing = -1;
     m_hover.reset();
 
-    FIELD_SHAPE& stroke = m_def.m_shapes.front();
+    FIELD_SHAPE& stroke = m_def.m_shapes[shapeIndex];
 
     if( stroke.m_points.size() < 2 )
     {
-        m_def.m_shapes.clear();
+        erase( shapeIndex );
         return false;
     }
 
-    // The last end on a footprint: snapped (inner points never are)
-    if( aLastOn )
+    const int last = (int) stroke.m_points.size() - 1;
+    const int hub = HubAt( stroke.m_points[last] );
+
+    if( hub >= 0 && !stroke.IsTail() )
     {
-        const int last = (int) stroke.m_points.size() - 1;
+        // Dropped on a hub: the stroke becomes its tail, turned round to leave from it
+        std::reverse( stroke.m_points.begin(), stroke.m_points.end() );
+
+        std::map<int, FIELD_SNAP> snaps;
+
+        for( const auto& [index, snap] : stroke.m_snaps )
+            snaps[last - index] = snap;
+
+        stroke.m_snaps = snaps;
+        stroke.m_from = m_def.m_shapes[hub].m_id;
+    }
+    else if( aLastOn )
+    {
+        // The last end on a footprint: snapped (inner points never are)
         stroke.m_snaps[last] = FieldMakeSnap( aLastOn, stroke.m_points[last] );
     }
 
+    // A tail ending on a part: a band, at once (the toggle takes it away)
+    stroke.m_band = stroke.CanBand();
+    m_def.Tidy();
+    m_selected = shapeIndex;
     return true;
 }
 
@@ -429,6 +692,10 @@ std::optional<std::pair<int, int>> FIELD_EDITOR::HitHandle( const VECTOR2I& aPos
 
         for( int i = 0; i < (int) shape.m_points.size(); i++ )
         {
+            // A tail's first point is its hub's handle
+            if( i == 0 && shape.IsTail() )
+                continue;
+
             const double d = ( shape.m_points[i] - aPos ).EuclideanNorm();
 
             if( d <= aReach && d < bestDist )
@@ -443,7 +710,37 @@ std::optional<std::pair<int, int>> FIELD_EDITOR::HitHandle( const VECTOR2I& aPos
 }
 
 
-void FIELD_EDITOR::MovePoint( int aShape, int aIndex, const VECTOR2I& aPos, const FOOTPRINT* aOn )
+int FIELD_EDITOR::HitShape( const VECTOR2I& aPos, int aReach ) const
+{
+    if( std::optional<std::pair<int, int>> h = HitHandle( aPos, aReach ) )
+        return h->first;
+
+    int    best = -1;
+    double bestDist = std::numeric_limits<double>::max();
+
+    for( int s = 0; s < (int) m_def.m_shapes.size(); s++ )
+    {
+        const FIELD_SHAPE& shape = m_def.m_shapes[s];
+
+        for( size_t i = 1; shape.m_kind == FIELD_SHAPE::KIND::STROKE && i < shape.m_points.size();
+             i++ )
+        {
+            const double d = segDist( aPos, shape.m_points[i - 1], shape.m_points[i] );
+
+            if( d <= aReach && d < bestDist )
+            {
+                bestDist = d;
+                best = s;
+            }
+        }
+    }
+
+    return best;
+}
+
+
+void FIELD_EDITOR::MovePoint( int aShape, int aIndex, const VECTOR2I& aPos, const FOOTPRINT* aOn,
+                              bool aDrop )
 {
     if( aShape < 0 || aShape >= (int) m_def.m_shapes.size() )
         return;
@@ -453,23 +750,103 @@ void FIELD_EDITOR::MovePoint( int aShape, int aIndex, const VECTOR2I& aPos, cons
     if( aIndex < 0 || aIndex >= (int) shape.m_points.size() )
         return;
 
-    const bool end = shape.m_kind == FIELD_SHAPE::KIND::HUB || aIndex == 0
-                     || aIndex == (int) shape.m_points.size() - 1;
+    const bool hub = shape.IsHub();
+    const int  last = (int) shape.m_points.size() - 1;
+    const bool end = hub || aIndex == 0 || aIndex == last;
 
     shape.m_snaps.erase( aIndex );
 
-    if( aOn && end )
+    // A stroke's end dropped on a hub's handle: the stroke becomes its tail (not while it
+    // passes over)
+    const int onHub = !hub && end && aDrop ? HubAt( aPos ) : -1;
+
+    if( onHub >= 0 && !( shape.IsTail() && aIndex == last ) )
+    {
+        shape.m_points[aIndex] = m_def.m_shapes[onHub].m_points.front();
+
+        if( aIndex == last && !shape.IsTail() )
+        {
+            std::reverse( shape.m_points.begin(), shape.m_points.end() );
+
+            std::map<int, FIELD_SNAP> snaps;
+
+            for( const auto& [index, snap] : shape.m_snaps )
+                snaps[last - index] = snap;
+
+            shape.m_snaps = snaps;
+        }
+
+        shape.m_from = m_def.m_shapes[onHub].m_id;
+    }
+    else if( aDrop && aOn && end )
     {
         // A hub snaps to the footprint's centre; a stroke's end where it was dropped
-        const VECTOR2I at = shape.m_kind == FIELD_SHAPE::KIND::HUB ? aOn->GetPosition() : aPos;
+        const VECTOR2I at = hub ? aOn->GetPosition() : aPos;
 
         shape.m_points[aIndex] = at;
         shape.m_snaps[aIndex] = FieldMakeSnap( aOn, at );
+
+        if( aIndex == 0 && shape.IsTail() )
+            shape.m_from.clear();
     }
     else
     {
         shape.m_points[aIndex] = aPos;
+
+        // A tail's first point pulled away from its hub (on the drop): the stroke is free
+        if( aIndex == 0 && shape.IsTail() && aDrop )
+        {
+            const int h = m_def.Find( shape.m_from );
+
+            if( h >= 0 && ( m_def.m_shapes[h].m_points.front() - aPos ).EuclideanNorm() > m_reach )
+                shape.m_from.clear();
+        }
     }
+
+    // A band stays only on a tail that still ends on a part; a tail newly ending on one gets it
+    if( !hub && aIndex == last && shape.CanBand() && !shape.m_band && aDrop && aOn )
+        shape.m_band = true;
+
+    m_def.Tidy();
+}
+
+
+void FIELD_EDITOR::MoveShape( int aShape, const VECTOR2I& aDelta )
+{
+    if( aShape < 0 || aShape >= (int) m_def.m_shapes.size() )
+        return;
+
+    FIELD_SHAPE& shape = m_def.m_shapes[aShape];
+
+    for( size_t i = 0; i < shape.m_points.size(); i++ )
+    {
+        // A tail's first point stays on its hub
+        if( i == 0 && shape.IsTail() )
+            continue;
+
+        shape.m_points[i] += aDelta;
+    }
+
+    shape.m_snaps.clear();
+    m_def.Tidy();
+}
+
+
+void FIELD_EDITOR::erase( int aShape )
+{
+    m_def.m_shapes.erase( m_def.m_shapes.begin() + aShape );
+
+    if( m_selected == aShape )
+        m_selected = -1;
+    else if( m_selected > aShape )
+        m_selected--;
+
+    if( m_drawing == aShape )
+        m_drawing = -1;
+    else if( m_drawing > aShape )
+        m_drawing--;
+
+    m_def.Tidy();
 }
 
 
@@ -483,9 +860,9 @@ void FIELD_EDITOR::DeletePoint( int aShape, int aIndex )
     if( aIndex < 0 || aIndex >= (int) shape.m_points.size() )
         return;
 
-    if( shape.m_kind == FIELD_SHAPE::KIND::HUB || shape.m_points.size() <= 2 )
+    if( shape.IsHub() || shape.m_points.size() <= 2 )
     {
-        m_def.m_shapes.erase( m_def.m_shapes.begin() + aShape );
+        erase( aShape );
         return;
     }
 
@@ -503,12 +880,64 @@ void FIELD_EDITOR::DeletePoint( int aShape, int aIndex )
     }
 
     shape.m_snaps = snaps;
+
+    // The first point of a tail gone: the stroke is free
+    if( aIndex == 0 )
+        shape.m_from.clear();
+
+    m_def.Tidy();
+}
+
+
+void FIELD_EDITOR::DeleteShape( int aShape )
+{
+    if( aShape >= 0 && aShape < (int) m_def.m_shapes.size() )
+        erase( aShape );
+}
+
+
+bool FIELD_EDITOR::ToggleRound( int aShape, int aEnd )
+{
+    if( aShape < 0 || aShape >= (int) m_def.m_shapes.size() || m_def.m_shapes[aShape].IsHub() )
+        return false;
+
+    FIELD_SHAPE& shape = m_def.m_shapes[aShape];
+
+    if( aEnd == 0 )
+    {
+        shape.m_roundStart = !shape.m_roundStart;
+    }
+    else if( aEnd == 1 )
+    {
+        shape.m_roundEnd = !shape.m_roundEnd;
+    }
+    else
+    {
+        const bool round = !( shape.m_roundStart && shape.m_roundEnd );
+        shape.m_roundStart = shape.m_roundEnd = round;
+    }
+
+    return true;
+}
+
+
+bool FIELD_EDITOR::ToggleBand( int aShape )
+{
+    if( aShape < 0 || aShape >= (int) m_def.m_shapes.size()
+        || !m_def.m_shapes[aShape].CanBand() )
+    {
+        return false;
+    }
+
+    m_def.m_shapes[aShape].m_band = !m_def.m_shapes[aShape].m_band;
+    return true;
 }
 
 
 void FIELD_EDITOR::Clear()
 {
     m_def.m_shapes.clear();
-    m_drawing = false;
+    m_drawing = -1;
+    m_selected = -1;
     m_hover.reset();
 }

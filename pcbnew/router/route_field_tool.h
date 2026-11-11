@@ -29,6 +29,7 @@
 #include "field_scene.h"
 
 class FIELD_OVERLAY;
+class FIELD_PROJECT_SETTINGS;
 class FIELD_WORKER;
 class PCB_EDIT_FRAME;
 class PCB_ROUTE_FIELD;
@@ -38,19 +39,26 @@ struct FIELD_RESULT;
 /**
  * Route Field: the person draws the field on the board and the board routes from it.
  *
- * Gestures on the canvas: with the hub (H in the pane), a click on a part or on empty space
- * drops a hub (on a part it snaps to it and follows it); with the pen, clicks add points (the
- * corners round themselves), a double-click or Enter ends the stroke, and an end clicked on a
- * part snaps to it.  Dragging a handle moves it; Delete removes the one under the cursor (or
- * the pen's last point); Esc ends a stroke being drawn, then leaves.  Enter (or Route in the
- * pane) plans and commits: the field and its copper, one undo step.
+ * Gestures on the canvas: with the hub (C), each click on a part or on empty space drops
+ * another hub (on a part it snaps to it and follows it); with the pen (I), each stroke is
+ * another one: clicks add points (the corners round themselves), a double-click or Enter ends
+ * the stroke, an end clicked on a part snaps to it.  A stroke started on a hub's handle is its
+ * tail; a tail ending on a part is a band (J toggles it).  S turns the selected stroke's free
+ * ends round or open.  A click on a shape selects it (its settings show in the pane); dragging
+ * a handle moves it, dragging a stroke moves the stroke; Delete removes the handle under the
+ * cursor, else the selected shape; Esc ends a stroke being drawn, then lets go of the
+ * selection, then leaves.  Enter (or Route in the pane) plans and commits: the field and its
+ * copper, one undo step.  The blend dial in the pane melts the shapes into one another.
  *
- * The field shows at once as a faint overlay (lanes and hops, the planned copper, dots,
- * problem pads ringed), and the Field pane's meters follow.  Planning runs on a worker thread
- * (FIELD_WORKER), so the canvas stays live: a drag redraws the lanes and hops at once and asks
- * for a plan at every move (the newest request wins), and once more on release.
+ * The field shows at once as a faint overlay (lanes and hops from the grid contract, the
+ * bands' lanes, saddles, the planned copper, dots, problem pads ringed), and the Field pane's
+ * meters and problems follow.  The field's own copper on the board is hidden while it is
+ * edited (the overlay shows the plan).  Planning runs on a worker thread (FIELD_WORKER), so
+ * the canvas stays live: a drag (or the blend dial) redraws the lanes and hops at once and
+ * asks for a plan at every move (the newest request wins), and once more on release.
  *
- * One field per board: Route Field on a board that has one edits it.
+ * One field per board: Route Field on a board that has one edits it.  A new field starts from
+ * the settings the project kept (FIELD_PROJECT_SETTINGS).
  */
 class ROUTE_FIELD_TOOL : public PCB_TOOL_BASE
 {
@@ -77,14 +85,19 @@ private:
     /// The board or the settings changed: a new scene, then a plan.
     void sceneChanged();
 
-    /// The shape changed: the overlay's families at once, then a plan.
-    void shapeChanged();
+    /// The shapes changed: the overlay's families at once, then a plan (aPlan false: the
+    /// families only, as while the blend dial is dragged).
+    void shapeChanged( bool aPlan = true );
 
     void submit();
     void planned( std::shared_ptr<FIELD_RESULT> aResult );
 
     void updateOverlay();
     void updatePanel();
+    void showShape();
+
+    /// The routed field's copper hidden (while it is edited) or shown again.
+    void hideCopper( bool aHide );
 
     /// Plan (waiting for the worker if it is busy) and commit.  False with a message when
     /// there is nothing to commit.
@@ -93,14 +106,18 @@ private:
     void connectPanel();
     void zoomTo( const BOX2I& aBox );
 
+    /// The project's kept settings (attached to the project file in use).
+    FIELD_PROJECT_SETTINGS* projectSettings();
+    void keepSettings();
+
     PCB_EDIT_FRAME* editFrame() const;
 
     FIELD_DEF                          m_def;
     FIELD_EDITOR                       m_editor;
     int                                m_tool = 0;   ///< 0 hub, 1 pen.
-    std::optional<FIELD_DEF>           m_beforePen;  ///< To cancel a stroke being drawn.
 
     std::shared_ptr<FIELD_SCENE>       m_scene;
+    FIELD_SHAPES                       m_shapes;     ///< The shapes as planned now.
     std::unique_ptr<FIELD_WORKER>      m_worker;
     uint64_t                           m_asked = 0;  ///< The newest request's id.
     std::shared_ptr<FIELD_RESULT>      m_result;     ///< The newest plan come back.
@@ -109,8 +126,11 @@ private:
 
     std::unique_ptr<FIELD_OVERLAY>     m_overlay;
     std::optional<std::pair<int, int>> m_hover;      ///< The handle under the cursor.
+    std::vector<KIID>                  m_hidden;     ///< The copper hidden while editing.
     std::shared_ptr<int>               m_alive;      ///< Guards the worker's calls back.
     bool                               m_running = false;
+
+    std::unique_ptr<FIELD_PROJECT_SETTINGS> m_projectSettings;
 };
 
 #endif // ROUTE_FIELD_TOOL_H

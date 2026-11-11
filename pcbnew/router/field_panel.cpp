@@ -26,11 +26,13 @@
 #include <widgets/unit_binder.h>
 
 #include <wx/button.h>
+#include <wx/checkbox.h>
 #include <wx/choice.h>
 #include <wx/listbox.h>
 #include <wx/radiobox.h>
 #include <wx/scrolwin.h>
 #include <wx/sizer.h>
+#include <wx/slider.h>
 #include <wx/statline.h>
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
@@ -71,13 +73,18 @@ void FIELD_PANEL::build()
     // Draw with: a hub or the pen; Route and Clear
     {
         wxArrayString tools;
-        tools.Add( _( "Hub" ) );
-        tools.Add( _( "Pen" ) );
+        tools.Add( _( "Hub (C)" ) );
+        tools.Add( _( "Pen (I)" ) );
         m_tool = new wxRadioBox( m_scroll, wxID_ANY, _( "Draw" ), wxDefaultPosition,
                                  wxDefaultSize, tools, 2, wxRA_SPECIFY_COLS );
-        m_tool->SetToolTip( _( "Hub (H): click a part or empty space.  Pen (P): click points, "
-                               "double-click or Enter ends the stroke; an end on a part snaps "
-                               "to it.  Drag a handle to move it, Delete removes it." ) );
+        m_tool->SetToolTip( _( "Hub (C): each click on a part or empty space drops another "
+                               "hub.  Pen (I): each stroke is another one; click points, "
+                               "double-click or Enter ends it; an end on a part snaps to it.  "
+                               "Start a stroke on a hub's handle to pull a tail out of it; a "
+                               "tail that ends on a part becomes a band (J).  S: the selected "
+                               "stroke's free ends round or open.  Click a shape to select "
+                               "it, drag a handle (or a stroke) to move it, Delete removes the "
+                               "handle under the cursor or the selected shape." ) );
         col->Add( m_tool, 0, wxEXPAND | wxALL, gap );
 
         m_tool->Bind( wxEVT_RADIOBOX,
@@ -117,6 +124,160 @@ void FIELD_PANEL::build()
                      } );
     }
 
+    // The blend dial
+    heading( _( "Blend" ) );
+    {
+        wxBoxSizer* row = new wxBoxSizer( wxHORIZONTAL );
+
+        m_blend = new wxSlider( m_scroll, wxID_ANY, 0, 0, KiROUND( BLEND_MAX / BLEND_STEP ) );
+        m_blend->SetToolTip( _( "How much the shapes blend into one another: the width over "
+                                "which their lanes melt together (0: crisp seams).  The lanes "
+                                "follow while you drag; the plan when you let go.  Lanes never "
+                                "come nearer than the pitch." ) );
+        m_blendValue = new wxStaticText( m_scroll, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                         wxSize( FromDIP( 70 ), -1 ) );
+        row->Add( m_blend, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap );
+        row->Add( m_blendValue, 0, wxALIGN_CENTER_VERTICAL );
+        col->Add( row, 0, wxEXPAND | wxLEFT | wxRIGHT, gap * 2 );
+
+        auto send = [this]( bool aFinal )
+                    {
+                        blendLabel();
+
+                        if( !m_syncing && m_events.m_blend )
+                            m_events.m_blend( m_blend->GetValue() * BLEND_STEP, aFinal );
+                    };
+
+        m_blend->Bind( wxEVT_SCROLL_THUMBTRACK, [send]( wxScrollEvent& ) { send( false ); } );
+        m_blend->Bind( wxEVT_SCROLL_THUMBRELEASE,
+                       [this, send]( wxScrollEvent& )
+                       {
+                           send( true );
+                           giveBackFocus();
+                       } );
+
+        // Keys, clicks on the track, the wheel: each a step, planned at once
+        auto step = [send]( wxScrollEvent& ) { send( true ); };
+
+        m_blend->Bind( wxEVT_SCROLL_LINEUP, step );
+        m_blend->Bind( wxEVT_SCROLL_LINEDOWN, step );
+        m_blend->Bind( wxEVT_SCROLL_PAGEUP, step );
+        m_blend->Bind( wxEVT_SCROLL_PAGEDOWN, step );
+        m_blend->Bind( wxEVT_SCROLL_TOP, step );
+        m_blend->Bind( wxEVT_SCROLL_BOTTOM, step );
+    }
+
+    // The selected shape
+    heading( _( "Shape" ) );
+    {
+        m_shapeLabel = new wxStaticText( m_scroll, wxID_ANY, _( "None selected: click one." ) );
+        col->Add( m_shapeLabel, 0, wxEXPAND | wxLEFT | wxRIGHT, gap * 2 );
+
+        m_roundStart = new wxCheckBox( m_scroll, wxID_ANY, _( "Round start (S)" ) );
+        m_roundEnd = new wxCheckBox( m_scroll, wxID_ANY, _( "Round end (S)" ) );
+
+        for( wxCheckBox* box : { m_roundStart, m_roundEnd } )
+        {
+            box->SetToolTip( _( "An end round (the lanes wrap round it) or open (the lanes run "
+                                "straight on past it).  S over an end's handle turns that end, "
+                                "else both.  A tail is always round at its hub." ) );
+        }
+        m_band = new wxCheckBox( m_scroll, wxID_ANY, _( "Band (J)" ) );
+        m_band->SetToolTip( _( "A tail that ends on a part: its lanes a tight band, one net "
+                               "each (the nets between the hub's part and that part), gathered "
+                               "from rings round the hub and fanned into the part's pads." ) );
+
+        wxBoxSizer* ends = new wxBoxSizer( wxHORIZONTAL );
+        ends->Add( m_roundStart, 0, wxRIGHT, gap * 2 );
+        ends->Add( m_roundEnd, 0 );
+        col->Add( ends, 0, wxLEFT | wxRIGHT | wxTOP, gap * 2 );
+        col->Add( m_band, 0, wxLEFT | wxRIGHT | wxTOP, gap * 2 );
+
+        for( wxCheckBox* box : { m_roundStart, m_roundEnd, m_band } )
+        {
+            box->Bind( wxEVT_CHECKBOX,
+                       [this]( wxCommandEvent& )
+                       {
+                           if( !m_syncing && m_events.m_shapeChanged )
+                               m_events.m_shapeChanged();
+
+                           giveBackFocus();
+                       } );
+        }
+
+        struct ROW
+        {
+            double FIELD_SHAPE::* member;
+            double                autoValue;
+            bool                  hub;
+            bool                  band;
+            wxString              name;
+            wxString              tip;
+        };
+
+        const ROW rows[] = {
+            { &FIELD_SHAPE::m_inner, -1.0, true, false, _( "Inner zone" ),
+              _( "Lanes nearer the hub than this are not used (empty: the planner's choice; a "
+                 "hub with a band keeps clear of its part's pads)" ) },
+            { &FIELD_SHAPE::m_bend, -1.0, false, false, _( "Bend radius" ),
+              _( "This stroke's corners rounded at this radius (empty: the Spacing section's "
+                 "bend radius)" ) },
+            { &FIELD_SHAPE::m_inner, -1.0, false, false, _( "Inner zone" ),
+              _( "Lanes nearer the stroke than this are not used (empty: the planner's choice; "
+                 "a band's own corridor)" ) },
+            { &FIELD_SHAPE::m_bandPitch, 0.0, false, true, _( "Band pitch" ),
+              _( "The band's lanes centre to centre (empty: track plus clearance)" ) },
+            { &FIELD_SHAPE::m_ringPitch, 0.0, false, true, _( "Ring pitch" ),
+              _( "The gather's rings round the hub (empty: twice the band pitch)" ) },
+            { &FIELD_SHAPE::m_firstRing, -1.0, false, true, _( "First ring" ),
+              _( "The innermost ring round the hub (empty: the hub's inner zone)" ) },
+            { &FIELD_SHAPE::m_peel, -1.0, false, true, _( "Peel radius" ),
+              _( "The least radius where the rings peel off into the band (empty: the blend, "
+                 "at least 1 mm)" ) },
+            { &FIELD_SHAPE::m_approach, -2.0, false, true, _( "Approach" ),
+              _( "The fan's straight into each pad" ) },
+            { &FIELD_SHAPE::m_fan, -1.0, false, true, _( "Fan length" ),
+              _( "The band ends this far before its part's first row of pads, room for the fan "
+                 "(empty: from how far the pads spread across the band)" ) } };
+
+        wxFlexGridSizer* grid = new wxFlexGridSizer( 2, gap, gap );
+        grid->AddGrowableCol( 1 );
+
+        for( const ROW& row : rows )
+        {
+            SHAPE_LENGTH len;
+            len.m_member = row.member;
+            len.m_auto = row.autoValue;
+            len.m_hub = row.hub;
+            len.m_band = row.band;
+            len.m_label = new wxStaticText( m_scroll, wxID_ANY, row.name );
+            len.m_text = new wxTextCtrl( m_scroll, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                         wxDefaultSize, wxTE_PROCESS_ENTER );
+            len.m_label->SetToolTip( row.tip );
+            len.m_text->SetToolTip( row.tip );
+            grid->Add( len.m_label, 0, wxALIGN_CENTER_VERTICAL );
+            grid->Add( len.m_text, 1, wxEXPAND );
+
+            auto sent = [this]()
+                        {
+                            if( !m_syncing && m_events.m_shapeChanged )
+                                m_events.m_shapeChanged();
+                        };
+
+            len.m_text->Bind( wxEVT_TEXT_ENTER, [sent]( wxCommandEvent& ) { sent(); } );
+            len.m_text->Bind( wxEVT_KILL_FOCUS,
+                              [sent]( wxFocusEvent& aEvent )
+                              {
+                                  sent();
+                                  aEvent.Skip();
+                              } );
+
+            m_shapeLengths.push_back( len );
+        }
+
+        col->Add( grid, 0, wxEXPAND | wxALL, gap * 2 );
+    }
+
     // The meters
     heading( _( "Meters" ) );
     m_status = new wxStaticText( m_scroll, wxID_ANY, wxEmptyString );
@@ -124,10 +285,10 @@ void FIELD_PANEL::build()
     m_meters = new wxStaticText( m_scroll, wxID_ANY, wxEmptyString );
     col->Add( m_meters, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, gap * 2 );
 
-    col->Add( new wxStaticText( m_scroll, wxID_ANY, _( "Left out (click to zoom):" ) ), 0,
+    col->Add( new wxStaticText( m_scroll, wxID_ANY, _( "Problems (click to zoom):" ) ), 0,
               wxLEFT | wxRIGHT | wxTOP, gap * 2 );
     m_left = new wxListBox( m_scroll, wxID_ANY, wxDefaultPosition,
-                            wxSize( -1, FromDIP( 90 ) ) );
+                            wxSize( -1, FromDIP( 140 ) ), 0, nullptr, wxLB_HSCROLL );
     col->Add( m_left, 0, wxEXPAND | wxLEFT | wxRIGHT, gap * 2 );
 
     m_left->Bind( wxEVT_LISTBOX,
@@ -276,6 +437,150 @@ void FIELD_PANEL::build()
 
     outer->Add( m_scroll, 1, wxEXPAND );
     SetSizer( outer );
+
+    Bind( wxEVT_CHAR_HOOK, &FIELD_PANEL::onCharHook, this );
+
+    blendLabel();
+    ShowShape( nullptr, wxEmptyString );
+}
+
+
+void FIELD_PANEL::onCharHook( wxKeyEvent& aEvent )
+{
+    wxWindow*  focus = wxWindow::FindFocus();
+    const bool typing = focus && dynamic_cast<wxTextEntry*>( focus );
+
+    if( typing )
+    {
+        // Esc leaves the number as it is and gives the keys back; everything else is typing
+        if( aEvent.GetKeyCode() == WXK_ESCAPE )
+        {
+            giveBackFocus();
+            return;
+        }
+
+        aEvent.Skip();
+        return;
+    }
+
+    // Any other key is the board's: hotkeys keep working while the pane has the focus (and
+    // while it floats, when key events do not reach the canvas on their own on macOS)
+    if( !m_frame || !m_frame->GetCanvas() )
+    {
+        aEvent.Skip();
+        return;
+    }
+
+    aEvent.SetEventType( wxEVT_CHAR );
+    m_frame->GetCanvas()->OnEvent( aEvent );
+    giveBackFocus();
+}
+
+
+void FIELD_PANEL::blendLabel()
+{
+    if( !m_blendValue )
+        return;
+
+    const double mm = m_blend->GetValue() * BLEND_STEP;
+
+    m_blendValue->SetLabel( mm <= 0 ? wxString( _( "crisp" ) )
+                                    : m_frame->StringFromValue( pcbIUScale.mmToIU( mm ), true ) );
+}
+
+
+void FIELD_PANEL::ShowBlend( double aMm )
+{
+    m_syncing = true;
+    m_blend->SetValue( KiROUND( std::clamp( aMm, 0.0, BLEND_MAX ) / BLEND_STEP ) );
+    blendLabel();
+    m_syncing = false;
+}
+
+
+void FIELD_PANEL::ShowShape( const FIELD_SHAPE* aShape, const wxString& aDescription )
+{
+    m_syncing = true;
+    m_shapeShown = aShape != nullptr;
+
+    m_shapeLabel->SetLabel( aShape ? aDescription : wxString( _( "None selected: click one." ) ) );
+    m_shapeLabel->Wrap( std::max( 100, m_scroll->GetClientSize().x - FromDIP( 16 ) ) );
+
+    const bool stroke = aShape && !aShape->IsHub();
+
+    m_roundStart->Show( stroke );
+    m_roundEnd->Show( stroke );
+    m_band->Show( stroke );
+
+    if( stroke )
+    {
+        m_roundStart->SetValue( aShape->IsTail() || aShape->m_roundStart );
+        m_roundStart->Enable( !aShape->IsTail() );
+        m_roundEnd->SetValue( aShape->m_roundEnd );
+        m_band->SetValue( aShape->m_band );
+        m_band->Enable( aShape->CanBand() );
+    }
+
+    for( SHAPE_LENGTH& len : m_shapeLengths )
+    {
+        const bool show = aShape && ( aShape->IsHub() ? len.m_hub
+                                                      : !len.m_hub
+                                                                && ( !len.m_band
+                                                                     || aShape->m_band ) );
+
+        len.m_label->Show( show );
+        len.m_text->Show( show );
+
+        if( !show )
+            continue;
+
+        const double v = aShape->*( len.m_member );
+
+        // The planner's choice shows as nothing
+        len.m_text->ChangeValue( v == len.m_auto || v < 0
+                                         ? wxString()
+                                         : m_frame->StringFromValue( pcbIUScale.mmToIU( v ),
+                                                                     false ) );
+    }
+
+    m_scroll->FitInside();
+    Layout();
+    m_syncing = false;
+}
+
+
+void FIELD_PANEL::ReadShape( FIELD_SHAPE& aShape ) const
+{
+    if( !m_shapeShown )
+        return;
+
+    if( !aShape.IsHub() )
+    {
+        if( !aShape.IsTail() )
+            aShape.m_roundStart = m_roundStart->GetValue();
+
+        aShape.m_roundEnd = m_roundEnd->GetValue();
+        aShape.m_band = m_band->GetValue() && aShape.CanBand();
+    }
+
+    const FIELD_SHAPE dflt;
+
+    for( const SHAPE_LENGTH& len : m_shapeLengths )
+    {
+        if( !len.m_text->IsShown() )
+            continue;
+
+        const wxString text = len.m_text->GetValue().Trim().Trim( false );
+
+        if( text.IsEmpty() )
+        {
+            aShape.*( len.m_member ) = dflt.*( len.m_member );
+            continue;
+        }
+
+        aShape.*( len.m_member ) = std::max( 0.0,
+                                             pcbIUScale.IUTomm( m_frame->ValueFromString( text ) ) );
+    }
 }
 
 
@@ -458,10 +763,22 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
 
         for( const FIELD_METERS::LEFT& l : aMeters->m_leftOut )
         {
-            m_left->Append( wxString::Format( wxS( "%s (%d): %s" ), l.m_net, l.m_missing,
+            m_left->Append( wxString::Format( _( "%s left out (%d): %s" ), l.m_net, l.m_missing,
                                               l.m_reason ) );
             m_leftBoxes.push_back( l.m_box );
         }
+
+        for( const FIELD_METERS::PROBLEM& p : aMeters->m_problems )
+        {
+            m_left->Append( p.m_count > 1 ? wxString::Format( wxS( "%s (%d): %s" ), p.m_kind,
+                                                              p.m_count, p.m_what )
+                                          : wxString::Format( wxS( "%s: %s" ), p.m_kind,
+                                                              p.m_what ) );
+            m_leftBoxes.push_back( p.m_box );
+        }
+
+        for( const wxString& band : aMeters->m_bands )
+            text += wxS( "\n" ) + band;
     }
 
     m_meters->SetLabel( text );

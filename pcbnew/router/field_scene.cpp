@@ -608,6 +608,212 @@ FIELD_LAYERS FieldLayers( const BOARD* aBoard, const FIELD_SETTINGS& aSettings )
 // ---- The scene ----
 
 
+namespace
+{
+
+/// A stroke's points in mm, those closer than a micron taken as one.
+std::vector<fp::V> strokePoints( const FIELD_SHAPE& aShape )
+{
+    std::vector<fp::V> pts;
+
+    for( const VECTOR2I& p : aShape.m_points )
+    {
+        fp::V q = mmV( p );
+
+        if( pts.empty() || fp::dist( pts.back(), q ) > 1e-3 )
+            pts.push_back( q );
+    }
+
+    return pts;
+}
+
+
+/// The radius a stroke's corners are rounded at (0: smooth through its points).  A band needs
+/// straight runs (its funnel lands on the first one): never smooth.
+double strokeBend( const FIELD_SHAPE& aShape, const FIELD_SETTINGS& aSettings )
+{
+    double r = aShape.m_bend >= 0 ? aShape.m_bend : aSettings.m_bendRadius;
+
+    if( aShape.m_band && r <= 0 )
+        r = 2.0;
+
+    return r;
+}
+
+
+/// A stroke's curve as the core takes it: a line (two points), a polyline with its corners
+/// rounded, or a smooth curve through the points.
+void strokeCurve( const std::vector<fp::V>& aPts, double aBend, std::vector<fp::Prim>& aPieces,
+                  std::vector<fp::V>& aPolyline, double& aRadius, std::vector<fp::V>& aPoints )
+{
+    if( aPts.size() == 2 )
+    {
+        aPieces.push_back( fp::Prim::line( aPts[0], aPts[1] ) );
+    }
+    else if( aBend > 0 )
+    {
+        aPolyline = aPts;
+        aRadius = aBend;
+    }
+    else
+    {
+        aPoints = aPts;
+    }
+}
+
+
+/**
+ * A band's stroke trimmed back from its part: its end aFan before the part's first row of the
+ * band's pads (the nets the hub's part shares with it), so the fan has room to spread the lanes
+ * across the pads.  aFan from the shape, else from how far the pads spread across the stroke.
+ */
+void trimForFan( const FIELD_SHAPE& aShape, const FIELD_DEF& aDef, const BOARD* aBoard,
+                 const FOOTPRINT& aPart, std::vector<fp::V>& aPts )
+{
+    if( aPts.size() < 2 )
+        return;
+
+    // The hub's part's nets: the band's
+    std::set<wxString> hubNets;
+    const int          hub = aDef.Find( aShape.m_from );
+
+    if( hub >= 0 && !aDef.m_shapes[hub].m_snaps.empty() )
+    {
+        if( const FOOTPRINT* foot = FieldSnapFootprint( aBoard,
+                                                        aDef.m_shapes[hub].m_snaps.begin()->second ) )
+        {
+            for( const PAD* pad : foot->Pads() )
+            {
+                if( pad->GetNetCode() > 0 )
+                    hubNets.insert( pad->GetNetname() );
+            }
+        }
+    }
+
+    const fp::V p1 = aPts.back();
+    const fp::V t1 = fp::unit( aPts.back() - aPts[aPts.size() - 2] );
+    const fp::V n1 = fp::perp( t1 );
+    double      dmin = 1e300, spread = 0;
+
+    for( const PAD* pad : aPart.Pads() )
+    {
+        if( pad->GetNetCode() <= 0 || ( !hubNets.empty() && !hubNets.count( pad->GetNetname() ) ) )
+            continue;
+
+        const fp::V q = mmV( pad->GetPosition() );
+        dmin = std::min( dmin, fp::dot( q - p1, t1 ) );
+        spread = std::max( spread, std::fabs( fp::dot( q - p1, n1 ) ) );
+    }
+
+    if( dmin > 1e299 )
+        return;
+
+    const double fan = aShape.m_fan >= 0 ? aShape.m_fan : std::clamp( 1.2 * spread, 3.0, 30.0 );
+    double       trim = fan - dmin;
+
+    // Back along the stroke from its end, a point or more if need be
+    while( trim > 0 && aPts.size() >= 2 )
+    {
+        const double last = fp::dist( aPts[aPts.size() - 2], aPts.back() );
+
+        if( trim < last - 0.5 || aPts.size() == 2 )
+        {
+            const double keep = std::max( 0.5, last - trim );
+            const fp::V  a = aPts[aPts.size() - 2];
+
+            aPts.back() = a + fp::unit( aPts.back() - a ) * keep;
+            break;
+        }
+
+        trim -= last;
+        aPts.pop_back();
+    }
+}
+
+
+/// The footprint a hub of aDef is snapped to, or null.
+const FOOTPRINT* hubPart( const FIELD_DEF& aDef, const wxString& aHub, const BOARD* aBoard )
+{
+    const int hub = aDef.Find( aHub );
+
+    if( hub < 0 || aDef.m_shapes[hub].m_snaps.empty() )
+        return nullptr;
+
+    return FieldSnapFootprint( aBoard, aDef.m_shapes[hub].m_snaps.begin()->second );
+}
+
+
+/**
+ * A band's nets: the signal nets its hub's part shares with aPart, in their order across
+ * aPart's pads as the band arrives (aPts' last direction; the near row first where two pads
+ * are level).  The planner reads the order from the other side when that crosses less.
+ */
+std::vector<std::string> bandNets( const FIELD_SHAPE& aShape, const FIELD_DEF& aDef,
+                                   const BOARD* aBoard, const FIELD_SCENE& aScene,
+                                   const FOOTPRINT& aPart, const std::vector<fp::V>& aPts )
+{
+    std::vector<std::string> out;
+    const FOOTPRINT*         hub = hubPart( aDef, aShape.m_from, aBoard );
+
+    if( !hub )
+        return out;
+
+    std::set<wxString> hubNets;
+
+    for( const PAD* pad : hub->Pads() )
+    {
+        if( pad->GetNetCode() > 0 )
+            hubNets.insert( pad->GetNetname() );
+    }
+
+    const std::set<wxString> signals( aScene.m_signals.begin(), aScene.m_signals.end() );
+    const fp::V              p1 = aPts.back();
+    const fp::V              t1 = fp::unit( aPts.back() - aPts[aPts.size() - 2] );
+    const fp::V              n1 = fp::perp( t1 );
+
+    struct ROW
+    {
+        double      lat, depth;
+        std::string net;
+    };
+
+    std::vector<ROW>   rows;
+    std::set<wxString> seen;
+
+    for( const PAD* pad : aPart.Pads() )
+    {
+        const wxString net = pad->GetNetname();
+
+        if( pad->GetNetCode() <= 0 || !hubNets.count( net ) || !signals.count( net )
+            || seen.count( net ) )
+        {
+            continue;
+        }
+
+        seen.insert( net );
+
+        const fp::V q = mmV( pad->GetPosition() );
+        rows.push_back( { fp::dot( q - p1, n1 ), fp::dot( q - p1, t1 ), utf8( net ) } );
+    }
+
+    std::sort( rows.begin(), rows.end(),
+               []( const ROW& a, const ROW& b )
+               {
+                   if( std::fabs( a.lat - b.lat ) > 1e-3 )
+                       return a.lat > b.lat;
+
+                   return a.depth < b.depth;
+               } );
+
+    for( const ROW& r : rows )
+        out.push_back( r.net );
+
+    return out;
+}
+
+} // namespace
+
+
 bool FieldChart( const FIELD_DEF& aDef, fp::ChartSpec& aOut, wxString* aWhy )
 {
     const FIELD_SHAPE* shape = aDef.Planned();
@@ -630,16 +836,7 @@ bool FieldChart( const FIELD_DEF& aDef, fp::ChartSpec& aOut, wxString* aWhy )
         return true;
     }
 
-    // Points closer than a micron are one point
-    std::vector<fp::V> pts;
-
-    for( const VECTOR2I& p : shape->m_points )
-    {
-        fp::V q = mmV( p );
-
-        if( pts.empty() || fp::dist( pts.back(), q ) > 1e-3 )
-            pts.push_back( q );
-    }
+    const std::vector<fp::V> pts = strokePoints( *shape );
 
     if( pts.size() < 2 )
     {
@@ -650,17 +847,158 @@ bool FieldChart( const FIELD_DEF& aDef, fp::ChartSpec& aOut, wxString* aWhy )
     }
 
     aOut.type = "stroke";
+    strokeCurve( pts, strokeBend( *shape, aDef.m_settings ), aOut.pieces, aOut.polyline,
+                 aOut.radius, aOut.points );
+    return true;
+}
 
-    if( pts.size() == 2 )
-        aOut.pieces.push_back( fp::Prim::line( pts[0], pts[1] ) );
-    else if( aDef.m_settings.m_bendRadius > 0 )
+
+bool FieldShapes( const FIELD_DEF& aDef, FIELD_SHAPES& aOut, wxString* aWhy, const BOARD* aBoard,
+                  const FIELD_SCENE* aScene )
+{
+    const fp::Rules* aRules = aScene ? &aScene->m_scene.rules : nullptr;
+
+    aOut = FIELD_SHAPES();
+
+    std::vector<const FIELD_SHAPE*> shapes;
+
+    for( const FIELD_SHAPE& shape : aDef.m_shapes )
     {
-        aOut.polyline = pts;
-        aOut.radius = aDef.m_settings.m_bendRadius;
+        if( shape.Complete() && ( shape.IsHub() || strokePoints( shape ).size() >= 2 ) )
+            shapes.push_back( &shape );
     }
-    else
+
+    if( shapes.empty() )
     {
-        aOut.points = pts;
+        if( aWhy )
+        {
+            *aWhy = aDef.m_shapes.empty() ? _( "nothing drawn: drop a hub or draw a stroke" )
+                                          : _( "the stroke has no length" );
+        }
+
+        return false;
+    }
+
+    // A lone hub or open stroke: the chart, as the first version planned it
+    const FIELD_SHAPE& first = *shapes.front();
+
+    if( shapes.size() == 1 && first.m_inner < 0 && !first.m_band && !first.m_roundStart
+        && !first.m_roundEnd && !first.IsTail() )
+    {
+        aOut.m_field = false;
+        return FieldChart( aDef, aOut.m_chart, aWhy );
+    }
+
+    aOut.m_field = true;
+
+    fp::FieldSpec& spec = aOut.m_spec;
+    const FIELD_SETTINGS& st = aDef.m_settings;
+
+    spec.blend = std::max( 0.0, aDef.m_blend );
+    spec.least_radius = std::max( 0.05, st.m_minRadius );
+
+    for( const FIELD_SHAPE* shape : shapes )
+    {
+        fp::ShapeSpec s;
+        s.id = utf8( shape->m_id );
+        s.inner = shape->m_inner;
+
+        if( shape->IsHub() )
+        {
+            s.type = "hub";
+            s.at = mmV( shape->m_points.front() );
+            s.R0 = std::max( 0.5, st.m_hubRadius );
+            spec.shapes.push_back( s );
+            continue;
+        }
+
+        s.type = "stroke";
+
+        std::vector<fp::V> pts = strokePoints( *shape );
+        const FIELD_SNAP*  endSnap = shape->EndSnap();
+        const FOOTPRINT*   endFoot = endSnap && aBoard ? FieldSnapFootprint( aBoard, *endSnap )
+                                                       : nullptr;
+
+        // A band stops short of its part, leaving room for the fan
+        if( shape->m_band && shape->IsTail() && endFoot )
+            trimForFan( *shape, aDef, aBoard, *endFoot, pts );
+
+        strokeCurve( pts, strokeBend( *shape, st ), s.pieces, s.polyline, s.radius, s.points );
+
+        // Ends: a tail's first is round round its hub; free ends as the stroke's toggle says
+        s.round0 = shape->IsTail() || shape->m_roundStart;
+        s.round1 = shape->m_roundEnd;
+
+        std::string endRef = endFoot ? utf8( endFoot->GetReference() )
+                             : endSnap ? utf8( endSnap->m_reference ) : std::string();
+
+        if( shape->m_band && shape->IsTail() && !endRef.empty() )
+        {
+            s.band.on = true;
+            s.band.fit = true;
+            s.band.pitch = std::max( 0.0, shape->m_bandPitch );
+
+            if( endFoot && aScene && pts.size() >= 2 )
+                s.band.nets = bandNets( *shape, aDef, aBoard, *aScene, *endFoot, pts );
+
+            // Rings round the hub peel off into the band ...
+            fp::GatherSpec rings;
+            rings.id = s.id + ":rings";
+            rings.from = utf8( shape->m_from );
+            rings.to = s.id;
+            rings.ring_pitch = std::max( 0.0, shape->m_ringPitch );
+            rings.first_ring = shape->m_firstRing;
+            rings.blend = shape->m_peel;
+            spec.gathers.push_back( rings );
+
+            // ... and the band fans into its part's pads
+            fp::GatherSpec fan;
+            fan.id = s.id + ":fan";
+            fan.from = s.id;
+            fan.to = endRef;
+            fan.approach = std::max( 0.0, shape->m_approach );
+            spec.gathers.push_back( fan );
+        }
+
+        spec.shapes.push_back( s );
+    }
+
+    // A hub with a banded tail keeps its lanes off its part: its inner zone, unless given, is
+    // its part's pads' reach and a via and a clearance beyond
+    for( fp::ShapeSpec& s : spec.shapes )
+    {
+        if( s.type != "hub" || s.inner >= 0 || !aBoard )
+            continue;
+
+        bool banded = false;
+
+        for( const fp::GatherSpec& g : spec.gathers )
+            banded |= g.from == s.id;
+
+        const int k = aDef.Find( wxString::FromUTF8( s.id ) );
+
+        if( !banded || k < 0 || aDef.m_shapes[k].m_snaps.empty() )
+            continue;
+
+        const FOOTPRINT* foot = FieldSnapFootprint( aBoard,
+                                                    aDef.m_shapes[k].m_snaps.begin()->second );
+
+        if( !foot )
+            continue;
+
+        double reach = 0;
+
+        for( const PAD* pad : foot->Pads() )
+        {
+            const VECTOR2I size = pad->GetSize( PADSTACK::ALL_LAYERS );
+            reach = std::max( reach, fp::dist( mmV( pad->GetPosition() ), s.at )
+                                             + mm( std::max( size.x, size.y ) ) / 2 );
+        }
+
+        const double via = aRules ? aRules->via : 0.45;
+        const double clearance = aRules ? aRules->clearance : 0.14;
+
+        s.inner = reach + via + clearance;
     }
 
     return true;
@@ -1063,11 +1401,16 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
 
     wxString why;
 
-    if( !FieldChart( aDef, sc.chart, &why ) )
+    if( !FieldShapes( aDef, aOut.m_shapes, &why, aBoard, &aOut ) )
     {
         aOut.m_why = why;
         return false;
     }
+
+    if( aOut.m_shapes.m_field )
+        sc.field = aOut.m_shapes.m_spec;
+    else
+        sc.chart = aOut.m_shapes.m_chart;
 
     return true;
 }
@@ -1200,30 +1543,121 @@ std::vector<BOARD_ITEM*> FieldMakeCopper( const fp::Plan& aPlan, const FIELD_SCE
                     continue;
                 }
 
-                const VECTOR2I m = iuV( p.m );
+                // As the core's own emitter writes arcs (emit_plan.py): flatter than 0.2 um a
+                // line; a flat arc ending on a pad two lines; an arc ending on a pad or a via
+                // its last 50 um there a line (KiCad can lose the connection of an arc's end
+                // on a pad or a via, seen at 1.8, 7 and 35 mm radius)
+                const double chord = fp::dist( p.a, p.b );
+                fp::V        centre;
+                double       radius = 0;
 
-                if( p.r > 20.0 && ( onPad( a, layer ) || onPad( b, layer ) ) )
                 {
-                    line( a, m );
-                    line( m, b );
-                    continue;
+                    const fp::Prim c = arc3( p.a, p.m, p.b );
+
+                    if( c.arc )
+                    {
+                        centre = c.c;
+                        radius = c.r;
+                    }
                 }
 
-                // Too flat to keep its middle off the chord in whole nanometres: a line
-                if( a == b || m == a || m == b )
+                if( radius <= 0 || chord < 2e-3 || chord * chord / ( 8 * radius ) < 2e-4 )
                 {
                     line( a, b );
                     continue;
                 }
 
-                PCB_ARC* arc = new PCB_ARC( aBoard );
-                arc->SetStart( a );
-                arc->SetMid( m );
-                arc->SetEnd( b );
-                arc->SetWidth( width );
-                arc->SetLayer( layer );
-                arc->SetNet( net );
-                out.push_back( arc );
+                const bool padA = onPad( a, layer ), padB = onPad( b, layer );
+
+                if( radius > 20.0 && ( padA || padB ) )
+                {
+                    const VECTOR2I m = iuV( p.m );
+                    line( a, m );
+                    line( m, b );
+                    continue;
+                }
+
+                auto onVia = [&]( const fp::V& aP )
+                             {
+                                 for( const fp::Via& v : np.vias )
+                                 {
+                                     if( std::fabs( v.at.x - aP.x ) < 1e-4
+                                         && std::fabs( v.at.y - aP.y ) < 1e-4 )
+                                     {
+                                         return true;
+                                     }
+                                 }
+
+                                 return false;
+                             };
+
+                const bool endA = padA || onVia( p.a ), endB = padB || onVia( p.b );
+
+                auto arc = [&]( const fp::V& aS, const fp::V& aM, const fp::V& aE )
+                           {
+                               const VECTOR2I s = iuV( aS ), m = iuV( aM ), e = iuV( aE );
+
+                               // Too flat to keep its middle off the chord in whole nanometres
+                               if( s == e || m == s || m == e )
+                               {
+                                   line( s, e );
+                                   return;
+                               }
+
+                               PCB_ARC* pa = new PCB_ARC( aBoard );
+                               pa->SetStart( s );
+                               pa->SetMid( m );
+                               pa->SetEnd( e );
+                               pa->SetWidth( width );
+                               pa->SetLayer( layer );
+                               pa->SetNet( net );
+                               out.push_back( pa );
+                           };
+
+                if( !endA && !endB )
+                {
+                    arc( p.a, p.m, p.b );
+                    continue;
+                }
+
+                // The 50 um at a pad's or a via's end a line
+                const double cut = 0.05;
+                auto ang = [&]( const fp::V& q ) { return std::atan2( q.y - centre.y, q.x - centre.x ); };
+                auto ccw = [&]( double x, double y )
+                           {
+                               double d = std::fmod( y - x, 2 * M_PI );
+                               return d < 0 ? d + 2 * M_PI : d;
+                           };
+
+                const double a0 = ang( p.a ), am = ang( p.m ), a1 = ang( p.b );
+                const double sw = ccw( a0, am ) <= ccw( a0, a1 ) ? ccw( a0, a1 )
+                                                                  : -ccw( a1, a0 );
+                const double d = cut / radius;
+
+                if( std::fabs( sw ) <= d * ( (int) endA + (int) endB ) * 1.5 )
+                {
+                    line( a, b );
+                    continue;
+                }
+
+                auto P = [&]( double th )
+                         {
+                             return fp::V( centre.x + radius * std::cos( th ),
+                                           centre.y + radius * std::sin( th ) );
+                         };
+
+                const double s0 = a0 + ( endA ? std::copysign( d, sw ) : 0 );
+                const double s1 = a0 + sw - ( endB ? std::copysign( d, sw ) : 0 );
+                const fp::V  A = endA ? P( s0 ) : p.a;
+                const fp::V  B = endB ? P( s1 ) : p.b;
+
+                if( endA )
+                    line( a, iuV( A ) );
+
+                arc( A, P( ( s0 + s1 ) / 2 ), B );
+
+                if( endB )
+                    line( iuV( B ), b );
             }
         }
 
@@ -1247,7 +1681,8 @@ std::vector<BOARD_ITEM*> FieldMakeCopper( const fp::Plan& aPlan, const FIELD_SCE
 // ---- Meters ----
 
 
-FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, const BOARD* aBoard )
+FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, const BOARD* aBoard,
+                          const FIELD_SHAPES* aShapes )
 {
     FIELD_METERS m;
 
@@ -1316,6 +1751,68 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
             m.m_leftOut.push_back( left );
         else
             m.m_stuckPads.push_back( left );
+    }
+
+    // The core's problems: where they are, a few millimetres round
+    auto around = [&]( const fp::V& aAt, double aMm )
+                  {
+                      const VECTOR2I c = iuV( aAt );
+                      const int      r = iu( aMm );
+                      return BOX2I( c - VECTOR2I( r, r ), VECTOR2I( 2 * r, 2 * r ) );
+                  };
+
+    for( const fp::Problem& p : aPlan.problems )
+    {
+        // The order crossings are listed below, net by net
+        if( p.kind.rfind( "order crossings", 0 ) == 0 )
+            continue;
+
+        FIELD_METERS::PROBLEM q;
+        q.m_kind = wxString::FromUTF8( p.kind );
+        q.m_what = wxString::FromUTF8( p.what );
+        q.m_count = p.count;
+
+        if( p.at.x != 0 || p.at.y != 0 )
+            q.m_box = around( p.at, 2.0 );
+
+        m.m_problems.push_back( q );
+    }
+
+    const FIELD_SHAPES& shapes = aShapes ? *aShapes : aScene.m_shapes;
+
+    if( shapes.m_field )
+    {
+        for( const FIELD_CROSSING& x : FieldBandCrossings( shapes.m_spec, aScene.m_scene.pads,
+                                                           aScene.m_scene.rules ) )
+        {
+            FIELD_METERS::PROBLEM q;
+            q.m_kind = x.m_atHub ? _( "order crossing at the hub" )
+                                 : _( "order crossing at the fan" );
+            q.m_what = x.m_netB.empty()
+                    ? wxString::Format( _( "band %s: %s's pin is on the other side of the "
+                                           "stroke from its lane" ),
+                                        wxString::FromUTF8( x.m_band ),
+                                        wxString::FromUTF8( x.m_netA ) )
+                    : wxString::Format( _( "band %s: %s crosses %s" ),
+                                        wxString::FromUTF8( x.m_band ),
+                                        wxString::FromUTF8( x.m_netA ),
+                                        wxString::FromUTF8( x.m_netB ) );
+            q.m_count = 1;
+            q.m_box = around( x.m_at, 1.5 );
+            m.m_problems.push_back( q );
+        }
+    }
+
+    for( const fp::BandReport& b : aPlan.bands )
+    {
+        m.m_bands.push_back( wxString::Format( _( "band %s: %d lanes at %.2f mm from %s into %s; "
+                                                  "peel %.0f/%.0f deg, arcs %.1f to %.1f mm; "
+                                                  "%d crossings at the hub, %d at the fan" ),
+                                               wxString::FromUTF8( b.band ), b.lanes, b.pitch,
+                                               wxString::FromUTF8( b.from ),
+                                               wxString::FromUTF8( b.to ), b.alpha_plus,
+                                               b.alpha_minus, b.r_min, b.r_max,
+                                               b.hub_order_crossings, b.fan_order_crossings ) );
     }
 
     return m;
@@ -1523,6 +2020,429 @@ FIELD_FAMILIES FieldFamilies( const fp::ChartSpec& aChart, const BOX2I& aBoard, 
     }
     catch( const std::exception& )
     {
+    }
+
+    return out;
+}
+
+
+// ---- Bands ----
+
+
+std::vector<fp::PinnedLane> FieldBandLanes( const fp::FieldSpec& aSpec,
+                                            const std::vector<fp::PadIn>& aPads,
+                                            const fp::Rules& aRules,
+                                            std::vector<fp::BandReport>* aReports )
+{
+    std::vector<fp::BandReport> reports;
+    std::vector<fp::PinnedLane> out;
+
+    try
+    {
+        // As the planner calls it: the pitch and the gap between dots its own
+        out = fp::build_bands( aSpec, aPads, aRules.track + aRules.clearance,
+                               aRules.via + aRules.clearance + 0.06, reports );
+    }
+    catch( const std::exception& )
+    {
+        out.clear();
+    }
+
+    if( aReports )
+        *aReports = reports;
+
+    return out;
+}
+
+
+std::vector<FIELD_CROSSING> FieldBandCrossings( const fp::FieldSpec& aSpec,
+                                                const std::vector<fp::PadIn>& aPads,
+                                                const fp::Rules& aRules )
+{
+    std::vector<FIELD_CROSSING> out;
+
+    auto shapeOf = [&]( const std::string& aId ) -> const fp::ShapeSpec*
+                   {
+                       for( const fp::ShapeSpec& s : aSpec.shapes )
+                       {
+                           if( s.id == aId )
+                               return &s;
+                       }
+
+                       return nullptr;
+                   };
+
+    auto padOf = [&]( const std::string& aRef, const std::string& aNum ) -> const fp::PadIn*
+                 {
+                     for( const fp::PadIn& p : aPads )
+                     {
+                         if( p.ref == aRef && p.num == aNum )
+                             return &p;
+                     }
+
+                     return nullptr;
+                 };
+
+    for( const fp::ShapeSpec& band : aSpec.shapes )
+    {
+        if( band.type != "stroke" || !band.band.on )
+            continue;
+
+        // This band alone (its hub, its gathers): its pinned lanes, rank by rank
+        fp::FieldSpec one;
+        one.blend = aSpec.blend;
+        one.least_radius = aSpec.least_radius;
+        one.shapes.push_back( band );
+
+        const fp::GatherSpec* fan = nullptr;
+        const fp::ShapeSpec*  hub = nullptr;
+
+        for( const fp::GatherSpec& g : aSpec.gathers )
+        {
+            if( g.to == band.id && shapeOf( g.from ) )
+            {
+                hub = shapeOf( g.from );
+                one.gathers.push_back( g );
+            }
+            else if( g.from == band.id && !shapeOf( g.to ) )
+            {
+                fan = &g;
+                one.gathers.push_back( g );
+            }
+        }
+
+        if( !hub )
+            continue;
+
+        one.shapes.push_back( *hub );
+
+        std::vector<fp::PinnedLane> lanes = FieldBandLanes( one, aPads, aRules );
+
+        if( lanes.empty() )
+            continue;
+
+        std::sort( lanes.begin(), lanes.end(),
+                   []( const fp::PinnedLane& a, const fp::PinnedLane& b )
+                   {
+                       return a.rank < b.rank;
+                   } );
+
+        fp::Curve curve;
+
+        try
+        {
+            fp::ChartSpec cs;
+            cs.type = "stroke";
+            cs.points = band.points;
+            cs.polyline = band.polyline;
+            cs.radius = band.radius;
+            cs.pieces = band.pieces;
+
+            fp::Box sb;
+
+            for( const fp::Prim& q : band.pieces )
+                sb.add( q.box() );
+
+            for( const fp::V& q : band.points )
+                sb.add( q );
+
+            for( const fp::V& q : band.polyline )
+                sb.add( q );
+
+            curve = fp::make_chart( cs, sb.grown( 20 ) ).cv;
+        }
+        catch( const std::exception& )
+        {
+            continue;
+        }
+
+        const fp::V P = hub->at;
+        const fp::V X = curve.t0;
+        const fp::V N0 = fp::perp( X );
+
+        // Round the hub: each lane's side against its pin's, and on each side the rings'
+        // order against the pins' angles from straight behind
+        struct PIN
+        {
+            std::string net;
+            int         side = 0;
+            double      phi = 0;
+            fp::V       at;
+        };
+
+        std::vector<PIN> pins;
+
+        for( const fp::PinnedLane& pl : lanes )
+        {
+            const fp::PadIn* pad = padOf( pl.pin_ref, pl.pin_num );
+
+            if( !pad )
+                continue;
+
+            const fp::V d = fp::V( pad->x, pad->y ) - P;
+            PIN         pin;
+
+            pin.net = pl.net;
+            pin.side = pl.side;
+            pin.phi = std::atan2( std::fabs( fp::dot( d, N0 ) ), -fp::dot( d, X ) );
+            pin.at = fp::V( pad->x, pad->y );
+
+            if( ( fp::dot( d, N0 ) >= 0 ? 1 : -1 ) != pl.side )
+                out.push_back( { band.id, true, pl.net, std::string(), pin.at } );
+
+            pins.push_back( pin );
+        }
+
+        for( size_t i = 0; i < pins.size(); i++ )
+        {
+            for( size_t j = i + 1; j < pins.size(); j++ )
+            {
+                if( pins[i].side != pins[j].side )
+                    continue;
+
+                const bool crossed = pins[i].side > 0 ? pins[i].phi < pins[j].phi - 1e-9
+                                                      : pins[i].phi > pins[j].phi + 1e-9;
+
+                if( crossed )
+                {
+                    out.push_back( { band.id, true, pins[i].net, pins[j].net,
+                                     ( pins[i].at + pins[j].at ) * 0.5 } );
+                }
+            }
+        }
+
+        // At the fan: the pads' order across the band against the band's
+        if( !fan )
+            continue;
+
+        struct END
+        {
+            std::string net;
+            double      lat = 0;
+            fp::V       at;
+        };
+
+        std::vector<END> ends;
+
+        for( const fp::PinnedLane& pl : lanes )
+        {
+            for( const fp::PadIn& p : aPads )
+            {
+                if( p.net == pl.net && p.ref == fan->to )
+                {
+                    ends.push_back( { pl.net,
+                                      fp::dot( fp::V( p.x, p.y ) - curve.p1, fp::perp( curve.t1 ) ),
+                                      fp::V( p.x, p.y ) } );
+                    break;
+                }
+            }
+        }
+
+        for( size_t i = 0; i < ends.size(); i++ )
+        {
+            for( size_t j = i + 1; j < ends.size(); j++ )
+            {
+                if( ends[i].lat < ends[j].lat - 1e-9 )
+                {
+                    out.push_back( { band.id, false, ends[i].net, ends[j].net,
+                                     ( ends[i].at + ends[j].at ) * 0.5 } );
+                }
+            }
+        }
+    }
+
+    return out;
+}
+
+
+// ---- A field's families ----
+
+
+FIELD_FAMILIES FieldFamilies( const FIELD_SHAPES& aShapes, const BOX2I& aBoard,
+                              const fp::Rules& aRules, const std::vector<fp::PadIn>* aPads,
+                              int aMaxLines )
+{
+    const double pitch = std::max( 0.05, aRules.track + aRules.clearance );
+
+    if( !aShapes.m_field )
+        return FieldFamilies( aShapes.m_chart, aBoard, pitch, aMaxLines );
+
+    FIELD_FAMILIES out;
+    fp::FieldSpec  spec = aShapes.m_spec;
+
+    fp::Box box;
+    box.add( mmV( aBoard.GetOrigin() ) );
+    box.add( mmV( aBoard.GetEnd() ) );
+
+    // The bands' pinned lanes, and their corridors kept as the planner keeps them
+    if( aPads )
+    {
+        for( const fp::PinnedLane& pl : FieldBandLanes( spec, *aPads, aRules, &out.m_bands ) )
+        {
+            FIELD_FAMILIES::BAND_LANE lane;
+            lane.m_net = wxString::FromUTF8( pl.net );
+            lane.m_pts = FieldPathPoints( pl.path );
+            out.m_bandLanes.push_back( std::move( lane ) );
+        }
+
+        for( fp::ShapeSpec& s : spec.shapes )
+        {
+            if( !s.band.on || s.inner >= 0 )
+                continue;
+
+            for( const fp::BandReport& b : out.m_bands )
+            {
+                if( b.band == s.id && b.lanes > 0 )
+                    s.inner = ( b.lanes - 1 ) / 2.0 * b.pitch + b.pitch / 2 + pitch;
+            }
+        }
+    }
+
+    std::unique_ptr<fp::FieldGrid> grid;
+
+    try
+    {
+        grid = std::make_unique<fp::FieldGrid>( spec, box, pitch );
+    }
+    catch( const std::exception& e )
+    {
+        out.m_why = wxString::FromUTF8( e.what() );
+        return out;
+    }
+
+    const BOX2D clip( VECTOR2D( aBoard.GetOrigin() ), VECTOR2D( aBoard.GetSize() ) );
+
+    auto keep = [&]( const std::vector<VECTOR2D>& aPts,
+                     std::vector<std::vector<VECTOR2D>>& aInto )
+                {
+                    std::vector<VECTOR2D> cur;
+
+                    for( const VECTOR2D& p : aPts )
+                    {
+                        if( clip.Contains( p ) )
+                        {
+                            cur.push_back( p );
+                        }
+                        else if( !cur.empty() )
+                        {
+                            if( cur.size() >= 2 )
+                                aInto.push_back( cur );
+
+                            cur.clear();
+                        }
+                    }
+
+                    if( cur.size() >= 2 )
+                        aInto.push_back( cur );
+                };
+
+    // Lines cut to a millimetre, so the box cut keeps a lane's curve
+    auto dense = [&]( const fp::Path& aPath )
+                 {
+                     fp::Path d;
+
+                     for( const fp::Prim& q : aPath.p )
+                     {
+                         if( q.arc )
+                         {
+                             d.p.push_back( q );
+                             continue;
+                         }
+
+                         const int n = std::clamp( (int) std::ceil( q.length() / 1.0 ), 1, 400 );
+
+                         for( int k = 0; k < n; k++ )
+                         {
+                             d.p.push_back( fp::Prim::line( q.at( (double) k / n ),
+                                                            q.at( (double) ( k + 1 ) / n ) ) );
+                         }
+                     }
+
+                     return FieldPathPoints( d );
+                 };
+
+    try
+    {
+        // Levels from the lowest lane to the board's far corners
+        const double vlow = std::max( grid->lane_min(), 0.05 );
+        double       vmax = vlow;
+
+        for( fp::V c : { fp::V( box.x0, box.y0 ), fp::V( box.x1, box.y0 ), fp::V( box.x0, box.y1 ),
+                         fp::V( box.x1, box.y1 ) } )
+        {
+            vmax = std::max( vmax, std::fabs( grid->level( c ) ) );
+        }
+
+        const double step = pitch * std::max( 1.0, std::ceil( ( vmax - vlow ) / pitch / aMaxLines ) );
+
+        out.m_step = step;
+
+        for( double v = std::ceil( vlow / step ) * step; v <= vmax; v += step )
+        {
+            if( v < vlow )
+                continue;
+
+            for( const fp::LaneSet::Comp& c : grid->lanes( v ).comps )
+            {
+                fp::Path path;
+                path.p = c.p;
+                keep( dense( path ), out.m_lanes );
+            }
+        }
+
+        // Hops: each shape's normals, from the shape out to their seam
+        for( int k = 0; k < grid->nshapes(); k++ )
+        {
+            double u0, u1;
+            grid->shape_range( k, u0, u1 );
+
+            for( double u = u0 + step / 2; u < u1; u += step )
+            {
+                fp::V foot, dir;
+                int   s;
+
+                if( !grid->hop_ray( u, foot, dir, s ) )
+                    continue;
+
+                // Only hops whose foot is on the board
+                if( foot.x < box.x0 - 1 || foot.x > box.x1 + 1 || foot.y < box.y0 - 1
+                    || foot.y > box.y1 + 1 )
+                {
+                    continue;
+                }
+
+                const double e = std::min( grid->hop_end( u ), 150.0 );
+
+                if( e <= 0.3 )
+                    continue;
+
+                keep( dense( fp::Path::seg( foot, foot + dir * e ) ), out.m_hops );
+            }
+        }
+
+        // The strokes as the field has them
+        for( const fp::ShapeSpec& s : spec.shapes )
+        {
+            if( s.type != "stroke" )
+                continue;
+
+            fp::ChartSpec cs;
+            cs.type = "stroke";
+            cs.points = s.points;
+            cs.polyline = s.polyline;
+            cs.radius = s.radius;
+            cs.pieces = s.pieces;
+
+            const fp::Chart ch = fp::make_chart( cs, box );
+            out.m_curves.push_back( FieldPathPoints( ch.lane( 0, ch.cv.S * ch.scale, 0 ) ) );
+        }
+
+        for( const fp::FieldGrid::Saddle& sd : grid->saddles() )
+            out.m_saddles.push_back( iuV( sd.at ) );
+    }
+    catch( const std::exception& e )
+    {
+        out.m_why = wxString::FromUTF8( e.what() );
     }
 
     return out;

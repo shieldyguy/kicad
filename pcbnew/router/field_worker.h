@@ -36,7 +36,7 @@ struct FIELD_RESULT
 {
     uint64_t                           m_id = 0;      ///< The request's.
     std::shared_ptr<const FIELD_SCENE> m_scene;
-    fp::ChartSpec                      m_chart;
+    FIELD_SHAPES                       m_shapes;      ///< What was planned on.
     fp::Plan                           m_plan;
     std::string                        m_error;       ///< The planner threw: why.
     double                             m_seconds = 0.0;
@@ -64,8 +64,8 @@ public:
 
     void SetDone( DONE aDone );
 
-    /// Plan aChart on aScene; returns the request's id.
-    uint64_t Submit( std::shared_ptr<const FIELD_SCENE> aScene, const fp::ChartSpec& aChart );
+    /// Plan aShapes on aScene; returns the request's id.
+    uint64_t Submit( std::shared_ptr<const FIELD_SCENE> aScene, const FIELD_SHAPES& aShapes );
 
     /// Block until request aId (or a later one) is done; its result, or null if none came.
     std::shared_ptr<FIELD_RESULT> Wait( uint64_t aId );
@@ -76,9 +76,13 @@ public:
     /// A request is waiting or being planned.
     bool Busy() const;
 
-    /// Plan on the calling thread (aPlanner is kept and reused when the key matches).
+    /**
+     * Plan on the calling thread.  aPlanner is kept and reused when the board is the same (its
+     * key) and the shapes are of the same kind (a chart, a field): only the shapes are set
+     * again (set_chart, set_field), the board's preparation is kept.
+     */
     static std::shared_ptr<FIELD_RESULT> PlanNow( std::shared_ptr<const FIELD_SCENE> aScene,
-                                                  const fp::ChartSpec& aChart,
+                                                  const FIELD_SHAPES& aShapes,
                                                   std::unique_ptr<fp::Planner>& aPlanner,
                                                   std::string& aPlannerKey );
 
@@ -97,7 +101,7 @@ private:
     {
         uint64_t                           m_id = 0;
         std::shared_ptr<const FIELD_SCENE> m_scene;
-        fp::ChartSpec                      m_chart;
+        FIELD_SHAPES                       m_shapes;
     };
 
     std::unique_ptr<REQUEST>           m_pending;

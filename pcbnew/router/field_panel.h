@@ -34,10 +34,12 @@ class BOARD;
 class EDA_DRAW_FRAME;
 class UNIT_BINDER;
 class wxButton;
+class wxCheckBox;
 class wxChoice;
 class wxListBox;
 class wxRadioBox;
 class wxScrolledWindow;
+class wxSlider;
 class wxStaticText;
 class wxTextCtrl;
 struct FIELD_METERS;
@@ -51,17 +53,28 @@ struct FIELD_PANEL_EVENTS
     std::function<void( int )>             m_tool;             ///< 0 hub, 1 pen.
     std::function<void()>                  m_route;
     std::function<void()>                  m_clear;
-    std::function<void( const BOX2I& )>    m_zoomTo;           ///< A net left out clicked.
+    std::function<void( const BOX2I& )>    m_zoomTo;           ///< A problem clicked.
+
+    /// The blend dial moved (mm): aFinal false while it is dragged (the overlay follows),
+    /// true when it is let go (the plan follows).
+    std::function<void( double, bool )>    m_blend;
+
+    /// The selected shape's settings changed (ReadShape() has them).
+    std::function<void()>                  m_shapeChanged;
 };
 
 
 /**
  * The Route Field pane: a pane of the board editor's frame, in the Properties pane's place
  * while Route Field is active (as the Braid pane is).  The tool to draw with (hub or pen),
- * the layer roles, the spacing (lengths in the frame's units, 0 for "from the rules", the
- * rules' value shown beside), the marked nets and the rails, and the meters: connections,
- * lanes and hops used at the busiest cut against room, pads that cannot get out, nets left
- * out with the reason (click one to zoom to it).  Route and Clear.
+ * the blend dial (a length in the frame's units: the overlay follows while it is dragged, the
+ * plan when it is let go), the selected shape (its ends, its band, its lengths), the layer
+ * roles, the spacing (lengths in the frame's units, 0 for "from the rules", the rules' value
+ * shown beside), the marked nets and the rails, and the meters: connections, lanes and hops
+ * used at the busiest cut against room, the bands, and the problems (pads that cannot get out,
+ * nets left out and why, saddles, band order crossings with the nets named; click one to zoom
+ * to it).  Route and Clear.  Keys pressed while the pane has the focus (and nothing is being
+ * typed) go to the canvas, as the Braid pane's do.
  */
 class FIELD_PANEL : public wxPanel
 {
@@ -81,7 +94,33 @@ public:
     void ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aScene,
                      const wxString& aStatus );
 
+    /// The blend dial at aMm (no event).
+    void ShowBlend( double aMm );
+
+    /// The selected shape (null: none) and in words what it is.
+    void ShowShape( const FIELD_SHAPE* aShape, const wxString& aDescription );
+
+    /// The selected shape's settings as the controls have them, into aShape.
+    void ReadShape( FIELD_SHAPE& aShape ) const;
+
+    /// The blend dial's range, mm, and its step.
+    static constexpr double BLEND_MAX = 20.0;
+    static constexpr double BLEND_STEP = 0.25;
+
 private:
+    struct SHAPE_LENGTH
+    {
+        double FIELD_SHAPE::* m_member;
+        double                m_auto;       ///< The value that means "the planner's choice".
+        bool                  m_hub;        ///< Shown for a hub (else for a stroke).
+        bool                  m_band;       ///< Shown only for a band.
+        wxStaticText*         m_label = nullptr;
+        wxTextCtrl*           m_text = nullptr;
+    };
+
+    void onCharHook( wxKeyEvent& aEvent );
+    void blendLabel();
+
     struct LENGTH
     {
         double FIELD_SETTINGS::*     m_member;
@@ -108,6 +147,14 @@ private:
     wxStaticText*             m_status = nullptr;
     wxListBox*                m_left = nullptr;
     std::vector<BOX2I>        m_leftBoxes;
+    wxSlider*                 m_blend = nullptr;
+    wxStaticText*             m_blendValue = nullptr;
+    wxStaticText*             m_shapeLabel = nullptr;
+    wxCheckBox*               m_roundStart = nullptr;
+    wxCheckBox*               m_roundEnd = nullptr;
+    wxCheckBox*               m_band = nullptr;
+    std::vector<SHAPE_LENGTH> m_shapeLengths;
+    bool                      m_shapeShown = false;
     bool                      m_syncing = false;
 };
 
