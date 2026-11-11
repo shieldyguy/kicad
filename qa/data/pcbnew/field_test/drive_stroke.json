@@ -1,0 +1,10 @@
+// A bent stroke from J1 to R2, its ends snapped to the two parts.
+{
+  "board": "field_test.kicad_pcb",
+  "out_board": "out.kicad_pcb",
+  "steps": [
+    {"stroke": [[5, 15], [20, 23], [33, 12]]},
+    {"route": true},
+    {"drc": {"refill_zones": true}}
+  ]
+}

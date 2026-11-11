@@ -1,0 +1,78 @@
+# FieldDrive: Route Field without its window
+
+FieldDrive (`test_field_drive.cpp`) runs Route Field headless from a JSON job: a board in,
+layer roles and settings, a hub or a stroke, Route, DRC with the zones refilled, parts moved
+and nets changed (the field plans again as the generator tool would), a save and load, and a
+real `.kicad_pcb` out with a `status.json` beside it.
+
+It drives the same code the tool does: `FIELD_EDITOR` for the gestures (a hub dropped on a
+part snaps to it; a stroke's ends on parts snap), `FieldBuildScene` for the board as the
+planner sees it, the vendored core (`thirdparty/field_core`) for the plan, `FieldMakeCopper`
+for the copper, and `PCB_ROUTE_FIELD` for the field kept on the board.
+
+## Run
+
+    cd kicad-b/build
+    nice -n 19 ninja -j6 qa_pcbnew
+    FIELD_JOB=/abs/job.json ./qa/tests/pcbnew/qa_pcbnew --run_test=FieldDrive/Job --log_level=message
+
+- `FIELD_JOB` names the job. Without it, `FieldDrive/Job` does nothing.
+- `FIELD_OUT=/abs/dir`, when set, is the out folder whatever the job says.
+- `--log_level=message` prints one line per step.
+- The other `FieldDrive/*` cases run the checked-in jobs in `qa/data/pcbnew/field_test` (a
+  small 4-layer board made by `make_field_board.py`), writing under `build/field_drive_out`
+  (or `FIELD_TEST_OUT`). They run with every `--run_test='Pns*,BraidDrive,FieldDrive'`.
+
+## Job
+
+Coordinates are absolute KiCad millimetres, as the board file and the GUI show them. JSON `//`
+comments are allowed.
+
+    {
+      "board":     "in.kicad_pcb",         // relative paths: to the job file's folder
+      "out_dir":   "dir",                  // optional; default ./field_drive_<job name>
+      "out_board": "out.kicad_pcb",        // optional; relative: to out_dir
+      "layers":    {"front": "F.Cu", "ground": "In1.Cu", "lane": "In2.Cu", "hop": "B.Cu"},
+      "settings":  {"pitch": 0, "track": 0, "clearance": 0, "via": 0, "drill": 0,
+                    "min_radius": 0.5, "hub_radius": 10, "bend_radius": 0,
+                    "marked_nets": "USB_*", "marked_classes": "", "rounds": 4,
+                    "rail_widths": {"+5V": 0.5}},
+      "steps": [ ... ]
+    }
+
+`layers` and `settings` are optional and may also be steps. Lengths are mm; 0 is "from the
+rules". Layers left out take the defaults (parts F.Cu, ground the first inner layer holding a
+copper pour, lanes the next free inner layer, hops B.Cu). The board's `.kicad_pro` (net
+classes) and `.kicad_dru` (custom rules) are loaded from beside it.
+
+### Steps
+
+| step | does |
+|---|---|
+| `{"hub": "U1"}` | A hub on U1's centre, snapped to U1 (it follows U1). |
+| `{"hub": [x, y]}` | A hub at a point, not snapped. |
+| `{"stroke": [[x,y], [x,y], ...]}` | The pen: the points clicked in order, then Enter. An end on a part (its courtyard, else its box) snaps to it. Two points: a straight stroke; more: a bent one (smooth through the points, or with `bend_radius` > 0 straight runs with rounded corners). `snaps` lists the snapped ends. |
+| `{"move_point": [shape, index, x, y]}` | A handle dragged (an end dropped on a part snaps there). |
+| `{"route": true}` | Plan and commit: the field (`PCB_ROUTE_FIELD`, created or updated) and its copper. The result: `layers`, `rules` used, `ground`, `signals`, `rails`, `marked`, `notes`, `connections` of `needed` (`signal_of`, `rail_of`), `room` (lanes and hops used at the busiest cut, and room there), `tracks`, `vias`, `left_out` (net, reason, a pad when one pad is the trouble), `plan_s`, `timing_s`, `planner_reused`. The core's own plan JSON goes to `plan_N.json` in the out folder. |
+| `{"drc": true}` / `{"drc": {"refill_zones": true}}` | KiCad's DRC in process (refilling every copper zone first when asked): `errors`, `by_kind`, `warnings`, `field_copper` (errors touching the field's copper), `unconnected` per class (signal, rail, ground, other) and `unconnected_nets`, and `signal_connected` of `signal_of`, `rail_connected` of `rail_of`, as KiCad counts them. |
+| `{"move_footprint": ["U1", dx, dy]}`, `{"rotate_footprint": ["U1", deg]}` | A part moved; then fields whose snapped parts moved or whose pads' nets changed plan again (`fields_checked`: `rebuilt`, `changed`, `why`, numbers). |
+| `{"pad_net": ["J1.3", "NET"]}` | A pad's net changed, as Update PCB would (the net made when new); fields checked as above. |
+| `{"keepout": [x0, y0, x1, y1]}` | A rule area on every copper layer, no tracks, no vias. |
+| `{"regenerate": true}` | The field planned again on demand (`regenerated`). A plan that would be worse (more connections missing, or more left out) is not put in: the old copper stays, the field needs attention, `why` says why. |
+| `{"reload": true}` | Saved to `reload.kicad_pcb` and loaded again: `same_description`, `same_copper`, `members`, `needs_replan` (false: nothing changed). |
+
+A step that does not go through says `"ok": false` and `why`; the test fails only for a
+malformed job or an exception.
+
+## status.json
+
+`steps` (each step and its result) and `field`: name, `status` (ok or attention),
+`attention`, `connections`, `needed`, `left_out`, `items`, and the `description` as the board
+file keeps it.
+
+## The board file
+
+A field is saved as a plain group of its tracks and vias with its description in the custom
+property `kicad_route_field` (as a braid is, under `kicad_braid`): KiCad without Route Field
+reads the copper as a group and keeps the property when it saves; this fork reads the group
+back as the field.
