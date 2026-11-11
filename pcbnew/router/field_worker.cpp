@@ -20,6 +20,76 @@
 #include "field_worker.h"
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <sys/stat.h>
+
+#include <field_core/field_json.h>
+#include <field_core/json.h>
+
+
+/// Every plan is left as a file (the latest, and the latest cold one) under
+/// ~/Library/Caches/kicad-braid/field-live, so a session beside the tool can read what the
+/// planner just decided: the plan with its left-out nets, their reasons and the problems.
+static void traceFieldPlan( const FIELD_RESULT& aResult )
+{
+    const char* home = std::getenv( "HOME" );
+
+    if( !home || !aResult.m_scene )
+        return;
+
+    try
+    {
+        std::string dir = std::string( home ) + "/Library/Caches/kicad-braid";
+        mkdir( dir.c_str(), 0755 );
+        dir += "/field-live";
+        mkdir( dir.c_str(), 0755 );
+
+        fp::Scene scene = aResult.m_scene->m_scene;
+        scene.field = aResult.m_shapes.m_field ? aResult.m_shapes.m_spec : fp::FieldSpec();
+        scene.chart = aResult.m_shapes.m_chart;
+
+        js::Value plan = aResult.Ok() ? fp::plan_to_json( aResult.m_plan, scene ) : js::Value();
+        std::string notes;
+
+        for( const wxString& n : aResult.m_scene->m_notes )
+            notes += std::string( n.ToUTF8() ) + "\n";
+
+        char head[512];
+        std::snprintf( head, sizeof( head ),
+                       "{\"time\":%ld,\"warm\":%s,\"seconds\":%.3f,\"signal_of\":%d,"
+                       "\"rail_of\":%d,\"signals\":%d,\"rails\":%d,",
+                       (long) std::time( nullptr ), aResult.m_warm ? "true" : "false",
+                       aResult.m_seconds, aResult.m_scene->m_signalOf, aResult.m_scene->m_railOf,
+                       (int) aResult.m_scene->m_signals.size(),
+                       (int) aResult.m_scene->m_rails.size() );
+
+        std::string text = head;
+        text += "\"error\":" + js::dump( js::Value( aResult.m_error ) ) + ",";
+        text += "\"notes\":" + js::dump( js::Value( notes ) ) + ",";
+        text += "\"plan\":" + js::dump( plan ) + "}\n";
+
+        auto put = [&]( const std::string& aName )
+        {
+            const std::string tmp = dir + "/" + aName + ".tmp";
+            {
+                std::ofstream f( tmp, std::ios::binary );
+                f << text;
+            }
+            std::rename( tmp.c_str(), ( dir + "/" + aName ).c_str() );
+        };
+
+        put( "latest.json" );
+
+        if( !aResult.m_warm )
+            put( "latest_cold.json" );
+    }
+    catch( ... )
+    {
+    }
+}
 
 
 FIELD_WORKER::FIELD_WORKER()
@@ -150,6 +220,7 @@ std::shared_ptr<FIELD_RESULT> FIELD_WORKER::PlanNow( std::shared_ptr<const FIELD
 
     result->m_seconds = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 )
                                 .count();
+    traceFieldPlan( *result );
     return result;
 }
 
