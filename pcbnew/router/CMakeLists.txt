@@ -144,6 +144,10 @@ target_link_libraries( pnsrouter PRIVATE
     common
 )
 
+# Route Field: the field planner core (thirdparty/field_core)
+target_link_libraries( pnsrouter PUBLIC field_core )
+target_link_libraries( pnsrouter_qa PUBLIC field_core )
+
 target_link_libraries( pnsrouter_qa PRIVATE
     common
 )

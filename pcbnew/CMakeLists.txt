@@ -778,6 +778,7 @@ target_link_libraries( pcbnew_kiface_objects
         gzip-hpp
         nanoflann
         planegcs
+        field_core
         Boost::boost
         ZLIB::ZLIB
         ${OCC_LIBRARIES}

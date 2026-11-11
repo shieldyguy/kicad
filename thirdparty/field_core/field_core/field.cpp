@@ -1,0 +1,1206 @@
+// field.cpp: the planner, a port of braid-experiments/field/round2/field2.py (the model and its order of
+// work kept; shapely's polygons replaced by exact lines, arcs and circles; the stages that do not depend on the
+// chart computed once and reused).  Comments name the prototype's functions.
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <queue>
+#include <unordered_map>
+#include <set>
+#include <stdexcept>
+#include <tuple>
+#include "board.h"
+#include "field.h"
+#include "parts.h"
+
+namespace fp {
+
+namespace {
+const double NONE = -1.0;   // "no radius" (the prototype's None)
+struct Consts {
+    double W, CLR, VD, EDGE, PITCH, VV, SH, VIA_COST, HOLE_CLR;
+};
+}  // namespace
+
+// ---- fillets (field2.fillet): every interior corner of a polyline rounded with radius R, or the largest that
+// fits; returns the path and the smallest radius used (NONE when nothing was rounded)
+Path fillet(const std::vector<V> &pts_in, double R, double keep0, double &rmin) {
+    std::vector<V> P; P.push_back(pts_in[0]);
+    for (size_t i = 1; i < pts_in.size(); ++i) if (dm::hypot(pts_in[i].x - P.back().x, pts_in[i].y - P.back().y) > 1e-7) P.push_back(pts_in[i]);
+    rmin = NONE; Path out;
+    if (P.size() < 2) { out.p.push_back(Prim::line(P[0], P[0])); return out; }
+    if (P.size() < 3) { out.p.push_back(Prim::line(P[0], P[1])); return out; }
+    size_t n = P.size(); std::vector<double> L(n - 1);
+    for (size_t i = 0; i + 1 < n; ++i) L[i] = dm::hypot(P[i + 1].x - P[i].x, P[i + 1].y - P[i].y);
+    V cur = P[0];
+    auto line_to = [&](V b) { if (!(b == cur)) { out.p.push_back(Prim::line(cur, b)); cur = b; } };
+    for (size_t i = 1; i + 1 < n; ++i) {
+        V a = P[i - 1], b = P[i], c = P[i + 1];
+        V u1 = (b - a) * (1.0 / L[i - 1]), u2 = (c - b) * (1.0 / L[i]);
+        double cr = cross(u1, u2), th = dm::atan2(std::fabs(cr), dot(u1, u2));
+        if (th < 2e-3) { line_to(b); continue; }
+        double lim1 = i == 1 ? (L[0] - keep0) : L[i - 1] / 2, lim2 = i == n - 2 ? L[i] : L[i] / 2;
+        double tl = std::max(0.0, std::min({R * dm::tan(th / 2), lim1, lim2}));
+        if (tl < 1e-4) { line_to(b); rmin = 0.0; continue; }
+        double r = tl / dm::tan(th / 2); rmin = rmin == NONE ? r : std::min(rmin, r);
+        V s = b - u1 * tl, e = b + u2 * tl;
+        V nrm = perp(u1) * (cr > 0 ? 1.0 : -1.0); V C = s + nrm * r;
+        line_to(s);
+        out.p.push_back(Prim::arc_cse(C, s, e, cr > 0)); cur = e;
+    }
+    line_to(P[n - 1]);
+    if (out.p.empty()) out.p.push_back(Prim::line(P[0], P[0]));
+    return out;
+}
+
+// the same on a path: corners between two lines rounded, arcs kept (front_route's pulled paths)
+Path fillet_path(const Path &in, double R, double &rmin) {
+    rmin = NONE; Path out; if (in.p.empty()) return in;
+    std::vector<Prim> P;
+    for (auto &q : in.p) if (q.length() > 1e-7) P.push_back(q);
+    if (P.empty()) return in;
+    size_t n = P.size();
+    std::vector<V> st(n), en(n);
+    for (size_t i = 0; i < n; ++i) { st[i] = P[i].a; en[i] = P[i].b; }
+    for (size_t i = 0; i + 1 < n; ++i) {
+        if (P[i].arc || P[i + 1].arc) continue;
+        V a = st[i], b = P[i].b, c = en[i + 1];
+        double L1 = dist(a, b), L2 = dist(b, c);
+        if (L1 < 1e-9 || L2 < 1e-9) continue;
+        V u1 = (b - a) * (1.0 / L1), u2 = (c - b) * (1.0 / L2);
+        double cr = cross(u1, u2), th = dm::atan2(std::fabs(cr), dot(u1, u2));
+        if (th < 2e-3) continue;
+        double lim1 = i == 0 ? L1 : L1 / 2, lim2 = i + 1 == n - 1 ? L2 : L2 / 2;
+        double tl = std::max(0.0, std::min({R * dm::tan(th / 2), lim1, lim2}));
+        if (tl < 1e-4) { rmin = 0.0; continue; }
+        double r = tl / dm::tan(th / 2); rmin = rmin == NONE ? r : std::min(rmin, r);
+        en[i] = b - u1 * tl; st[i + 1] = b + u2 * tl;
+        P[i].b = en[i]; P[i + 1].a = st[i + 1];
+        V nrm = perp(u1) * (cr > 0 ? 1.0 : -1.0); V C = en[i] + nrm * r;
+        // the arc goes between; mark by inserting after
+        P.insert(P.begin() + i + 1, Prim::arc_cse(C, en[i], st[i + 1], cr > 0));
+        st.insert(st.begin() + i + 1, en[i]); en.insert(en.begin() + i + 1, st[i + 2]);
+        ++i; ++n;
+    }
+    for (auto &q : P) if (q.length() > 0) out.p.push_back(q);
+    if (out.p.empty()) out = in;
+    return out;
+}
+
+std::vector<double> isotonic_spread(const std::vector<double> &p, double s) {
+    std::vector<std::pair<double, int>> blocks;
+    for (size_t i = 0; i < p.size(); ++i) {
+        blocks.push_back({p[i] - i * s, 1});
+        while (blocks.size() > 1 && blocks[blocks.size() - 2].first > blocks.back().first) {
+            auto b2 = blocks.back(); blocks.pop_back(); auto b1 = blocks.back(); blocks.pop_back();
+            blocks.push_back({(b1.first * b1.second + b2.first * b2.second) / (b1.second + b2.second), b1.second + b2.second});
+        }
+    }
+    std::vector<double> out;
+    for (auto &b : blocks) for (int k = 0; k < b.second; ++k) out.push_back(b.first);
+    for (size_t i = 0; i < out.size(); ++i) out[i] += i * s;
+    return out;
+}
+
+namespace {
+std::vector<double> arange(double a, double b, double step) {
+    std::vector<double> o; double n = std::ceil((b - a) / step);
+    for (long i = 0; i < (long)n; ++i) o.push_back(a + i * step);
+    return o;
+}
+double round_to(double x, double q) { return dm::pyround(x / q) * q; }
+double round4(double x) { return dm::pyround(x * 1e4) / 1e4; }
+
+// the part of a line through P along D (t in [0, 1]) inside a convex shape: [t0, t1] or empty
+bool clip_disc(V P, V D, V c, double r, double &t0, double &t1) {
+    V f = P - c; double A = dot(D, D), B = dot(f, D), C = dot(f, f) - r * r, disc = B * B - A * C;
+    if (A <= 0 || disc < 0) return false;
+    double sq = std::sqrt(disc); t0 = (-B - sq) / A; t1 = (-B + sq) / A; return true;
+}
+bool clip_convex(V P, V D, const std::vector<V> &poly, double &t0, double &t1) {
+    t0 = -1e300; t1 = 1e300; size_t n = poly.size();
+    double area = 0; for (size_t i = 0; i < n; ++i) area += cross(poly[i], poly[(i + 1) % n]);
+    double sg = area >= 0 ? 1 : -1;
+    for (size_t i = 0; i < n; ++i) {
+        V a = poly[i], b = poly[(i + 1) % n]; V e = b - a;
+        // inside: sg * cross(e, X - a) >= 0
+        double num = sg * cross(e, P - a), den = sg * cross(e, D);
+        if (std::fabs(den) < 1e-15) { if (num < 0) return false; continue; }
+        double t = -num / den;
+        if (den > 0) t0 = std::max(t0, t); else t1 = std::min(t1, t);
+    }
+    return t0 <= t1;
+}
+
+}  // namespace
+
+// ============================================================================================ the field
+
+struct Dot { double cost; V q; int pad; Path path; double w; };
+struct Access { V xy; int on = 0; int pad = -1; int dot = -1; double u = 0, v = 0, a = 0, b = 0; };
+struct Term {
+    std::vector<Access> acc, use;
+    std::vector<int> pads;
+    bool smd = false, tree = false;
+    std::vector<Dot> dots;
+};
+struct TrackRec { int L; Path path; int net; double w; };
+struct ViaRec { V p; int net; int kind; };   // 0 dot 1 corner 2 power
+struct FanCand { V q; Path path; };
+struct Att {
+    double col = 0; V P; std::vector<V> vias, corners;
+    std::vector<std::tuple<int, Path, double>> trk;
+    double cost = 0; int dot = -1; double r = NONE; bool has_r = false; int t = -1;
+};
+struct NetLog { double v = 0; int att = 0, of = 0, dog = 0, spines = 0; bool sw = false; };
+
+struct Field {
+    const Board *bd; const Chart *ch; const Options *opt; Consts K;
+    Index st;
+    std::vector<ViaRec> vias;
+    std::vector<std::vector<std::pair<V, int>>> vgrid, rvias; Box vbb; int vnx = 0, vny = 0;
+    std::vector<TrackRec> tracks;
+    std::map<int, std::vector<std::pair<int, int>>> resv;
+    std::map<int, std::vector<FanCand>> fans;   // pad -> candidates
+    std::vector<char> has_fan_resv; std::vector<V> fan_resv;
+    std::vector<FanGroup> fan_groups;
+    std::vector<std::vector<Term>> terms; std::vector<char> has_terms; std::vector<int> term_order;
+    std::vector<std::pair<int, std::vector<int>>> power_want;
+    std::vector<int> first;
+    std::vector<std::pair<int, int>> failed;          // net, missing
+    std::vector<std::tuple<int, int>> nodot;           // net, pad
+    std::vector<std::tuple<int, bool, double, double, double>> lanes;
+    std::map<int, NetLog> netlog; std::map<int, int> trees; std::map<int, bool> marked_ok;
+    std::vector<int> joined_by_net;
+    std::set<int> marked, tail_nets;
+    std::vector<double> corner_r;
+    int joined = 0, done = 0, rounds = 0; std::string retried;
+    bool reserve_power = false;
+    // within one spine search the board does not change: a dogleg's jog (its via J and its track) depends on the
+    // access, the step and the view, not on the lane tried, so it is checked once
+    struct JKey { const Access *a; int k; int sg; int sw; bool operator==(const JKey &o) const { return a == o.a && k == o.k && sg == o.sg && sw == o.sw; } };
+    struct JHash { size_t operator()(const JKey &k) const { return std::hash<const void *>()(k.a) * 31 + k.k * 7 + (k.sg + 1) * 3 + k.sw; } };
+    mutable std::unordered_map<JKey, int8_t, JHash> jmemo;
+    // a hop from an access toward a lane is a ray: if it is blocked reaching distance d, it is blocked reaching
+    // any farther lane on that side (the shorter track lies inside the longer).  The nearest blocked distance
+    // per (access, kind, side) is kept for the spine search.
+    mutable std::unordered_map<JKey, double, JHash> hmemo;
+    bool hop_known_blocked(const JKey &k, double d) const { auto it = hmemo.find(k); return it != hmemo.end() && d >= it->second; }
+    void hop_blocked(const JKey &k, double d) const { auto it = hmemo.find(k); if (it == hmemo.end() || d < it->second) hmemo[k] = d; }
+
+    // -- set up (Field.__init__)
+    void init(const Board &b, const Options &o, const Consts &k, const std::vector<std::string> &mk, const Scene &sc) {
+        bd = &b; opt = &o; K = k; ch = nullptr;
+        st.init(b.box.grown(2.0), 1.0);
+        for (auto &p : b.pads) {
+            if (p.tht) for (int L = 0; L < NLAYERS; ++L) st.add(L, p.shape, p.net);
+            else st.add(F, p.shape, p.net);
+        }
+        for (size_t i = 0; i < b.hole_at.size(); ++i)
+            for (int L = 0; L < NLAYERS; ++L) st.add(L, Shape::disk(b.hole_at[i], b.hole_d[i] / 2 + K.HOLE_CLR), b.hole_net);
+        for (auto &ko : sc.keepouts) for (int L = 0; L < NLAYERS; ++L) if (ko.layers & (1 << L)) st.add(L, Shape::polygon(ko.poly), b.hole_net);
+        for (auto &cu : sc.copper) {
+            int net = cu.net.empty() ? b.nc_net : const_cast<Board &>(b).net_id.count(cu.net) ? b.net_id.at(cu.net) : b.nc_net;
+            Shape s = cu.via ? Shape::disk(cu.at, cu.size / 2) : Shape::track(cu.path, cu.width / 2);
+            for (int L = 0; L < NLAYERS; ++L) if (cu.layers & (1 << L)) st.add(L, s, net);
+        }
+        vbb = b.box.grown(3.0);
+        vnx = (int)std::ceil((vbb.x1 - vbb.x0) / K.VV) + 1; vny = (int)std::ceil((vbb.y1 - vbb.y0) / K.VV) + 1;
+        vgrid.assign((size_t)vnx * vny, {}); rvias.assign((size_t)vnx * vny, {});
+        has_fan_resv.assign(b.pads.size(), 0); fan_resv.assign(b.pads.size(), V());
+        int N = (int)b.net_names.size();
+        terms.assign(N, {}); has_terms.assign(N, 0); joined_by_net.assign(N, 0);
+        for (auto &m : mk) { auto it = b.net_id.find(m); if (it != b.net_id.end()) marked.insert(it->second); }
+        if (!o.tail_ref.empty()) for (auto &p : b.pads) if (p.ref == o.tail_ref && p.net != b.nc_net) tail_nets.insert(p.net);
+    }
+
+    double wid(int net) const { return bd->is_rail[net] ? bd->rail_w[net] : K.W; }
+    double stub_w(int net, const Pad *p) const { return p ? std::min(wid(net), std::max(K.W, 2 * p->side)) : K.W; }
+    const Pad &pad(int i) const { return bd->pads[i]; }
+
+    // -- primitives
+    int vcell(V q) const {
+        int ix = std::min(vnx - 1, std::max(0, (int)std::floor((q.x - vbb.x0) / K.VV)));
+        int iy = std::min(vny - 1, std::max(0, (int)std::floor((q.y - vbb.y0) / K.VV)));
+        return iy * vnx + ix;
+    }
+    bool via_clear(V q, int net) const {
+        int c = vcell(q), cx = c % vnx, cy = c / vnx; double lim = K.VV * K.VV - 1e-9;
+        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+            int x = cx + dx, y = cy + dy; if (x < 0 || y < 0 || x >= vnx || y >= vny) continue;
+            size_t k = (size_t)y * vnx + x;
+            for (auto &v : vgrid[k]) if ((v.first.x - q.x) * (v.first.x - q.x) + (v.first.y - q.y) * (v.first.y - q.y) < lim) return false;
+            for (auto &v : rvias[k]) if (v.second != net && (v.first.x - q.x) * (v.first.x - q.x) + (v.first.y - q.y) * (v.first.y - q.y) < lim) return false;
+        }
+        return true;
+    }
+    bool via_ok_n(V q, int net, const int *own, int nown) const {
+        if (!via_clear(q, net)) return false;
+        double r = K.VD / 2;
+        if (!bd->region.holds_disk(q, r)) return false;
+        for (int k = 0; k < nown; ++k) {
+            int pi = own[k]; if (pi < 0) continue;
+            const Pad &p = pad(pi); double dd = d_pt_shape(q, p.shape);
+            if (p.tht) { if (dd < K.VD / 2 + 0.2) return false; }
+            else if (dd < K.VD / 2 - 1e-6 && p.mind < 1.5) return false;
+        }
+        for (int L = 0; L < NLAYERS; ++L) if (!st.ok_disk(L, q, r, net, K.CLR)) return false;
+        return true;
+    }
+    bool via_ok(V q, int net) const { return via_ok_n(q, net, nullptr, 0); }
+    bool via_ok(V q, int net, int pad1) const { return via_ok_n(q, net, &pad1, 1); }
+    bool via_ok(V q, int net, const std::vector<int> &own) const { return via_ok_n(q, net, own.data(), (int)own.size()); }
+    bool trk_ok(int L, const Path &pts, int net, double w = 0) const {
+        if (pts.p.empty() || pts.length() < 1e-6) return true;
+        Shape g = Shape::track(pts, (w > 0 ? w : wid(net)) / 2);
+        return bd->region.holds(g) && st.ok(L, g, net, K.CLR);
+    }
+    void add_via(V q, int net, int kind) {
+        vias.push_back({q, net, kind}); vgrid[vcell(q)].push_back({q, net});
+        Shape d = Shape::disk(q, K.VD / 2);
+        for (int L = 0; L < NLAYERS; ++L) st.add(L, d, net);
+    }
+    void add_trk(int L, const Path &pts, int net, double w = 0) {
+        if (pts.p.empty() || pts.length() < 1e-6) return;
+        if (w <= 0) w = wid(net);
+        tracks.push_back({L, pts, net, w}); st.add(L, Shape::track(pts, w / 2), net);
+    }
+
+    // -- leave a pad along its own axis, then turn with a fillet (field2.leave)
+    bool leave(const Pad &p, V q, double R, Path &out, double &r) const {
+        V c = p.c(); r = NONE;
+        if (p.elong < 1.25) { out = Path::seg(c, q); return true; }
+        V ax = p.ax, d = q - c; double dl = dm::hypot(d.x, d.y);
+        if (dl < 1e-6) { out = Path::seg(c, q); return true; }
+        double sg = dot(ax, d) >= 0 ? 1 : -1;
+        double cos_t = std::fabs(dot(ax, d)) / dl;
+        if (cos_t > 0.999 && std::fabs(cross(ax, d)) < 0.01) { out = Path::seg(c, q); return true; }
+        double th = dm::acos(std::min(1.0, cos_t)); double ext = std::min(std::max(R * dm::tan(th / 2), 0.08), 0.8);
+        V E = c + ax * (sg * (p.half + ext));
+        if (dm::hypot(q.x - E.x, q.y - E.y) < 0.05) { out = Path::seg(c, q); return true; }
+        V e = q - E; double el = dm::hypot(e.x, e.y);
+        if (dot(e, ax) * sg / el < dm::cos(dm::radians(100))) return false;
+        out = fillet({c, E, q}, R, p.half, r);
+        return true;
+    }
+    bool leave_ok(const Pad &p, V q, int net, double w, Path &out, double &r) const {
+        for (double R : {opt->radius, opt->radius / 2, opt->radius / 4}) {
+            if (!leave(p, q, R, out, r)) return false;
+            if (trk_ok(F, out, net, w)) return true;
+        }
+        return false;
+    }
+
+    // -- step 1: neighbours join on the front (field2.clusters)
+    std::vector<std::vector<int>> clusters(int net) {
+        const auto &pads = bd->byn[net]; int n = (int)pads.size(); std::vector<int> par(n);
+        for (int i = 0; i < n; ++i) par[i] = i;
+        auto find = [&](int i) { while (par[i] != i) { par[i] = par[par[i]]; i = par[i]; } return i; };
+        if (opt->front_join > 0) {
+            std::vector<std::tuple<double, int, int>> pairs;
+            for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) {
+                const Pad &a = pad(pads[i]), &b = pad(pads[j]);
+                pairs.push_back({dm::hypot(a.x - b.x, a.y - b.y), i, j});
+            }
+            std::stable_sort(pairs.begin(), pairs.end());
+            for (auto &[d, i, j] : pairs) {
+                if (d > opt->front_join || find(i) == find(j)) continue;
+                const Pad &a = pad(pads[i]), &b = pad(pads[j]); double w = std::min(stub_w(net, &a), stub_w(net, &b));
+                Path pts = Path::seg(a.c(), b.c()); bool have_straight = false; Path straight;
+                for (int k = 0; k < 2 && !have_straight; ++k) {
+                    const Pad &x = k == 0 ? a : b, &y = k == 0 ? b : a;
+                    if (x.elong < 1.25 || x.tht) continue;
+                    V dd = y.c() - x.c(); double sgn = dot(x.ax, dd) >= 0 ? 1 : -1;
+                    V P = x.c(), D = x.ax * (sgn * 4.0);
+                    double t0, t1; bool hit = false, any = false; double lo = 1e300, hi = -1e300; double m = w / 2 + 0.01;
+                    auto take = [&](bool ok, double a0, double a1) { if (ok) { a0 = std::max(a0, 0.0); a1 = std::min(a1, 1.0); if (a0 <= a1) { lo = std::min(lo, a0); hi = std::max(hi, a1); any = true; } } };
+                    if (y.kind == PadIn::CIRCLE) { if (y.r - m > 0) { bool ok = clip_disc(P, D, y.a, y.r - m, t0, t1); take(ok, t0, t1); } }
+                    else if (y.kind == PadIn::OVAL) {
+                        double rr = y.r - m;
+                        if (rr > 0) {
+                            bool ok = clip_disc(P, D, y.a, rr, t0, t1); take(ok, t0, t1);
+                            ok = clip_disc(P, D, y.b, rr, t0, t1); take(ok, t0, t1);
+                            V e = unit(y.b - y.a), nn = perp(e);
+                            std::vector<V> rect = {y.a - nn * rr, y.b - nn * rr, y.b + nn * rr, y.a + nn * rr};
+                            if (dist(y.a, y.b) > 0) { ok = clip_convex(P, D, rect, t0, t1); take(ok, t0, t1); }
+                        }
+                    } else if (y.poly.size() == 4) {
+                        V C = (y.poly[0] + y.poly[2]) * 0.5; V e1 = unit(y.poly[1] - y.poly[0]), e2 = unit(y.poly[2] - y.poly[1]);
+                        double h1 = dist(y.poly[1], y.poly[0]) / 2 - m, h2 = dist(y.poly[2], y.poly[1]) / 2 - m;
+                        if (h1 > 0 && h2 > 0) {
+                            std::vector<V> core = {C - e1 * h1 - e2 * h2, C + e1 * h1 - e2 * h2, C + e1 * h1 + e2 * h2, C - e1 * h1 + e2 * h2};
+                            bool ok = clip_convex(P, D, core, t0, t1); take(ok, t0, t1);
+                        }
+                    }
+                    hit = any;
+                    if (hit) {
+                        V mpt = P + D * ((lo + hi) / 2);
+                        Path cand = Path::seg(x.c(), mpt);
+                        if (trk_ok(F, cand, net, w)) { straight = cand; have_straight = true; }
+                    }
+                }
+                if (have_straight) pts = straight;
+                else if (a.elong >= 1.25 && !a.tht) { Path pp; double r; if (leave_ok(a, b.c(), net, w, pp, r)) pts = pp; }
+                if (trk_ok(F, pts, net, w)) {
+                    add_trk(F, pts, net, w); par[find(i)] = find(j);
+                    if (bd->is_signal[net]) { joined += 1; joined_by_net[net] += 1; }
+                }
+            }
+        }
+        std::vector<int> roots; std::map<int, std::vector<int>> cl;
+        for (int i = 0; i < n; ++i) { int r = find(i); if (!cl.count(r)) roots.push_back(r); cl[r].push_back(pads[i]); }
+        std::vector<std::vector<int>> out;
+        for (int r : roots) out.push_back(cl[r]);
+        return out;
+    }
+
+    // -- fans (field2.fan_paths, build_fans, plan_fan)
+    struct FanPath { V c, ax; Path dense; };
+    void fan_cut(const FanPath &fp_, double depth, V &q, Path &pts) const {
+        pts.p.clear();
+        auto dep = [&](V x) { return dot(x - fp_.c, fp_.ax); };
+        for (auto &pr : fp_.dense.p) {
+            if (dep(pr.b) >= depth) {
+                double lo = 0, hi = 1;
+                if (!pr.arc) {
+                    double d0 = dep(pr.a), d1 = dep(pr.b); double t = (depth - d0) / std::max(d1 - d0, 1e-9);
+                    t = std::max(0.0, std::min(1.0, t)); q = pr.a + (pr.b - pr.a) * t;
+                    pts.p.push_back(Prim::line(pr.a, q));
+                } else {
+                    for (int it = 0; it < 60; ++it) { double m = (lo + hi) / 2; if (dep(pr.at(m)) >= depth) hi = m; else lo = m; }
+                    Prim part = Prim::arc_ang(pr.c, pr.r, pr.a0, pr.sw * hi); part.a = pr.a; q = part.b;
+                    pts.p.push_back(part);
+                }
+                return;
+            }
+            pts.p.push_back(pr);
+        }
+        q = fp_.dense.end();
+    }
+    void fan_paths(const std::vector<int> &g, double sg, double s, double slide, std::vector<FanPath> &paths,
+                   std::vector<int> &order, double &half, double &Ls) const {
+        V ax = pad(g[0]).ax * sg; V tv(-ax.y, ax.x);
+        std::vector<double> lat; for (int pi : g) lat.push_back(pad(pi).x * tv.x + pad(pi).y * tv.y);
+        order.resize(g.size()); for (size_t i = 0; i < g.size(); ++i) order[i] = (int)i;
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return lat[a] < lat[b]; });
+        std::vector<double> sl; for (int i : order) sl.push_back(lat[i]);
+        std::vector<double> x = isotonic_spread(sl, s);
+        std::vector<double> dl(g.size());
+        for (size_t k = 0; k < order.size(); ++k) dl[order[k]] = x[k] + slide - lat[order[k]];
+        double dmax = 0; for (double v : dl) dmax = std::max(dmax, std::fabs(v));
+        double Rf = opt->fan_radius, tn = opt->fan_slope;
+        half = 0; for (int pi : g) half = std::max(half, pad(pi).half);
+        Ls = dmax / tn + 0.3; double far = half + Ls + 1.9;
+        paths.assign(g.size(), {});
+        for (int i : order) {
+            const Pad &p = pad(g[i]); V c = p.c(); double dd = dl[i];
+            auto P = [&](double dep, double lo) { return c + ax * dep + tv * lo; };
+            double a0 = half + 0.12;
+            std::vector<V> poly = {c, P(a0, 0)};
+            if (std::fabs(dd) > 1e-3) poly.push_back(P(a0 + std::max(std::fabs(dd) / tn, 0.5), dd));
+            poly.push_back(P(far, dd));
+            double r; paths[i] = {c, ax, fillet(poly, Rf, half, r)};
+        }
+    }
+
+    struct FO { double dep; V q; Path pts; Shape via, trk; };
+    bool compat(const FO &A, const FO &B) const {
+        if (dm::hypot(A.q.x - B.q.x, A.q.y - B.q.y) < K.VV) return false;
+        double g = K.CLR - 1e-9;
+        return !closer(A.trk, B.via, g) && !closer(A.via, B.trk, g) && !closer(A.trk, B.trk, g);
+    }
+
+    void plan_fan(const std::vector<int> &g, const std::map<int, int> &need) {
+        std::vector<std::pair<double, std::tuple<double, double, double>>> dummy;
+        struct Best { int fits; double negd; double sg; std::map<int, std::pair<V, Path>> got; std::vector<int> fit; double s, sl; bool set = false; } best;
+        std::map<int, std::vector<std::pair<V, Path>>> cands;
+        std::vector<std::tuple<double, double, double>> pats;
+        std::vector<double> slides = {0.0};
+        for (int k = 1; k <= 8; ++k) for (double s2 : {1.0, -1.0}) slides.push_back(k * s2 * 0.125);
+        for (double sl : slides) for (double s : {K.SH, K.VV + 0.01}) for (double sg : {1.0, -1.0}) pats.push_back({sg, s, sl});
+        for (auto &[sg, s, sl] : pats) {
+            std::vector<FanPath> paths; std::vector<int> order; double half, Ls;
+            fan_paths(g, sg, s, sl, paths, order, half, Ls);
+            std::vector<std::vector<FO>> opts;
+            for (int i : order) {
+                int net = need.at(g[i]); std::vector<FO> o;
+                for (double dep : arange(half + 0.26, half + Ls + 1.8, 0.1)) {
+                    V q; Path pts; fan_cut(paths[i], dep, q, pts);
+                    if (!trk_ok(F, pts, net, K.W)) break;
+                    if (!via_ok(q, net, g[i])) continue;
+                    o.push_back({dep, q, pts, Shape::disk(q, K.VD / 2), Shape::track(pts, K.W / 2)});
+                }
+                opts.push_back(std::move(o));
+            }
+            // neighbours in the row choose together: a chain, best by (dots set, least depth)
+            struct Ent { int si; int cnt; double neg; int back; };
+            std::vector<std::vector<Ent>> Vt; Vt.push_back({{-1, 0, 0.0, -2}});
+            for (size_t k = 0; k < opts.size(); ++k) {
+                const auto &o = opts[k]; const auto &prev = Vt.back(); std::vector<Ent> cur;
+                for (int si = -1; si < (int)o.size(); ++si) {
+                    bool have = false; Ent bv{si, 0, 0, 0};
+                    for (auto &pe : prev) {
+                        if (si >= 0 && pe.si >= 0 && !compat(opts[k - 1][pe.si], o[si])) continue;
+                        int nc = pe.cnt + (si >= 0); double nn = pe.neg - (si >= 0 ? o[si].dep : 0);
+                        if (!have || nc > bv.cnt || (nc == bv.cnt && nn > bv.neg)) { bv = {si, nc, nn, pe.si}; have = true; }
+                    }
+                    if (have) cur.push_back(bv);
+                }
+                Vt.push_back(cur);
+            }
+            const auto &last = Vt.back(); size_t bi = 0;
+            for (size_t e = 1; e < last.size(); ++e) if (last[e].cnt > last[bi].cnt || (last[e].cnt == last[bi].cnt && last[e].neg > last[bi].neg)) bi = e;
+            int si = last[bi].si; std::vector<int> pick;
+            for (size_t k = opts.size(); k >= 1; --k) {
+                pick.push_back(si);
+                int back = -2;
+                for (auto &e : Vt[k]) if (e.si == si) { back = e.back; break; }
+                si = back;
+            }
+            std::reverse(pick.begin(), pick.end());
+            std::map<int, std::pair<V, Path>> got; std::vector<int> fit; std::vector<std::pair<int, const FO *>> geo;
+            for (size_t k = 0; k < pick.size(); ++k) {
+                if (pick[k] < 0) continue;
+                int i = order[k]; int net = need.at(g[i]); const FO &A = opts[k][pick[k]];
+                bool bad = false;
+                for (auto &[n2, B] : geo) if (n2 != net && !compat(A, *B)) { bad = true; break; }
+                if (bad) continue;
+                geo.push_back({net, &A}); got[i] = {A.q, A.pts}; fit.push_back(i); cands[g[i]].push_back({A.q, A.pts});
+            }
+            double depth = 0; for (auto &[i, v] : got) depth += dm::hypot(v.first.x - pad(g[i]).x, v.first.y - pad(g[i]).y);
+            // python sums in dict insertion order (order of fit); redo in that order for the same rounding
+            depth = 0; for (int i : fit) depth += dm::hypot(got[i].first.x - pad(g[i]).x, got[i].first.y - pad(g[i]).y);
+            int nf = (int)fit.size(); double negd = -depth - 0.5 * std::fabs(sl);
+            // depths within a nanometre count as equal (a pattern and its mirror differ only in rounding): then outward wins
+            bool better = !best.set || nf > best.fits || (nf == best.fits && (negd > best.negd + 1e-9 || (std::fabs(negd - best.negd) <= 1e-9 && sg > best.sg)));
+            if (better) { best.set = true; best.fits = nf; best.negd = negd; best.sg = sg; best.got = got; best.fit = fit; best.s = s; best.sl = sl; }
+        }
+        std::set<double> rowset;
+        for (int i : best.fit) rowset.insert(round_to(dm::hypot(best.got[i].first.x - pad(g[i]).x, best.got[i].first.y - pad(g[i]).y), 0.1));
+        FanGroup fg; fg.ref = pad(g[0]).ref;
+        for (int pi : g) { fg.pins.push_back(pad(pi).num); fg.nets.push_back(bd->net_names[need.at(pi)]); }
+        fg.sg = best.sg; fg.s = round_to(best.s, 0.001); fg.slide = best.sl; fg.fits = (int)best.fit.size(); fg.depths = (int)rowset.size();
+        fan_groups.push_back(fg);
+        for (int i : best.fit) {
+            int pi = g[i]; int net = need.at(pi); V q = best.got[i].first; const Path &pts = best.got[i].second;
+            auto &r = resv[net];
+            r.push_back({F, st.add(F, Shape::track(pts, K.W / 2), net)});
+            for (int L = 0; L < NLAYERS; ++L) r.push_back({L, st.add(L, Shape::disk(q, K.VD / 2), net)});
+            rvias[vcell(q)].push_back({q, net});
+            has_fan_resv[pi] = 1; fan_resv[pi] = q;
+        }
+        for (int pi : g) {
+            std::set<std::pair<double, double>> seen; std::vector<FanCand> lst;
+            for (auto &[q, pts] : cands[pi]) {
+                auto k = std::make_pair(dm::pyround(q.x * 1000) / 1000, dm::pyround(q.y * 1000) / 1000);
+                if (seen.count(k)) continue;
+                seen.insert(k); lst.push_back({q, pts});
+            }
+            fans[pi] = lst;
+        }
+    }
+
+    void build_fans(const std::vector<std::pair<int, int>> &need_list) {
+        std::map<int, int> need; for (auto &[p, n] : need_list) need[p] = n;
+        std::vector<std::tuple<std::string, int, int>> keys; std::map<std::tuple<std::string, int, int>, std::vector<int>> sides;
+        for (auto &[pi, net] : need_list) {
+            const Pad &p = pad(pi);
+            if (p.tht || p.elong < 1.5 || 2 * p.side > 0.45 || marked.count(net)) continue;
+            int ang = (int)dm::pymod(dm::pyround(dm::degrees(dm::atan2(p.ax.y, p.ax.x))), 360);
+            double proj = (p.x - p.fx) * p.ax.x + (p.y - p.fy) * p.ax.y;
+            auto key = std::make_tuple(p.ref, ang, (int)dm::pyround(proj / 0.1));
+            if (!sides.count(key)) keys.push_back(key);
+            sides[key].push_back(pi);
+        }
+        for (auto &key : keys) {
+            auto ps = sides[key];
+            V tv(-pad(ps[0]).ax.y, pad(ps[0]).ax.x);
+            std::stable_sort(ps.begin(), ps.end(), [&](int a, int b) { return pad(a).x * tv.x + pad(a).y * tv.y < pad(b).x * tv.x + pad(b).y * tv.y; });
+            std::vector<std::vector<int>> groups = {{ps[0]}};
+            for (size_t k = 1; k < ps.size(); ++k) {
+                const Pad &p = pad(ps[k]), &q = pad(groups.back().back());
+                if (std::fabs((p.x - q.x) * tv.x + (p.y - q.y) * tv.y) > 1.3) groups.push_back({ps[k]});
+                else groups.back().push_back(ps[k]);
+            }
+            for (auto &gr : groups) plan_fan(gr, need);
+        }
+    }
+
+    void release(int net) {
+        auto it = resv.find(net);
+        if (it != resv.end()) { for (auto &[L, i] : it->second) st.kill(L, i); resv.erase(it); }
+        for (auto &lst : rvias) {
+            if (lst.empty()) continue;
+            lst.erase(std::remove_if(lst.begin(), lst.end(), [&](const std::pair<V, int> &v) { return v.second == net; }), lst.end());
+        }
+    }
+
+    // -- step 2: dots (field2.dot_cands)
+    std::vector<Dot> dot_cands(const std::vector<int> &pads, int net, bool first = false, int nmax = 14, int reach = 26) const {
+        std::vector<Dot> out;
+        for (int pi : pads) {
+            const Pad &p = pad(pi); double w = stub_w(net, &p); V c = p.c();
+            auto fi = fans.find(pi);
+            if (fi != fans.end())
+                for (auto &fc : fi->second)
+                    if (via_ok(fc.q, net, pi) && trk_ok(F, fc.path, net, K.W)) {
+                        double bonus = (has_fan_resv[pi] && fan_resv[pi] == fc.q) ? -0.3 : 0.0;
+                        out.push_back({fc.path.length() + bonus, fc.q, pi, fc.path, K.W});
+                    }
+            if (p.mind >= 1.5) {   // a big pad: a via anywhere inside its copper, no track
+                double m = K.VD / 2 + 0.02; int got = 0;
+                // the pad shrunk by m: its box, and a test
+                Box ib; bool ok_inner = false;
+                auto inner_has = [&](V q) -> bool {
+                    if (p.kind == PadIn::CIRCLE) return dist(q, p.a) < p.r - m;
+                    if (p.kind == PadIn::OVAL) return d_pt_seg(q, p.a, p.b) < p.r - m;
+                    if (!pt_in_poly(q, p.poly)) return false;
+                    double d = 1e300; for (size_t i = 0; i < p.poly.size(); ++i) d = std::min(d, d_pt_seg(q, p.poly[i], p.poly[(i + 1) % p.poly.size()]));
+                    return d > m;
+                };
+                if (p.kind == PadIn::CIRCLE) { if (p.r - m > 0) { ib.add(p.a - V(p.r - m, p.r - m)); ib.add(p.a + V(p.r - m, p.r - m)); ok_inner = true; } }
+                else if (p.kind == PadIn::OVAL) { if (p.r - m > 0) { ib.add(p.a); ib.add(p.b); ib = ib.grown(p.r - m); ok_inner = true; } }
+                else if (p.poly.size() == 4) {
+                    V C = (p.poly[0] + p.poly[2]) * 0.5; V e1 = unit(p.poly[1] - p.poly[0]), e2 = unit(p.poly[2] - p.poly[1]);
+                    double h1 = dist(p.poly[1], p.poly[0]) / 2 - m, h2 = dist(p.poly[2], p.poly[1]) / 2 - m;
+                    if (h1 > 0 && h2 > 0) { for (double s1 : {-1.0, 1.0}) for (double s2 : {-1.0, 1.0}) ib.add(C + e1 * (h1 * s1) + e2 * (h2 * s2)); ok_inner = true; }
+                }
+                if (ok_inner) {
+                    std::vector<V> spots;
+                    for (double x : arange(ib.x0, ib.x1 + 1e-6, 0.3)) for (double y : arange(ib.y0, ib.y1 + 1e-6, 0.3)) spots.push_back(V(x, y));
+                    std::stable_sort(spots.begin(), spots.end(), [&](V a, V b) { return dm::hypot(a.x - c.x, a.y - c.y) < dm::hypot(b.x - c.x, b.y - c.y); });
+                    spots.insert(spots.begin(), c);
+                    for (V q : spots) {
+                        if (inner_has(q) && via_ok(q, net, pi)) {
+                            out.push_back({0.0, q, pi, Path::seg(q, q), w}); got += 1;
+                            if (got >= 2) break;
+                        }
+                    }
+                }
+            }
+            double base = dm::atan2(p.ax.y, p.ax.x);
+            double r0 = (p.elong >= 1.25 ? p.half : std::max(p.w, p.h) / 2) + K.VD / 2 + 0.05;
+            for (int k = 0; k < 16; ++k) {
+                double a = base + k * 2 * dm::PI / 16, last = -9; int got = 0;
+                V dir = polar(a);
+                for (int i = 0; i < reach; ++i) {
+                    double r = r0 + 0.1 * i;
+                    if (r - last < 0.6 - 1e-9) continue;
+                    V q(c.x + r * dir.x, c.y + r * dir.y);
+                    if (!via_ok(q, net, pi)) continue;
+                    Path pts; double rr;
+                    if (!leave_ok(p, q, net, w, pts, rr)) {
+                        if (!trk_ok(F, Path::seg(c, q), net, w)) break;
+                        continue;
+                    }
+                    out.push_back({pts.length() + 0.4 * (rr != NONE && rr < 0.1), q, pi, pts, w}); last = r; got += 1;
+                    if (first || got == 2) break;
+                }
+            }
+        }
+        std::stable_sort(out.begin(), out.end(), [](const Dot &a, const Dot &b) { return a.cost < b.cost; });
+        size_t keep = first ? 1 : (size_t)nmax;
+        if (out.size() > keep) out.resize(keep);
+        return out;
+    }
+
+    bool place_dot(const std::vector<int> &pads, int net, int kind) {
+        auto c = dot_cands(pads, net, true);
+        if (c.empty()) c = dot_cands(pads, net, true, 14, 60);
+        release(net);
+        if (c.empty()) return false;
+        if (c[0].path.length() > 1e-6) add_trk(F, c[0].path, net, c[0].w);
+        add_via(c[0].q, net, kind);
+        return true;
+    }
+
+    void fanout() {
+        const int ALL = 7; std::vector<std::pair<int, int>> need;
+        auto add_need = [&](int pi, int net) { for (auto &x : need) if (x.first == pi) { x.second = net; return; } need.push_back({pi, net}); };
+        std::vector<int> nets = bd->signal; for (int n : bd->power) nets.push_back(n);
+        for (int net : nets) {
+            if (marked.count(net)) continue;
+            auto cls = clusters(net); bool sig = bd->is_signal[net];
+            if (sig) { has_terms[net] = 1; terms[net].clear(); term_order.push_back(net); }
+            for (auto &c : cls) {
+                std::vector<int> tht; for (int pi : c) if (pad(pi).tht) tht.push_back(pi);
+                if (sig && cls.size() < 2) continue;
+                if (!tht.empty()) {
+                    if (sig) {
+                        Term t; for (int pi : tht) { Access a; a.xy = pad(pi).c(); a.on = ALL; t.acc.push_back(a); }
+                        t.pads = c; terms[net].push_back(t);
+                    }
+                    continue;
+                }
+                if (!sig) { power_want.push_back({net, c}); if (c.size() == 1) add_need(c[0], net); continue; }
+                Term t; t.pads = c; t.smd = true;
+                if (opt->front_hops) for (int pi : c) { Access a; a.xy = pad(pi).c(); a.on = 1 << F; a.pad = pi; t.acc.push_back(a); }
+                terms[net].push_back(t);
+                if (c.size() == 1) add_need(c[0], net);
+            }
+        }
+        if (opt->fan) build_fans(need);
+    }
+    void reserve_ground() {   // a ground pad's dot kept free while the signals plan
+        for (auto &[net, c] : power_want) {
+            bool fanned = false; for (int pi : c) if (fans.count(pi)) fanned = true;
+            if (fanned) continue;
+            auto cc = dot_cands(c, net, true);
+            if (cc.empty()) continue;
+            auto &r = resv[net];
+            if (cc[0].path.length() > 1e-6) r.push_back({F, st.add(F, Shape::track(cc[0].path, cc[0].w / 2), net)});
+            for (int L = 0; L < NLAYERS; ++L) r.push_back({L, st.add(L, Shape::disk(cc[0].q, K.VD / 2), net)});
+            rvias[vcell(cc[0].q)].push_back({cc[0].q, net});
+        }
+    }
+    void power() {
+        auto pw = power_want;
+        std::stable_sort(pw.begin(), pw.end(), [&](const auto &a, const auto &b) {
+            double ma = 1e300, mb = 1e300; for (int pi : a.second) ma = std::min(ma, pad(pi).mind); for (int pi : b.second) mb = std::min(mb, pad(pi).mind);
+            return ma < mb;
+        });
+        for (auto &[net, c] : pw) if (!place_dot(c, net, 2)) nodot.push_back({net, c[0]});
+    }
+
+    // -- step 3: the plan
+    struct View {
+        const Chart *ch; bool sw;
+        void ab(double u, double v, double &a, double &b) const { if (sw) { a = v; b = u; } else { a = u; b = v; } }
+        V inv(double a, double b) const { return sw ? ch->inv(b, a) : ch->inv(a, b); }
+        Path along(double a0, double a1, double b) const { return sw ? Path::seg(ch->inv(b, a0), ch->inv(b, a1)) : ch->lane(a0, a1, b); }
+        Path across(double a, double b0, double b1) const { return sw ? ch->lane(b0, b1, a) : Path::seg(ch->inv(a, b0), ch->inv(a, b1)); }
+    };
+
+    std::vector<Access> tree_access(int net) const {
+        std::vector<Access> acc;
+        for (auto &v : vias) if (v.net == net) { Access a; a.xy = v.p; a.on = 7; acc.push_back(a); }
+        for (auto &t : tracks) {
+            if (t.net != net || t.L == F) continue;
+            double L = t.path.length();
+            for (double s : arange(0.4, L - 0.39, 0.5)) { Access a; a.xy = t.path.at_len(s); a.on = 1 << t.L; acc.push_back(a); }
+        }
+        return acc;
+    }
+
+    void refresh_use(Term &t, int net) const {
+        t.use = t.acc; t.dots.clear();
+        if (t.smd) {
+            t.dots = dot_cands(t.pads, net);
+            for (size_t i = 0; i < t.dots.size(); ++i) { Access a; a.xy = t.dots[i].q; a.on = 7; a.dot = (int)i; t.use.push_back(a); }
+        }
+        for (auto &a : t.use) ch->fwd(a.xy, a.u, a.v);
+    }
+
+    int plan_net(int net) {
+        auto &T = terms[net];
+        for (auto &t : T) refresh_use(t, net);
+        std::vector<Term *> live; for (auto &t : T) if (!t.use.empty()) live.push_back(&t);
+        int got = 0;
+        if (live.size() >= 2) {
+            std::vector<Term *> r = spine(net, live, nullptr);
+            if (!r.empty()) {
+                std::vector<Term *> doneT = r; got = (int)r.size() - 1; int nb = 0;
+                while (opt->tree && doneT.size() < live.size() && nb < 8) {
+                    std::vector<Term *> rest;
+                    for (Term *t : live) if (std::find(doneT.begin(), doneT.end(), t) == doneT.end()) rest.push_back(t);
+                    for (Term *t : rest) refresh_use(*t, net);
+                    std::vector<Term *> rest2; for (Term *t : rest) if (!t->use.empty()) rest2.push_back(t);
+                    Term T0; T0.use = tree_access(net); T0.tree = true;
+                    for (auto &a : T0.use) ch->fwd(a.xy, a.u, a.v);
+                    if (rest2.empty() || T0.use.empty()) break;
+                    std::vector<Term *> all = {&T0}; for (Term *t : rest2) all.push_back(t);
+                    auto r2 = spine(net, all, &T0);
+                    if (r2.empty()) break;
+                    for (Term *t : r2) if (t != &T0) { doneT.push_back(t); got += 1; }
+                    nb += 1; trees[net] = nb;
+                }
+            }
+        }
+        release(net);
+        return got;
+    }
+
+    std::vector<Term *> spine(int net, std::vector<Term *> &terms_, Term *must) {
+        double w = wid(net); double per = ch->periodic;
+        if (per > 0) {
+            std::vector<double> us; for (Term *t : terms_) us.push_back(dm::pymod(t->use[0].u, per));
+            std::stable_sort(us.begin(), us.end());
+            size_t n = us.size(); size_t bi = 0; double bg = -1;
+            for (size_t i = 0; i < n; ++i) {
+                double gp = dm::pymod(us[(i + 1) % n] - us[i], per); if (gp == 0) gp = per;
+                if (gp > bg) { bg = gp; bi = i; }
+            }
+            double ref = us[bi] + bg / 2;
+            for (Term *t : terms_) for (auto &a : t->use) a.u = ref + dm::pymod(a.u - ref, per);
+        }
+        jmemo.clear(); hmemo.clear();
+        const double vmin = ch->has_vmin ? ch->vmin * ch->scale : -1e300;
+        struct BestS { int n = 0; double cost = 0, vt = 0; std::vector<Att> att; Path pts; bool sw = false; int TL = 0; bool set = false; } best;
+        std::vector<bool> sws = {false}; if (opt->either) sws.push_back(true);
+        for (bool sw : sws) {
+            View vw{ch, sw}; int TL = sw ? HOP : LANE, HL = sw ? LANE : HOP;
+            for (Term *t : terms_) for (auto &a : t->use) vw.ab(a.u, a.v, a.a, a.b);
+            std::vector<double> bs; double bmin = 1e300, bmax = -1e300;
+            for (Term *t : terms_) for (auto &a : t->use) { bs.push_back(a.b); bmin = std::min(bmin, a.b); bmax = std::max(bmax, a.b); }
+            std::vector<double> cv; for (double b : bs) cv.push_back(round4(b));
+            for (double x : arange(bmin - 2.0, bmax + 2.0, K.PITCH * 0.75)) cv.push_back(x);
+            std::stable_sort(cv.begin(), cv.end()); cv.erase(std::unique(cv.begin(), cv.end()), cv.end());
+            auto lbf = [&](double v) { double s = 0; for (Term *t : terms_) { double m = 1e300; for (auto &a : t->use) m = std::min(m, std::fabs(a.b - v)); s += m; } return s; };
+            std::vector<std::pair<double, double>> cands; for (double v : cv) cands.push_back({lbf(v), v});
+            std::stable_sort(cands.begin(), cands.end());
+            for (auto &[lb, vt] : cands) {
+                if (per > 0 && !sw && vt < 0.6) continue;
+                if (ch->has_vmin && !sw && vt < vmin) continue;
+                if (best.set && best.n == (int)terms_.size() && lb > best.cost) break;
+                std::vector<Att> att; int nt = (int)terms_.size(); bool hopeless = false;
+                int need = std::max(2, best.set ? best.n : 0);
+                for (int ti = 0; ti < nt; ++ti) {
+                    // this lane is skipped below unless `need` terminals attach: stop as soon as they cannot
+                    if ((int)att.size() + (nt - ti) < need) { hopeless = true; break; }
+                    if (must && ti > 0 && terms_[0] == must && att.empty()) { hopeless = true; break; }   // the tree must attach
+                    Att o; if (attach(net, *terms_[ti], vt, vw, TL, HL, o)) { o.t = ti; att.push_back(std::move(o)); }
+                }
+                if (hopeless) continue;
+                bool has_must = must == nullptr; if (must) for (auto &o : att) if (terms_[o.t] == must) has_must = true;
+                if (!has_must) continue;
+                if (att.size() < 2 || (best.set && (int)att.size() < best.n)) continue;
+                // attachments chosen apart may put vias too close: keep the cheaper (and the tree's)
+                std::stable_sort(att.begin(), att.end(), [&](const Att &a, const Att &b) {
+                    bool am = terms_[a.t] != must, bm = terms_[b.t] != must;
+                    if (am != bm) return am < bm;
+                    return a.cost < b.cost;
+                });
+                std::vector<Att> keep;
+                for (auto &o : att) {
+                    bool ok = true;
+                    for (auto &k : keep) { for (V a : k.vias) { for (V b : o.vias) if (dm::hypot(a.x - b.x, a.y - b.y) < K.VV) { ok = false; break; } if (!ok) break; } if (!ok) break; }
+                    if (ok) keep.push_back(o);
+                }
+                att = std::move(keep);
+                if (att.size() < 2 || (best.set && (int)att.size() < best.n)) continue;
+                std::stable_sort(att.begin(), att.end(), [](const Att &a, const Att &b) { return a.col < b.col; });
+                // the lane between neighbouring attachments, piece by piece; a blocked piece splits the spine
+                std::vector<std::vector<int>> runs = {{0}}; std::vector<std::vector<Path>> segs = {{}};
+                for (size_t i = 0; i + 1 < att.size(); ++i) {
+                    Path seg = vw.along(att[i].col, att[i + 1].col, vt); pin_start(seg, att[i].P); pin_end(seg, att[i + 1].P);
+                    if (trk_ok(TL, seg, net, w)) { runs.back().push_back((int)i + 1); segs.back().push_back(seg); }
+                    else { runs.push_back({(int)i + 1}); segs.push_back({}); }
+                }
+                int bi = -1;
+                for (size_t k = 0; k < runs.size(); ++k) {
+                    if (runs[k].size() < 2) continue;
+                    if (must) { bool hm = false; for (int i : runs[k]) if (terms_[att[i].t] == must) hm = true; if (!hm) continue; }
+                    if (bi < 0 || runs[k].size() > runs[bi].size()) bi = (int)k;
+                }
+                if (bi < 0) continue;
+                if (best.set && (int)runs[bi].size() < best.n) continue;
+                std::vector<Att> sel; for (int i : runs[bi]) sel.push_back(att[i]);
+                Path pts; for (auto &sg : segs[bi]) pts.append(sg);
+                if (pts.p.empty()) pts = Path::seg(sel[0].P, sel[0].P);
+                double cost = pts.length(); for (auto &o : sel) cost += o.cost;
+                if (opt->tail_bias != 0 && !sw && ch->kind == Chart::KEYHOLE && tail_nets.count(net)) {
+                    double cap = ch->cap * ch->scale, c0 = sel.front().col, c1 = sel.back().col;
+                    double tl = std::max(0.0, c1 - std::max(c0, cap)) + std::max(0.0, std::min(c1, -cap) - c0);
+                    cost -= opt->tail_bias * tl;
+                }
+                int n = (int)sel.size();
+                if (!best.set || n > best.n || (n == best.n && cost < best.cost)) {
+                    best.set = true; best.n = n; best.cost = cost; best.vt = vt; best.att = sel; best.pts = pts; best.sw = sw; best.TL = TL;
+                }
+            }
+        }
+        if (!best.set) return {};
+        add_trk(best.TL, best.pts, net, w);
+        lanes.push_back({net, best.sw, best.vt, best.att.front().col, best.att.back().col});
+        for (auto &o : best.att) {
+            if (o.dot >= 0) { const Dot &d = terms_[o.t]->dots[o.dot]; add_trk(F, d.path, net, d.w); add_via(d.q, net, 0); }
+            for (auto &[L, p, ww] : o.trk) add_trk(L, p, net, ww);
+            for (V q : o.corners) add_via(q, net, 1);
+            if (o.has_r && o.r != NONE) corner_r.push_back(o.r);
+        }
+        auto &lg = netlog[net];
+        if (lg.spines == 0) { lg.v = best.vt; lg.of = (int)terms[net].size(); lg.sw = best.sw; }
+        lg.att += best.n - (must ? 1 : 0); lg.spines += 1;
+        for (auto &o : best.att) if (o.corners.size() > 1) lg.dog += 1;
+        std::vector<Term *> out; for (auto &o : best.att) out.push_back(terms_[o.t]);
+        return out;
+    }
+
+    bool attach(int net, const Term &t, double vt, const View &vw, int TL, int HL, Att &best) const {
+        bool have = false; double w = wid(net);
+        std::vector<int> tht; for (int pi : t.pads) if (pad(pi).tht) tht.push_back(pi);
+        for (const Access &a : t.use) {
+            double u = a.a, v = a.b; const Dot *d = a.dot >= 0 ? &t.dots[a.dot] : nullptr;
+            double c0 = d ? d->cost + K.VIA_COST : 0.0; std::vector<V> dv; if (d) dv.push_back(d->q);
+            if (have && c0 + std::fabs(v - vt) >= best.cost) continue;
+            if (std::fabs(v - vt) < 1e-6) {
+                if (a.on & (1 << TL)) { best = Att(); best.col = u; best.P = a.xy; best.vias = dv; best.cost = c0; best.dot = a.dot; have = true; }
+                continue;
+            }
+            int bits = 0; for (int L = 0; L < 3; ++L) if (a.on & (1 << L)) ++bits;
+            if (std::fabs(v - vt) < K.VV + 0.05 && bits > 1) continue;
+            int H = (a.on & (1 << HL)) ? HL : ((opt->front_hops && (a.on & (1 << F))) ? F : -1);
+            if (H >= 0) {
+                V P = vw.inv(u, vt); std::vector<int> own = a.pad >= 0 ? std::vector<int>{a.pad} : tht;
+                Path hop = vw.across(u, v, vt); pin_start(hop, a.xy); double hw = w;
+                if (H == F && a.pad >= 0) {
+                    const Pad &pp = pad(a.pad); hw = stub_w(net, &pp);
+                    if (pp.elong >= 1.25) {
+                        if (!via_ok(P, net, own)) continue;
+                        double r; if (!leave_ok(pp, P, net, hw, hop, r)) continue;
+                        best = Att(); best.col = u; best.P = P; best.vias = dv; best.vias.push_back(P); best.corners = {P};
+                        best.trk.push_back({H, hop, hw}); best.cost = c0 + hop.length() + K.VIA_COST; best.dot = a.dot; best.r = r; best.has_r = true; have = true;
+                        continue;
+                    }
+                }
+                JKey hk{&a, 100 + H * 2 + (vt > v ? 1 : 0), (int)(hw * 1e4), vw.sw ? 1 : 0};
+                if (hop_known_blocked(hk, std::fabs(vt - v))) { /* blocked nearer: no hop */ }
+                else if (via_ok(P, net, own)) {
+                    if (!trk_ok(H, hop, net, hw)) hop_blocked(hk, std::fabs(vt - v));
+                    else {
+                    best = Att(); best.col = u; best.P = P; best.vias = dv; best.vias.push_back(P); best.corners = {P};
+                    best.trk.push_back({H, hop, hw}); best.cost = c0 + hop.length() + K.VIA_COST; best.dot = a.dot; have = true;
+                    continue;
+                    }
+                }
+            }
+            if (opt->dogleg && (a.on & (1 << TL))) {
+                std::vector<int> own2 = a.pad >= 0 ? std::vector<int>{a.pad} : tht;
+                for (int k = 2; k < 12; ++k) for (double sg : {1.0, -1.0}) {
+                    double u2 = u + sg * k * 0.3;
+                    if (have && c0 + std::fabs(v - vt) + k * 0.3 + 2 * K.VIA_COST >= best.cost) continue;
+                    V J = vw.inv(u2, v), P = vw.inv(u2, vt);
+                    JKey key{&a, k, (int)sg, vw.sw ? 1 : 0};
+                    auto it = jmemo.find(key); int8_t jok;
+                    if (it != jmemo.end()) jok = it->second;
+                    else {
+                        jok = 0;
+                        if (via_ok(J, net, own2)) { Path jg = vw.along(u, u2, v); pin_start(jg, a.xy); jok = trk_ok(TL, jg, net, w) ? 1 : 0; }
+                        jmemo[key] = jok;
+                    }
+                    if (!jok || !via_ok(P, net)) continue;
+                    Path jog = vw.along(u, u2, v); pin_start(jog, a.xy);
+                    JKey ak{&a, 200 + k, (int)sg * 2 + (vt > v ? 1 : 0), vw.sw ? 1 : 0};
+                    if (hop_known_blocked(ak, std::fabs(vt - v))) continue;
+                    Path acr = vw.across(u2, v, vt);
+                    if (!trk_ok(HL, acr, net, w)) { hop_blocked(ak, std::fabs(vt - v)); continue; }
+                    best = Att(); best.col = u2; best.P = P; best.vias = dv; best.vias.push_back(J); best.vias.push_back(P); best.corners = {J, P};
+                    best.trk.push_back({TL, jog, w}); best.trk.push_back({HL, acr, w});
+                    best.cost = c0 + jog.length() + std::fabs(v - vt) + 2 * K.VIA_COST; best.dot = a.dot; have = true;
+                }
+            }
+        }
+        return have;
+    }
+
+    // -- marked nets: the front alone (field2.front_route, pull)
+    Path pull(const std::vector<V> &pts, int net, double w) const {
+        std::vector<V> out = {pts[0]}; size_t i = 0, n = pts.size();
+        while (i < n - 1) {
+            size_t k = n - 1;
+            while (k > i + 1) {
+                if (trk_ok(F, Path::seg(pts[i], pts[k]), net, w)) break;
+                k -= std::max<size_t>(1, (k - i) / 8);
+            }
+            size_t j = std::max(k, i + 1);
+            out.push_back(pts[j]); i = j;
+        }
+        Path P; for (size_t q = 0; q + 1 < out.size(); ++q) P.p.push_back(Prim::line(out[q], out[q + 1]));
+        if (P.p.empty()) P = Path::seg(out[0], out[0]);
+        return P;
+    }
+    static V nearest_on(const Prim &q, V p) {
+        if (!q.arc) { V ab = q.b - q.a; double L2 = dot(ab, ab); double t = L2 > 0 ? dot(p - q.a, ab) / L2 : 0; t = t < 0 ? 0 : t > 1 ? 1 : t; return q.a + ab * t; }
+        V d = p - q.c; if (norm(d) > 0 && q.has_dir(d)) return q.c + unit(d) * q.r;
+        return dist(p, q.a) <= dist(p, q.b) ? q.a : q.b;
+    }
+    bool front_route(int net, double res = 0.05) {
+        const auto &pads = bd->byn[net]; double w = wid(net), infl = K.CLR + w / 2 - 0.005;
+        Box ob = bd->box; double x0 = ob.x0 + K.EDGE, y0 = ob.y0 + K.EDGE, x1 = ob.x1 - K.EDGE, y1 = ob.y1 - K.EDGE;
+        int nx = (int)((x1 - x0) / res) + 1, ny = (int)((y1 - y0) / res) + 1;
+        std::vector<char> ok((size_t)nx * ny, 0);
+        auto xy = [&](int iy, int ix) { return V(x0 + ix * res, y0 + iy * res); };
+        for (int iy = 0; iy < ny; ++iy) for (int ix = 0; ix < nx; ++ix) ok[(size_t)iy * nx + ix] = bd->region.point_free(xy(iy, ix), K.EDGE + w / 2) ? 1 : 0;
+        const auto &Lf = st.l[F];
+        for (size_t i = 0; i < Lf.s.size(); ++i) {
+            if (!Lf.alive[i] || Lf.net[i] == net) continue;
+            Box b = Lf.s[i].bb.grown(infl);
+            int ix0 = std::max(0, (int)std::ceil((b.x0 - x0) / res)), ix1 = std::min(nx - 1, (int)std::floor((b.x1 - x0) / res));
+            int iy0 = std::max(0, (int)std::ceil((b.y0 - y0) / res)), iy1 = std::min(ny - 1, (int)std::floor((b.y1 - y0) / res));
+            for (int iy = iy0; iy <= iy1; ++iy) for (int ix = ix0; ix <= ix1; ++ix) {
+                char &c = ok[(size_t)iy * nx + ix]; if (!c) continue;
+                if (d_pt_shape(xy(iy, ix), Lf.s[i]) <= infl) c = 0;
+            }
+        }
+        auto cell = [&](V q) { return std::make_pair((int)dm::pyround((q.y - y0) / res), (int)dm::pyround((q.x - x0) / res)); };
+        std::vector<std::set<std::pair<int, int>>> padcells;
+        for (int pi : pads) {
+            const Pad &p = pad(pi); Box b = p.shape.bb; std::set<std::pair<int, int>> s;
+            for (int iy = (int)((b.y0 - y0) / res); iy < (int)((b.y1 - y0) / res) + 2; ++iy)
+                for (int ix = (int)((b.x0 - x0) / res); ix < (int)((b.x1 - x0) / res) + 2; ++ix)
+                    if (iy >= 0 && iy < ny && ix >= 0 && ix < nx && d_pt_shape(xy(iy, ix), p.shape) == 0 && (p.kind != PadIn::POLY || pt_in_poly(xy(iy, ix), p.poly))) { s.insert({iy, ix}); ok[(size_t)iy * nx + ix] = 1; }
+            s.insert(cell(p.c())); padcells.push_back(s);
+        }
+        std::set<std::pair<int, int>> tree = padcells[0]; std::vector<int> todo; for (size_t k = 1; k < pads.size(); ++k) todo.push_back((int)k);
+        std::vector<Path> laid;
+        std::vector<double> g((size_t)nx * ny); std::vector<int> prev((size_t)nx * ny);
+        while (!todo.empty()) {
+            int j = -1; double bj = 1e300;
+            for (int k : todo) {
+                double m = 1e300; for (auto &c : tree) { V q = xy(c.first, c.second); m = std::min(m, dm::hypot(q.x - pad(pads[k]).x, q.y - pad(pads[k]).y)); }
+                if (m < bj) { bj = m; j = k; }
+            }
+            const auto &goal = padcells[j]; double gx = pad(pads[j]).x, gy = pad(pads[j]).y;
+            std::fill(g.begin(), g.end(), 1e18); std::fill(prev.begin(), prev.end(), -1);
+            typedef std::tuple<double, double, int, int> QE;
+            std::priority_queue<QE, std::vector<QE>, std::greater<QE>> hq;
+            for (auto &c : tree) { g[(size_t)c.first * nx + c.second] = 0; V q = xy(c.first, c.second); hq.push({dm::hypot(q.x - gx, q.y - gy) / res, 0.0, c.first, c.second}); }
+            int hit = -1; long nexp = 0;
+            static const int DY[8] = {0, 1, 0, -1, 1, 1, -1, -1}, DX[8] = {1, 0, -1, 0, 1, -1, 1, -1};
+            static const double CST[8] = {1, 1, 1, 1, 1.4142, 1.4142, 1.4142, 1.4142};
+            while (!hq.empty()) {
+                auto [f, gc, cy, cx] = hq.top(); hq.pop();
+                size_t ci = (size_t)cy * nx + cx;
+                if (gc > g[ci]) continue;
+                if (goal.count({cy, cx})) { hit = (int)ci; break; }
+                if (++nexp > 1500000) break;
+                for (int d = 0; d < 8; ++d) {
+                    int ny2 = cy + DY[d], nx2 = cx + DX[d];
+                    if (ny2 < 0 || ny2 >= ny || nx2 < 0 || nx2 >= nx) continue;
+                    size_t ni = (size_t)ny2 * nx + nx2; if (!ok[ni]) continue;
+                    double ng = gc + CST[d];
+                    if (ng < g[ni]) { g[ni] = ng; prev[ni] = (int)ci; V q = xy(ny2, nx2); hq.push({ng + dm::hypot(q.x - gx, q.y - gy) / res, ng, ny2, nx2}); }
+                }
+            }
+            if (hit < 0) return false;
+            std::vector<int> path = {hit};
+            while (prev[path.back()] >= 0 && g[path.back()] > 0) path.push_back(prev[path.back()]);
+            std::reverse(path.begin(), path.end());
+            std::vector<V> pts; for (int c : path) pts.push_back(xy(c / nx, c % nx));
+            todo.erase(std::find(todo.begin(), todo.end(), j));
+            int sp_pad = -1; std::pair<int, int> c0 = {path[0] / nx, path[0] % nx};
+            for (size_t k = 0; k < pads.size(); ++k) if (padcells[k].count(c0)) { sp_pad = pads[k]; break; }
+            if (sp_pad >= 0) pts[0] = pad(sp_pad).c();
+            else if (!laid.empty()) {
+                double bd2 = 1e300; V bq = pts[0];
+                for (auto &L : laid) for (auto &q : L.p) { V n = nearest_on(q, pts[0]); double dd = dist(n, pts[0]); if (dd < bd2) { bd2 = dd; bq = n; } }
+                pts[0] = bq;
+            }
+            pts.back() = V(gx, gy);
+            Path sp = pull(pts, net, w);
+            for (int end = 0; end < 2; ++end) {
+                int ppi = end == 0 ? sp_pad : pads[j];
+                if (ppi < 0) continue;
+                const Pad &p = pad(ppi);
+                if (p.elong < 1.25 || sp.p.size() < 1) continue;
+                std::vector<V> nodes; nodes.push_back(sp.p[0].a); for (auto &q : sp.p) nodes.push_back(q.b);
+                if (nodes.size() < 2) continue;
+                V nb = end == 0 ? nodes[1] : nodes[nodes.size() - 2];
+                Path lp; double r;
+                if (leave(p, nb, opt->radius, lp, r) && trk_ok(F, lp, net, w)) {
+                    Path ns;
+                    if (end == 0) { ns = lp; for (size_t q = 1; q < sp.p.size(); ++q) ns.p.push_back(sp.p[q]); }
+                    else { for (size_t q = 0; q + 1 < sp.p.size(); ++q) ns.p.push_back(sp.p[q]); ns.append(lp.reversed()); }
+                    sp = ns;
+                }
+            }
+            Path done_pts = sp;
+            for (double R : {opt->radius * 2, opt->radius, opt->radius / 2, opt->radius / 4}) {
+                double r; Path fpth = fillet_path(sp, R, r);
+                if (trk_ok(F, fpth, net, w)) { done_pts = fpth; break; }
+            }
+            laid.push_back(done_pts);
+            double L = done_pts.length();
+            for (double s : arange(0, L, res / 2)) { V q = done_pts.at_len(s); tree.insert(cell(q)); }
+            for (auto &c : goal) tree.insert(c);
+        }
+        for (auto &L : laid) add_trk(F, L, net, w);
+        return true;
+    }
+
+    // marked nets, then the chart-independent stage (Field.run up to the planning loop)
+    void prepare(const std::vector<std::string> &marked_order) {
+        std::vector<int> mk;
+        for (auto &n : marked_order) { auto it = bd->net_id.find(n); if (it != bd->net_id.end() && !bd->byn[it->second].empty()) mk.push_back(it->second); }
+        std::stable_sort(mk.begin(), mk.end(), [&](int a, int b) { return bd->byn[a].size() > bd->byn[b].size(); });
+        for (int net : mk) {
+            bool ok = front_route(net); marked_ok[net] = ok;
+            if (ok && bd->is_true_signal[net]) done += (int)bd->byn[net].size() - 1;
+        }
+        fanout();
+    }
+
+    void plan_all() {
+        auto span = [&](int n) {
+            double xa = 1e300, xb = -1e300, ya = 1e300, yb = -1e300;
+            for (int pi : bd->byn[n]) { xa = std::min(xa, pad(pi).x); xb = std::max(xb, pad(pi).x); ya = std::min(ya, pad(pi).y); yb = std::max(yb, pad(pi).y); }
+            return (xb - xa) + (yb - ya);
+        };
+        auto key1 = [&](int n) { double m = 9; bool any = false; for (int pi : bd->byn[n]) if (!pad(pi).tht) { m = any ? std::min(m, pad(pi).mind) : pad(pi).mind; any = true; } return m; };
+        std::vector<int> sig, rails;
+        for (int n : term_order) (bd->is_rail[n] ? rails : sig).push_back(n);
+        std::stable_sort(sig.begin(), sig.end(), [&](int a, int b) { double ka = key1(a), kb = key1(b); if (ka != kb) return ka < kb; return span(a) < span(b); });
+        std::stable_sort(rails.begin(), rails.end(), [&](int a, int b) { return span(a) < span(b); });
+        std::vector<int> base = sig; base.insert(base.end(), rails.begin(), rails.end());
+        std::vector<int> order;
+        for (int n : first) if (has_terms[n]) order.push_back(n);
+        for (int n : base) if (std::find(first.begin(), first.end(), n) == first.end()) order.push_back(n);
+        for (int net : order) {
+            int nt = (int)terms[net].size();
+            if (nt < 2) { release(net); continue; }
+            int got = plan_net(net); done += got;
+            if (got < nt - 1) failed.push_back({net, nt - 1 - got});
+        }
+        power();
+    }
+};
+
+// ============================================================================================ density
+
+static void density(const Field &f, const Chart &ch, const Board &bd, Plan &out) {
+    double us0 = 1e300, us1 = -1e300, vs0 = 1e300, vs1 = -1e300;
+    for (auto &p : bd.pads) { double u, v; ch.fwd(p.c(), u, v); us0 = std::min(us0, u); us1 = std::max(us1, u); vs0 = std::min(vs0, v); vs1 = std::max(vs1, v); }
+    double PITCH = f.K.PITCH, per = ch.periodic;
+    auto cut_len = [&](const Path &cut) {   // the length of the cut inside the region, sampled every 0.05 mm
+        double L = cut.length(); int n = std::max(1, (int)std::ceil(L / 0.05)); double step = L / n, in = 0;
+        for (int i = 0; i < n; ++i) { V q = cut.at_len((i + 0.5) * step); if (bd.region.point_free(q, bd.region.edge)) in += step; }
+        return in;
+    };
+    for (int fam = 0; fam < 2; ++fam) {
+        int L = fam == 0 ? LANE : HOP;
+        double lo = fam == 0 ? us0 : vs0, hi = fam == 0 ? us1 : vs1;
+        double peak = 0; int used_at = 0; double cap_at = 0;
+        for (int i = 1; i < 59; ++i) {
+            double c = lo + i * ((hi - lo) / 59.0);
+            Path cut;
+            if (fam == 0) cut = per > 0 ? Path::seg(ch.inv(c, 0.5), ch.inv(c, 90)) : Path::seg(ch.inv(c, vs0 - 60), ch.inv(c, vs1 + 60));
+            else cut = per > 0 ? ch.lane(0, per, c) : ch.lane(us0 - 60, us1 + 60, c);
+            double len = cut_len(cut);
+            if (len < 1) continue;
+            double cap = len / PITCH; int used = 0; Shape cs = Shape::track(cut, 0);
+            for (auto &t : f.tracks) {
+                if (t.L != L || t.path.p.size() < 1) continue;
+                Shape ts = Shape::track(t.path, 0);
+                if (closer(cs, ts, 1e-9)) ++used;
+            }
+            if (used / cap > peak) { peak = used / cap; used_at = used; cap_at = cap; }
+        }
+        if (fam == 0) { out.lanes_busiest_cut = used_at; out.lanes_room_there = (int)dm::pyround(cap_at); }
+        else { out.hops_busiest_cut = used_at; out.hops_room_there = (int)dm::pyround(cap_at); }
+    }
+}
+
+// ============================================================================================ the planner
+
+struct Planner::Impl {
+    Scene sc; Board bd; Consts K; Chart ch; bool have_chart = false;
+    std::unique_ptr<Field> base, base_reserve;
+    double prep_secs = 0;
+};
+
+Planner::Planner(const Scene &s) : m(new Impl) {
+    m->sc = s; m->bd.build(s);
+    const Rules &r = s.rules;
+    m->K.W = r.track; m->K.CLR = r.clearance; m->K.VD = r.via; m->K.EDGE = r.edge; m->K.PITCH = r.track + r.clearance;
+    m->K.VV = r.via + r.clearance; m->K.SH = r.via / 2 + r.clearance + r.track / 2 + 0.02; m->K.VIA_COST = s.opt.via_cost; m->K.HOLE_CLR = r.hole_clearance;
+    set_chart(s.chart);
+}
+Planner::~Planner() {}
+void Planner::set_chart(const ChartSpec &spec) { m->ch = make_chart(spec, m->bd.box); m->have_chart = true; }
+void Planner::set_placement(V at, double rot, double sc) { m->ch.set_placement(at, rot, sc); }
+
+static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+Plan Planner::plan() {
+    Impl &I = *m; Plan out; double t0 = now();
+    bool reused = (bool)I.base;
+    if (!I.base) {
+        I.base.reset(new Field());
+        I.base->init(I.bd, I.sc.opt, I.K, I.sc.marked, I.sc);
+        I.base->prepare(I.sc.marked);
+        I.prep_secs = now() - t0;
+    }
+    double t1 = now();
+    out.timing.push_back({reused ? "prepare (reused)" : "prepare", reused ? 0.0 : I.prep_secs});
+    auto run = [&](Field &f, const std::vector<int> &first) { f.ch = &I.ch; f.first = first; f.plan_all(); };
+    std::unique_ptr<Field> best; std::vector<int> first;
+    for (int r = 0; r < I.sc.opt.rounds; ++r) {
+        std::unique_ptr<Field> f(new Field(*I.base)); run(*f, first); f->rounds = r + 1;
+        bool fail = !f->failed.empty();
+        std::vector<int> nf; for (auto &x : f->failed) nf.push_back(x.first);
+        for (int n : first) if (std::find(nf.begin(), nf.end(), n) == nf.end()) nf.push_back(n);
+        if (!best || f->done + f->joined > best->done + best->joined) best = std::move(f);
+        if (!fail) break;
+        first = nf;
+    }
+    double t2 = now();
+    out.timing.push_back({"plan", t2 - t1});
+    if (!best->nodot.empty()) {   // a ground pad found no place for its via: plan again with every ground dot kept free first
+        if (!I.base_reserve) { I.base_reserve.reset(new Field(*I.base)); I.base_reserve->reserve_ground(); }
+        std::unique_ptr<Field> f(new Field(*I.base_reserve)); run(*f, best->first); f->rounds = best->rounds + 1; f->retried = "ground dots reserved";
+        if (f->done + f->joined >= best->done + best->joined && f->nodot.size() < best->nodot.size()) best = std::move(f);
+        out.timing.push_back({"ground retry", now() - t2});
+    }
+    double t3 = now();
+    Field &f = *best;
+    // the plan
+    out.done = f.done; out.joined = f.joined; out.rounds = f.rounds; out.retried = f.retried; out.chart_name = I.ch.name; out.signal_conn_of = I.bd.nconn;
+    std::map<int, int> idx;
+    auto netplan = [&](int n) -> NetPlan & {
+        auto it = idx.find(n);
+        if (it != idx.end()) return out.nets[it->second];
+        NetPlan np; np.name = I.bd.net_names[n];
+        np.cls = I.bd.is_true_signal[n] ? "signal" : I.bd.is_rail[n] ? "rail" : "ground";
+        idx[n] = (int)out.nets.size(); out.nets.push_back(np); return out.nets.back();
+    };
+    for (int n : I.bd.signal) netplan(n);
+    for (int n : I.bd.power) netplan(n);
+    for (auto &t : f.tracks) netplan(t.net).tracks.push_back({t.L, t.path, t.w});
+    static const char *KIND[3] = {"dot", "corner", "power"};
+    for (auto &v : f.vias) netplan(v.net).vias.push_back({v.p, KIND[v.kind]});
+    for (int n : I.bd.signal) {
+        NetPlan &np = netplan(n); np.terminals = f.has_terms[n] ? (int)f.terms[n].size() : 0; np.joined = f.joined_by_net[n];
+        auto it = f.netlog.find(n);
+        if (it != f.netlog.end()) { np.attached = it->second.att; np.spines = it->second.spines; np.doglegs = it->second.dog; }
+        auto tr = f.trees.find(n); if (tr != f.trees.end()) np.branches = tr->second;
+        if (f.marked.count(n)) { np.marked = true; np.marked_ok = f.marked_ok.count(n) && f.marked_ok.at(n); }
+    }
+    for (auto &[n, miss] : f.failed) {
+        LeftOut lo; lo.net = I.bd.net_names[n]; lo.missing = miss; lo.reason = "no spine reaches every terminal";
+        out.left_out.push_back(lo);
+    }
+    for (auto &[n, ok] : f.marked_ok) if (!ok) { LeftOut lo; lo.net = I.bd.net_names[n]; lo.missing = (int)I.bd.byn[n].size() - 1; lo.reason = "marked: no front path"; out.left_out.push_back(lo); }
+    for (auto &[n, pi] : f.nodot) { LeftOut lo; lo.net = I.bd.net_names[n]; lo.ref = I.bd.pads[pi].ref; lo.pad = I.bd.pads[pi].num; lo.missing = 1; lo.reason = "no place for its via"; out.left_out.push_back(lo); }
+    out.fans = f.fan_groups;
+    density(f, I.ch, I.bd, out);
+    double t4 = now();
+    out.timing.push_back({"room", t4 - t3});
+    out.timing.push_back({"total", t4 - t0});
+    out.digest = plan_digest(out);
+    return out;
+}
+
+// FNV-1a over the plan's geometry and outcome (not its timing)
+uint64_t plan_digest(const Plan &p) {
+    uint64_t h = 1469598103934665603ULL;
+    auto byte = [&](uint8_t b) { h ^= b; h *= 1099511628211ULL; };
+    auto bytes = [&](const void *d, size_t n) { const uint8_t *c = (const uint8_t *)d; for (size_t i = 0; i < n; ++i) byte(c[i]); };
+    auto dbl = [&](double x) { if (x == 0) x = 0; bytes(&x, 8); };
+    auto i32 = [&](int x) { bytes(&x, 4); };
+    auto str = [&](const std::string &s) { bytes(s.data(), s.size()); byte(0); };
+    for (auto &n : p.nets) {
+        str(n.name);
+        for (auto &t : n.tracks) {
+            i32(t.layer); dbl(t.width);
+            for (auto &q : t.path.p) { byte(q.arc); dbl(q.a.x); dbl(q.a.y); dbl(q.b.x); dbl(q.b.y); if (q.arc) { dbl(q.c.x); dbl(q.c.y); dbl(q.r); dbl(q.sw); } }
+        }
+        for (auto &v : n.vias) { dbl(v.at.x); dbl(v.at.y); str(v.kind); }
+    }
+    for (auto &l : p.left_out) { str(l.net); i32(l.missing); }
+    i32(p.done); i32(p.joined); i32(p.rounds);
+    i32(p.lanes_busiest_cut); i32(p.lanes_room_there); i32(p.hops_busiest_cut); i32(p.hops_room_there);
+    return h;
+}
+
+}  // namespace fp
