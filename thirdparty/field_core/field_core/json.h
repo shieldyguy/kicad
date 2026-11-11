@@ -137,18 +137,18 @@ inline void esc(std::string &out, const std::string &s) {
     out += '"';
 }
 
-inline void num(std::string &out, double d) {
+inline void num(std::string &out, double d, bool exact = false) {
     if (d != d || d > 1e300 || d < -1e300) { out += "null"; return; }
     if (d == (double)(long long)d && d > -1e15 && d < 1e15) { char b[32]; snprintf(b, sizeof b, "%lld", (long long)d); out += b; return; }
-    char b[40]; snprintf(b, sizeof b, "%.10g", d); out += b;
+    char b[40]; snprintf(b, sizeof b, exact ? "%.17g" : "%.10g", d); out += b;   // (exact: every double read back to the same bits)
 }
 
-inline void write(std::string &out, const Value &v, int ind = -1, int depth = 0) {
+inline void write(std::string &out, const Value &v, int ind = -1, int depth = 0, bool exact = false) {
     auto nl = [&](int d) { if (ind >= 0) { out += '\n'; out.append((size_t)(ind * d), ' '); } };
     switch (v.k) {
         case Value::NUL: out += "null"; break;
         case Value::BOOL: out += v.b ? "true" : "false"; break;
-        case Value::NUM: num(out, v.n); break;
+        case Value::NUM: num(out, v.n, exact); break;
         case Value::STR: esc(out, v.s); break;
         case Value::ARR: {
             // arrays of numbers stay on one line
@@ -158,7 +158,7 @@ inline void write(std::string &out, const Value &v, int ind = -1, int depth = 0)
             for (size_t i = 0; i < v.a.size(); ++i) {
                 if (i) out += ',';
                 if (!flat) nl(depth + 1);
-                write(out, v.a[i], ind, depth + 1);
+                write(out, v.a[i], ind, depth + 1, exact);
             }
             if (!flat && !v.a.empty()) nl(depth);
             out += ']';
@@ -169,7 +169,7 @@ inline void write(std::string &out, const Value &v, int ind = -1, int depth = 0)
             for (size_t i = 0; i < v.o.size(); ++i) {
                 if (i) out += ',';
                 nl(depth + 1); esc(out, v.o[i].first); out += ind >= 0 ? ": " : ":";
-                write(out, v.o[i].second, ind, depth + 1);
+                write(out, v.o[i].second, ind, depth + 1, exact);
             }
             if (!v.o.empty()) nl(depth);
             out += '}';
@@ -178,5 +178,6 @@ inline void write(std::string &out, const Value &v, int ind = -1, int depth = 0)
     }
 }
 inline std::string dump(const Value &v, int ind = -1) { std::string s; write(s, v, ind); return s; }
+inline std::string dump_exact(const Value &v, int ind = -1) { std::string s; write(s, v, ind, 0, true); return s; }
 
 }  // namespace js

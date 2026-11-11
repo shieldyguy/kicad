@@ -17,6 +17,7 @@ static bool circum3(V a, V b, V c, V &ctr) {
 static Prim prim_of(const js::Value &p) {
     if (p.has("line")) { auto &l = p["line"]; return Prim::line(V(l[0].num(), l[1].num()), V(l[2].num(), l[3].num())); }
     auto &a = p["arc"]; V s(a[0].num(), a[1].num()), m(a[2].num(), a[3].num()), e(a[4].num(), a[5].num()), c;
+    if (p.has("c")) { auto &k = p["c"]; return Prim::arc_cse(V(k[0].num(), k[1].num()), s, e, k[2].num() > 0); }   // (exact: the centre as written)
     if (!circum3(s, m, e, c)) return Prim::line(s, e);
     return Prim::arc_cse(c, s, e, cross(m - s, e - m) > 0);
 }
@@ -72,7 +73,8 @@ Scene scene_from_json(const js::Value &j) {
     s.opt.via_cost = o["via_cost"].num(2.0);
     s.opt.incremental = (int)o["incremental"].num(0); s.opt.field_rounds = (int)o["field_rounds"].num(6); s.opt.ground_learned = o.has("ground_learned") ? o["ground_learned"].b : true; s.opt.retry_margin = o["retry_margin"].num(3.0);
     s.opt.lazy_either = o.has("lazy_either") ? o["lazy_either"].b : true; s.opt.steady = o["steady"].num(4.0); s.opt.spine_budget = (int)o["spine_budget"].num(120);
-    s.opt.round_joins = o.has("round_joins") ? o["round_joins"].b : true; s.opt.join_radius = o["join_radius"].num(0.5); s.opt.drag_rounds = (int)o["drag_rounds"].num(1); s.opt.rescue = o.has("rescue") ? o["rescue"].b : true; s.opt.rescue_rounds = (int)o["rescue_rounds"].num(3); s.opt.hub_inner_to_part = o.has("hub_inner_to_part") ? o["hub_inner_to_part"].b : true;
+    s.opt.round_joins = o.has("round_joins") ? o["round_joins"].b : true; s.opt.join_radius = o["join_radius"].num(0.5);
+    s.opt.egress = o.has("egress") ? o["egress"].b : true; s.opt.ground_matched = o.has("ground_matched") ? o["ground_matched"].b : false; s.opt.egress_guard = o.has("egress_guard") ? o["egress_guard"].b : false; s.opt.egress_reach = o["egress_reach"].num(2.5); s.opt.drag_rounds = (int)o["drag_rounds"].num(1); s.opt.rescue = o.has("rescue") ? o["rescue"].b : true; s.opt.rescue_rounds = (int)o["rescue_rounds"].num(3); s.opt.hub_inner_to_part = o.has("hub_inner_to_part") ? o["hub_inner_to_part"].b : true; s.opt.hub_escape = o.has("hub_escape") ? o["hub_escape"].b : false; s.opt.front_escape = (int)o["front_escape"].num(0); s.opt.centre_ring = o.has("centre_ring") ? o["centre_ring"].b : false; s.opt.hub_escape_ring = o.has("hub_escape_ring") ? o["hub_escape_ring"].b : false;
     s.opt.escape = o.has("escape") ? o["escape"].b : false; s.opt.escape_all = o.has("escape_all") ? o["escape_all"].b : false; s.opt.escape_soft = o.has("escape_soft") ? o["escape_soft"].b : true; s.opt.negotiate = (int)o["negotiate"].num(4);
     s.opt.ground_first = o.has("ground_first") ? o["ground_first"].b : false;
     s.opt.ground_front = o.has("ground_front") ? o["ground_front"].b : true; s.opt.ground_front_reach = o["ground_front_reach"].num(8.0); if (!s.opt.rescue) s.opt.rescue_rounds = 0;
@@ -181,11 +183,138 @@ js::Value plan_to_json(const Plan &p, const Scene &s) {
         pl.set("run_from", P2(p.plane.run_from)); pl.set("run_to", P2(p.plane.run_to)); pl.set("antipads", p.plane.antipads); pl.set("merged_groups", p.plane.merged_groups);
         pl.set("layer", s.layer_names[3]); j.set("plane", pl);
     }
+    for (int which = 0; which < 2; ++which) {
+        const EgressReport &e = which ? p.egress_board : p.egress;
+        js::Value o = js::Value::object(); o.set("demands", e.demands); o.set("matched", e.matched); o.set("sites", e.sites);
+        o.set("ground_demands", e.ground_demands); o.set("ground_matched", e.ground_matched); o.set("site_pitch", e.site_pitch); o.set("secs", e.secs);
+        js::Value t = js::Value::array();
+        for (auto &x : e.tight) { js::Value a = js::Value::object(); a.set("ref", x.ref); a.set("pad", x.num); a.set("net", x.net); a.set("at", P2(x.at)); a.set("sites", x.sites); a.set("why", x.why); t.push(a); }
+        o.set("tight", t);
+        js::Value ts = js::Value::array();
+        for (auto &x : e.tight_sets) { js::Value a = js::Value::object(); js::Value ps = js::Value::array(); for (auto &n : x.pads) ps.push(n); a.set("pads", ps);
+            js::Value ss = js::Value::array(); for (auto &q : x.sites) ss.push(P2(q)); a.set("sites", ss); a.set("at", P2(x.at)); ts.push(a); }
+        o.set("tight_sets", ts);
+        js::Value mt = js::Value::array();   // each matched pad and its site
+        for (auto &[pi, q] : e.match) if (pi >= 0 && pi < (int)s.pads.size()) { js::Value a = js::Value::array(); a.push(s.pads[pi].ref); a.push(s.pads[pi].num); a.push(q.x); a.push(q.y); mt.push(a); }
+        o.set("match", mt);
+        j.set(which ? "egress_board" : "egress", o);
+    }
+    {
+        if (!p.wide.empty()) { js::Value w = js::Value::array(); for (auto &x : p.wide) w.push(x); j.set("wide", w); }
+    }
     js::Value tm = js::Value::object();
     for (auto &[k, v] : p.timing) tm.set(k, v);
     j.set("timing_s", tm);
     return j;
 }
+
+// ---- the scene written back: scene_from_json(scene_to_json(s)) is s, every double to the bit (written with
+// js::dump_exact; arcs carry their centre and turn as well as their three points)
+static js::Value P2x(V p) { js::Value a = js::Value::array(); a.push(p.x); a.push(p.y); return a; }
+static js::Value prim_exact(const Prim &q) {
+    js::Value o = js::Value::object(); js::Value a = js::Value::array();
+    if (!q.arc) { a.push(q.a.x); a.push(q.a.y); a.push(q.b.x); a.push(q.b.y); o.set("line", a); return o; }
+    V m = q.at(0.5); for (V p : {q.a, m, q.b}) { a.push(p.x); a.push(p.y); }
+    o.set("arc", a); js::Value c = js::Value::array(); c.push(q.c.x); c.push(q.c.y); c.push(q.sw > 0 ? 1 : -1); o.set("c", c);
+    return o;
+}
+static js::Value pts_json(const std::vector<V> &v) { js::Value a = js::Value::array(); for (V p : v) a.push(P2x(p)); return a; }
+static js::Value prims_json(const std::vector<Prim> &v) { js::Value a = js::Value::array(); for (auto &q : v) a.push(prim_exact(q)); return a; }
+static js::Value layers_json(int bits, const Scene &s) { js::Value a = js::Value::array(); for (int k = 0; k < 3; ++k) if (bits & (1 << k)) a.push(s.layer_names[k]); return a; }
+
+js::Value scene_to_json(const Scene &s) {
+    js::Value j = js::Value::object();
+    j.set("version", 1); j.set("units", "mm");
+    j.set("outline", prims_json(s.outline));
+    js::Value L = js::Value::object(); L.set("front", s.layer_names[0]); L.set("lane", s.layer_names[1]); L.set("hop", s.layer_names[2]); L.set("ground", s.layer_names[3]); j.set("layers", L);
+    js::Value R = js::Value::object(); R.set("track", s.rules.track); R.set("clearance", s.rules.clearance); R.set("via", s.rules.via);
+    R.set("drill", s.rules.drill); R.set("edge", s.rules.edge); R.set("hole_clearance", s.rules.hole_clearance); j.set("rules", R);
+    js::Value nets = js::Value::array();
+    for (auto &n : s.nets) { js::Value o = js::Value::object(); o.set("name", n.name); o.set("class", n.cls == NetIn::RAIL ? "rail" : n.cls == NetIn::GROUND ? "ground" : "signal"); if (n.width != 0) o.set("width", n.width); nets.push(o); }
+    j.set("nets", nets);
+    js::Value pads = js::Value::array();
+    for (auto &q : s.pads) {
+        js::Value o = js::Value::object(); o.set("ref", q.ref); o.set("num", q.num); o.set("net", q.net);
+        o.set("at", P2x(V(q.x, q.y))); o.set("fp", P2x(V(q.fx, q.fy))); o.set("size", P2x(V(q.w, q.h))); o.set("tht", q.tht);
+        js::Value g = js::Value::object();
+        if (q.kind == PadIn::CIRCLE) { js::Value c = js::Value::array(); c.push(q.a.x); c.push(q.a.y); c.push(q.r); g.set("circle", c); }
+        else if (q.kind == PadIn::OVAL) { js::Value c = js::Value::array(); c.push(q.a.x); c.push(q.a.y); c.push(q.b.x); c.push(q.b.y); c.push(q.r); g.set("oval", c); }
+        else { g.set("poly", pts_json(q.poly)); if (q.r != 0) g.set("r", q.r); }
+        o.set("shape", g); pads.push(o);
+    }
+    j.set("pads", pads);
+    js::Value holes = js::Value::array(); for (size_t i = 0; i < s.hole_at.size(); ++i) { js::Value h = js::Value::array(); h.push(s.hole_at[i].x); h.push(s.hole_at[i].y); h.push(s.hole_d[i]); holes.push(h); }
+    j.set("holes", holes);
+    js::Value kos = js::Value::array(); for (auto &k : s.keepouts) { js::Value o = js::Value::object(); o.set("layers", layers_json(k.layers, s)); o.set("poly", pts_json(k.poly)); kos.push(o); }
+    j.set("keepouts", kos);
+    js::Value cu = js::Value::array();
+    for (auto &c : s.copper) {
+        js::Value o = js::Value::object(); o.set("net", c.net);
+        if (c.via) { o.set("via", P2x(c.at)); o.set("size", c.size); }
+        else { int L0 = 0; for (int k = 0; k < 3; ++k) if (c.layers & (1 << k)) { L0 = k; break; } o.set("layer", s.layer_names[L0]); o.set("width", c.width); o.set("path", prims_json(c.path.p)); }
+        cu.push(o);
+    }
+    j.set("copper", cu);
+    auto chart = [&](const ChartSpec &c) {
+        js::Value o = js::Value::object(); o.set("type", c.type); o.set("angle", c.angle); o.set("origin", P2x(c.origin)); o.set("at", P2x(c.at)); o.set("R0", c.R0);
+        if (!c.points.empty()) o.set("points", pts_json(c.points));
+        o.set("tol", c.tol);
+        if (!c.polyline.empty()) o.set("polyline", pts_json(c.polyline));
+        o.set("radius", c.radius);
+        if (!c.pieces.empty()) o.set("pieces", prims_json(c.pieces));
+        o.set("vmin", c.vmin);
+        js::Value pl = js::Value::object(); pl.set("at", P2x(c.place_at)); pl.set("rotate", c.place_rotate); pl.set("scale", c.place_scale); o.set("placement", pl);
+        return o;
+    };
+    j.set("chart", chart(s.chart));
+    if (!s.field.empty()) {
+        js::Value f = js::Value::object(); f.set("blend", s.field.blend); f.set("least_radius", s.field.least_radius);
+        js::Value sh = js::Value::array();
+        for (auto &x : s.field.shapes) {
+            js::Value o = js::Value::object(); o.set("id", x.id); o.set("type", x.type); o.set("at", P2x(x.at)); o.set("R0", x.R0);
+            if (!x.points.empty()) o.set("points", pts_json(x.points));
+            if (!x.polyline.empty()) o.set("polyline", pts_json(x.polyline));
+            o.set("radius", x.radius); o.set("tol", x.tol);
+            if (!x.pieces.empty()) o.set("pieces", prims_json(x.pieces));
+            js::Value e = js::Value::array(); e.push(x.round0 ? "round" : "open"); e.push(x.round1 ? "round" : "open"); o.set("ends", e);
+            o.set("inner", x.inner);
+            if (x.band.on) {
+                js::Value b = js::Value::object();
+                if (x.band.fit) b.set("lanes", "fit"); else b.set("lanes", x.band.lanes);
+                b.set("pitch", x.band.pitch); js::Value bn = js::Value::array(); for (auto &n : x.band.nets) bn.push(n); b.set("nets", bn);
+                o.set("band", b);
+            }
+            sh.push(o);
+        }
+        f.set("shapes", sh);
+        js::Value ga = js::Value::array();
+        for (auto &g : s.field.gathers) {
+            js::Value o = js::Value::object(); o.set("id", g.id); o.set("from", g.from); o.set("to", g.to); o.set("blend", g.blend);
+            o.set("ring_pitch", g.ring_pitch); o.set("first_ring", g.first_ring); o.set("approach", g.approach);
+            if (g.peel) o.set("peel", true);
+            if (!g.nets.empty()) { js::Value nn = js::Value::array(); for (auto &n : g.nets) nn.push(n); o.set("nets", nn); }
+            ga.push(o);
+        }
+        f.set("gathers", ga);
+        j.set("field", f);
+    }
+    js::Value mk = js::Value::array(); for (auto &m : s.marked) mk.push(m); j.set("marked", mk);
+    if (!s.swappable.empty()) { js::Value sw = js::Value::array(); for (auto &g : s.swappable) { js::Value o = js::Value::object(); o.set("ref", g.ref); js::Value ps = js::Value::array(); for (auto &x : g.pins) ps.push(x); o.set("pins", ps); sw.push(o); } j.set("swappable", sw); }
+    const Options &op = s.opt; js::Value o = js::Value::object();
+    o.set("front_join", op.front_join); o.set("dogleg", op.dogleg); o.set("either", op.either); o.set("front_hops", op.front_hops); o.set("fan", op.fan); o.set("tree", op.tree);
+    o.set("radius", op.radius); o.set("fan_radius", op.fan_radius); o.set("fan_slope", op.fan_slope); o.set("rounds", op.rounds);
+    o.set("tail_bias", op.tail_bias); o.set("tail_ref", op.tail_ref); o.set("via_cost", op.via_cost);
+    o.set("field_rounds", op.field_rounds); o.set("incremental", op.incremental); o.set("retry_margin", op.retry_margin); o.set("ground_learned", op.ground_learned);
+    o.set("lazy_either", op.lazy_either); o.set("spine_budget", op.spine_budget); o.set("rescue", op.rescue); o.set("rescue_rounds", op.rescue_rounds);
+    o.set("drag_rounds", op.drag_rounds); o.set("steady", op.steady); o.set("round_joins", op.round_joins); o.set("join_radius", op.join_radius);
+    o.set("egress", op.egress); o.set("ground_matched", op.ground_matched); o.set("egress_guard", op.egress_guard); o.set("egress_reach", op.egress_reach);
+    o.set("hub_inner_to_part", op.hub_inner_to_part); o.set("hub_escape", op.hub_escape); o.set("front_escape", op.front_escape); o.set("centre_ring", op.centre_ring);
+    o.set("hub_escape_ring", op.hub_escape_ring); o.set("escape", op.escape); o.set("escape_all", op.escape_all); o.set("escape_soft", op.escape_soft);
+    o.set("negotiate", op.negotiate); o.set("ground_first", op.ground_first); o.set("ground_front", op.ground_front); o.set("ground_front_reach", op.ground_front_reach);
+    j.set("options", o);
+    return j;
+}
+std::string scene_json_text(const Scene &s, int indent) { return js::dump_exact(scene_to_json(s), indent); }
 
 std::string plan_json_text(const std::string &scene_text, int indent) {
     js::Value sj = js::parse(scene_text);

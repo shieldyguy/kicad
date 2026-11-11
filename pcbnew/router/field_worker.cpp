@@ -37,7 +37,8 @@ static void traceFieldPlan( const FIELD_RESULT& aResult )
 {
     const char* home = std::getenv( "HOME" );
 
-    if( !home || !aResult.m_scene )
+    // The tests plan too: they leave the person's trace alone
+    if( !home || !aResult.m_scene || std::getenv( "KICAD_FIELD_NO_TRACE" ) )
         return;
 
     try
@@ -84,7 +85,13 @@ static void traceFieldPlan( const FIELD_RESULT& aResult )
         put( "latest.json" );
 
         if( !aResult.m_warm )
+        {
             put( "latest_cold.json" );
+
+            // The scene it planned, exact, so the plan can be replayed outside the tool
+            text = fp::scene_json_text( scene );
+            put( "latest_cold.scene.json" );
+        }
     }
     catch( ... )
     {

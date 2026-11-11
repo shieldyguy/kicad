@@ -311,6 +311,7 @@ ChartSpec chart_spec_from_json(const js::Value &j) {
         if (p.has("line")) { auto &l = p["line"]; s.pieces.push_back(Prim::line(V(l[0].num(), l[1].num()), V(l[2].num(), l[3].num()))); }
         else {
             auto &a = p["arc"]; V st(a[0].num(), a[1].num()), m(a[2].num(), a[3].num()), e(a[4].num(), a[5].num()), ctr;
+            if (p.has("c")) { auto &k = p["c"]; s.pieces.push_back(Prim::arc_cse(V(k[0].num(), k[1].num()), st, e, k[2].num() > 0)); continue; }   // (exact)
             if (!circum(st, m, e, ctr)) s.pieces.push_back(Prim::line(st, e));
             else s.pieces.push_back(Prim::arc_cse(ctr, st, e, cross(m - st, e - m) > 0));
         }

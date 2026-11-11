@@ -43,7 +43,7 @@ std::vector<PinnedLane> build_bands(const FieldSpec &f, const std::vector<PadIn>
 
 // a hub pin that is not gathered still gets its place on the hub's ring of dots (its dot, in pin order with the
 // gathered pins', so neither crowds the other); the planner starts that pin from there
-struct HubDot { std::string ref, num, net; V dot, hub; };
+struct HubDot { std::string ref, num, net; V dot, hub; bool soft = false; };   // soft: preferred, not the only way out
 struct SwapGroup { std::string ref; std::vector<std::string> pins; };   // pins of one part that may trade nets
 struct BandOptions {
     std::vector<SwapGroup> swappable;     // hub pins the scene marks swappable (connector pins of a band always are)

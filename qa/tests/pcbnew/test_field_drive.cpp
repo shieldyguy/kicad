@@ -1226,7 +1226,13 @@ fs::path tempOut( const std::string& aName )
 } // namespace
 
 
-BOOST_AUTO_TEST_SUITE( FieldDrive )
+/// The tests' plans stay out of the person's live trace (field_worker.cpp).
+struct FIELD_NO_TRACE
+{
+    FIELD_NO_TRACE() { setenv( "KICAD_FIELD_NO_TRACE", "1", 1 ); }
+};
+
+BOOST_FIXTURE_TEST_SUITE( FieldDrive, FIELD_NO_TRACE )
 
 
 /// FIELD_JOB names a job: run it (nothing without one).

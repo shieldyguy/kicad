@@ -61,9 +61,17 @@ struct Options {
     bool ground_first = false;  // a field: every ground pad's via reserved before the signals plan (else only those that missed one)
     bool ground_front = true;   // a ground pad with no room for a via: a front track to its net's nearest via or through-hole pad
     double ground_front_reach = 8.0;   // mm
+    bool hub_escape_ring = false;// a hub on a part: its pins' dots outside the ring where their spokes are a via apart
+    bool centre_ring = false;   // a hub on a part: all its pins' dots on one ring round the hub, in pin order (as for a band's hub)
+    int front_escape = 0;       // a dense part's pin: dots searched this many 0.1 mm steps out (0: the usual 26)
+    bool hub_escape = false;    // a hub on a part (no inner zone given): its lanes start at the part's escape ring
     bool hub_inner_to_part = true; // a hub gathered by a band keeps field lanes off its part only (its rings keep their own)
     bool round_joins = true;    // a fillet at each hop-to-lane and stub-to-dot join where clearance allows
     double join_radius = 0.5;   // its radius (half of it where that does not fit)
+    bool egress = true;         // the egress report and matching (plan.egress; problems: no egress, tight egress)
+    double egress_reach = 2.5;  // mm past a pad's half-length that its front stub may run to a via site
+    bool ground_matched = false; // ground pads take their matched sites as their vias before the signals plan
+    bool egress_guard = false;  // a net's dot is taken only if the other pads' matching re-solves around it
 };
 
 struct Scene {
@@ -95,6 +103,18 @@ struct NetPlan {
 struct LeftOut { std::string net, ref, pad, reason; int missing = 0; };
 struct FanGroup { std::string ref; std::vector<std::string> pins, nets; double sg = 0, s = 0, slide = 0; int fits = 0, depths = 0; };
 
+// egress (field.cpp): every pad that needs a via, matched to the via sites of the planner's grid (lanes a via apart
+// crossed with points a via apart along them) that a short front stub reaches, before any lane is planned.
+struct EgressPad { std::string ref, num, net; V at; int sites = 0; std::string why; bool ground = false; };
+struct EgressSet { std::vector<std::string> pads; std::vector<V> sites; V at; };   // Hall: these k pads share fewer than k sites
+struct EgressReport {
+    int demands = 0, matched = 0, sites = 0, ground_demands = 0, ground_matched = 0;
+    double site_pitch = 0, secs = 0;
+    std::vector<EgressPad> tight;        // pads with no site or one
+    std::vector<EgressSet> tight_sets;   // where the matching fails, the reason
+    std::vector<std::pair<int, V>> match;   // (pad index in the scene's pads, its site) for every matched pad
+};
+
 struct Plan {
     std::vector<NetPlan> nets;
     std::vector<LeftOut> left_out;
@@ -111,6 +131,9 @@ struct Plan {
     // merged into one slot (where the return current must go round), with where it is
     struct PlaneReport { double removed_pct = 0, longest_run_mm = 0; V run_from, run_to; int antipads = 0, merged_groups = 0; } plane;
     int joins = 0, joins_rounded = 0;         // hop-to-lane and stub-to-dot joins at a via, and how many got a fillet
+    EgressReport egress;                      // egress on the planner's grid (the field drawn), before planning
+    EgressReport egress_board;                // egress on a plain straight grid: the board's own, whatever is drawn
+    std::vector<std::string> wide;            // rails too wide for a lane or a hop where they failed: what width fits
     int ground_pads = 0, ground_unjoined = 0, ground_fronted = 0;   // ground pads; those reaching no plane; joined by a front track
     int copper_unjoined = 0;                  // joins the planner counted that the self-check did not find in the copper
     uint64_t digest = 0;
@@ -130,6 +153,9 @@ public:
     // unless another is better by more than Options::steady mm (a cold plan is unchanged; off by default)
     void set_warm(bool on);
     Plan plan();
+    // the egress report alone (milliseconds: no lane is planned): every pad's via sites, the tight pads, the tight sets
+    EgressReport egress();
+    EgressReport egress_board();   // on a plain straight grid (independent of the shapes drawn)
     struct Impl;
 private:
     std::unique_ptr<Impl> m;

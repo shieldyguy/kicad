@@ -220,6 +220,8 @@ struct Field {
     // samples of (distance along the spoke, u, v), per access, for one spine search
     std::map<int, V> hub_spoke;   // pad -> its hub's centre
     std::map<int, V> hub_place;   // pad -> its place on the ring
+    std::map<int, std::pair<V, double>> esc_pad;   // a hub's centre part's pins: the hub, and the radius their dots keep out of
+    std::set<int> soft_place;     // places a pin prefers but need not use (a hub's centre ring with no band)
     mutable std::unordered_map<const Access *, std::vector<std::tuple<double, double, double>>> smemo;
     bool spoke_hit(const Access &a, V hub, double vt, V &P, double &u, double &len) const {
         auto it = smemo.find(&a);
@@ -269,7 +271,8 @@ struct Field {
     }
 
     bool dbg_net(int net) const { return dbg_name() && bd->net_names[net] == dbg_name(); }
-    double wid(int net) const { return bd->is_rail[net] ? bd->rail_w[net] : K.W; }
+    std::map<int, double> width_override;   // (a trial: a rail planned narrower, to say what width would fit)
+    double wid(int net) const { if (!width_override.empty()) { auto it = width_override.find(net); if (it != width_override.end()) return it->second; } return bd->is_rail[net] ? bd->rail_w[net] : K.W; }
     double stub_w(int net, const Pad *p) const { return p ? std::min(wid(net), std::max(K.W, 2 * p->side)) : K.W; }
     const Pad &pad(int i) const { return bd->pads[i]; }
 
@@ -619,7 +622,7 @@ struct Field {
                 }
                 if (lo) { out.push_back({pts.length() - 2.0, q, pi, pts, w}); ring_ok = true; }
             }
-            if (ring_ok) continue;   // a pin with its place on the ring uses that place: nobody squats in a neighbour's
+            if (ring_ok && !soft_place.count(pi)) continue;   // a pin with its place on the ring uses that place: nobody squats in a neighbour's
             auto fi = fans.find(pi);
             if (fi != fans.end())
                 for (auto &fc : fi->second)
@@ -678,7 +681,15 @@ struct Field {
                 }
             }
         }
+        if (!esc_pad.empty()) {   // a pin nearer a hub's centre than its escape ring leaves on the front to beyond it
+            std::vector<Dot> keep; for (auto &d : out) { auto e = esc_pad.find(d.pad); if (e == esc_pad.end() || dist(d.q, e->second.first) >= e->second.second) keep.push_back(d); }
+            out.swap(keep);
+        }
         if (hints && hint_bonus > 0) { auto h = hints->find(net); if (h != hints->end()) for (auto &d : out) for (V q : h->second.dots) if (dist(q, d.q) < 1e-6) { d.cost -= hint_bonus; break; } }
+        if (eg_on && eg.net == net && !out.empty()) {   // the dots that leave the other pads their sites
+            std::vector<Dot> keep2; for (auto &d : out) if (eg_allows(d.q)) keep2.push_back(d);
+            if (!keep2.empty()) out.swap(keep2);
+        }
         std::stable_sort(out.begin(), out.end(), [](const Dot &a, const Dot &b) { return a.cost < b.cost; });
         size_t keep = first ? 1 : (size_t)nmax;
         if (out.size() > keep) out.resize(keep);
@@ -727,7 +738,7 @@ struct Field {
     // a little: their escapes are allocated together, every pin's (signal, rail, ground), before any lane is planned
     std::set<std::string> dense_refs;
     void find_dense() {
-        dense_refs.clear(); if (!opt->escape) return;
+        dense_refs.clear();
         std::map<std::string, std::vector<int>> by;
         for (auto &p : bd->pads) if (p.net >= 0 && p.net != bd->nc_net && !bd->byn[p.net].empty()) by[p.ref].push_back(p.idx);
         for (auto &[ref, ps] : by) {
@@ -737,7 +748,7 @@ struct Field {
         }
     }
     bool dense(int pi) const {
-        if (!dense_refs.count(pad(pi).ref)) return false;
+        if (!opt->escape || !dense_refs.count(pad(pi).ref)) return false;
         int n = pad(pi).net; return opt->escape_all || (n >= 0 && !bd->is_true_signal[n]);   // (else rails and ground only: planned last)
     }
     void reserve_ground(const std::set<int> *only = nullptr) {   // a ground pad's dot kept free while the signals plan
@@ -825,10 +836,14 @@ struct Field {
     void refresh_use(Term &t, int net) const {
         t.use = t.acc; t.dots.clear();
         if (t.smd) {
-            t.dots = dot_cands(t.pads, net);
+            {   // a dense part's pin may escape on the front past its neighbours' dots (further out, more candidates)
+                bool dp = false; if (opt->front_escape > 0) for (int pi : t.pads) if (dense_refs.count(pad(pi).ref)) dp = true;
+                t.dots = dp ? dot_cands(t.pads, net, false, 20, opt->front_escape) : dot_cands(t.pads, net);
+            }
             if (!hub_spoke.empty()) {   // a pin whose place on the ring is free starts there: not from its pad on the front
                 std::set<int> placed;
                 for (auto &d : t.dots) { auto rd = ring_dot.find(d.pad); if (rd != ring_dot.end()) for (V q : rd->second) if (dist(q, d.q) < 1e-9) placed.insert(d.pad); }
+                for (int sp : soft_place) placed.erase(sp);
                 if (!placed.empty()) t.use.erase(std::remove_if(t.use.begin(), t.use.end(), [&](const Access &a) { return a.pad >= 0 && placed.count(a.pad); }), t.use.end());
             }
             for (size_t i = 0; i < t.dots.size(); ++i) { Access a; a.xy = t.dots[i].q; a.on = 7; a.dot = (int)i; t.use.push_back(a); }
@@ -941,7 +956,7 @@ struct Field {
                     if (must && ti > 0 && terms_[0] == must && att.empty()) { hopeless = true; break; }   // the tree must attach
                     Att o; if (attach(net, *terms_[ti], vt, vw, TL, HL, o)) { o.t = ti; att.push_back(std::move(o)); }
                 }
-                if (dbg_net(net)) { fprintf(stderr, "net %s sw %d vt %.3f: %zu of %d attach%s\n", bd->net_names[net].c_str(), (int)sw, vt, att.size(), nt, hopeless ? " (hopeless)" : ""); }
+                if (dbg_net(net)) { fprintf(stderr, "net %s sw %d vt %.3f: %zu of %d attach%s terms", bd->net_names[net].c_str(), (int)sw, vt, att.size(), nt, hopeless ? " (hopeless)" : ""); for (auto &o : att) fprintf(stderr, " %d", o.t); fprintf(stderr, " | uses"); for (int ti = 0; ti < nt; ++ti) fprintf(stderr, " %zu", terms_[ti]->use.size()); fprintf(stderr, "\n"); }
                 if (pin_mode && dbg_on()) { fprintf(stderr, "pinned %s vt %g: %zu of %d attach%s\n", bd->net_names[net].c_str(), vt, att.size(), nt, hopeless ? " (hopeless)" : ""); for (int ti = 0; ti < nt; ++ti) { fprintf(stderr, "   term %d: %zu accesses", ti, terms_[ti]->use.size()); for (auto &a : terms_[ti]->use) fprintf(stderr, " (%.2f,%.2f u%.2f v%.2f on%d)", a.xy.x, a.xy.y, a.u, a.v, a.on); fprintf(stderr, "\n"); } }
                 if (hopeless) continue;
                 bool has_must = must == nullptr; if (must) for (auto &o : att) if (terms_[o.t] == must) has_must = true;
@@ -1079,7 +1094,7 @@ struct Field {
                             best.trk.push_back({HL, sp, w}); best.cost = c0 + len + K.VIA_COST; best.dot = a.dot; have = true;
                         }
                     }
-                    continue;   // the spoke or nothing: any other hop from the ring would cross its neighbours' spokes
+                    if (!soft_place.count(d->pad)) continue;   // the spoke or nothing: any other hop from the ring would cross its neighbours' spokes
                 }
             }
             if (H >= 0 && vw.pt(u, vt, P)) {   // (a hop that ends before the lane: no hop, but a dogleg may still reach it)
@@ -1295,11 +1310,38 @@ struct Field {
         plan_list(order);
         power();
     }
+    // ---- egress guard: the pads not yet planned keep a matching to via sites; a net's dot is taken only if that
+    // matching re-solves around it (sites are swapped, not owned)
+    struct Eg { std::vector<V> sites; std::vector<std::vector<int>> cand, dpads; std::vector<int> dnet; std::vector<char> done;
+                std::vector<std::vector<int>> valid; int base = 0; int net = -1; } eg; bool eg_on = false;
+    int eg_match(const std::set<int> &ban) const {
+        std::vector<int> owner(eg.sites.size(), -1); std::vector<int> seen(eg.sites.size(), -1); int stamp = 0, n = 0;
+        std::function<bool(int)> aug = [&](int d) {
+            for (int si : eg.valid[d]) { if (seen[si] == stamp || ban.count(si)) continue; seen[si] = stamp;
+                if (owner[si] < 0 || aug(owner[si])) { owner[si] = d; return true; } }
+            return false;
+        };
+        for (size_t d = 0; d < eg.dpads.size(); ++d) { if (eg.done[d] || eg.dnet[d] == eg.net) continue; ++stamp; if (aug((int)d)) ++n; }
+        return n;
+    }
+    void eg_prepare(int net) {   // the sites each pad not yet planned can use now, and how many pads they match
+        eg.net = net; eg.valid.assign(eg.dpads.size(), {});
+        for (size_t d = 0; d < eg.dpads.size(); ++d) { if (eg.done[d] || eg.dnet[d] == net) continue;
+            for (int si : eg.cand[d]) if (via_ok(eg.sites[si], eg.dnet[d], eg.dpads[d])) eg.valid[d].push_back(si); }
+        eg.base = eg_match({});
+    }
+    bool eg_allows(V q) const {
+        std::set<int> ban; for (size_t si = 0; si < eg.sites.size(); ++si) if (dist(eg.sites[si], q) < K.VV - 1e-9) ban.insert((int)si);
+        if (ban.empty()) return true;
+        return eg_match(ban) >= eg.base;
+    }
     void plan_list(const std::vector<int> &order) {
         for (int net : order) {
             int nt = (int)terms[net].size();
             if (nt < 2) { release(net); continue; }
+            if (eg_on) eg_prepare(net);
             int got = plan_net(net); done += got; got_by[net] = got;
+            if (eg_on) for (size_t d = 0; d < eg.dnet.size(); ++d) if (eg.dnet[d] == net) eg.done[d] = 1;
             if (got < nt - 1) failed.push_back({net, nt - 1 - got});
         }
     }
@@ -1666,15 +1708,56 @@ struct Planner::Impl {
     std::vector<PinnedLane> pinned; std::vector<BandReport> bands; std::string pin_key;
     std::vector<HubDot> hub_dots;   // the hub's other pins: their places on the ring of dots
     bool warm = false; std::map<int, Field::Hint> last_hints;
+    bool opt_hub_escape = false, opt_centre_ring = false;
     bool opt_ring_inner = true;   // Options::hub_inner_to_part, kept here for make_grid   // warm start (dragging): the last plan's lanes and dots
     std::vector<std::unique_ptr<Chart>> pin_charts; std::map<int, std::unique_ptr<Grid>> pin_grids;
+    // a hub whose centre is on a part: every pin of that part with a net gets its place on one ring of dots round the
+    // hub, in pin order, far enough out that neighbouring pins' spokes (straight out from the centre) keep a via and
+    // a clearance apart (the Keys rule, for every hub on a part, gathered or not)
+    void centre_ring(V at, const std::set<std::string> &skip_refs) {
+        std::map<std::string, int> cnt; std::map<std::string, V> fpc;
+        for (auto &pd : sc.pads) { cnt[pd.ref] += 1; fpc[pd.ref] = V(pd.fx, pd.fy); }
+        std::string ref; double b = 1.0;
+        for (auto &[r, c] : cnt) if (c >= 4 && !skip_refs.count(r) && dist(fpc[r], at) < b) { b = dist(fpc[r], at); ref = r; }
+        if (ref.empty()) return;
+        double gap = K.VV + 0.06;
+        std::vector<std::pair<double, const PadIn *>> ps; double rpin = 0, pitch = 1e300;
+        for (auto &q : sc.pads) {
+            if (q.ref != ref || q.net.empty() || q.net.rfind("unconnected", 0) == 0) continue;
+            V d = V(q.x, q.y) - at; double dn = norm(d); if (dn < 0.3) continue;
+            bool routed = false; for (auto &nn : sc.nets) if (nn.name == q.net) routed = true;
+            if (!routed) continue;
+            ps.push_back({dm::atan2(d.y, d.x), &q}); rpin = std::max(rpin, dn);
+        }
+        if (ps.size() < 4) return;
+        std::sort(ps.begin(), ps.end(), [](auto &a, auto &c) { return a.first < c.first; });
+        double RD = std::max(rpin + gap * 0.6, ps.size() * gap / dm::TWO_PI);
+        size_t m = ps.size(), cut = 0; double wg = -1;
+        for (size_t i = 0; i < m; ++i) { double g = dm::pymod(ps[(i + 1) % m].first - ps[i].first, dm::TWO_PI); if (g > wg) { wg = g; cut = (i + 1) % m; } }
+        std::vector<double> arc; double a0 = ps[cut].first;
+        for (size_t i = 0; i < m; ++i) arc.push_back(dm::pymod(ps[(cut + i) % m].first - a0, dm::TWO_PI) * RD);
+        std::vector<double> sp = isotonic_spread(arc, gap);
+        for (size_t i = 0; i < m; ++i) { const PadIn *q = ps[(cut + i) % m].second; HubDot h; h.ref = q->ref; h.num = q->num; h.net = q->net; h.hub = at; h.dot = at + polar(a0 + sp[i] / RD) * RD; h.soft = true; hub_dots.push_back(h); }
+    }
     void make_grid() {
         pinned.clear(); bands.clear(); pin_grids.clear(); pin_charts.clear();
-        if (!use_field) { grid.reset(new ChartGrid(&ch)); return; }
+        if (!use_field) {
+            grid.reset(new ChartGrid(&ch));
+            hub_dots.clear();
+            if (opt_centre_ring && ch.kind == Chart::HUB) centre_ring(ch.to_board(ch.hub), {});
+            std::string key = "#"; for (auto &h : hub_dots) key += h.ref + "." + h.num + "|";
+            if (key != pin_key) { pin_key = key; base.reset(); base_reserve.reset(); }
+            return;
+        }
         FieldSpec fs = place_field(field, f_at, f_rot, f_scale);
         BandOptions bo; bo.swappable = sc.swappable; for (auto &n : sc.nets) if (n.cls == NetIn::GROUND) bo.skip_nets.push_back(n.name);
         hub_dots.clear();
         pinned = build_bands(fs, sc.pads, K.PITCH, K.VV + 0.06, bands, bo, hub_dots);
+        if (opt_centre_ring) {   // hubs on a part that no band gathers
+            std::set<std::string> done_refs; for (auto &pl : pinned) if (!pl.pin_ref.empty()) done_refs.insert(pl.pin_ref);
+            for (auto &h : hub_dots) done_refs.insert(h.ref);
+            for (auto &sh : fs.shapes) if (sh.type == "hub") centre_ring(sh.at, done_refs);
+        }
         std::string key; for (auto &pl : pinned) key += pl.net + "|";
         key += "#"; for (auto &h : hub_dots) key += h.ref + "." + h.num + "|";
         if (key != pin_key) { pin_key = key; base.reset(); base_reserve.reset(); }   // which nets fan depends on it
@@ -1689,6 +1772,17 @@ struct Planner::Impl {
             double reach = 0; for (auto &pd : sc.pads) if (pd.ref == ref) reach = std::max(reach, dist(V(pd.x, pd.y), s.at));
             double cap = reach + K.VD / 2 + K.CLR + K.W / 2;   // (the pins' centres, a dot's half and a clearance: the pads themselves keep lanes off them)
             if (s.inner < 0 || s.inner > cap) { s.inner = cap; }
+        }
+        // a hub whose centre is on a part (no inner zone given): its lanes start at the part's escape ring, the pins'
+        // centres and a dot beyond; inside it there is no room for lanes, only for the pins' stubs out to their dots
+        for (auto &s : fs.shapes) if (s.type == "hub" && s.inner < 0 && opt_hub_escape) {
+            std::map<std::string, int> cnt; std::map<std::string, V> fpc;
+            for (auto &pd : sc.pads) { cnt[pd.ref] += 1; fpc[pd.ref] = V(pd.fx, pd.fy); }
+            std::string ref; double bd2 = 1.0;
+            for (auto &[r, c] : cnt) if (c >= 4 && dist(fpc[r], s.at) < bd2) { bd2 = dist(fpc[r], s.at); ref = r; }
+            if (ref.empty()) continue;
+            double reach = 0; for (auto &pd : sc.pads) if (pd.ref == ref) reach = std::max(reach, dist(V(pd.x, pd.y), s.at));
+            s.inner = reach + K.VD / 2 + K.CLR + K.W / 2;
         }
         for (auto &s : fs.shapes) if (s.band.on && s.inner < 0) {   // the band owns its corridor: the stroke's inner zone
             for (auto &b : bands) if (b.band == s.id && b.lanes > 0) s.inner = (b.lanes - 1) / 2.0 * b.pitch + b.pitch / 2 + K.PITCH;
@@ -1714,7 +1808,7 @@ Planner::Planner(const Scene &s) : m(new Impl) {
     const Rules &r = s.rules;
     m->K.W = r.track; m->K.CLR = r.clearance; m->K.VD = r.via; m->K.EDGE = r.edge; m->K.PITCH = r.track + r.clearance;
     m->K.VV = r.via + r.clearance; m->K.SH = r.via / 2 + r.clearance + r.track / 2 + 0.02; m->K.VIA_COST = s.opt.via_cost; m->K.HOLE_CLR = r.hole_clearance;
-    m->opt_ring_inner = s.opt.hub_inner_to_part;
+    m->opt_ring_inner = s.opt.hub_inner_to_part; m->opt_hub_escape = s.opt.hub_escape; m->opt_centre_ring = s.opt.centre_ring;
     if (!s.field.empty()) set_field(s.field); else set_chart(s.chart);
 }
 Planner::~Planner() {}
@@ -1727,6 +1821,109 @@ void Planner::set_field(const FieldSpec &f) { m->field = f; m->use_field = true;
 const Grid *Planner::grid() const { return m->grid.get(); }
 void Planner::set_warm(bool on) { m->warm = on; if (!on) m->last_hints.clear(); }
 
+
+// ============================================================================================ egress
+// The via sites: points of the planner's own grid, lanes a via pitch apart in level, points a via pitch apart along
+// each lane, so no two sites conflict and pads to sites is a plain bipartite matching.  A pad's candidates are the
+// sites a short front stub reaches (its own net's pads allowed under the via only where the pad is big).
+struct EgressData { std::vector<V> sites; std::vector<std::vector<int>> cand, dem; std::vector<int> dnet; };
+static EgressReport compute_egress(const Board &bd, const Scene &sc, const Consts &K, const Grid &g, EgressData *data = nullptr) {
+    double t0 = now();
+    EgressReport rep; Field fe; fe.init(bd, sc.opt, K, sc.marked, sc);
+    double sp = K.VV * 1.02; rep.site_pitch = sp;
+    // levels over the board
+    double vlo = 1e300, vhi = -1e300, ulo = 1e300, uhi = -1e300;
+    for (double x = bd.box.x0; x <= bd.box.x1; x += 1.0) for (double y = bd.box.y0; y <= bd.box.y1; y += 1.0) {
+        double u, v; g.fwd(V(x, y), u, v); vlo = std::min(vlo, v); vhi = std::max(vhi, v); ulo = std::min(ulo, u); uhi = std::max(uhi, u);
+    }
+    std::vector<V> sites;
+    const FieldGrid *fg = g.chart ? nullptr : static_cast<const FieldGrid *>(&g);
+    double lmin = g.lane_min();
+    for (long k = (long)std::floor(vlo / sp); k <= (long)std::ceil(vhi / sp); ++k) {
+        double v = k * sp; if (std::fabs(v) < lmin || (g.periodic > 0 && v < 0.3)) continue;
+        std::vector<Path> paths;
+        if (fg) { const LaneSet &L = fg->lanes(v); for (auto &c : L.comps) { Path P; P.p = c.p; paths.push_back(P); } }
+        else { double a = g.periodic > 0 ? 0 : ulo - 2, b = g.periodic > 0 ? g.periodic : uhi + 2; paths.push_back(g.chart->lane(a, b, v)); }
+        for (auto &P : paths) { double L = P.length(); for (double s0 = sp / 2; s0 < L; s0 += sp) { V q = P.at_len(s0); if (bd.box.grown(0.5).meets(Box{q.x, q.y, q.x, q.y}) && bd.region.holds_disk(q, K.VD / 2)) sites.push_back(q); } }
+    }
+    rep.sites = (int)sites.size();
+    std::map<std::pair<int, int>, std::vector<int>> cell;
+    for (size_t i = 0; i < sites.size(); ++i) cell[{(int)std::floor(sites[i].x), (int)std::floor(sites[i].y)}].push_back((int)i);
+    // demands: per net, its surface pads grouped where a front join is short; a group with a through-hole pad needs none
+    std::vector<std::vector<int>> dem; std::vector<int> dnet; std::vector<char> dgnd;
+    std::set<std::string> marked(sc.marked.begin(), sc.marked.end());
+    for (auto &nn : sc.nets) {
+        auto it = bd.net_id.find(nn.name); if (it == bd.net_id.end() || marked.count(nn.name)) continue;
+        const auto &ps = bd.byn[it->second]; if (ps.empty()) continue;
+        bool gnd = nn.cls == NetIn::GROUND; if (!gnd && ps.size() < 2) continue;
+        int n = (int)ps.size(); std::vector<int> par(n); for (int i = 0; i < n; ++i) par[i] = i;
+        auto find = [&](int i) { while (par[i] != i) { par[i] = par[par[i]]; i = par[i]; } return i; };
+        for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) if (dist(bd.pads[ps[i]].c(), bd.pads[ps[j]].c()) <= sc.opt.front_join) par[find(i)] = find(j);
+        std::map<int, std::vector<int>> grp; for (int i = 0; i < n; ++i) grp[find(i)].push_back(ps[i]);
+        if (!gnd && grp.size() < 2) continue;
+        for (auto &[r, c] : grp) { bool tht = false; for (int pi : c) if (bd.pads[pi].tht) tht = true; if (tht) continue; dem.push_back(c); dnet.push_back(it->second); dgnd.push_back(gnd); }
+    }
+    rep.demands = (int)dem.size();
+    // candidates
+    std::vector<std::vector<int>> cand(dem.size()); std::vector<std::string> why(dem.size());
+    for (size_t d = 0; d < dem.size(); ++d) {
+        int edge = 0, near = 0, stub = 0; std::set<int> got;
+        for (int pi : dem[d]) {
+            const Pad &p = bd.pads[pi]; double R = std::max(p.w, p.h) / 2 + sc.opt.egress_reach;
+            for (int cx = (int)std::floor(p.x - R); cx <= (int)std::floor(p.x + R); ++cx) for (int cy = (int)std::floor(p.y - R); cy <= (int)std::floor(p.y + R); ++cy) {
+                auto ci = cell.find({cx, cy}); if (ci == cell.end()) continue;
+                for (int si : ci->second) {
+                    if (got.count(si)) continue;
+                    V q = sites[si]; if (dist(q, p.c()) > R) continue;
+                    if (!bd.region.holds_disk(q, K.VD / 2)) { ++edge; continue; }
+                    if (!fe.via_ok(q, dnet[d], dem[d])) { ++near; continue; }
+                    Path pts; double rr; bool inside = d_pt_shape(q, p.shape) == 0;
+                    if (!inside && !fe.leave_ok(p, q, dnet[d], fe.stub_w(dnet[d], &p), pts, rr)) { ++stub; continue; }
+                    got.insert(si);
+                }
+            }
+        }
+        cand[d].assign(got.begin(), got.end());
+        char b[160]; snprintf(b, sizeof b, "%d sites in reach blocked: %d by neighbour pads or holes, %d by the board edge, %d with no stub past neighbours", edge + near + stub, near, edge, stub);
+        why[d] = b;
+    }
+    // the matching (Kuhn): ground first, then the pads with the fewest sites
+    std::vector<int> order(dem.size()); for (size_t i = 0; i < dem.size(); ++i) order[i] = (int)i;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { if (dgnd[a] != dgnd[b]) return dgnd[a] > dgnd[b]; return cand[a].size() < cand[b].size(); });
+    std::vector<int> owner(sites.size(), -1), mate(dem.size(), -1);
+    std::vector<int> seen(sites.size(), -1); int stamp = 0;
+    std::function<bool(int)> aug = [&](int d) {
+        for (int si : cand[d]) { if (seen[si] == stamp) continue; seen[si] = stamp;
+            if (owner[si] < 0 || aug(owner[si])) { owner[si] = d; mate[d] = si; return true; } }
+        return false;
+    };
+    for (int d : order) { ++stamp; aug(d); }
+    for (size_t d = 0; d < dem.size(); ++d) if (mate[d] >= 0) { rep.matched += 1; if (dgnd[d]) rep.ground_matched += 1; for (int pi : dem[d]) rep.match.push_back({pi, sites[mate[d]]}); }
+    for (size_t d = 0; d < dem.size(); ++d) if (dgnd[d]) rep.ground_demands += 1;
+    // the reasons: pads with no site or one; and for each unmatched pad the tight set (Hall: the pads its alternating
+    // paths reach share fewer sites than they are)
+    auto name = [&](int d) { const Pad &p = bd.pads[dem[d][0]]; return p.ref + "." + p.num + " " + bd.net_names[dnet[d]]; };
+    for (size_t d = 0; d < dem.size(); ++d) if (cand[d].size() <= 1) {
+        EgressPad e; const Pad &p = bd.pads[dem[d][0]]; e.ref = p.ref; e.num = p.num; e.net = bd.net_names[dnet[d]]; e.at = p.c(); e.sites = (int)cand[d].size(); e.why = why[d]; e.ground = dgnd[d];
+        rep.tight.push_back(e);
+    }
+    for (size_t d = 0; d < dem.size(); ++d) if (mate[d] < 0 && !cand[d].empty()) {
+        std::set<int> U = {(int)d}, N; std::vector<int> q = {(int)d};
+        while (!q.empty()) { int x = q.back(); q.pop_back(); for (int si : cand[x]) if (N.insert(si).second && owner[si] >= 0 && U.insert(owner[si]).second) q.push_back(owner[si]); }
+        EgressSet es; for (int x : U) es.pads.push_back(name(x)); for (int si : N) es.sites.push_back(sites[si]); es.at = bd.pads[dem[d][0]].c();
+        rep.tight_sets.push_back(es);
+    }
+    if (data) { data->sites = sites; data->cand = cand; data->dem = dem; data->dnet = dnet; }
+    rep.secs = now() - t0;
+    return rep;
+}
+
+EgressReport Planner::egress() { return compute_egress(m->bd, m->sc, m->K, *m->grid); }
+static EgressReport board_egress(const Board &bd, const Scene &sc, const Consts &K) {
+    ChartSpec cs; cs.type = "straight"; cs.angle = 0; Chart c = make_chart(cs, bd.box); ChartGrid g(&c);
+    return compute_egress(bd, sc, K, g);
+}
+EgressReport Planner::egress_board() { return board_egress(m->bd, m->sc, m->K); }
 
 Plan Planner::plan() {
     Impl &I = *m; Plan out; double t0 = now();
@@ -1750,10 +1947,43 @@ Plan Planner::plan() {
             }
         }
         I.base->prepare(I.sc.marked);
+        if (I.sc.opt.ground_matched) {   // ground pads take their matched sites (a standard via and a stub) before the signals
+            EgressReport er = compute_egress(I.bd, I.sc, I.K, *I.grid);
+            Field &b = *I.base; int gnd = -1; for (auto &nn : I.sc.nets) if (nn.cls == NetIn::GROUND) { auto it = I.bd.net_id.find(nn.name); if (it != I.bd.net_id.end()) gnd = it->second; }
+            std::set<int> donec;
+            for (auto &[pi, q] : er.match) {
+                if (I.bd.pads[pi].net != gnd) continue;
+                for (auto &[n2, c] : b.power_want) if (n2 == gnd && std::find(c.begin(), c.end(), pi) != c.end() && !donec.count(c[0])) {
+                    const Pad &p = I.bd.pads[pi]; Path pts; double rr;
+                    bool inside = d_pt_shape(q, p.shape) == 0;
+                    if (!b.via_ok(q, gnd, c)) break;
+                    if (!inside && !b.leave_ok(p, q, gnd, b.stub_w(gnd, &p), pts, rr)) break;
+                    if (!inside && pts.length() > 1e-6) b.add_trk(F, pts, gnd, b.stub_w(gnd, &p));
+                    b.add_via(q, gnd, 2); donec.insert(c[0]); b.placed_first.insert(c[0]);
+                }
+            }
+        }
         // a field: every ground pad's via kept free before the signals plan (a ground pin between two signal pins of
         // a fine-pitch part is boxed in by their stubs and hops if it waits until after them; G474 U3.2, C3.2)
         if (I.use_field && I.sc.opt.ground_first) I.base->reserve_ground();
         I.prep_secs = now() - t0;
+    }
+    // egress, before any lane: every pad that needs a via matched to the grid's via sites
+    if (I.sc.opt.egress) {
+        out.egress = compute_egress(I.bd, I.sc, I.K, *I.grid);
+        out.egress_board = I.use_field || I.ch.kind != Chart::STRAIGHT ? board_egress(I.bd, I.sc, I.K) : out.egress;
+        // the problems from the board's own egress (what placing parts and choosing the via decide)
+        for (auto &e : out.egress_board.tight) {
+            Problem p; p.kind = e.sites == 0 ? "no egress" : "tight egress"; p.at = e.at; p.count = e.sites;
+            p.what = e.ref + "." + e.num + " (" + e.net + "): " + std::to_string(e.sites) + (e.sites == 1 ? " via site" : " via sites") + " in reach; " + e.why;
+            out.problems.push_back(p);
+        }
+        for (auto &t : out.egress_board.tight_sets) {
+            Problem p; p.kind = "egress"; p.at = t.at; p.count = (int)t.pads.size();
+            p.what = std::to_string(t.pads.size()) + " pads share " + std::to_string(t.sites.size()) + " via sites:";
+            for (auto &n : t.pads) p.what += " " + n;
+            out.problems.push_back(p);
+        }
     }
     double t1 = now();
     out.timing.push_back({reused ? "prepare (reused)" : "prepare", reused ? 0.0 : I.prep_secs});
@@ -1768,7 +1998,33 @@ Plan Planner::plan() {
         for (auto &h : I.hub_dots) for (auto &pd : I.bd.pads) if (pd.ref == h.ref && pd.num == h.num) f.ring_dot[pd.idx].push_back(h.dot);
         for (auto &pl : I.pinned) if (pl.has_far) for (auto &pd : I.bd.pads) if (pd.ref == pl.far_ref && pd.num == pl.far_num) f.ring_dot[pd.idx].push_back(pl.far_dot);
         f.hub_spoke.clear(); f.hub_place.clear();
-        for (auto &h : I.hub_dots) for (auto &pd : I.bd.pads) if (pd.ref == h.ref && pd.num == h.num) { f.hub_spoke[pd.idx] = h.hub; f.hub_place[pd.idx] = h.dot; }
+        f.eg_on = false;
+        if (I.sc.opt.egress_guard) {
+            EgressData ed; compute_egress(I.bd, I.sc, I.K, *I.grid, &ed);
+            f.eg.sites = ed.sites; f.eg.cand = ed.cand; f.eg.dpads = ed.dem; f.eg.dnet = ed.dnet; f.eg.done.assign(ed.dem.size(), 0); f.eg_on = true;
+        }
+        f.esc_pad.clear();
+        if (I.sc.opt.hub_escape_ring) {
+            std::vector<V> hubs;
+            if (!I.use_field) { if (I.ch.kind == Chart::HUB) hubs.push_back(I.ch.to_board(I.ch.hub)); }
+            else { FieldSpec fs = place_field(I.field, I.f_at, I.f_rot, I.f_scale); for (auto &sh : fs.shapes) if (sh.type == "hub") hubs.push_back(sh.at); }
+            for (V hb : hubs) {
+                std::map<std::string, int> cnt; std::map<std::string, V> fpc;
+                for (auto &pd : I.bd.pads) { cnt[pd.ref] += 1; fpc[pd.ref] = V(pd.fx, pd.fy); }
+                std::string ref; double b = 1.0;
+                for (auto &[r, c] : cnt) if (c >= 4 && dist(fpc[r], hb) < b) { b = dist(fpc[r], hb); ref = r; }
+                if (ref.empty()) continue;
+                // the escape ring: where neighbouring pins' spokes from the centre are a via, a clearance and a track apart
+                double pitch = 1e300, rmin = 1e300;
+                std::vector<int> ps; for (auto &pd : I.bd.pads) if (pd.ref == ref && dist(pd.c(), hb) > 0.3) ps.push_back(pd.idx);
+                for (size_t i = 0; i < ps.size(); ++i) { rmin = std::min(rmin, dist(I.bd.pads[ps[i]].c(), hb)); for (size_t j = i + 1; j < ps.size(); ++j) pitch = std::min(pitch, dist(I.bd.pads[ps[i]].c(), I.bd.pads[ps[j]].c())); }
+                if (ps.size() < 4 || pitch > 1e299) continue;
+                double R = (I.K.VD + I.K.CLR + I.K.W / 2) * rmin / pitch;
+                for (int pi : ps) if (dist(I.bd.pads[pi].c(), hb) < R) f.esc_pad[pi] = {hb, R};
+            }
+        }
+        f.soft_place.clear();
+        for (auto &h : I.hub_dots) for (auto &pd : I.bd.pads) if (pd.ref == h.ref && pd.num == h.num) { f.hub_spoke[pd.idx] = h.hub; f.hub_place[pd.idx] = h.dot; if (h.soft) f.soft_place.insert(pd.idx); }
         f.plan_all();
     };
     std::unique_ptr<Field> best; std::vector<int> first;
@@ -1850,6 +2106,22 @@ Plan Planner::plan() {
         }
         if (!any) break;
     }
+    // a rail too wide for its lanes or hops: say so, and what width would fit (the rail planned alone on the board as
+    // it is, narrower and narrower; nothing kept)
+    for (auto &x : best->failed) {
+        int n = x.first; if (!I.bd.is_rail[n]) continue;
+        double w0 = I.bd.rail_w[n]; std::string fit;
+        for (double w : {w0 * 0.75, w0 * 0.5, w0 * 0.3, I.K.W}) {
+            if (w >= w0 || w < I.K.W - 1e-9) continue;
+            std::unique_ptr<Field> f(new Field(*best)); f->width_override[n] = w;
+            std::set<int> one = {n}; f->rip(one, false); f->plan_list({n});
+            bool ok = true; for (auto &y : f->failed) if (y.first == n) ok = false;
+            if (ok) { char b[80]; snprintf(b, sizeof b, "%.2f mm", w); fit = b; break; }
+        }
+        char b[300]; snprintf(b, sizeof b, "%s (%.2f mm): too wide for the lanes or hops between its pads here", I.bd.net_names[n].c_str(), w0);
+        std::string m = b; m += fit.empty() ? "; it does not route even at the track width (the room is taken, not too narrow)" : "; at " + fit + " it routes";
+        out.wide.push_back(m);
+    }
     if (negotiated) best->retried += (best->retried.empty() ? "" : "; ") + std::string("negotiated ") + std::to_string(negotiated);
     double t2 = now();
     out.timing.push_back({"plan", t2 - t1});
@@ -1891,8 +2163,10 @@ Plan Planner::plan() {
         auto tr = f.trees.find(n); if (tr != f.trees.end()) np.branches = tr->second;
         if (f.marked.count(n)) { np.marked = true; np.marked_ok = f.marked_ok.count(n) && f.marked_ok.at(n); }
     }
+    for (auto &w : out.wide) { Problem p; p.kind = "rail too wide"; p.what = w; out.problems.push_back(p); }
     for (auto &[n, miss] : f.failed) {
         LeftOut lo; lo.net = I.bd.net_names[n]; lo.missing = miss; lo.reason = "no spine reaches every terminal";
+        for (auto &w : out.wide) if (w.rfind(lo.net + " (", 0) == 0) lo.reason = w;
         out.left_out.push_back(lo);
     }
     {   // ground: every ground pad must reach the plane (a via or a through-hole pad in its copper); one that does
