@@ -139,6 +139,8 @@
 #include <tools/match_properties_tool.h>
 #include <tools/graphic_edit_tool.h>
 #include <router/braid_panel.h>
+#include <router/field_panel.h>
+#include <router/route_field_tool.h>
 #include <router/router_tool.h>
 #include <autorouter/autoplace_tool.h>
 #include <netlist_reader/netlist_reader.h>
@@ -320,6 +322,7 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     m_designBlocksPane = new PCB_DESIGN_BLOCK_PANE( this, nullptr, m_designBlockHistoryList );
     m_constraintsPanel = new PANEL_CONSTRAINTS( this );
     m_braidPanel = new BRAID_PANEL( this, this );
+    m_fieldPanel = new FIELD_PANEL( this, this );
 
     m_auimgr.SetManagedWindow( this );
 
@@ -410,6 +413,17 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
                       .CloseButton( true )
                       .Hide() );
 
+    // Route Field's pane: the same place, while Route Field is active (ShowFieldPanel())
+    m_auimgr.AddPane( m_fieldPanel, EDA_PANE().Name( FieldPaneName() )
+                      .Left().Layer( 5 ).Position( 1 )
+                      .Caption( _( "Field" ) ).PaneBorder( false )
+                      .MinSize( FromDIP( wxSize( 240, 60 ) ) )
+                      .BestSize( FromDIP( wxSize( 340, 560 ) ) )
+                      .FloatingSize( FromDIP( wxSize( 400, 640 ) ) )
+                      .DestroyOnClose( false )
+                      .CloseButton( true )
+                      .Hide() );
+
     // Center
     m_auimgr.AddPane( GetCanvas(), EDA_PANE().Canvas().Name( wxS( "DrawFrame" ) )
                       .Center() );
@@ -453,6 +467,7 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
 
     // Shown by Route Braid only: a layout saved with it up (or closed) never decides
     m_auimgr.GetPane( BraidPaneName() ).Hide();
+    m_auimgr.GetPane( FieldPaneName() ).Hide();
 
     wxAuiPaneInfo& selectionFilterPane = m_auimgr.GetPane( wxS( "SelectionFilter" ) );
 
@@ -888,6 +903,52 @@ void PCB_EDIT_FRAME::ShowBraidPanel( bool aShow )
 }
 
 
+void PCB_EDIT_FRAME::ShowFieldPanel( bool aShow )
+{
+    wxAuiPaneInfo& field = m_auimgr.GetPane( FieldPaneName() );
+    wxAuiPaneInfo& properties = m_auimgr.GetPane( PropertiesPaneName() );
+
+    if( !field.IsOk() )
+        return;
+
+    if( aShow )
+    {
+        if( !m_fieldMode )
+        {
+            m_fieldMode = true;
+            m_propertiesBeforeField = properties.IsOk() && properties.IsShown();
+        }
+
+        // In the Properties pane's place: they share a dock, so Properties step aside
+        if( properties.IsOk() && properties.IsShown() && field.IsDocked() && properties.IsDocked()
+            && field.dock_direction == properties.dock_direction
+            && field.dock_layer == properties.dock_layer && field.dock_row == properties.dock_row )
+        {
+            properties.Hide();
+        }
+
+        field.Show( true );
+    }
+    else
+    {
+        field.Hide();
+
+        if( m_fieldMode && m_propertiesBeforeField && properties.IsOk() )
+            properties.Show( true );
+
+        m_fieldMode = false;
+    }
+
+    m_auimgr.Update();
+}
+
+
+bool PCB_EDIT_FRAME::IsFieldPanelShown()
+{
+    return m_auimgr.GetPane( FieldPaneName() ).IsShown();
+}
+
+
 void PCB_EDIT_FRAME::ToggleBraidPanel()
 {
     wxAuiPaneInfo& braid = m_auimgr.GetPane( BraidPaneName() );
@@ -1180,6 +1241,7 @@ void PCB_EDIT_FRAME::setupTools()
     m_toolManager->RegisterTool( new ZOOM_TOOL );
     m_toolManager->RegisterTool( new PCB_PICKER_TOOL );
     m_toolManager->RegisterTool( new ROUTER_TOOL );
+    m_toolManager->RegisterTool( new ROUTE_FIELD_TOOL );
     m_toolManager->RegisterTool( new EDIT_TOOL );
     m_toolManager->RegisterTool( new PCB_EDIT_TABLE_TOOL );
     m_toolManager->RegisterTool( new GLOBAL_EDIT_TOOL );
@@ -1617,6 +1679,7 @@ void PCB_EDIT_FRAME::setupUIConditions()
     CURRENT_EDIT_TOOL( PCB_ACTIONS::routeSingleTrack);
     CURRENT_EDIT_TOOL( PCB_ACTIONS::routeDiffPair );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::routeBraid );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::routeField );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::tuneSingleTrack);
     CURRENT_EDIT_TOOL( PCB_ACTIONS::tuneDiffPair );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::tuneSkew );

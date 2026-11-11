@@ -1,0 +1,13 @@
+// FieldDrive example (FIELD_DRIVE.md): a hub on U1, routed, checked, saved and loaded, U1 moved.
+{
+  "board": "field_test.kicad_pcb",
+  "out_board": "out.kicad_pcb",
+  "steps": [
+    {"hub": "U1"},
+    {"route": true},
+    {"drc": {"refill_zones": true}},
+    {"reload": true},
+    {"move_footprint": ["U1", 2, 1]},
+    {"drc": {"refill_zones": true}}
+  ]
+}

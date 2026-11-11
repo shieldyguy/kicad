@@ -64,6 +64,7 @@ class DIALOG_FOOTPRINT_FIELDS_TABLE;
 class PCB_DESIGN_BLOCK_PANE;
 class PANEL_CONSTRAINTS;
 class BRAID_PANEL;
+class FIELD_PANEL;
 class WX_INFOBAR;
 
 class KICAD_API_SERVER;
@@ -127,6 +128,18 @@ public:
     static const wxString SearchPaneName() { return wxT( "Search" ); }
     static const wxString ConstraintsPaneName() { return wxT( "Constraints" ); }
     static const wxString BraidPaneName() { return wxT( "Braid" ); }
+    static const wxString FieldPaneName() { return wxT( "Field" ); }
+
+    /// Route Field's pane (the Route Field tool fills it and takes its changes).
+    FIELD_PANEL* GetFieldPanel() const { return m_fieldPanel; }
+
+    /**
+     * Route Field starts (aShow true) or ends: the Field pane in the Properties pane's place,
+     * as the Braid pane is for Route Braid; at the end it is hidden and Properties come back.
+     */
+    void ShowFieldPanel( bool aShow );
+
+    bool IsFieldPanelShown();
 
     /// The braid router's pane (the router tool fills it and takes its changes).
     BRAID_PANEL* GetBraidPanel() const { return m_braidPanel; }
@@ -882,6 +895,9 @@ private:
     // Tool Reset() reads this before the ctor creates the panel.
     BRAID_PANEL*       m_braidPanel = nullptr;      ///< The braid router's pane.
     bool               m_braidMode = false;         ///< Route Braid is active.
+    FIELD_PANEL*       m_fieldPanel = nullptr;      ///< Route Field's pane.
+    bool               m_fieldMode = false;         ///< Route Field is active.
+    bool               m_propertiesBeforeField = false;
     bool               m_propertiesBeforeBraid = false; ///< Properties were shown then.
     PANEL_CONSTRAINTS* m_constraintsPanel = nullptr; ///< Dockable geometric-constraint list (#2329).
 

@@ -1,0 +1,11 @@
+// A net changed plans again; a keepout over U1 makes a plan again worse: the old copper stays.
+{
+  "board": "field_test.kicad_pcb",
+  "steps": [
+    {"hub": "U1"},
+    {"route": true},
+    {"pad_net": ["J1.8", "S8X"]},
+    {"keepout": [16, 9, 24, 21]},
+    {"regenerate": true}
+  ]
+}

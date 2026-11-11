@@ -27,6 +27,11 @@ set( PCBNEW_PNS_SRCS
     braid_overlay.cpp
     braid_panel.cpp
     braid_settings.cpp
+    field_def.cpp
+    field_overlay.cpp
+    field_panel.cpp
+    field_scene.cpp
+    field_worker.cpp
     pns_block_dragger.cpp
     pns_braid_arcs.cpp
     pns_braid_bundle.cpp
@@ -68,6 +73,7 @@ set( PCBNEW_PNS_SRCS
     router_preview_item.cpp
     router_status_view_item.cpp
     router_tool.cpp
+    route_field_tool.cpp
 )
 
 
@@ -77,6 +83,9 @@ set( PCBNEW_PNS_QA_SRCS
     pns_algo_base.cpp
     pns_arc.cpp
     braid_settings.cpp
+    field_def.cpp
+    field_scene.cpp
+    field_worker.cpp
     pns_block_dragger.cpp
     pns_braid_arcs.cpp
     pns_braid_bundle.cpp
@@ -143,6 +152,10 @@ endif()
 target_link_libraries( pnsrouter PRIVATE
     common
 )
+
+# Route Field: the field planner core (thirdparty/field_core)
+target_link_libraries( pnsrouter PUBLIC field_core )
+target_link_libraries( pnsrouter_qa PUBLIC field_core )
 
 target_link_libraries( pnsrouter_qa PRIVATE
     common
