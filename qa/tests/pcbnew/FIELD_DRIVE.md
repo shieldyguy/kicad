@@ -1,9 +1,10 @@
 # FieldDrive: Route Field without its window
 
 FieldDrive (`test_field_drive.cpp`) runs Route Field headless from a JSON job: a board in,
-layer roles and settings, a hub or a stroke, Route, DRC with the zones refilled, parts moved
-and nets changed (the field plans again as the generator tool would), a save and load, and a
-real `.kicad_pcb` out with a `status.json` beside it.
+layer roles and settings, any number of hubs and strokes (tails, bands, round or open ends),
+the blend, Route, DRC with the zones refilled, parts moved and nets changed (the field plans
+again as the generator tool would), a save and load, and a real `.kicad_pcb` out with a
+`status.json` beside it.
 
 It drives the same code the tool does: `FIELD_EDITOR` for the gestures (a hub dropped on a
 part snaps to it; a stroke's ends on parts snap), `FieldBuildScene` for the board as the
@@ -22,6 +23,10 @@ for the copper, and `PCB_ROUTE_FIELD` for the field kept on the board.
 - The other `FieldDrive/*` cases run the checked-in jobs in `qa/data/pcbnew/field_test` (a
   small 4-layer board made by `make_field_board.py`), writing under `build/field_drive_out`
   (or `FIELD_TEST_OUT`). They run with every `--run_test='Pns*,BraidDrive,FieldDrive'`.
+- `FieldDrive/Playground` runs the playground's field jobs (G474 two hubs blended, G474 and
+  Dock Mini hub plus stroke, G474 hub with a banded tail, Keys Mini hub with an S tail and its
+  band) against the core's numbers, from `FIELD_PLAYGROUND` or
+  `~/Desktop/shieldy/Dev-Embedded/braid-experiments/field-playground`; skipped when absent.
 
 ## Job
 
@@ -49,10 +54,15 @@ classes) and `.kicad_dru` (custom rules) are loaded from beside it.
 
 | step | does |
 |---|---|
-| `{"hub": "U1"}` | A hub on U1's centre, snapped to U1 (it follows U1). |
-| `{"hub": [x, y]}` | A hub at a point, not snapped. |
-| `{"stroke": [[x,y], [x,y], ...]}` | The pen: the points clicked in order, then Enter. An end on a part (its courtyard, else its box) snaps to it. Two points: a straight stroke; more: a bent one (smooth through the points, or with `bend_radius` > 0 straight runs with rounded corners). `snaps` lists the snapped ends. |
-| `{"move_point": [shape, index, x, y]}` | A handle dragged (an end dropped on a part snaps there). |
+| `{"hub": "U1"}` | Another hub, on U1's centre, snapped to U1 (it follows U1). Its id is `hub1`, `hub2`, ... in the order dropped. |
+| `{"hub": [x, y]}` | Another hub at a point, not snapped. |
+| `{"stroke": [[x,y], [x,y], ...]}` | Another stroke (`stroke1`, ...): the pen's points clicked in order, then Enter. A first point on a hub's handle (within 0.5 mm) pulls a tail out of that hub; a last point on one makes the stroke its tail. An end on a part (its courtyard, else its box) snaps to it; a tail ending on a part has a band. Two points: a straight stroke; more: a bent one (smooth through the points, or with a bend radius > 0 straight runs with rounded corners; a band is never smooth). Result: `id`, `snaps`, `tail_of`, `band`. |
+| `{"stroke": {"points": [...], ...shape settings}}` | The same, with the stroke's own settings (below). |
+| `{"shape": {"id": "hub1", ...shape settings}}` | A shape's own settings, as the pane's Shape section sets them. |
+| `{"blend": 6}` | The blend dial, mm (0: crisp seams). |
+| `{"toggle_band": "stroke1"}`, `{"toggle_round": "stroke1"}` | J and S on a stroke: its band on or off (a tail ending on a part only); both ends round or open. |
+| `{"move_shape": ["stroke1", dx, dy]}`, `{"delete_shape": "hub2"}` | A shape dragged whole, or deleted (a hub's tails become free strokes). |
+| `{"move_point": [shape, index, x, y]}` | A handle dragged (an end dropped on a part snaps there; on a hub's handle a stroke becomes its tail). |
 | `{"route": true}` | Plan and commit: the field (`PCB_ROUTE_FIELD`, created or updated) and its copper. The result: `layers`, `rules` used, `ground`, `signals`, `rails`, `marked`, `notes`, `connections` of `needed` (`signal_of`, `rail_of`), `room` (lanes and hops used at the busiest cut, and room there), `tracks`, `vias`, `left_out` (net, reason, a pad when one pad is the trouble), `plan_s`, `timing_s`, `planner_reused`. The core's own plan JSON goes to `plan_N.json` in the out folder. |
 | `{"drc": true}` / `{"drc": {"refill_zones": true}}` | KiCad's DRC in process (refilling every copper zone first when asked): `errors`, `by_kind`, `warnings`, `field_copper` (errors touching the field's copper), `unconnected` per class (signal, rail, ground, other) and `unconnected_nets`, and `signal_connected` of `signal_of`, `rail_connected` of `rail_of`, as KiCad counts them. |
 | `{"move_footprint": ["U1", dx, dy]}`, `{"rotate_footprint": ["U1", deg]}` | A part moved; then fields whose snapped parts moved or whose pads' nets changed plan again (`fields_checked`: `rebuilt`, `changed`, `why`, numbers). |
@@ -60,6 +70,17 @@ classes) and `.kicad_dru` (custom rules) are loaded from beside it.
 | `{"keepout": [x0, y0, x1, y1]}` | A rule area on every copper layer, no tracks, no vias. |
 | `{"regenerate": true}` | The field planned again on demand (`regenerated`). A plan that would be worse (more connections missing, or more left out) is not put in: the old copper stays, the field needs attention, `why` says why. |
 | `{"reload": true}` | Saved to `reload.kicad_pcb` and loaded again: `same_description`, `same_copper`, `members`, `needs_replan` (false: nothing changed). |
+
+Shape settings (lengths mm; left out: the planner's choice): `round` (true, or
+`[first, last]`), `band` (true/false), `bend` (corner radius), `inner` (lanes nearer than this
+unused), `band_pitch`, `ring_pitch`, `first_ring`, `peel` (the gather's least radius),
+`approach` (the fan's straight into a pad), `fan` (the band ends this far before its part's
+first row of pads).
+
+A lone hub, or a lone stroke with open ends, plans as the chart the first version planned (bit
+for bit); anything more is a field, planned through `fp::Planner::set_field`. The route result
+then also has `field`, `shapes`, `blend`, `problems` (kind and words, the band order crossings
+net by net), `problem_kinds` (counts), `bands` (the core's band reports) and `signal_missing`.
 
 A step that does not go through says `"ok": false` and `why`; the test fails only for a
 malformed job or an exception.

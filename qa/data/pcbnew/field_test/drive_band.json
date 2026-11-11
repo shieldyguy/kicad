@@ -1,0 +1,16 @@
+// A tail pulled out of a hub on U1, ending on J1: a band of the nets U1 shares with J1
+// (S1..S8), gathered from rings round U1 and fanned into J1; routed, checked, saved and loaded.
+{
+  "board": "field_test.kicad_pcb",
+  "out_board": "out.kicad_pcb",
+  "steps": [
+    {"hub": "U1"},
+    {"stroke": {"points": [[20, 15], [5, 15]], "fan": 4}},
+    {"route": true},
+    {"drc": {"refill_zones": true}},
+    {"reload": true},
+    {"toggle_band": "stroke1"},
+    {"route": true},
+    {"drc": {"refill_zones": true}}
+  ]
+}
