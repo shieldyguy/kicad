@@ -1284,7 +1284,7 @@ struct Field {
         std::stable_sort(mk.begin(), mk.end(), [&](int a, int b) { return bd->byn[a].size() > bd->byn[b].size(); });
         for (int net : mk) {
             bool ok = front_route(net); marked_ok[net] = ok;
-            if (ok && bd->is_true_signal[net]) done += (int)bd->byn[net].size() - 1;
+            if (ok && bd->is_signal[net]) done += (int)bd->byn[net].size() - 1;   // (a marked rail's joins count too)
         }
         fanout();
     }
@@ -1808,6 +1808,11 @@ Planner::Planner(const Scene &s) : m(new Impl) {
     const Rules &r = s.rules;
     m->K.W = r.track; m->K.CLR = r.clearance; m->K.VD = r.via; m->K.EDGE = r.edge; m->K.PITCH = r.track + r.clearance;
     m->K.VV = r.via + r.clearance; m->K.SH = r.via / 2 + r.clearance + r.track / 2 + 0.02; m->K.VIA_COST = s.opt.via_cost; m->K.HOLE_CLR = r.hole_clearance;
+    // rails this wide or wider (default: four lane pitches) on the front alone, first: kept off the lane and hop layers,
+    // where one would take the room of several lanes
+    double fr = s.opt.front_rails > 0 ? s.opt.front_rails : s.opt.front_rails < 0 ? 1e300 : 4 * (s.rules.track + s.rules.clearance);
+    if (!s.field.empty() || true)
+        for (auto &n : s.nets) if (n.cls == NetIn::RAIL && n.width >= fr && std::find(m->sc.marked.begin(), m->sc.marked.end(), n.name) == m->sc.marked.end()) m->sc.marked.push_back(n.name);
     m->opt_ring_inner = s.opt.hub_inner_to_part; m->opt_hub_escape = s.opt.hub_escape; m->opt_centre_ring = s.opt.centre_ring;
     if (!s.field.empty()) set_field(s.field); else set_chart(s.chart);
 }
@@ -2028,6 +2033,7 @@ Plan Planner::plan() {
         f.plan_all();
     };
     std::unique_ptr<Field> best; std::vector<int> first;
+    int stale = 0;          // rounds since the best last improved
     std::set<int> gfirst;   // a field: ground pads that found no via in some round (their vias kept first after)
     // hints: a warm planner starts from its last plan (steadiness); otherwise each round after the first starts from
     // the round before (the same search, only faster: the old lane sets the bar)
@@ -2058,11 +2064,15 @@ Plan Planner::plan() {
         if (getenv("FIELD_ROUNDS")) { fprintf(stderr, "round %d (%.2f s): %d connections, failed", r + 1, now() - t1, f->done + f->joined); for (auto &x : f->failed) fprintf(stderr, " %s", I.bd.net_names[x.first].c_str()); fprintf(stderr, "\n"); }
         std::vector<int> nf; for (auto &x : f->failed) nf.push_back(x.first);
         for (int n : first) if (std::find(nf.begin(), nf.end(), n) == nf.end()) nf.push_back(n);
-        if (!best || f->done + f->joined > best->done + best->joined || ((incr || I.use_field) && f->done + f->joined == best->done + best->joined && f->nodot.size() < best->nodot.size())) best = std::move(f);
+        bool better = !best || f->done + f->joined > best->done + best->joined || ((incr || I.use_field) && f->done + f->joined == best->done + best->joined && f->nodot.size() < best->nodot.size());
+        stale = better ? 0 : stale + 1;
+        if (better) best = std::move(f);
+        if (I.use_field && I.sc.opt.round_patience > 0 && stale >= I.sc.opt.round_patience) break;   // (rounds that gain nothing: stop, by count)
         if (!fail && !(incr && !best->nodot.empty())) break;
         if (incr && best->failed.empty() && best->nodot.empty()) break;
         first = nf;
     }
+    double t_res0 = now(); out.timing.push_back({"rounds", t_res0 - t1});
     // a rescue: rounds with the full search the quick rounds leave out, failed nets first, as long as nets fail
     // (the planner as it was before the quick rounds: from no order, each round's failed nets first in the next)
     std::vector<int> fl;
@@ -2075,8 +2085,9 @@ Plan Planner::plan() {
         fl = nf;
         if (f->done + f->joined > best->done + best->joined || (f->done + f->joined == best->done + best->joined && f->nodot.size() < best->nodot.size())) best = std::move(f);
     }
+    double t_neg0 = now(); out.timing.push_back({"rescue", t_neg0 - t_res0});
     // negotiation, round the nets still failed (counted passes; deterministic)
-    int negotiated = 0;
+    int negotiated = 0, tries_left = I.sc.opt.negotiate_tries;   // (a budget of group re-plans, by count)
     for (int pass = 0; I.sc.opt.negotiate > 0 && pass < 3 && !best->failed.empty(); ++pass) {
         bool any = false;
         std::vector<int> fails; for (auto &x : best->failed) fails.push_back(x.first);
@@ -2085,11 +2096,13 @@ Plan Planner::plan() {
             if (!still || best->pins.count(fnet)) continue;
             bool won = false;
             for (int k : {I.sc.opt.negotiate, 2 * I.sc.opt.negotiate}) {
+                if (tries_left <= 0) break;
                 std::vector<int> h = best->holders(fnet, k); if (h.empty()) break;
                 std::set<int> grp(h.begin(), h.end()); grp.insert(fnet);
                 std::vector<int> order = {fnet}; for (int n : h) order.push_back(n);
                 // the group planned again, the nets that failed in the try before first (a few tries, counted)
-                for (int tri = 0; tri < 4 && !won; ++tri) {
+                for (int tri = 0; tri < 4 && !won && tries_left > 0; ++tri) {
+                    --tries_left;
                     std::unique_ptr<Field> f(new Field(*best));
                     f->rip(grp, false); f->plan_list(order);
                     for (int n : h) f->ripped_times[n] += 1;
@@ -2106,12 +2119,13 @@ Plan Planner::plan() {
         }
         if (!any) break;
     }
+    double t_wide0 = now(); out.timing.push_back({"negotiate", t_wide0 - t_neg0});
     // a rail too wide for its lanes or hops: say so, and what width would fit (the rail planned alone on the board as
     // it is, narrower and narrower; nothing kept)
     for (auto &x : best->failed) {
         int n = x.first; if (!I.bd.is_rail[n]) continue;
         double w0 = I.bd.rail_w[n]; std::string fit;
-        for (double w : {w0 * 0.75, w0 * 0.5, w0 * 0.3, I.K.W}) {
+        for (double w : {w0 * 0.8, w0 * 0.6, w0 * 0.4, w0 * 0.3, w0 * 0.2, I.K.W * 2, I.K.W * 1.5, I.K.W}) {
             if (w >= w0 || w < I.K.W - 1e-9) continue;
             std::unique_ptr<Field> f(new Field(*best)); f->width_override[n] = w;
             std::set<int> one = {n}; f->rip(one, false); f->plan_list({n});
@@ -2122,6 +2136,7 @@ Plan Planner::plan() {
         std::string m = b; m += fit.empty() ? "; it does not route even at the track width (the room is taken, not too narrow)" : "; at " + fit + " it routes";
         out.wide.push_back(m);
     }
+    out.timing.push_back({"wide rails", now() - t_wide0});
     if (negotiated) best->retried += (best->retried.empty() ? "" : "; ") + std::string("negotiated ") + std::to_string(negotiated);
     double t2 = now();
     out.timing.push_back({"plan", t2 - t1});

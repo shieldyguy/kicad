@@ -74,9 +74,9 @@ Scene scene_from_json(const js::Value &j) {
     s.opt.incremental = (int)o["incremental"].num(0); s.opt.field_rounds = (int)o["field_rounds"].num(6); s.opt.ground_learned = o.has("ground_learned") ? o["ground_learned"].b : true; s.opt.retry_margin = o["retry_margin"].num(3.0);
     s.opt.lazy_either = o.has("lazy_either") ? o["lazy_either"].b : true; s.opt.steady = o["steady"].num(4.0); s.opt.spine_budget = (int)o["spine_budget"].num(120);
     s.opt.round_joins = o.has("round_joins") ? o["round_joins"].b : true; s.opt.join_radius = o["join_radius"].num(0.5);
-    s.opt.egress = o.has("egress") ? o["egress"].b : true; s.opt.ground_matched = o.has("ground_matched") ? o["ground_matched"].b : false; s.opt.egress_guard = o.has("egress_guard") ? o["egress_guard"].b : false; s.opt.egress_reach = o["egress_reach"].num(2.5); s.opt.drag_rounds = (int)o["drag_rounds"].num(1); s.opt.rescue = o.has("rescue") ? o["rescue"].b : true; s.opt.rescue_rounds = (int)o["rescue_rounds"].num(3); s.opt.hub_inner_to_part = o.has("hub_inner_to_part") ? o["hub_inner_to_part"].b : true; s.opt.hub_escape = o.has("hub_escape") ? o["hub_escape"].b : false; s.opt.front_escape = (int)o["front_escape"].num(0); s.opt.centre_ring = o.has("centre_ring") ? o["centre_ring"].b : false; s.opt.hub_escape_ring = o.has("hub_escape_ring") ? o["hub_escape_ring"].b : false;
-    s.opt.escape = o.has("escape") ? o["escape"].b : false; s.opt.escape_all = o.has("escape_all") ? o["escape_all"].b : false; s.opt.escape_soft = o.has("escape_soft") ? o["escape_soft"].b : true; s.opt.negotiate = (int)o["negotiate"].num(4);
-    s.opt.ground_first = o.has("ground_first") ? o["ground_first"].b : false;
+    s.opt.egress = o.has("egress") ? o["egress"].b : true; s.opt.ground_matched = o.has("ground_matched") ? o["ground_matched"].b : false; s.opt.egress_guard = o.has("egress_guard") ? o["egress_guard"].b : false; s.opt.egress_reach = o["egress_reach"].num(2.5); s.opt.drag_rounds = (int)o["drag_rounds"].num(1); s.opt.rescue = o.has("rescue") ? o["rescue"].b : true; s.opt.rescue_rounds = (int)o["rescue_rounds"].num(1); s.opt.hub_inner_to_part = o.has("hub_inner_to_part") ? o["hub_inner_to_part"].b : true; s.opt.hub_escape = o.has("hub_escape") ? o["hub_escape"].b : false; s.opt.front_escape = (int)o["front_escape"].num(0); s.opt.centre_ring = o.has("centre_ring") ? o["centre_ring"].b : false; s.opt.hub_escape_ring = o.has("hub_escape_ring") ? o["hub_escape_ring"].b : false;
+    s.opt.escape = o.has("escape") ? o["escape"].b : false; s.opt.escape_all = o.has("escape_all") ? o["escape_all"].b : false; s.opt.escape_soft = o.has("escape_soft") ? o["escape_soft"].b : true; s.opt.negotiate = (int)o["negotiate"].num(4); s.opt.negotiate_tries = (int)o["negotiate_tries"].num(12); s.opt.round_patience = (int)o["round_patience"].num(0);
+    s.opt.ground_first = o.has("ground_first") ? o["ground_first"].b : false; s.opt.front_rails = o["front_rails"].num(0);
     s.opt.ground_front = o.has("ground_front") ? o["ground_front"].b : true; s.opt.ground_front_reach = o["ground_front_reach"].num(8.0); if (!s.opt.rescue) s.opt.rescue_rounds = 0;
     return s;
 }
@@ -310,7 +310,7 @@ js::Value scene_to_json(const Scene &s) {
     o.set("egress", op.egress); o.set("ground_matched", op.ground_matched); o.set("egress_guard", op.egress_guard); o.set("egress_reach", op.egress_reach);
     o.set("hub_inner_to_part", op.hub_inner_to_part); o.set("hub_escape", op.hub_escape); o.set("front_escape", op.front_escape); o.set("centre_ring", op.centre_ring);
     o.set("hub_escape_ring", op.hub_escape_ring); o.set("escape", op.escape); o.set("escape_all", op.escape_all); o.set("escape_soft", op.escape_soft);
-    o.set("negotiate", op.negotiate); o.set("ground_first", op.ground_first); o.set("ground_front", op.ground_front); o.set("ground_front_reach", op.ground_front_reach);
+    o.set("negotiate", op.negotiate); o.set("negotiate_tries", op.negotiate_tries); o.set("round_patience", op.round_patience); o.set("ground_first", op.ground_first); o.set("front_rails", op.front_rails); o.set("ground_front", op.ground_front); o.set("ground_front_reach", op.ground_front_reach);
     j.set("options", o);
     return j;
 }

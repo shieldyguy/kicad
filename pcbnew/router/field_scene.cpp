@@ -1649,9 +1649,35 @@ std::vector<BOARD_ITEM*> FieldMakeCopper( const fp::Plan& aPlan, const FIELD_SCE
 
                 if( radius > 20.0 && ( padA || padB ) )
                 {
-                    const VECTOR2I m = iuV( p.m );
-                    line( a, m );
-                    line( m, b );
+                    // Fine chords (sag under 0.5 um): two chords ran 94 um inside a 0.75 mm
+                    // rail's arc and put a via 80 um too near (the core's emitter, 07d823d)
+                    auto angOf = [&]( const fp::V& q )
+                                 {
+                                     return std::atan2( q.y - centre.y, q.x - centre.x );
+                                 };
+                    auto ccwOf = [&]( double x, double y )
+                                 {
+                                     double d = std::fmod( y - x, 2 * M_PI );
+                                     return d < 0 ? d + 2 * M_PI : d;
+                                 };
+
+                    const double f0 = angOf( p.a ), fm = angOf( p.m ), f1 = angOf( p.b );
+                    const double fsw = ccwOf( f0, fm ) <= ccwOf( f0, f1 ) ? ccwOf( f0, f1 )
+                                                                          : -ccwOf( f1, f0 );
+                    const double step = 2 * std::acos( 1.0 - 0.0005 / radius );
+                    const int    n = std::max( 2, (int) std::ceil( std::fabs( fsw ) / step ) );
+                    VECTOR2I     prev = a;
+
+                    for( int i = 1; i <= n; i++ )
+                    {
+                        const double   t = f0 + fsw * i / n;
+                        const VECTOR2I q = i == n ? b
+                                                  : iuV( fp::V{ centre.x + radius * std::cos( t ),
+                                                                centre.y + radius * std::sin( t ) } );
+                        line( prev, q );
+                        prev = q;
+                    }
+
                     continue;
                 }
 
