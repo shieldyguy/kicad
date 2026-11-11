@@ -20,6 +20,8 @@
 #ifndef PCB_ROUTE_FIELD_H
 #define PCB_ROUTE_FIELD_H
 
+#include <functional>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -28,9 +30,20 @@
 #include <pcb_generator.h>
 #include <router/field_def.h>
 
+class FIELD_WORKER;
 struct FIELD_METERS;
 struct FIELD_RESULT;
 struct FIELD_SCENE;
+
+
+/// A field's plan again, prepared on the UI thread: the description with its snaps followed,
+/// the board's scene, and the board's signature it is for.
+struct FIELD_REPLAN
+{
+    FIELD_DEF                    m_def;
+    std::shared_ptr<FIELD_SCENE> m_scene;
+    std::string                  m_signature;
+};
 
 
 /**
@@ -135,6 +148,13 @@ public:
      */
     bool Replan( BOARD* aBoard, std::vector<BOARD_ITEM*>& aNew, wxString& aWhy );
 
+    /// Replan() in its three parts: prepare (UI thread: the board read), plan (any thread:
+    /// FIELD_WORKER), take (UI thread: the copper made).  False (aWhy) when nothing can be
+    /// planned or the plan is worse.
+    bool PrepareReplan( BOARD* aBoard, FIELD_REPLAN& aOut, wxString& aWhy ) const;
+    bool TakeReplan( BOARD* aBoard, const FIELD_REPLAN& aPrep, const FIELD_RESULT& aResult,
+                     std::vector<BOARD_ITEM*>& aNew, wxString& aWhy );
+
     /// A digest of copper: every track's and via's net, layers and geometry, sorted.
     static std::string CopperDigest( const std::vector<BOARD_ITEM*>& aItems );
 
@@ -185,6 +205,59 @@ private:
     // An Update's new copper, until EditFinish() puts it in place
     std::vector<BOARD_ITEM*> m_pending;
     bool                     m_pendingValid = false;
+};
+
+
+
+/**
+ * Plans fields again off the UI thread, after a snapped part moved or pads' nets changed (the
+ * generator tool's check): the scene is read from the board at once, the plan made on a worker
+ * thread (one per field, the newest request wins), and the copper put in on the UI thread when
+ * the plan comes back, if the board is still as it was planned for.  The canvas does not
+ * freeze while a field plans.
+ */
+class FIELD_REPLANNER
+{
+public:
+    /// Runs on the worker thread when a field's plan is done: hand it to the UI thread.
+    using DONE = std::function<void( const KIID& aField )>;
+
+    FIELD_REPLANNER();
+    ~FIELD_REPLANNER();
+
+    void SetDone( DONE aDone ) { m_done = std::move( aDone ); }
+
+    /// Plan aField again against aBoard as it is.  False (aWhy) when there is nothing to plan.
+    bool Request( BOARD* aBoard, PCB_ROUTE_FIELD* aField, wxString& aWhy );
+
+    /// A request for aField is waiting or being planned.
+    bool Pending( const KIID& aField ) const;
+
+    /// The newest request's plan for aField is back, and the board is still as it was asked
+    /// for (Take() would take it).
+    bool Fresh( BOARD* aBoard, const PCB_ROUTE_FIELD* aField ) const;
+
+    /**
+     * The plan for aField came back (UI thread).  The board changed since it was asked for:
+     * false, nothing taken (aStale; ask again).  Else the new copper in aNew (aField's
+     * description and numbers taken), or false and aWhy (worse, or the planner stopped).
+     */
+    bool Take( BOARD* aBoard, PCB_ROUTE_FIELD* aField, std::vector<BOARD_ITEM*>& aNew,
+               wxString& aWhy, bool& aStale );
+
+    /// Block until aField's plan is done (tests).
+    void Wait( const KIID& aField );
+
+private:
+    struct JOB
+    {
+        std::unique_ptr<FIELD_WORKER> m_worker;
+        FIELD_REPLAN                  m_prep;
+        uint64_t                      m_asked = 0;
+    };
+
+    std::map<KIID, JOB> m_jobs;
+    DONE                m_done;
 };
 
 #endif // PCB_ROUTE_FIELD_H

@@ -108,38 +108,93 @@ void FIELD_OVERLAY::ViewDraw( int aLayer, VIEW* aView ) const
     for( const RING& ring : m_rings )
         gal->DrawCircle( ring.m_pos, std::max<double>( ring.m_radius, 10 * px ) );
 
-    // The shape: the stroke's curve and its clicked points, bold
-    gal->SetStrokeColor( aux );
-    gal->SetLineWidth( 2.5 * px );
+    // The bands: their nets' lanes, a tight bundle
+    if( !m_bandLanes.empty() )
+    {
+        const COLOR4D c = laneColor.WithAlpha( m_stale ? 0.45 : 0.85 );
 
-    if( m_shape.size() >= 2 )
-        gal->DrawPolyline( m_shape );
+        gal->SetIsFill( true );
+        gal->SetFillColor( c );
+        gal->SetStrokeColor( c );
+
+        for( const std::vector<VECTOR2D>& lane : m_bandLanes )
+        {
+            if( lane.size() >= 2 )
+                gal->DrawSegmentChain( lane, std::max( m_bandWidth, 1.5 * px ) );
+        }
+
+        gal->SetIsFill( false );
+    }
+
+    // Saddles: where two shapes' lanes meet, a small diamond
+    gal->SetLineWidth( 1.5 * px );
+    gal->SetStrokeColor( aux.WithAlpha( 0.7 ) );
+
+    for( const VECTOR2I& s : m_saddles )
+    {
+        const double r = 5 * px;
+        const VECTOR2D c( s );
+
+        gal->DrawLine( c + VECTOR2D( -r, 0 ), c + VECTOR2D( 0, -r ) );
+        gal->DrawLine( c + VECTOR2D( 0, -r ), c + VECTOR2D( r, 0 ) );
+        gal->DrawLine( c + VECTOR2D( r, 0 ), c + VECTOR2D( 0, r ) );
+        gal->DrawLine( c + VECTOR2D( 0, r ), c + VECTOR2D( -r, 0 ) );
+    }
+
+    // The shapes: the strokes' curves (the selected one bolder) and their clicked points
+    for( int k = 0; k < (int) m_curves.size(); k++ )
+    {
+        if( m_curves[k].size() < 2 )
+            continue;
+
+        gal->SetStrokeColor( k == m_selectedCurve ? aux : aux.WithAlpha( 0.8 ) );
+        gal->SetLineWidth( ( k == m_selectedCurve ? 3.5 : 2.5 ) * px );
+        gal->DrawPolyline( m_curves[k] );
+    }
 
     gal->SetLineWidth( 1 * px );
     gal->SetStrokeColor( aux.WithAlpha( 0.5 ) );
 
-    for( size_t k = 1; k < m_polyline.size(); k++ )
-        gal->DrawLine( m_polyline[k - 1], m_polyline[k] );
-
-    if( m_rubber && !m_polyline.empty() )
+    for( const std::vector<VECTOR2I>& poly : m_polylines )
     {
-        gal->SetLineWidth( 1.5 * px );
-        gal->DrawLine( m_polyline.back(), *m_rubber );
+        for( size_t k = 1; k < poly.size(); k++ )
+            gal->DrawLine( poly[k - 1], poly[k] );
     }
 
-    // Handles: squares, filled when snapped to a part, bigger under the cursor
+    if( m_rubber && m_rubberFrom )
+    {
+        gal->SetLineWidth( 1.5 * px );
+        gal->DrawLine( *m_rubberFrom, *m_rubber );
+    }
+
+    // Handles: hubs round, stroke points square; filled when snapped to a part, bigger under
+    // the cursor, ringed when their shape is selected
     for( const HANDLE& h : m_handles )
     {
         const double half = ( h.m_hover ? 7 : 5 ) * px;
-        const VECTOR2D a( h.m_pos.x - half, h.m_pos.y - half );
-        const VECTOR2D b( h.m_pos.x + half, h.m_pos.y + half );
 
         gal->SetIsFill( h.m_snapped );
         gal->SetFillColor( aux );
         gal->SetIsStroke( true );
         gal->SetStrokeColor( aux );
         gal->SetLineWidth( 1.5 * px );
-        gal->DrawRectangle( a, b );
+
+        if( h.m_hub )
+        {
+            gal->DrawCircle( h.m_pos, half * 1.2 );
+        }
+        else
+        {
+            gal->DrawRectangle( VECTOR2D( h.m_pos.x - half, h.m_pos.y - half ),
+                                VECTOR2D( h.m_pos.x + half, h.m_pos.y + half ) );
+        }
+
+        if( h.m_selected )
+        {
+            gal->SetIsFill( false );
+            gal->SetStrokeColor( magenta.WithAlpha( 0.8 ) );
+            gal->DrawCircle( h.m_pos, half * 2.2 );
+        }
     }
 
     if( !m_label.IsEmpty() )

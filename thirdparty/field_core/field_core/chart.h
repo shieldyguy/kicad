@@ -114,5 +114,9 @@ ChartSpec chart_spec_from_json(const js::Value &j);
 // Catmull-Rom through ctrl (Python's construction), fitted with biarcs to tol
 Curve catmull_biarcs(const std::vector<V> &ctrl, double tol);
 Curve polyline_fillet(const std::vector<V> &pts, double radius);
+// the nearest point of piece i of a curve (-1 and n: the rays past its ends): distance and arclength
+void near_piece(const Curve &C, int i, V q, double &d, double &s);
+// two arcs, G1, from (P0, T0) to (P1, T1) (the equal-tangent biarc); false if there is none
+bool biarc(V P0, V T0, V P1, V T1, std::vector<Prim> &out);
 
 }  // namespace fp

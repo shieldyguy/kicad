@@ -19,12 +19,16 @@
 
 #include "route_field_tool.h"
 
+#include <cctype>
+
 #include <board.h>
 #include <board_commit.h>
 #include <footprint.h>
 #include <pad.h>
 #include <pcb_edit_frame.h>
 #include <pcb_painter.h>
+#include <project.h>
+#include <project/project_file.h>
 #include <tool/actions.h>
 #include <tool/tool_manager.h>
 #include <tools/pcb_actions.h>
@@ -37,6 +41,7 @@
 
 #include "field_overlay.h"
 #include "field_panel.h"
+#include "field_settings.h"
 #include "field_worker.h"
 
 
@@ -51,6 +56,14 @@ static const TOOL_ACTION ACT_EditField( TOOL_ACTION_ARGS()
 static const TOOL_ACTION ACT_FieldRoute( TOOL_ACTION_ARGS()
         .Name( "pcbnew.RouteField.Route" )
         .Scope( AS_GLOBAL ) );
+
+
+/// The tool's keys: none of them is a board editor hotkey (H, P, B, O, ... are), so they reach
+/// the tool as plain key presses.
+static constexpr int KEY_HUB = 'C';
+static constexpr int KEY_PEN = 'I';
+static constexpr int KEY_ROUND = 'S';
+static constexpr int KEY_BAND = 'J';
 
 
 ROUTE_FIELD_TOOL::ROUTE_FIELD_TOOL() :
@@ -79,9 +92,12 @@ void ROUTE_FIELD_TOOL::Reset( RESET_REASON aReason )
     {
         // Another board: nothing of this one's field is kept
         m_def = FIELD_DEF();
+        m_editor.Clear();
         m_scene.reset();
         m_result.reset();
         m_meters.reset();
+        m_hidden.clear();
+        m_projectSettings.reset();
     }
 }
 
@@ -117,6 +133,29 @@ int ROUTE_FIELD_TOOL::EditField( const TOOL_EVENT& aEvent )
 }
 
 
+FIELD_PROJECT_SETTINGS* ROUTE_FIELD_TOOL::projectSettings()
+{
+    if( !frame() )
+        return nullptr;
+
+    JSON_SETTINGS* file = &frame()->Prj().GetProjectFile();
+
+    // Attached to the project file in use; a project file that went released it
+    if( !m_projectSettings || m_projectSettings->GetParent() != file )
+        m_projectSettings = std::make_unique<FIELD_PROJECT_SETTINGS>( file );
+
+    return m_projectSettings.get();
+}
+
+
+void ROUTE_FIELD_TOOL::keepSettings()
+{
+    // Written with the project file (saving the board saves it)
+    if( FIELD_PROJECT_SETTINGS* kept = projectSettings() )
+        kept->TakeFrom( m_def );
+}
+
+
 // ---- Planning ----
 
 
@@ -129,26 +168,31 @@ void ROUTE_FIELD_TOOL::sceneChanged()
 
     FieldBuildScene( board(), m_def, field ? field->CopperIds() : std::set<KIID>(), *scene );
     m_scene = scene;
+
+    // Copper committed or undone comes and goes: what the field owns now is hidden
+    hideCopper( true );
     shapeChanged();
 }
 
 
-void ROUTE_FIELD_TOOL::shapeChanged()
+void ROUTE_FIELD_TOOL::shapeChanged( bool aPlan )
 {
     m_families = FIELD_FAMILIES();
+    m_shapes = FIELD_SHAPES();
 
-    fp::ChartSpec chart;
-
-    if( m_scene && m_scene->m_layers.Ok() && FieldChart( m_def, chart ) )
+    if( m_scene && m_scene->m_layers.Ok()
+        && FieldShapes( m_def, m_shapes, nullptr, board(), m_scene.get() ) )
     {
-        const fp::Rules& r = m_scene->m_scene.rules;
-        m_families = FieldFamilies( chart, board()->GetBoardEdgesBoundingBox(),
-                                    r.track + r.clearance );
+        m_families = FieldFamilies( m_shapes, board()->GetBoardEdgesBoundingBox(),
+                                    m_scene->m_scene.rules, &m_scene->m_scene.pads );
     }
 
-    submit();
+    if( aPlan )
+        submit();
+
     updateOverlay();
     updatePanel();
+    showShape();
 }
 
 
@@ -157,14 +201,7 @@ void ROUTE_FIELD_TOOL::submit()
     if( !m_scene || !m_worker )
         return;
 
-    // The chart as the definition has it now (the scene was built with the shape then)
-    fp::ChartSpec chart;
-    wxString      why;
-
-    if( !FieldChart( m_def, chart, &why ) )
-        return;
-
-    // A scene whose shape was missing when it was built: build it again (cheap)
+    // A scene whose shapes were missing when it was built: build it again (cheap)
     if( !m_scene->m_why.IsEmpty() )
     {
         PCB_ROUTE_FIELD* field = boardField();
@@ -180,7 +217,14 @@ void ROUTE_FIELD_TOOL::submit()
         m_scene = scene;
     }
 
-    m_asked = m_worker->Submit( m_scene, chart );
+    // The shapes as the definition has them now (the scene was built with them as they were)
+    FIELD_SHAPES shapes;
+
+    if( !FieldShapes( m_def, shapes, nullptr, board(), m_scene.get() ) )
+        return;
+
+    m_shapes = shapes;
+    m_asked = m_worker->Submit( m_scene, shapes );
 }
 
 
@@ -196,7 +240,7 @@ void ROUTE_FIELD_TOOL::planned( std::shared_ptr<FIELD_RESULT> aResult )
     m_result = aResult;
 
     if( aResult->Ok() )
-        m_meters = FieldMeters( aResult->m_plan, *aResult->m_scene, board() );
+        m_meters = FieldMeters( aResult->m_plan, *aResult->m_scene, board(), &aResult->m_shapes );
     else
         m_meters.reset();
 
@@ -208,6 +252,30 @@ void ROUTE_FIELD_TOOL::planned( std::shared_ptr<FIELD_RESULT> aResult )
 // ---- Showing ----
 
 
+void ROUTE_FIELD_TOOL::hideCopper( bool aHide )
+{
+    // What was hidden comes back first (some of it may be gone: undone, replaced)
+    for( const KIID& id : m_hidden )
+    {
+        if( BOARD_ITEM* item = board()->ResolveItem( id, true ) )
+            view()->Hide( item, false );
+    }
+
+    m_hidden.clear();
+
+    PCB_ROUTE_FIELD* field = boardField();
+
+    if( !aHide || !field )
+        return;
+
+    for( BOARD_ITEM* item : field->Copper() )
+    {
+        view()->Hide( item, true );
+        m_hidden.push_back( item->m_Uuid );
+    }
+}
+
+
 void ROUTE_FIELD_TOOL::updateOverlay()
 {
     if( !m_overlay )
@@ -217,36 +285,80 @@ void ROUTE_FIELD_TOOL::updateOverlay()
 
     o.m_lanes = m_families.m_lanes;
     o.m_hops = m_families.m_hops;
-    o.m_shape = m_families.m_shape;
-    o.m_polyline.clear();
+    o.m_curves = m_families.m_curves;
+
+    if( !m_families.m_shape.empty() )
+        o.m_curves.push_back( m_families.m_shape );
+
+    o.m_saddles = m_families.m_saddles;
+    o.m_bandLanes.clear();
+
+    for( const FIELD_FAMILIES::BAND_LANE& lane : m_families.m_bandLanes )
+        o.m_bandLanes.push_back( lane.m_pts );
+
+    o.m_polylines.clear();
     o.m_handles.clear();
     o.m_rubber.reset();
+    o.m_rubberFrom.reset();
+    o.m_selectedCurve = -1;
 
     if( m_scene && m_scene->m_layers.Ok() )
     {
         o.m_laneLayer = m_scene->m_layers.m_layer[FIELD_LANE];
         o.m_hopLayer = m_scene->m_layers.m_layer[FIELD_HOP];
+        o.m_bandWidth = pcbIUScale.mmToIU( m_scene->m_scene.rules.track );
     }
+
+    int curve = 0;
 
     for( int s = 0; s < (int) m_def.m_shapes.size(); s++ )
     {
         const FIELD_SHAPE& shape = m_def.m_shapes[s];
+        const bool         selected = s == m_editor.Selected();
 
         if( shape.m_kind == FIELD_SHAPE::KIND::STROKE )
-            o.m_polyline = shape.m_points;
+        {
+            o.m_polylines.push_back( shape.m_points );
+
+            // The curves come in the shapes' order, complete strokes only
+            if( shape.Complete() && m_shapes.m_field )
+            {
+                if( selected )
+                    o.m_selectedCurve = curve;
+
+                curve++;
+            }
+            else if( selected && !m_shapes.m_field )
+            {
+                o.m_selectedCurve = 0;
+            }
+        }
 
         for( int i = 0; i < (int) shape.m_points.size(); i++ )
         {
+            // A tail's first point is its hub's handle
+            if( i == 0 && shape.IsTail() )
+                continue;
+
             FIELD_OVERLAY::HANDLE h;
             h.m_pos = shape.m_points[i];
             h.m_snapped = shape.m_snaps.count( i ) > 0;
             h.m_hover = m_hover && m_hover->first == s && m_hover->second == i;
+            h.m_selected = selected;
+            h.m_hub = shape.IsHub();
             o.m_handles.push_back( h );
         }
     }
 
     if( m_editor.Drawing() )
+    {
+        const FIELD_SHAPE& stroke = m_def.m_shapes[m_editor.DrawingShape()];
+
         o.m_rubber = m_editor.Hover();
+
+        if( !stroke.m_points.empty() )
+            o.m_rubberFrom = stroke.m_points.back();
+    }
 
     // The plan come back: its copper, dots and problem pads
     o.m_copper.clear();
@@ -304,7 +416,7 @@ void ROUTE_FIELD_TOOL::updateOverlay()
         }
     }
 
-    // The words by the shape
+    // The words by the first shape
     o.m_label.clear();
 
     if( const FIELD_SHAPE* shape = m_def.Planned() )
@@ -313,6 +425,8 @@ void ROUTE_FIELD_TOOL::updateOverlay()
 
         if( m_scene && !m_scene->m_why.IsEmpty() )
             o.m_label = m_scene->m_why;
+        else if( !m_families.m_why.IsEmpty() )
+            o.m_label = m_families.m_why;
         else if( o.m_stale )
             o.m_label = _( "planning..." );
         else if( m_meters )
@@ -336,21 +450,97 @@ void ROUTE_FIELD_TOOL::updatePanel()
         return;
 
     wxString status;
+    wxString keys = wxString::Format( _( "Hub %c, pen %c; S round or open ends, J band." ),
+                                      KEY_HUB, KEY_PEN );
 
     if( m_scene && !m_scene->m_why.IsEmpty() )
         status = m_scene->m_why;
+    else if( m_editor.Drawing() )
+        status = _( "Click points; double-click or Enter ends the stroke (on a hub's handle it "
+                    "becomes its tail; on a part it snaps to it).  Esc ends it." );
     else if( !m_def.Planned() )
-        status = m_tool == 0 ? _( "Click a part or empty space to drop a hub." )
-                             : _( "Click points for a stroke; double-click or Enter ends it." );
+        status = ( m_tool == 0 ? _( "Click a part or empty space to drop a hub." )
+                               : _( "Click points for a stroke (start on a hub's handle for a "
+                                    "tail); double-click or Enter ends it." ) )
+                 + wxS( "  " ) + keys;
     else if( m_result && !m_result->Ok() )
         status = wxString::Format( _( "The planner stopped: %s" ),
                                    wxString::FromUTF8( m_result->m_error ) );
     else if( m_worker && ( !m_result || m_asked > m_result->m_id ) )
         status = _( "Planning..." );
     else
-        status = _( "Planned.  Enter or Route puts it on the board." );
+        status = _( "Planned.  Enter or Route puts it on the board." ) + wxS( "  " ) + keys;
 
     ef->GetFieldPanel()->ShowMeters( m_meters ? &*m_meters : nullptr, m_scene.get(), status );
+
+    if( frame() )
+        frame()->SetStatusText( status );
+}
+
+
+void ROUTE_FIELD_TOOL::showShape()
+{
+    PCB_EDIT_FRAME* ef = editFrame();
+
+    if( !ef || !ef->GetFieldPanel() )
+        return;
+
+    const int k = m_editor.Selected();
+
+    if( k < 0 || k >= (int) m_def.m_shapes.size() )
+    {
+        ef->GetFieldPanel()->ShowShape( nullptr, wxEmptyString );
+        return;
+    }
+
+    const FIELD_SHAPE& shape = m_def.m_shapes[k];
+    wxString           words;
+
+    auto partOf = [&]( const FIELD_SNAP& aSnap )
+                  {
+                      const FOOTPRINT* foot = FieldSnapFootprint( board(), aSnap );
+                      return foot ? foot->GetReference() : aSnap.m_reference;
+                  };
+
+    if( shape.IsHub() )
+    {
+        words = shape.m_snaps.empty()
+                        ? wxString::Format( _( "Hub %s" ), shape.m_id )
+                        : wxString::Format( _( "Hub %s on %s" ), shape.m_id,
+                                            partOf( shape.m_snaps.begin()->second ) );
+    }
+    else
+    {
+        words = shape.IsTail() ? wxString::Format( _( "Stroke %s: a tail of %s" ), shape.m_id,
+                                                   shape.m_from )
+                               : wxString::Format( _( "Stroke %s" ), shape.m_id );
+
+        if( const FIELD_SNAP* end = shape.EndSnap() )
+            words += wxString::Format( _( ", ending on %s" ), partOf( *end ) );
+
+        words += wxString::Format( _( "; %s start, %s end" ),
+                                   shape.IsTail() || shape.m_roundStart ? _( "round" ) : _( "open" ),
+                                   shape.m_roundEnd ? _( "round" ) : _( "open" ) );
+
+        if( shape.m_band )
+        {
+            int nets = 0;
+
+            for( const fp::BandReport& b : m_families.m_bands )
+            {
+                if( b.band == std::string( shape.m_id.ToUTF8() ) )
+                    nets = b.lanes;
+            }
+
+            words += wxString::Format( _( "; a band of %d nets" ), nets );
+        }
+        else if( shape.CanBand() )
+        {
+            words += _( "; J makes it a band" );
+        }
+    }
+
+    ef->GetFieldPanel()->ShowShape( &shape, words );
 }
 
 
@@ -392,6 +582,7 @@ void ROUTE_FIELD_TOOL::connectPanel()
                     return;
 
                 m_def.m_settings = st;
+                keepSettings();
                 sceneChanged();
             };
 
@@ -412,7 +603,6 @@ void ROUTE_FIELD_TOOL::connectPanel()
                     return;
 
                 m_editor.Clear();
-                m_beforePen.reset();
                 m_hover.reset();
                 m_result.reset();
                 m_meters.reset();
@@ -421,8 +611,42 @@ void ROUTE_FIELD_TOOL::connectPanel()
 
     events.m_zoomTo = [this]( const BOX2I& aBox ) { zoomTo( aBox ); };
 
+    // The blend: the overlay follows the dial, the plan follows when it is let go
+    events.m_blend =
+            [this]( double aMm, bool aFinal )
+            {
+                if( !m_running )
+                    return;
+
+                m_def.m_blend = aMm;
+                shapeChanged( aFinal );
+
+                if( aFinal )
+                    keepSettings();
+            };
+
+    events.m_shapeChanged =
+            [this, panel]()
+            {
+                const int k = m_editor.Selected();
+
+                if( !m_running || k < 0 || k >= (int) m_def.m_shapes.size() )
+                    return;
+
+                FIELD_SHAPE shape = m_def.m_shapes[k];
+                panel->ReadShape( shape );
+
+                if( shape == m_def.m_shapes[k] )
+                    return;
+
+                m_def.m_shapes[k] = shape;
+                m_def.Tidy();
+                shapeChanged();
+            };
+
     panel->SetEvents( events );
     panel->ShowSettings( m_def.m_settings, board(), m_tool );
+    panel->ShowBlend( m_def.m_blend );
 }
 
 
@@ -465,10 +689,14 @@ bool ROUTE_FIELD_TOOL::route()
 
     planned( result );
 
-    const FIELD_METERS       meters = FieldMeters( result->m_plan, *result->m_scene, board() );
+    const FIELD_METERS       meters = FieldMeters( result->m_plan, *result->m_scene, board(),
+                                                   &result->m_shapes );
     std::vector<BOARD_ITEM*> made = FieldMakeCopper( result->m_plan, *result->m_scene, board() );
     PCB_ROUTE_FIELD*         field = boardField();
     BOARD_COMMIT             commit( this );
+
+    // The old copper comes back into view before it goes (the commit takes it off the view)
+    hideCopper( false );
 
     if( field )
     {
@@ -500,6 +728,10 @@ bool ROUTE_FIELD_TOOL::route()
 
     field->TakeBuilt( meters, digest, board() );
     commit.Push( _( "Route Field" ) );
+    keepSettings();
+
+    // Still editing: the new copper hides behind the overlay too
+    hideCopper( true );
 
     frame()->ShowInfoBarMsg( wxString::Format( _( "Route Field: %d of %d connections, %d tracks "
                                                   "and %d vias on the board." ),
@@ -536,15 +768,24 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
     controls->ForceCursorPosition( false );
     ef->GetCanvas()->SetCurrentCursor( KICURSOR::PENCIL );
 
-    // The field as it was routed, or what was drawn last on this board
+    // The field as it was routed, or what was drawn last on this board; a new field starts
+    // from the settings the project kept
     if( aField )
+    {
         m_def = aField->Def();
+    }
+    else if( m_def.m_shapes.empty() )
+    {
+        if( FIELD_PROJECT_SETTINGS* kept = projectSettings(); kept && !kept->Empty() )
+            kept->ApplyTo( m_def );
+    }
 
+    m_editor.Clear();
+    m_editor.Select( m_def.m_shapes.empty() ? -1 : 0 );
     m_tool = m_def.Planned() && m_def.Planned()->m_kind == FIELD_SHAPE::KIND::STROKE ? 1 : 0;
     m_result.reset();
     m_meters.reset();
     m_hover.reset();
-    m_beforePen.reset();
 
     // The worker: its results reach the tool on the UI thread
     m_worker = std::make_unique<FIELD_WORKER>();
@@ -570,11 +811,9 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
 
     auto footprintAt = [&]( const VECTOR2I& aPos ) { return FieldFootprintAt( board(), aPos ); };
 
-    auto handleAt =
-            [&]( const VECTOR2I& aPos )
-            {
-                return m_editor.HitHandle( aPos, KiROUND( view()->ToWorld( 8.0 ) ) );
-            };
+    auto reach = [&]() { return KiROUND( view()->ToWorld( 8.0 ) ); };
+
+    auto handleAt = [&]( const VECTOR2I& aPos ) { return m_editor.HitHandle( aPos, reach() ); };
 
     auto setTool =
             [&]( int aTool )
@@ -590,26 +829,39 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
     auto finishPen =
             [&]( const VECTOR2I& aAt )
             {
-                if( !m_editor.PenFinish( footprintAt( aAt ) ) && m_beforePen )
-                    m_def = *m_beforePen;
-
-                m_beforePen.reset();
+                m_editor.PenFinish( footprintAt( aAt ) );
                 shapeChanged();
+            };
+
+    auto select =
+            [&]( int aShape )
+            {
+                m_editor.Select( aShape );
+                updateOverlay();
+                showShape();
             };
 
     while( TOOL_EVENT* evt = Wait() )
     {
         ef->GetCanvas()->SetCurrentCursor( KICURSOR::PENCIL );
+        m_editor.SetReach( reach() );
 
         const VECTOR2I pos = evt->HasPosition() ? VECTOR2I( evt->Position() )
                                                 : VECTOR2I( controls->GetCursorPosition() );
 
         if( evt->IsCancelInteractive() )
         {
-            // A stroke being drawn ends first (kept when it has two points); then the tool
+            // A stroke being drawn ends first (kept when it has two points); then the
+            // selection; then the tool
             if( m_editor.Drawing() )
             {
                 finishPen( pos );
+                continue;
+            }
+
+            if( m_editor.Selected() >= 0 )
+            {
+                select( -1 );
                 continue;
             }
 
@@ -654,19 +906,24 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
         }
         else if( evt->IsDrag( BUT_LEFT ) && !m_editor.Drawing() )
         {
-            std::optional<std::pair<int, int>> grab = handleAt( VECTOR2I( evt->DragOrigin() ) );
+            const VECTOR2I                     origin( evt->DragOrigin() );
+            std::optional<std::pair<int, int>> grab = handleAt( origin );
+            const int whole = grab ? -1 : m_editor.HitShape( origin, reach() );
 
-            if( !grab )
+            if( !grab && whole < 0 )
             {
                 evt->SetPassEvent();
                 continue;
             }
 
-            // Dragging a handle: the lanes and hops follow at once, a plan at every move
+            // Dragging a handle (or a whole stroke): the lanes and hops follow at once, a plan
+            // at every move
             const FIELD_DEF before = m_def;
             bool            cancelled = false;
+            VECTOR2I        last = origin;
 
             m_hover = grab;
+            select( grab ? grab->first : whole );
 
             while( TOOL_EVENT* drag = Wait() )
             {
@@ -680,12 +937,21 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
                 }
                 else if( drag->IsMouseUp( BUT_LEFT ) )
                 {
-                    m_editor.MovePoint( grab->first, grab->second, at, footprintAt( at ) );
+                    if( grab )
+                        m_editor.MovePoint( grab->first, grab->second, at, footprintAt( at ), true );
+                    else
+                        m_editor.MoveShape( whole, at - last );
+
                     break;
                 }
                 else if( drag->IsDrag( BUT_LEFT ) || drag->IsMotion() )
                 {
-                    m_editor.MovePoint( grab->first, grab->second, at, nullptr );
+                    if( grab )
+                        m_editor.MovePoint( grab->first, grab->second, at, nullptr, false );
+                    else
+                        m_editor.MoveShape( whole, at - last );
+
+                    last = at;
                     shapeChanged();
                 }
             }
@@ -710,22 +976,33 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
         }
         else if( evt->IsClick( BUT_LEFT ) )
         {
+            if( m_editor.Drawing() )
+            {
+                m_editor.PenClick( pos, nullptr );
+                shapeChanged( false );
+                continue;
+            }
+
+            // A click on a shape selects it (in pen mode a hub's handle starts a tail)
+            const int hit = m_editor.HitShape( pos, reach() );
+
+            if( hit >= 0 && !( m_tool == 1 && m_editor.HubAt( pos ) >= 0 ) )
+            {
+                select( hit );
+                continue;
+            }
+
             if( m_tool == 0 )
             {
-                if( handleAt( pos ) )
-                    continue;
-
                 m_editor.DropHub( pos, footprintAt( pos ) );
                 shapeChanged();
             }
             else
             {
-                if( !m_editor.Drawing() )
-                    m_beforePen = m_def;
-
-                // The first click on a part snaps that end to it
-                m_editor.PenClick( pos, m_editor.Drawing() ? nullptr : footprintAt( pos ) );
-                shapeChanged();
+                // The first click on a part snaps that end to it; on a hub's handle a tail
+                m_editor.PenClick( pos, footprintAt( pos ) );
+                m_editor.PenHover( pos );
+                shapeChanged( false );
             }
         }
         else if( evt->IsAction( &ACTIONS::cursorDblClick ) || evt->IsAction( &ACTIONS::finishInteractive ) )
@@ -739,15 +1016,16 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
         {
             if( m_editor.Drawing() )
             {
-                FIELD_SHAPE& stroke = m_def.m_shapes.front();
-
-                if( stroke.m_points.size() > 1 )
-                    stroke.m_points.pop_back();
+                m_editor.PenBack();
             }
             else if( m_hover )
             {
                 m_editor.DeletePoint( m_hover->first, m_hover->second );
                 m_hover.reset();
+            }
+            else if( evt->IsAction( &ACTIONS::doDelete ) && m_editor.Selected() >= 0 )
+            {
+                m_editor.DeleteShape( m_editor.Selected() );
             }
 
             shapeChanged();
@@ -756,10 +1034,46 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
         {
             const int key = evt->KeyCode();
 
-            if( key == 'H' || key == 'h' )
+            if( key == KEY_HUB || key == std::tolower( KEY_HUB ) )
+            {
                 setTool( 0 );
-            else if( key == 'P' || key == 'p' )
+            }
+            else if( key == KEY_PEN || key == std::tolower( KEY_PEN ) )
+            {
                 setTool( 1 );
+            }
+            else if( key == KEY_ROUND || key == std::tolower( KEY_ROUND ) )
+            {
+                // The end under the cursor, else both ends of the selected stroke
+                int shape = m_editor.Selected();
+                int end = -1;
+
+                if( m_hover && !m_def.m_shapes[m_hover->first].IsHub() )
+                {
+                    const int last = (int) m_def.m_shapes[m_hover->first].m_points.size() - 1;
+
+                    if( m_hover->second == 0 || m_hover->second == last )
+                    {
+                        shape = m_hover->first;
+                        end = m_hover->second == 0 ? 0 : 1;
+                    }
+                }
+
+                if( m_editor.ToggleRound( shape, end ) )
+                {
+                    m_editor.Select( shape );
+                    shapeChanged();
+                }
+            }
+            else if( key == KEY_BAND || key == std::tolower( KEY_BAND ) )
+            {
+                if( m_editor.ToggleBand( m_editor.Selected() ) )
+                    shapeChanged();
+                else
+                    frame()->ShowInfoBarMsg( _( "A band needs a tail (a stroke started on a "
+                                                "hub's handle) that ends on a part." ),
+                                             true );
+            }
             else if( key == WXK_RETURN || key == WXK_NUMPAD_ENTER )
             {
                 if( m_editor.Drawing() )
@@ -768,7 +1082,9 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
                     route();
             }
             else
+            {
                 evt->SetPassEvent();
+            }
         }
         else if( evt->IsClick( BUT_RIGHT ) )
         {
@@ -780,10 +1096,15 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
         }
     }
 
-    // Leaving: the overlay and pane go, the worker stops (a plan in progress finishes first)
+    // Leaving: a stroke being drawn ends, the copper shows again, the overlay and pane go,
+    // the worker stops (a plan in progress finishes first)
+    if( m_editor.Drawing() )
+        m_editor.PenFinish( nullptr );
+
     m_running = false;
     m_alive.reset();
     m_worker.reset();
+    hideCopper( false );
     view()->Remove( m_overlay.get() );
     m_overlay.reset();
     ef->ShowFieldPanel( false );

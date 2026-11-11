@@ -31,11 +31,12 @@
 
 /**
  * What Route Field draws over the whole board while it is active: some of the field's lanes
- * and hops (thin, faint, in their layers' colours), the drawn shape and its handles (filled
- * when snapped to a part), the pen's rubber band, the planned copper (faint, its layers'
- * colours), the dots (vias where pads reach the field), and problem pads ringed.  One line of
- * text by the shape says what the planner is doing.  Sizes that must read at any zoom are in
- * screen pixels.
+ * and hops (thin, faint, in their layers' colours), the drawn shapes and their handles (hubs
+ * round, stroke points square; filled when snapped to a part; the selected shape's brighter),
+ * the bands' lanes (a tight bundle in the lane layer's colour), saddles where two shapes meet,
+ * the pen's rubber band, the planned copper (faint, its layers' colours), the dots (vias where
+ * pads reach the field), and problem pads ringed.  One line of text by the first shape says
+ * what the planner is doing.  Sizes that must read at any zoom are in screen pixels.
  */
 class FIELD_OVERLAY : public EDA_ITEM
 {
@@ -45,6 +46,8 @@ public:
         VECTOR2I m_pos;
         bool     m_snapped = false;
         bool     m_hover = false;
+        bool     m_selected = false;   ///< Its shape is the selected one.
+        bool     m_hub = false;        ///< A hub (round), else a stroke's point (square).
     };
 
     struct TRACK
@@ -76,9 +79,14 @@ public:
     PCB_LAYER_ID                       m_hopLayer = B_Cu;
     std::vector<std::vector<VECTOR2D>> m_lanes;
     std::vector<std::vector<VECTOR2D>> m_hops;
-    std::vector<VECTOR2D>              m_shape;       ///< The stroke's curve.
-    std::vector<VECTOR2I>              m_polyline;    ///< The stroke's clicked points.
-    std::optional<VECTOR2I>            m_rubber;      ///< The pen's next point.
+    std::vector<std::vector<VECTOR2D>> m_curves;      ///< The strokes' curves.
+    int                                m_selectedCurve = -1;
+    std::vector<std::vector<VECTOR2I>> m_polylines;   ///< The strokes' clicked points.
+    std::vector<std::vector<VECTOR2D>> m_bandLanes;   ///< The bands' nets' lanes.
+    double                             m_bandWidth = 0;
+    std::vector<VECTOR2I>              m_saddles;
+    std::optional<VECTOR2I>            m_rubberFrom;  ///< The pen's last point ...
+    std::optional<VECTOR2I>            m_rubber;      ///< ... and its next.
     std::vector<HANDLE>                m_handles;
     std::vector<TRACK>                 m_copper;
     std::vector<VECTOR2I>              m_dots;

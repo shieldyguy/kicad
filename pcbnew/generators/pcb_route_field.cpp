@@ -256,32 +256,36 @@ void PCB_ROUTE_FIELD::TakeBuilt( const FIELD_METERS& aMeters, const std::string&
 }
 
 
-bool PCB_ROUTE_FIELD::Replan( BOARD* aBoard, std::vector<BOARD_ITEM*>& aNew, wxString& aWhy )
+bool PCB_ROUTE_FIELD::PrepareReplan( BOARD* aBoard, FIELD_REPLAN& aOut, wxString& aWhy ) const
 {
-    FIELD_DEF def = m_def;
-    def.FollowSnaps( aBoard );
+    aOut = FIELD_REPLAN();
+    aOut.m_def = m_def;
+    aOut.m_def.FollowSnaps( aBoard );
+    aOut.m_signature = Signature( aBoard );
+    aOut.m_scene = std::make_shared<FIELD_SCENE>();
 
-    auto scene = std::make_shared<FIELD_SCENE>();
-
-    if( !FieldBuildScene( aBoard, def, CopperIds(), *scene ) )
+    if( !FieldBuildScene( aBoard, aOut.m_def, CopperIds(), *aOut.m_scene ) )
     {
-        aWhy = scene->m_why;
+        aWhy = aOut.m_scene->m_why;
         return false;
     }
 
-    std::unique_ptr<fp::Planner>  planner;
-    std::string                   key;
-    std::shared_ptr<FIELD_RESULT> result = FIELD_WORKER::PlanNow( scene, scene->m_scene.chart,
-                                                                  planner, key );
+    return true;
+}
 
-    if( !result->Ok() )
+
+bool PCB_ROUTE_FIELD::TakeReplan( BOARD* aBoard, const FIELD_REPLAN& aPrep,
+                                  const FIELD_RESULT& aResult, std::vector<BOARD_ITEM*>& aNew,
+                                  wxString& aWhy )
+{
+    if( !aResult.Ok() )
     {
         aWhy = wxString::Format( _( "the planner stopped: %s" ),
-                                 wxString::FromUTF8( result->m_error ) );
+                                 wxString::FromUTF8( aResult.m_error ) );
         return false;
     }
 
-    FIELD_METERS meters = FieldMeters( result->m_plan, *scene, aBoard );
+    FIELD_METERS meters = FieldMeters( aResult.m_plan, *aPrep.m_scene, aBoard, &aResult.m_shapes );
 
     if( !Copper().empty() && FieldPlanWorse( meters, m_connections, m_needed, m_leftOut ) )
     {
@@ -293,14 +297,128 @@ bool PCB_ROUTE_FIELD::Replan( BOARD* aBoard, std::vector<BOARD_ITEM*>& aNew, wxS
         return false;
     }
 
-    aNew = FieldMakeCopper( result->m_plan, *scene, aBoard );
+    aNew = FieldMakeCopper( aResult.m_plan, *aPrep.m_scene, aBoard );
 
     char digest[24];
-    snprintf( digest, sizeof digest, "%016llx", (unsigned long long) result->m_plan.digest );
+    snprintf( digest, sizeof digest, "%016llx", (unsigned long long) aResult.m_plan.digest );
 
-    m_def = def;
+    m_def = aPrep.m_def;
     TakeBuilt( meters, digest, aBoard );
     return true;
+}
+
+
+bool PCB_ROUTE_FIELD::Replan( BOARD* aBoard, std::vector<BOARD_ITEM*>& aNew, wxString& aWhy )
+{
+    FIELD_REPLAN prep;
+
+    if( !PrepareReplan( aBoard, prep, aWhy ) )
+        return false;
+
+    std::unique_ptr<fp::Planner>  planner;
+    std::string                   key;
+    std::shared_ptr<FIELD_RESULT> result = FIELD_WORKER::PlanNow( prep.m_scene,
+                                                                  prep.m_scene->m_shapes,
+                                                                  planner, key );
+
+    return TakeReplan( aBoard, prep, *result, aNew, aWhy );
+}
+
+
+// ---- Planning again off the UI thread ----
+
+
+FIELD_REPLANNER::FIELD_REPLANNER() = default;
+
+
+FIELD_REPLANNER::~FIELD_REPLANNER()
+{
+    m_done = nullptr;
+
+    // Each worker joins its thread (a plan in progress finishes first)
+    for( auto& [id, job] : m_jobs )
+    {
+        if( job.m_worker )
+            job.m_worker->SetDone( nullptr );
+    }
+
+    m_jobs.clear();
+}
+
+
+bool FIELD_REPLANNER::Request( BOARD* aBoard, PCB_ROUTE_FIELD* aField, wxString& aWhy )
+{
+    FIELD_REPLAN prep;
+
+    if( !aField->PrepareReplan( aBoard, prep, aWhy ) )
+        return false;
+
+    const KIID id = aField->m_Uuid;
+    JOB&       job = m_jobs[id];
+
+    if( !job.m_worker )
+    {
+        job.m_worker = std::make_unique<FIELD_WORKER>();
+        job.m_worker->SetDone(
+                [this, id]( std::shared_ptr<FIELD_RESULT> )
+                {
+                    if( m_done )
+                        m_done( id );
+                } );
+    }
+
+    job.m_prep = prep;
+    job.m_asked = job.m_worker->Submit( prep.m_scene, prep.m_scene->m_shapes );
+    return true;
+}
+
+
+bool FIELD_REPLANNER::Pending( const KIID& aField ) const
+{
+    auto it = m_jobs.find( aField );
+    return it != m_jobs.end() && it->second.m_worker && it->second.m_worker->Busy();
+}
+
+
+void FIELD_REPLANNER::Wait( const KIID& aField )
+{
+    auto it = m_jobs.find( aField );
+
+    if( it != m_jobs.end() && it->second.m_worker )
+        it->second.m_worker->Wait( it->second.m_asked );
+}
+
+
+bool FIELD_REPLANNER::Fresh( BOARD* aBoard, const PCB_ROUTE_FIELD* aField ) const
+{
+    auto it = m_jobs.find( aField->m_Uuid );
+
+    if( it == m_jobs.end() || !it->second.m_worker || it->second.m_asked == 0 )
+        return false;
+
+    const JOB&                    job = it->second;
+    std::shared_ptr<FIELD_RESULT> result = job.m_worker->Latest();
+
+    // Not the newest request's plan (one is on its way), or the board moved on since
+    return result && result->m_id == job.m_asked
+           && aField->Signature( aBoard ) == job.m_prep.m_signature;
+}
+
+
+bool FIELD_REPLANNER::Take( BOARD* aBoard, PCB_ROUTE_FIELD* aField,
+                            std::vector<BOARD_ITEM*>& aNew, wxString& aWhy, bool& aStale )
+{
+    aStale = !Fresh( aBoard, aField );
+
+    if( aStale )
+        return false;
+
+    JOB&                          job = m_jobs.at( aField->m_Uuid );
+    std::shared_ptr<FIELD_RESULT> result = job.m_worker->Latest();
+
+    // Taken once
+    job.m_asked = 0;
+    return aField->TakeReplan( aBoard, job.m_prep, *result, aNew, aWhy );
 }
 
 

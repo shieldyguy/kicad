@@ -10,6 +10,7 @@
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include "band.h"
 #include "board.h"
 #include "field.h"
 #include "parts.h"
@@ -137,6 +138,21 @@ bool clip_convex(V P, V D, const std::vector<V> &poly, double &t0, double &t1) {
 
 // ============================================================================================ the field
 
+// a line against a line or an arc: where they cross
+static void spoke_x(const Prim &ray, const Prim &q, std::vector<V> &out) {
+    V d = ray.b - ray.a;
+    if (!q.arc) {
+        V e = q.b - q.a; double den = cross(d, e); if (std::fabs(den) < 1e-15) return;
+        V w = q.a - ray.a; double t = cross(w, e) / den, u = cross(w, d) / den;
+        if (t >= 0 && t <= 1 && u >= -1e-9 && u <= 1 + 1e-9) out.push_back(ray.a + d * t);
+        return;
+    }
+    V f = ray.a - q.c; double A = dot(d, d), B = dot(f, d), C = dot(f, f) - q.r * q.r, disc = B * B - A * C;
+    if (disc < 0) return;
+    double sq = std::sqrt(disc);
+    for (double t : {(-B - sq) / A, (-B + sq) / A}) if (t >= 0 && t <= 1) { V x = ray.a + d * t; if (q.has_dir(x - q.c)) out.push_back(x); }
+}
+
 struct Dot { double cost; V q; int pad; Path path; double w; };
 struct Access { V xy; int on = 0; int pad = -1; int dot = -1; double u = 0, v = 0, a = 0, b = 0; };
 struct Term {
@@ -149,14 +165,16 @@ struct TrackRec { int L; Path path; int net; double w; };
 struct ViaRec { V p; int net; int kind; };   // 0 dot 1 corner 2 power
 struct FanCand { V q; Path path; };
 struct Att {
-    double col = 0; V P; std::vector<V> vias, corners;
+    double col = 0, cu = 0; V P; std::vector<V> vias, corners;   // cu: the hop coordinate; col found later
     std::vector<std::tuple<int, Path, double>> trk;
     double cost = 0; int dot = -1; double r = NONE; bool has_r = false; int t = -1;
 };
 struct NetLog { double v = 0; int att = 0, of = 0, dog = 0, spines = 0; bool sw = false; };
 
 struct Field {
-    const Board *bd; const Chart *ch; const Options *opt; Consts K;
+    const Board *bd; const Grid *g; const Chart *ch; const Options *opt; Consts K;
+    std::map<int, const Grid *> pins; std::vector<int> pinned_order; bool pin_mode = false;
+    std::set<int> no_fan; std::map<int, std::vector<V>> ring_dot; std::map<int, V> pin_hub;   // a band net's hub: its spokes   // band nets: no fan (they take a dot on the ring of dots)   // band nets: each on its own lane
     Index st;
     std::vector<ViaRec> vias;
     std::vector<std::vector<std::pair<V, int>>> vgrid, rvias; Box vbb; int vnx = 0, vny = 0;
@@ -191,7 +209,7 @@ struct Field {
 
     // -- set up (Field.__init__)
     void init(const Board &b, const Options &o, const Consts &k, const std::vector<std::string> &mk, const Scene &sc) {
-        bd = &b; opt = &o; K = k; ch = nullptr;
+        bd = &b; opt = &o; K = k; ch = nullptr; g = nullptr;
         st.init(b.box.grown(2.0), 1.0);
         for (auto &p : b.pads) {
             if (p.tht) for (int L = 0; L < NLAYERS; ++L) st.add(L, p.shape, p.net);
@@ -506,7 +524,7 @@ struct Field {
         std::vector<std::tuple<std::string, int, int>> keys; std::map<std::tuple<std::string, int, int>, std::vector<int>> sides;
         for (auto &[pi, net] : need_list) {
             const Pad &p = pad(pi);
-            if (p.tht || p.elong < 1.5 || 2 * p.side > 0.45 || marked.count(net)) continue;
+            if (p.tht || p.elong < 1.5 || 2 * p.side > 0.45 || marked.count(net) || no_fan.count(net)) continue;
             int ang = (int)dm::pymod(dm::pyround(dm::degrees(dm::atan2(p.ax.y, p.ax.x))), 360);
             double proj = (p.x - p.fx) * p.ax.x + (p.y - p.fy) * p.ax.y;
             auto key = std::make_tuple(p.ref, ang, (int)dm::pyround(proj / 0.1));
@@ -541,6 +559,13 @@ struct Field {
         std::vector<Dot> out;
         for (int pi : pads) {
             const Pad &p = pad(pi); double w = stub_w(net, &p); V c = p.c();
+            auto rd = ring_dot.find(pi);
+            if (rd != ring_dot.end()) for (V q : rd->second) {   // its dot on the ring of dots, first
+                Path pts; double rr;
+                bool vo = via_ok(q, net, pi), lo = vo && leave_ok(p, q, net, w, pts, rr);
+                if (getenv("FIELD_DEBUG")) fprintf(stderr, "ring dot %s (%.2f,%.2f): via %d leave %d\n", bd->net_names[net].c_str(), q.x, q.y, (int)vo, (int)lo);
+                if (lo) out.push_back({pts.length() - 2.0, q, pi, pts, w});
+            }
             auto fi = fans.find(pi);
             if (fi != fans.end())
                 for (auto &fc : fi->second)
@@ -664,12 +689,24 @@ struct Field {
     }
 
     // -- step 3: the plan
+    // the planner's two views of the grid: spines on lanes with hops across (sw false), or spines on hops with
+    // lanes across (sw true).  a is along the spine, b across it.
     struct View {
-        const Chart *ch; bool sw;
+        const Grid *g; bool sw;
         void ab(double u, double v, double &a, double &b) const { if (sw) { a = v; b = u; } else { a = u; b = v; } }
-        V inv(double a, double b) const { return sw ? ch->inv(b, a) : ch->inv(a, b); }
-        Path along(double a0, double a1, double b) const { return sw ? Path::seg(ch->inv(b, a0), ch->inv(b, a1)) : ch->lane(a0, a1, b); }
-        Path across(double a, double b0, double b1) const { return sw ? ch->lane(b0, b1, a) : Path::seg(ch->inv(a, b0), ch->inv(a, b1)); }
+        bool pt(double a, double b, V &p) const { return sw ? g->inv(b, a, p) : g->inv(a, b, p); }
+        double col(double a, double b) const { return sw ? a : g->col(a, b); }   // where on the spine's line
+        bool hopseg(double u, double v0, double v1, Path &o) const {
+            V p0, p1; if (!g->inv(u, v0, p0) || !g->inv(u, v1, p1)) return false; o = Path::seg(p0, p1); return true;
+        }
+        bool along(double c0, double c1, double b, Path &o) const { return sw ? hopseg(b, c0, c1, o) : g->lane(c0, c1, b, o); }
+        bool jog(double a, double a2, double b, Path &o) const { return sw ? hopseg(b, a, a2, o) : g->jog(a, a2, b, o); }
+        // from an access at (a, b0) across to the spine's line at b1 (the access point replaces the start)
+        bool across(V from, double a, double b0, double b1, Path &o) const {
+            if (sw) return g->lane_short(g->col(b0, a), g->col(b1, a), a, o);
+            if (g->hop_from_access()) { V p1; if (!g->inv(a, b1, p1)) return false; o = Path::seg(from, p1); return true; }
+            return hopseg(a, b0, b1, o);
+        }
     };
 
     std::vector<Access> tree_access(int net) const {
@@ -689,10 +726,19 @@ struct Field {
             t.dots = dot_cands(t.pads, net);
             for (size_t i = 0; i < t.dots.size(); ++i) { Access a; a.xy = t.dots[i].q; a.on = 7; a.dot = (int)i; t.use.push_back(a); }
         }
-        for (auto &a : t.use) ch->fwd(a.xy, a.u, a.v);
+        for (auto &a : t.use) g->fwd(a.xy, a.u, a.v);
     }
 
     int plan_net(int net) {
+        auto pi = pins.find(net);
+        if (pi != pins.end()) {   // a band net: its spine is its own pinned lane
+            const Grid *g0 = g; g = pi->second; pin_mode = true;
+            int got = plan_net_(net);
+            g = g0; pin_mode = false; return got;
+        }
+        return plan_net_(net);
+    }
+    int plan_net_(int net) {
         auto &T = terms[net];
         for (auto &t : T) refresh_use(t, net);
         std::vector<Term *> live; for (auto &t : T) if (!t.use.empty()) live.push_back(&t);
@@ -707,7 +753,7 @@ struct Field {
                     for (Term *t : rest) refresh_use(*t, net);
                     std::vector<Term *> rest2; for (Term *t : rest) if (!t->use.empty()) rest2.push_back(t);
                     Term T0; T0.use = tree_access(net); T0.tree = true;
-                    for (auto &a : T0.use) ch->fwd(a.xy, a.u, a.v);
+                    for (auto &a : T0.use) g->fwd(a.xy, a.u, a.v);
                     if (rest2.empty() || T0.use.empty()) break;
                     std::vector<Term *> all = {&T0}; for (Term *t : rest2) all.push_back(t);
                     auto r2 = spine(net, all, &T0);
@@ -722,7 +768,7 @@ struct Field {
     }
 
     std::vector<Term *> spine(int net, std::vector<Term *> &terms_, Term *must) {
-        double w = wid(net); double per = ch->periodic;
+        double w = wid(net); double per = g->periodic;
         if (per > 0) {
             std::vector<double> us; for (Term *t : terms_) us.push_back(dm::pymod(t->use[0].u, per));
             std::stable_sort(us.begin(), us.end());
@@ -735,23 +781,33 @@ struct Field {
             for (Term *t : terms_) for (auto &a : t->use) a.u = ref + dm::pymod(a.u - ref, per);
         }
         jmemo.clear(); hmemo.clear();
-        const double vmin = ch->has_vmin ? ch->vmin * ch->scale : -1e300;
+        const double vmin = ch && ch->has_vmin ? ch->vmin * ch->scale : -1e300; const double lmin = g->lane_min();
         struct BestS { int n = 0; double cost = 0, vt = 0; std::vector<Att> att; Path pts; bool sw = false; int TL = 0; bool set = false; } best;
-        std::vector<bool> sws = {false}; if (opt->either) sws.push_back(true);
+        std::vector<bool> sws = {false}; if (opt->either && !pin_mode) sws.push_back(true);
         for (bool sw : sws) {
-            View vw{ch, sw}; int TL = sw ? HOP : LANE, HL = sw ? LANE : HOP;
+            View vw{g, sw}; int TL = sw ? HOP : LANE, HL = sw ? LANE : HOP;
             for (Term *t : terms_) for (auto &a : t->use) vw.ab(a.u, a.v, a.a, a.b);
             std::vector<double> bs; double bmin = 1e300, bmax = -1e300;
             for (Term *t : terms_) for (auto &a : t->use) { bs.push_back(a.b); bmin = std::min(bmin, a.b); bmax = std::max(bmax, a.b); }
-            std::vector<double> cv; for (double b : bs) cv.push_back(round4(b));
-            for (double x : arange(bmin - 2.0, bmax + 2.0, K.PITCH * 0.75)) cv.push_back(x);
+            std::vector<double> cv; if (!pin_mode) for (double b : bs) cv.push_back(round4(b));
+            if (pin_mode) cv.push_back(0.0);
+            else if (ch || !sw) for (double x : arange(bmin - 2.0, bmax + 2.0, K.PITCH * 0.75)) cv.push_back(x);
+            else {   // a field's hop coordinates run round every shape: only between hops that are near each other
+                std::vector<double> sb = bs; std::stable_sort(sb.begin(), sb.end());
+                size_t i0 = 0;
+                for (size_t i = 1; i <= sb.size(); ++i) if (i == sb.size() || sb[i] - sb[i - 1] > 20.0) {
+                    for (double x : arange(sb[i0] - 2.0, sb[i - 1] + 2.0, K.PITCH * 0.75)) cv.push_back(x);
+                    i0 = i;
+                }
+            }
             std::stable_sort(cv.begin(), cv.end()); cv.erase(std::unique(cv.begin(), cv.end()), cv.end());
             auto lbf = [&](double v) { double s = 0; for (Term *t : terms_) { double m = 1e300; for (auto &a : t->use) m = std::min(m, std::fabs(a.b - v)); s += m; } return s; };
             std::vector<std::pair<double, double>> cands; for (double v : cv) cands.push_back({lbf(v), v});
             std::stable_sort(cands.begin(), cands.end());
             for (auto &[lb, vt] : cands) {
                 if (per > 0 && !sw && vt < 0.6) continue;
-                if (ch->has_vmin && !sw && vt < vmin) continue;
+                if (ch && ch->has_vmin && !sw && vt < vmin) continue;
+                if (!sw && std::fabs(vt) < lmin) continue;
                 if (best.set && best.n == (int)terms_.size() && lb > best.cost) break;
                 std::vector<Att> att; int nt = (int)terms_.size(); bool hopeless = false;
                 int need = std::max(2, best.set ? best.n : 0);
@@ -761,6 +817,7 @@ struct Field {
                     if (must && ti > 0 && terms_[0] == must && att.empty()) { hopeless = true; break; }   // the tree must attach
                     Att o; if (attach(net, *terms_[ti], vt, vw, TL, HL, o)) { o.t = ti; att.push_back(std::move(o)); }
                 }
+                if (pin_mode && getenv("FIELD_DEBUG")) { fprintf(stderr, "pinned %s vt %g: %zu of %d attach%s\n", bd->net_names[net].c_str(), vt, att.size(), nt, hopeless ? " (hopeless)" : ""); for (int ti = 0; ti < nt; ++ti) { fprintf(stderr, "   term %d: %zu accesses", ti, terms_[ti]->use.size()); for (auto &a : terms_[ti]->use) fprintf(stderr, " (%.2f,%.2f u%.2f v%.2f on%d)", a.xy.x, a.xy.y, a.u, a.v, a.on); fprintf(stderr, "\n"); } }
                 if (hopeless) continue;
                 bool has_must = must == nullptr; if (must) for (auto &o : att) if (terms_[o.t] == must) has_must = true;
                 if (!has_must) continue;
@@ -779,12 +836,21 @@ struct Field {
                 }
                 att = std::move(keep);
                 if (att.size() < 2 || (best.set && (int)att.size() < best.n)) continue;
+                {   // where on the spine's line each attachment lands (found now: only for lanes worth trying)
+                    std::vector<Att> ok;
+                    for (auto &o : att) { o.col = vw.col(o.cu, vt); if (o.col == o.col) ok.push_back(std::move(o)); }
+                    att.swap(ok);
+                    if (att.size() < 2 || (best.set && (int)att.size() < best.n)) continue;
+                }
+                if (!sw && !ch) { std::vector<double> cs; for (auto &o : att) cs.push_back(o.col); g->unwrap(cs, vt); for (size_t i = 0; i < att.size(); ++i) att[i].col = cs[i]; }
                 std::stable_sort(att.begin(), att.end(), [](const Att &a, const Att &b) { return a.col < b.col; });
                 // the lane between neighbouring attachments, piece by piece; a blocked piece splits the spine
                 std::vector<std::vector<int>> runs = {{0}}; std::vector<std::vector<Path>> segs = {{}};
                 for (size_t i = 0; i + 1 < att.size(); ++i) {
-                    Path seg = vw.along(att[i].col, att[i + 1].col, vt); pin_start(seg, att[i].P); pin_end(seg, att[i + 1].P);
-                    if (trk_ok(TL, seg, net, w)) { runs.back().push_back((int)i + 1); segs.back().push_back(seg); }
+                    Path seg; bool sok = vw.along(att[i].col, att[i + 1].col, vt, seg);
+                    if (sok) { pin_start(seg, att[i].P); pin_end(seg, att[i + 1].P); }
+                    if (pin_mode && sok && getenv("FIELD_DEBUG") && !trk_ok(TL, seg, net, w)) for (auto &q : seg.p) if (!trk_ok(TL, Path{{q}}, net, w)) { fprintf(stderr, "   blocked at (%.2f,%.2f)-(%.2f,%.2f) arc %d\n", q.a.x, q.a.y, q.b.x, q.b.y, (int)q.arc); break; }
+                    if (sok && trk_ok(TL, seg, net, w)) { runs.back().push_back((int)i + 1); segs.back().push_back(seg); }
                     else { runs.push_back({(int)i + 1}); segs.push_back({}); }
                 }
                 int bi = -1;
@@ -799,7 +865,7 @@ struct Field {
                 Path pts; for (auto &sg : segs[bi]) pts.append(sg);
                 if (pts.p.empty()) pts = Path::seg(sel[0].P, sel[0].P);
                 double cost = pts.length(); for (auto &o : sel) cost += o.cost;
-                if (opt->tail_bias != 0 && !sw && ch->kind == Chart::KEYHOLE && tail_nets.count(net)) {
+                if (opt->tail_bias != 0 && !sw && ch && ch->kind == Chart::KEYHOLE && tail_nets.count(net)) {
                     double cap = ch->cap * ch->scale, c0 = sel.front().col, c1 = sel.back().col;
                     double tl = std::max(0.0, c1 - std::max(c0, cap)) + std::max(0.0, std::min(c1, -cap) - c0);
                     cost -= opt->tail_bias * tl;
@@ -835,31 +901,55 @@ struct Field {
             double c0 = d ? d->cost + K.VIA_COST : 0.0; std::vector<V> dv; if (d) dv.push_back(d->q);
             if (have && c0 + std::fabs(v - vt) >= best.cost) continue;
             if (std::fabs(v - vt) < 1e-6) {
-                if (a.on & (1 << TL)) { best = Att(); best.col = u; best.P = a.xy; best.vias = dv; best.cost = c0; best.dot = a.dot; have = true; }
+                if (a.on & (1 << TL)) { { best = Att(); best.cu = u; best.P = a.xy; best.vias = dv; best.cost = c0; best.dot = a.dot; have = true; } }
                 continue;
             }
             int bits = 0; for (int L = 0; L < 3; ++L) if (a.on & (1 << L)) ++bits;
             if (std::fabs(v - vt) < K.VV + 0.05 && bits > 1) continue;
             int H = (a.on & (1 << HL)) ? HL : ((opt->front_hops && (a.on & (1 << F))) ? F : -1);
-            if (H >= 0) {
-                V P = vw.inv(u, vt); std::vector<int> own = a.pad >= 0 ? std::vector<int>{a.pad} : tht;
-                Path hop = vw.across(u, v, vt); pin_start(hop, a.xy); double hw = w;
+            V P;
+            if (pin_mode && H == HL && (a.on & (1 << HL))) {   // a band net: a spoke straight out from its hub's centre to its lane
+                auto ph = pin_hub.find(net);
+                if (ph != pin_hub.end()) {
+                    V d = a.xy - ph->second; double dl = norm(d);
+                    if (dl > 1e-6) {
+                        Prim ray = Prim::line(a.xy, a.xy + d * (60.0 / dl)); double bt = 1e300; V X; double xs = 0;
+                        const Curve &cv = g->chart->cv;
+                        for (size_t i = 0; i < cv.pc.size(); ++i) {
+                            std::vector<V> xx; if (cv.pc[i].arc) { if (d_pt_arc(a.xy, cv.pc[i]) > 60) continue; }
+                            spoke_x(ray, cv.pc[i], xx);
+                            for (V x : xx) { double t = dot(x - a.xy, d) / dl; if (t > 0.3 && t < bt) { bt = t; X = x; double s0 = cv.s0[i], L = cv.pc[i].length(); xs = s0 + L * std::max(0.0, std::min(1.0, cv.pc[i].arc ? std::fabs(dm::pymod((dm::atan2(x.y - cv.pc[i].c.y, x.x - cv.pc[i].c.x) - cv.pc[i].a0) * (cv.pc[i].sw >= 0 ? 1 : -1), dm::TWO_PI)) / std::fabs(cv.pc[i].sw) : dist(x, cv.pc[i].a) / std::max(L, 1e-12))); } }
+                        }
+                        if (bt < 1e300 && (!have || c0 + bt + K.VIA_COST < best.cost)) {
+                            Path sp = Path::seg(a.xy, X); std::vector<int> own = a.pad >= 0 ? std::vector<int>{a.pad} : tht;
+                            if (via_ok(X, net, own) && trk_ok(HL, sp, net, w)) {
+                                best = Att(); best.cu = xs; best.P = X; best.vias = dv; best.vias.push_back(X); best.corners = {X};
+                                best.trk.push_back({HL, sp, w}); best.cost = c0 + bt + K.VIA_COST; best.dot = a.dot; have = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (H >= 0 && vw.pt(u, vt, P)) {   // (a hop that ends before the lane: no hop, but a dogleg may still reach it)
+                std::vector<int> own = a.pad >= 0 ? std::vector<int>{a.pad} : tht;
+                Path hop; bool hop_ok = vw.across(a.xy, u, v, vt, hop); if (hop_ok) pin_start(hop, a.xy);
+                double hw = w;
                 if (H == F && a.pad >= 0) {
                     const Pad &pp = pad(a.pad); hw = stub_w(net, &pp);
                     if (pp.elong >= 1.25) {
                         if (!via_ok(P, net, own)) continue;
                         double r; if (!leave_ok(pp, P, net, hw, hop, r)) continue;
-                        best = Att(); best.col = u; best.P = P; best.vias = dv; best.vias.push_back(P); best.corners = {P};
+                        best = Att(); best.cu = u; best.P = P; best.vias = dv; best.vias.push_back(P); best.corners = {P};
                         best.trk.push_back({H, hop, hw}); best.cost = c0 + hop.length() + K.VIA_COST; best.dot = a.dot; best.r = r; best.has_r = true; have = true;
                         continue;
                     }
                 }
                 JKey hk{&a, 100 + H * 2 + (vt > v ? 1 : 0), (int)(hw * 1e4), vw.sw ? 1 : 0};
-                if (hop_known_blocked(hk, std::fabs(vt - v))) { /* blocked nearer: no hop */ }
+                if (hop_known_blocked(hk, std::fabs(vt - v)) || !hop_ok) { /* blocked nearer: no hop */ }
                 else if (via_ok(P, net, own)) {
                     if (!trk_ok(H, hop, net, hw)) hop_blocked(hk, std::fabs(vt - v));
                     else {
-                    best = Att(); best.col = u; best.P = P; best.vias = dv; best.vias.push_back(P); best.corners = {P};
+                    best = Att(); best.cu = u; best.P = P; best.vias = dv; best.vias.push_back(P); best.corners = {P};
                     best.trk.push_back({H, hop, hw}); best.cost = c0 + hop.length() + K.VIA_COST; best.dot = a.dot; have = true;
                     continue;
                     }
@@ -870,22 +960,23 @@ struct Field {
                 for (int k = 2; k < 12; ++k) for (double sg : {1.0, -1.0}) {
                     double u2 = u + sg * k * 0.3;
                     if (have && c0 + std::fabs(v - vt) + k * 0.3 + 2 * K.VIA_COST >= best.cost) continue;
-                    V J = vw.inv(u2, v), P = vw.inv(u2, vt);
+                    V J, P2;
+                    if (!vw.pt(u2, v, J) || !vw.pt(u2, vt, P2)) continue;
                     JKey key{&a, k, (int)sg, vw.sw ? 1 : 0};
                     auto it = jmemo.find(key); int8_t jok;
                     if (it != jmemo.end()) jok = it->second;
                     else {
                         jok = 0;
-                        if (via_ok(J, net, own2)) { Path jg = vw.along(u, u2, v); pin_start(jg, a.xy); jok = trk_ok(TL, jg, net, w) ? 1 : 0; }
+                        if (via_ok(J, net, own2)) { Path jg; if (vw.jog(u, u2, v, jg)) { pin_start(jg, a.xy); jok = trk_ok(TL, jg, net, w) ? 1 : 0; } }
                         jmemo[key] = jok;
                     }
-                    if (!jok || !via_ok(P, net)) continue;
-                    Path jog = vw.along(u, u2, v); pin_start(jog, a.xy);
+                    if (!jok || !via_ok(P2, net)) continue;
+                    Path jog; if (!vw.jog(u, u2, v, jog)) continue; pin_start(jog, a.xy);
                     JKey ak{&a, 200 + k, (int)sg * 2 + (vt > v ? 1 : 0), vw.sw ? 1 : 0};
                     if (hop_known_blocked(ak, std::fabs(vt - v))) continue;
-                    Path acr = vw.across(u2, v, vt);
+                    Path acr; if (!vw.across(J, u2, v, vt, acr)) continue;
                     if (!trk_ok(HL, acr, net, w)) { hop_blocked(ak, std::fabs(vt - v)); continue; }
-                    best = Att(); best.col = u2; best.P = P; best.vias = dv; best.vias.push_back(J); best.vias.push_back(P); best.corners = {J, P};
+                    best = Att(); best.cu = u2; best.P = P2; best.vias = dv; best.vias.push_back(J); best.vias.push_back(P2); best.corners = {J, P2};
                     best.trk.push_back({TL, jog, w}); best.trk.push_back({HL, acr, w});
                     best.cost = c0 + jog.length() + std::fabs(v - vt) + 2 * K.VIA_COST; best.dot = a.dot; have = true;
                 }
@@ -1044,8 +1135,10 @@ struct Field {
         std::stable_sort(rails.begin(), rails.end(), [&](int a, int b) { return span(a) < span(b); });
         std::vector<int> base = sig; base.insert(base.end(), rails.begin(), rails.end());
         std::vector<int> order;
-        for (int n : first) if (has_terms[n]) order.push_back(n);
-        for (int n : base) if (std::find(first.begin(), first.end(), n) == first.end()) order.push_back(n);
+        for (int n : first) if (has_terms[n] && pins.count(n)) order.push_back(n);   // a band net that failed goes first among them
+        for (int n : pinned_order) if (has_terms[n] && std::find(order.begin(), order.end(), n) == order.end()) order.push_back(n);
+        for (int n : first) if (has_terms[n] && !pins.count(n)) order.push_back(n);   // then the other failed nets
+        for (int n : base) if (std::find(first.begin(), first.end(), n) == first.end() && !pins.count(n)) order.push_back(n);
         for (int net : order) {
             int nt = (int)terms[net].size();
             if (nt < 2) { release(net); continue; }
@@ -1093,10 +1186,96 @@ static void density(const Field &f, const Chart &ch, const Board &bd, Plan &out)
 
 // ============================================================================================ the planner
 
+// the room report on a field: lanes counted across hops, hops across whole lanes
+static void density_field(const Field &f, const FieldGrid &g, const Board &bd, Plan &out) {
+    double vs0 = 1e300, vs1 = -1e300;
+    for (auto &p : bd.pads) { double v = g.level(p.c()); vs0 = std::min(vs0, v); vs1 = std::max(vs1, v); }
+    double PITCH = f.K.PITCH;
+    auto cut_len = [&](const Path &cut) {
+        double L = cut.length(); int n = std::max(1, (int)std::ceil(L / 0.05)); double step = L / n, in = 0;
+        for (int i = 0; i < n; ++i) { V q = cut.at_len((i + 0.5) * step); if (bd.region.point_free(q, bd.region.edge)) in += step; }
+        return in;
+    };
+    auto count = [&](const Path &cut, int L, int &used, double &cap) {
+        cap = cut_len(cut) / PITCH; used = 0; if (cap * PITCH < 1) return false;
+        Shape cs = Shape::track(cut, 0);
+        for (auto &t : f.tracks) { if (t.L != L || t.path.p.empty()) continue; if (closer(cs, Shape::track(t.path, 0), 1e-9)) ++used; }
+        return true;
+    };
+    double peak = 0; int ua = 0; double ca = 0;
+    for (int k = 0; k < g.nshapes(); ++k) {
+        double u0, u1; g.shape_range(k, u0, u1);
+        for (int i = 1; i < 40; ++i) {
+            double u = u0 + (u1 - u0) * i / 40.0; V F0, n; int s;
+            if (!g.hop_ray(u, F0, n, s)) continue;
+            double e = std::min(g.hop_end(u), 90.0); if (e < 1) continue;
+            int used; double cap; if (!count(Path::seg(F0, F0 + n * e), LANE, used, cap)) continue;
+            if (used / cap > peak) { peak = used / cap; ua = used; ca = cap; }
+        }
+    }
+    out.lanes_busiest_cut = ua; out.lanes_room_there = (int)dm::pyround(ca);
+    peak = 0; ua = 0; ca = 0;
+    for (int i = 1; i < 30; ++i) {
+        double v = vs0 + (vs1 - vs0) * i / 30.0;
+        const LaneSet &L = g.lanes(v);
+        for (auto &c : L.comps) {
+            Path P; P.p = c.p; int used; double cap;
+            if (!count(P, HOP, used, cap)) continue;
+            if (used / cap > peak) { peak = used / cap; ua = used; ca = cap; }
+        }
+    }
+    out.hops_busiest_cut = ua; out.hops_room_there = (int)dm::pyround(ca);
+}
+
+// a field moved, turned and scaled as a whole (scale applies to the shapes, never the pitch)
+FieldSpec place_field(const FieldSpec &f, V at, double rot_deg, double scale) {
+    FieldSpec o = f; double a = dm::radians(rot_deg), c = dm::cos(a), s = dm::sin(a);
+    auto P = [&](V p) { return at + V(p.x * c - p.y * s, p.x * s + p.y * c) * scale; };
+    for (auto &sh : o.shapes) {
+        sh.at = P(sh.at);
+        for (auto &q : sh.points) q = P(q);
+        for (auto &q : sh.polyline) q = P(q);
+        sh.radius *= scale;
+        for (auto &q : sh.pieces) {
+            if (!q.arc) q = Prim::line(P(q.a), P(q.b));
+            else q = Prim::arc_cse(P(q.c), P(q.a), P(q.b), q.sw > 0);
+        }
+    }
+    return o;
+}
+
 struct Planner::Impl {
     Scene sc; Board bd; Consts K; Chart ch; bool have_chart = false;
     std::unique_ptr<Field> base, base_reserve;
     double prep_secs = 0;
+    std::unique_ptr<Grid> grid;
+    FieldSpec field; bool use_field = false; V f_at; double f_rot = 0, f_scale = 1;
+    std::vector<PinnedLane> pinned; std::vector<BandReport> bands; std::string pin_key;
+    std::vector<std::unique_ptr<Chart>> pin_charts; std::map<int, std::unique_ptr<Grid>> pin_grids;
+    void make_grid() {
+        pinned.clear(); bands.clear(); pin_grids.clear(); pin_charts.clear();
+        if (!use_field) { grid.reset(new ChartGrid(&ch)); return; }
+        FieldSpec fs = place_field(field, f_at, f_rot, f_scale);
+        pinned = build_bands(fs, sc.pads, K.PITCH, K.VV + 0.06, bands);
+        std::string key; for (auto &pl : pinned) key += pl.net + "|";
+        if (key != pin_key) { pin_key = key; base.reset(); base_reserve.reset(); }   // which nets fan depends on it
+        for (auto &s : fs.shapes) if (s.band.on && s.inner < 0) {   // the band owns its corridor: the stroke's inner zone
+            for (auto &b : bands) if (b.band == s.id && b.lanes > 0) s.inner = (b.lanes - 1) / 2.0 * b.pitch + b.pitch / 2 + K.PITCH;
+        }
+        grid.reset(new FieldGrid(fs, bd.box, K.PITCH));
+        for (auto &pl : pinned) {
+            auto it = bd.net_id.find(pl.net); if (it == bd.net_id.end() || pl.path.p.empty()) continue;
+            ChartSpec cs; cs.type = "stroke"; cs.pieces = pl.path.p;
+            pin_charts.emplace_back(new Chart(make_chart(cs, bd.box)));
+            pin_grids[it->second].reset(new PinGrid(pin_charts.back().get()));
+        }
+    }
+    struct PinGrid : public ChartGrid {   // a pinned lane: its own arclength and signed distance; nothing past its ends
+        explicit PinGrid(const Chart *c) : ChartGrid(c) {}
+        bool in(double u) const { return u >= -1e-6 && u <= chart->cv.S + 1e-6; }
+        bool inv(double u, double v, V &p) const override { if (!in(u)) return false; p = chart->inv(u, v); return true; }
+        bool jog(double u, double u2, double v, Path &out) const override { if (!in(u) || !in(u2)) return false; out = chart->lane(u, u2, v); return true; }
+    };
 };
 
 Planner::Planner(const Scene &s) : m(new Impl) {
@@ -1104,11 +1283,16 @@ Planner::Planner(const Scene &s) : m(new Impl) {
     const Rules &r = s.rules;
     m->K.W = r.track; m->K.CLR = r.clearance; m->K.VD = r.via; m->K.EDGE = r.edge; m->K.PITCH = r.track + r.clearance;
     m->K.VV = r.via + r.clearance; m->K.SH = r.via / 2 + r.clearance + r.track / 2 + 0.02; m->K.VIA_COST = s.opt.via_cost; m->K.HOLE_CLR = r.hole_clearance;
-    set_chart(s.chart);
+    if (!s.field.empty()) set_field(s.field); else set_chart(s.chart);
 }
 Planner::~Planner() {}
-void Planner::set_chart(const ChartSpec &spec) { m->ch = make_chart(spec, m->bd.box); m->have_chart = true; }
-void Planner::set_placement(V at, double rot, double sc) { m->ch.set_placement(at, rot, sc); }
+void Planner::set_chart(const ChartSpec &spec) { m->ch = make_chart(spec, m->bd.box); m->have_chart = true; m->use_field = false; m->make_grid(); }
+void Planner::set_placement(V at, double rot, double sc) {
+    if (m->use_field) { m->f_at = at; m->f_rot = rot; m->f_scale = sc > 0 ? sc : 1; m->make_grid(); }
+    else { m->ch.set_placement(at, rot, sc); m->make_grid(); }
+}
+void Planner::set_field(const FieldSpec &f) { m->field = f; m->use_field = true; m->f_at = V(); m->f_rot = 0; m->f_scale = 1; m->make_grid(); }
+const Grid *Planner::grid() const { return m->grid.get(); }
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -1118,12 +1302,23 @@ Plan Planner::plan() {
     if (!I.base) {
         I.base.reset(new Field());
         I.base->init(I.bd, I.sc.opt, I.K, I.sc.marked, I.sc);
+        if (getenv("FIELD_NOFAN")) for (auto &pl : I.pinned) { auto it = I.bd.net_id.find(pl.net); if (it != I.bd.net_id.end()) I.base->no_fan.insert(it->second); }
         I.base->prepare(I.sc.marked);
         I.prep_secs = now() - t0;
     }
     double t1 = now();
     out.timing.push_back({reused ? "prepare (reused)" : "prepare", reused ? 0.0 : I.prep_secs});
-    auto run = [&](Field &f, const std::vector<int> &first) { f.ch = &I.ch; f.first = first; f.plan_all(); };
+    auto run = [&](Field &f, const std::vector<int> &first) {
+        f.g = I.grid.get(); f.ch = I.use_field ? nullptr : &I.ch; f.first = first;
+        f.pins.clear(); f.pinned_order.clear();
+        for (auto &[n, pg] : I.pin_grids) f.pins[n] = pg.get();
+        for (auto &pl : I.pinned) { auto it = I.bd.net_id.find(pl.net); if (it != I.bd.net_id.end() && I.pin_grids.count(it->second)) f.pinned_order.push_back(it->second); }
+        f.ring_dot.clear(); f.pin_hub.clear();
+        for (auto &pl : I.pinned) { auto it = I.bd.net_id.find(pl.net); if (it != I.bd.net_id.end() && pl.has_dot) f.pin_hub[it->second] = pl.hub; }
+        for (auto &pl : I.pinned) if (pl.has_dot) for (auto &pd : I.bd.pads) if (pd.ref == pl.pin_ref && pd.num == pl.pin_num) f.ring_dot[pd.idx].push_back(pl.dot);
+        for (auto &pl : I.pinned) if (pl.has_far) for (auto &pd : I.bd.pads) if (pd.ref == pl.far_ref && pd.num == pl.far_num) f.ring_dot[pd.idx].push_back(pl.far_dot);
+        f.plan_all();
+    };
     std::unique_ptr<Field> best; std::vector<int> first;
     for (int r = 0; r < I.sc.opt.rounds; ++r) {
         std::unique_ptr<Field> f(new Field(*I.base)); run(*f, first); f->rounds = r + 1;
@@ -1145,7 +1340,7 @@ Plan Planner::plan() {
     double t3 = now();
     Field &f = *best;
     // the plan
-    out.done = f.done; out.joined = f.joined; out.rounds = f.rounds; out.retried = f.retried; out.chart_name = I.ch.name; out.signal_conn_of = I.bd.nconn;
+    out.done = f.done; out.joined = f.joined; out.rounds = f.rounds; out.retried = f.retried; out.chart_name = I.use_field ? "field" : I.ch.name; out.signal_conn_of = I.bd.nconn;
     std::map<int, int> idx;
     auto netplan = [&](int n) -> NetPlan & {
         auto it = idx.find(n);
@@ -1173,7 +1368,19 @@ Plan Planner::plan() {
     for (auto &[n, ok] : f.marked_ok) if (!ok) { LeftOut lo; lo.net = I.bd.net_names[n]; lo.missing = (int)I.bd.byn[n].size() - 1; lo.reason = "marked: no front path"; out.left_out.push_back(lo); }
     for (auto &[n, pi] : f.nodot) { LeftOut lo; lo.net = I.bd.net_names[n]; lo.ref = I.bd.pads[pi].ref; lo.pad = I.bd.pads[pi].num; lo.missing = 1; lo.reason = "no place for its via"; out.left_out.push_back(lo); }
     out.fans = f.fan_groups;
-    density(f, I.ch, I.bd, out);
+    if (I.use_field) {
+        const FieldGrid &fg = *static_cast<const FieldGrid *>(I.grid.get());
+        density_field(f, fg, I.bd, out);
+        std::vector<V> pc; for (auto &p : I.bd.pads) pc.push_back(p.c());
+        out.problems = fg.problems(pc);
+        out.lanes_built = (int)fg.lanes_built(); out.lane_build_s = fg.build_secs();
+        out.bands = I.bands;
+        for (auto &b : I.bands) {
+            if (b.hub_order_crossings) { Problem p; p.kind = "order crossings at the hub"; p.count = b.hub_order_crossings; p.what = "band " + b.band + ": front stubs cross (pin order round the hub against the band's order)"; out.problems.push_back(p); }
+            if (b.fan_order_crossings) { Problem p; p.kind = "order crossings at the fan"; p.count = b.fan_order_crossings; p.what = "band " + b.band + ": the pads' order against the band's"; out.problems.push_back(p); }
+            for (auto &nt : b.notes) { Problem p; p.kind = "band"; p.what = b.band + ": " + nt; out.problems.push_back(p); }
+        }
+    } else density(f, I.ch, I.bd, out);
     double t4 = now();
     out.timing.push_back({"room", t4 - t3});
     out.timing.push_back({"total", t4 - t0});

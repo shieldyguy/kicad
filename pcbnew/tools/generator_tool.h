@@ -21,12 +21,15 @@
 #ifndef GENERATOR_TOOL_H
 #define GENERATOR_TOOL_H
 
+#include <memory>
+
 #include <tools/generator_tool_pns_proxy.h>
 #include <pcb_generator.h>
 #include <properties/property_mgr.h>
 
 
 class DIALOG_GENERATORS;
+class FIELD_REPLANNER;
 class PCB_EDIT_FRAME;
 class PROGRESS_REPORTER;
 class WX_PROGRESS_REPORTER;
@@ -73,6 +76,10 @@ public:
     int CheckBraids( const TOOL_EVENT& aEvent );
 
 private:
+    /// A route field's plan again came back from its worker thread: its copper put in, in an
+    /// undo step of its own (or it needs attention, and says why).
+    void fieldReplanned( const KIID& aField );
+
     /// Set up handlers for various events.
     void setTransitions() override;
 
@@ -88,6 +95,10 @@ private:
 
     /// CheckBraids() is running (its own commit changes the model too).
     bool m_checkingBraids = false;
+
+    /// Route fields plan again off the UI thread.
+    std::unique_ptr<FIELD_REPLANNER> m_fieldReplanner;
+    std::shared_ptr<int>             m_alive = std::make_shared<int>( 0 );
 };
 
 #endif

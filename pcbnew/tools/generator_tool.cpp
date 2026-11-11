@@ -82,6 +82,10 @@ GENERATOR_TOOL::GENERATOR_TOOL() :
 
 GENERATOR_TOOL::~GENERATOR_TOOL()
 {
+    // Planning threads joined before the frame goes; their calls back dropped
+    m_alive.reset();
+    m_fieldReplanner.reset();
+
     // Unregister before the rest of the object tears down so a property
     // change firing mid-destruction cannot dispatch into a half-destroyed
     // listener body.
@@ -449,11 +453,48 @@ int GENERATOR_TOOL::CheckBraids( const TOOL_EVENT& aEvent )
         if( braid && !braid->IsLocked() && !braid->HasFlag( IN_EDIT ) && braid->PadsChanged( brd ) )
             changed.push_back( braid );
 
-        // A route field: a snapped part moved, or pads' nets changed (Update PCB)
+        // A route field: a snapped part moved, or pads' nets changed (Update PCB).  Planned
+        // again on a worker thread (seconds on a real board): the canvas stays live, and the
+        // copper comes in when the plan does (fieldReplanned())
         PCB_ROUTE_FIELD* field = dynamic_cast<PCB_ROUTE_FIELD*>( generator );
 
         if( field && !field->IsLocked() && !field->HasFlag( IN_EDIT ) && field->NeedsReplan( brd ) )
-            changed.push_back( field );
+        {
+            if( !m_fieldReplanner )
+            {
+                m_fieldReplanner = std::make_unique<FIELD_REPLANNER>();
+
+                std::weak_ptr<int> alive = m_alive;
+                EDA_DRAW_FRAME*    drawFrame = frame();
+
+                m_fieldReplanner->SetDone(
+                        [this, alive, drawFrame]( const KIID& aField )
+                        {
+                            if( !drawFrame )
+                                return;
+
+                            drawFrame->CallAfter(
+                                    [this, alive, aField]()
+                                    {
+                                        if( alive.lock() )
+                                            fieldReplanned( aField );
+                                    } );
+                        } );
+            }
+
+            wxString why;
+
+            if( !m_fieldReplanner->Request( brd, field, why ) )
+            {
+                field->SetAttention( why );
+                field->SetTried( field->Signature( brd ) );
+            }
+            else if( frame() )
+            {
+                frame()->SetStatusText( wxString::Format( _( "Planning %s again..." ),
+                                                          field->GetName() ) );
+            }
+        }
     }
 
     if( changed.empty() )
@@ -500,6 +541,91 @@ int GENERATOR_TOOL::CheckBraids( const TOOL_EVENT& aEvent )
     }
 
     return 0;
+}
+
+
+void GENERATOR_TOOL::fieldReplanned( const KIID& aField )
+{
+    BOARD* brd = board();
+
+    if( !brd || !m_fieldReplanner )
+        return;
+
+    PCB_ROUTE_FIELD* field = dynamic_cast<PCB_ROUTE_FIELD*>( brd->ResolveItem( aField, true ) );
+
+    if( !field || field->IsLocked() || field->HasFlag( IN_EDIT ) )
+        return;
+
+    // An interactive tool is running: it owns the copper now; the next check asks again
+    if( frame() && !frame()->ToolStackIsEmpty() )
+        return;
+
+    std::vector<BOARD_ITEM*> made;
+    wxString                 why;
+    bool                     stale = false;
+    const std::string        signature = field->Signature( brd );
+
+    if( !m_fieldReplanner->Fresh( brd, field ) )
+    {
+        // Not the newest plan, or the board moved on while it planned: plan for the board as
+        // it is now (unless a newer request is on its way)
+        if( field->NeedsReplan( brd ) && !m_fieldReplanner->Pending( aField ) )
+            m_fieldReplanner->Request( brd, field, why );
+
+        return;
+    }
+
+    BOARD_COMMIT commit( this );
+    commit.Modify( field );
+
+    if( !m_fieldReplanner->Take( brd, field, made, why, stale ) )
+    {
+        field->SetAttention( why );
+        field->SetTried( signature );
+        commit.Push( _( "Update Route Field" ) );
+
+        if( frame() )
+        {
+            frame()->ShowInfoBarWarning( wxString::Format( _( "Kept as it was, it needs "
+                                                              "attention: %s: %s" ),
+                                                           field->GetName(), why ) );
+        }
+
+        return;
+    }
+
+    // The same copper: nothing to change on the board but the numbers
+    if( PCB_ROUTE_FIELD::CopperDigest( made ) == PCB_ROUTE_FIELD::CopperDigest( field->Copper() ) )
+    {
+        for( BOARD_ITEM* item : made )
+            delete item;
+    }
+    else
+    {
+        for( BOARD_ITEM* old : field->Copper() )
+        {
+            field->RemoveItem( old );
+            commit.Remove( old );
+        }
+
+        for( BOARD_ITEM* item : made )
+        {
+            commit.Add( item );
+            field->AddItem( item );
+        }
+    }
+
+    m_checkingBraids = true;
+    commit.Push( _( "Update Route Field" ) );
+    m_checkingBraids = false;
+
+    if( frame() )
+    {
+        frame()->SetStatusText( wxString::Format( _( "%s planned again: %d of %d connections" ),
+                                                  field->GetName(), field->Connections(),
+                                                  field->Needed() ) );
+        frame()->RefreshCanvas();
+    }
 }
 
 

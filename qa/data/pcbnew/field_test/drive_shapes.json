@@ -1,0 +1,20 @@
+// Several shapes in one field: hubs on U1 and C1, a stroke past R1..R4 with round ends,
+// blended; routed, checked, saved and loaded; the stroke's first end turned open, planned again.
+// (Both ends open make a sided stroke; with other shapes the core's lanes on its far side come
+// out mirrored at d027616, so KiCad finds them unconnected: not used here.)
+{
+  "board": "field_test.kicad_pcb",
+  "out_board": "out.kicad_pcb",
+  "steps": [
+    {"hub": "U1"},
+    {"hub": "C1"},
+    {"stroke": {"points": [[30, 5], [30, 25]], "round": true}},
+    {"blend": 3},
+    {"route": true},
+    {"drc": {"refill_zones": true}},
+    {"reload": true},
+    {"shape": {"id": "stroke1", "round": [false, true]}},
+    {"route": true},
+    {"drc": {"refill_zones": true}}
+  ]
+}

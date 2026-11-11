@@ -53,7 +53,7 @@ void FIELD_WORKER::SetDone( DONE aDone )
 
 
 uint64_t FIELD_WORKER::Submit( std::shared_ptr<const FIELD_SCENE> aScene,
-                               const fp::ChartSpec& aChart )
+                               const FIELD_SHAPES& aShapes )
 {
     uint64_t id;
 
@@ -63,7 +63,7 @@ uint64_t FIELD_WORKER::Submit( std::shared_ptr<const FIELD_SCENE> aScene,
         m_pending = std::make_unique<REQUEST>();
         m_pending->m_id = id;
         m_pending->m_scene = std::move( aScene );
-        m_pending->m_chart = aChart;
+        m_pending->m_shapes = aShapes;
     }
 
     m_wake.notify_all();
@@ -101,7 +101,7 @@ bool FIELD_WORKER::Busy() const
 
 
 std::shared_ptr<FIELD_RESULT> FIELD_WORKER::PlanNow( std::shared_ptr<const FIELD_SCENE> aScene,
-                                                     const fp::ChartSpec& aChart,
+                                                     const FIELD_SHAPES& aShapes,
                                                      std::unique_ptr<fp::Planner>& aPlanner,
                                                      std::string& aPlannerKey )
 {
@@ -109,21 +109,30 @@ std::shared_ptr<FIELD_RESULT> FIELD_WORKER::PlanNow( std::shared_ptr<const FIELD
     auto t0 = std::chrono::steady_clock::now();
 
     result->m_scene = aScene;
-    result->m_chart = aChart;
+    result->m_shapes = aShapes;
+
+    // A planner is kept for one board and one kind of shapes
+    const std::string key = aScene->m_key + ( aShapes.m_field ? ":field" : ":chart" );
 
     try
     {
-        if( aPlanner && aPlannerKey == aScene->m_key )
+        if( aPlanner && aPlannerKey == key )
         {
-            aPlanner->set_chart( aChart );
+            if( aShapes.m_field )
+                aPlanner->set_field( aShapes.m_spec );
+            else
+                aPlanner->set_chart( aShapes.m_chart );
+
             result->m_reused = true;
         }
         else
         {
             fp::Scene scene = aScene->m_scene;
-            scene.chart = aChart;
+
+            scene.field = aShapes.m_field ? aShapes.m_spec : fp::FieldSpec();
+            scene.chart = aShapes.m_chart;
             aPlanner = std::make_unique<fp::Planner>( scene );
-            aPlannerKey = aScene->m_key;
+            aPlannerKey = key;
         }
 
         result->m_plan = aPlanner->plan();
@@ -158,7 +167,7 @@ void FIELD_WORKER::run()
             m_working = true;
         }
 
-        std::shared_ptr<FIELD_RESULT> result = PlanNow( req->m_scene, req->m_chart, m_planner,
+        std::shared_ptr<FIELD_RESULT> result = PlanNow( req->m_scene, req->m_shapes, m_planner,
                                                         m_plannerKey );
         result->m_id = req->m_id;
 
