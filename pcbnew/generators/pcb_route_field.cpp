@@ -283,13 +283,13 @@ bool PCB_ROUTE_FIELD::Replan( BOARD* aBoard, std::vector<BOARD_ITEM*>& aNew, wxS
 
     FIELD_METERS meters = FieldMeters( result->m_plan, *scene, aBoard );
 
-    if( !Copper().empty() && FieldPlanWorse( meters, m_connections, m_leftOut ) )
+    if( !Copper().empty() && FieldPlanWorse( meters, m_connections, m_needed, m_leftOut ) )
     {
-        aWhy = wxString::Format( _( "planned again it would be worse: %d connections, %d left "
-                                    "out (it had %d and %d)" ),
-                                 meters.m_connections,
+        aWhy = wxString::Format( _( "planned again it would be worse: %d of %d connections, %d "
+                                    "left out (it had %d of %d, %d)" ),
+                                 meters.m_connections, meters.m_needed,
                                  (int) ( meters.m_leftOut.size() + meters.m_stuckPads.size() ),
-                                 m_connections, m_leftOut );
+                                 m_connections, m_needed, m_leftOut );
         return false;
     }
 

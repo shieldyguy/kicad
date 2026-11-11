@@ -28,6 +28,8 @@ set( PCBNEW_PNS_SRCS
     braid_panel.cpp
     braid_settings.cpp
     field_def.cpp
+    field_overlay.cpp
+    field_panel.cpp
     field_scene.cpp
     field_worker.cpp
     pns_block_dragger.cpp
@@ -71,6 +73,7 @@ set( PCBNEW_PNS_SRCS
     router_preview_item.cpp
     router_status_view_item.cpp
     router_tool.cpp
+    route_field_tool.cpp
 )
 
 

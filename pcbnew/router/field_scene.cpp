@@ -27,6 +27,7 @@
 #include <base_units.h>
 #include <board.h>
 #include <board_design_settings.h>
+#include <drc/drc_engine.h>
 #include <footprint.h>
 #include <geometry/shape_poly_set.h>
 #include <i18n_utility.h>
@@ -947,6 +948,18 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
     r.edge = bds.m_CopperEdgeClearance > 0 ? mm( bds.m_CopperEdgeClearance ) : r.clearance;
     r.hole_clearance = bds.m_HoleClearance > 0 ? mm( bds.m_HoleClearance ) : r.clearance;
 
+    // Custom rules (.kicad_dru) may ask more from the edge or a hole: their worst is taken
+    if( bds.m_DRCEngine )
+    {
+        DRC_CONSTRAINT worst;
+
+        if( bds.m_DRCEngine->QueryWorstConstraint( EDGE_CLEARANCE_CONSTRAINT, worst ) )
+            r.edge = std::max( r.edge, mm( worst.GetValue().Min() ) );
+
+        if( bds.m_DRCEngine->QueryWorstConstraint( HOLE_CLEARANCE_CONSTRAINT, worst ) )
+            r.hole_clearance = std::max( r.hole_clearance, mm( worst.GetValue().Min() ) );
+    }
+
     // Rule areas that keep tracks or vias out
     auto addKeepout = [&]( const ZONE* aZone )
                       {
@@ -1309,10 +1322,208 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
 }
 
 
-bool FieldPlanWorse( const FIELD_METERS& aNew, int aOldConnections, int aOldLeftOut )
+bool FieldPlanWorse( const FIELD_METERS& aNew, int aOldConnections, int aOldNeeded,
+                     int aOldLeftOut )
 {
     const int leftOut = (int) ( aNew.m_leftOut.size() + aNew.m_stuckPads.size() );
 
-    return aNew.m_connections < aOldConnections
-           || ( aNew.m_connections == aOldConnections && leftOut > aOldLeftOut );
+    // Missing, not made: a net change can lower what there is to connect
+    return aNew.m_needed - aNew.m_connections > aOldNeeded - aOldConnections
+           || leftOut > aOldLeftOut;
+}
+
+
+// ---- The overlay's families ----
+
+
+std::vector<VECTOR2D> FieldPathPoints( const fp::Path& aPath )
+{
+    std::vector<VECTOR2D> out;
+
+    auto add = [&]( const fp::V& aP )
+               {
+                   VECTOR2D q( pcbIUScale.mmToIU( aP.x ), pcbIUScale.mmToIU( aP.y ) );
+
+                   if( out.empty() || ( out.back() - q ).EuclideanNorm() > 1.0 )
+                       out.push_back( q );
+               };
+
+    for( const fp::Prim& q : aPath.p )
+    {
+        add( q.a );
+
+        if( q.arc )
+        {
+            const int n = std::clamp( (int) std::ceil( q.length() / 0.25 ), 2, 96 );
+
+            for( int k = 1; k < n; k++ )
+                add( q.at( (double) k / n ) );
+        }
+
+        add( q.b );
+    }
+
+    return out;
+}
+
+
+FIELD_FAMILIES FieldFamilies( const fp::ChartSpec& aChart, const BOX2I& aBoard, double aPitchMm,
+                              int aMaxLines )
+{
+    FIELD_FAMILIES out;
+
+    fp::Box box;
+    box.add( mmV( aBoard.GetOrigin() ) );
+    box.add( mmV( aBoard.GetEnd() ) );
+
+    fp::Chart chart;
+
+    try
+    {
+        chart = fp::make_chart( aChart, box );
+    }
+    catch( const std::exception& )
+    {
+        return out;
+    }
+
+    // The u and v the board spans: its edge sampled through the chart
+    double umin = 1e300, umax = -1e300, vmin = 1e300, vmax = -1e300;
+    const int samples = 64;
+
+    for( int k = 0; k <= samples; k++ )
+    {
+        const double t = (double) k / samples;
+
+        for( fp::V p : { fp::V( box.x0 + ( box.x1 - box.x0 ) * t, box.y0 ),
+                         fp::V( box.x0 + ( box.x1 - box.x0 ) * t, box.y1 ),
+                         fp::V( box.x0, box.y0 + ( box.y1 - box.y0 ) * t ),
+                         fp::V( box.x1, box.y0 + ( box.y1 - box.y0 ) * t ),
+                         fp::V( box.x0 + ( box.x1 - box.x0 ) * t,
+                                box.y0 + ( box.y1 - box.y0 ) * t ) } )
+        {
+            double u, v;
+            chart.fwd( p, u, v );
+            umin = std::min( umin, u );
+            umax = std::max( umax, u );
+            vmin = std::min( vmin, v );
+            vmax = std::max( vmax, v );
+        }
+    }
+
+    const bool hub = chart.kind == fp::Chart::HUB;
+
+    if( hub )
+    {
+        // Every angle; radii from the hub out to the far corner
+        umin = 0;
+        umax = chart.periodic > 0 ? chart.periodic : umax;
+        vmax = 0;
+
+        for( fp::V c : { fp::V( box.x0, box.y0 ), fp::V( box.x1, box.y0 ),
+                         fp::V( box.x0, box.y1 ), fp::V( box.x1, box.y1 ) } )
+        {
+            vmax = std::max( vmax, fp::dist( c, chart.hub ) );
+        }
+
+        vmin = 0;
+    }
+
+    const double pitch = std::max( 0.05, aPitchMm );
+    const double spanV = std::max( vmax - vmin, pitch );
+    const double spanU = std::max( umax - umin, pitch );
+    const double stepV = pitch * std::max( 1.0, std::ceil( spanV / pitch / aMaxLines ) );
+    const double stepU = pitch * std::max( 1.0, std::ceil( spanU / pitch / aMaxLines ) );
+
+    out.m_step = stepV;
+
+    const BOX2D clip( VECTOR2D( aBoard.GetOrigin() ), VECTOR2D( aBoard.GetSize() ) );
+
+    // A polyline cut to the board's box (the pieces inside kept)
+    auto keep = [&]( const std::vector<VECTOR2D>& aPts,
+                     std::vector<std::vector<VECTOR2D>>& aInto )
+                {
+                    std::vector<VECTOR2D> cur;
+
+                    for( const VECTOR2D& p : aPts )
+                    {
+                        if( clip.Contains( p ) )
+                        {
+                            cur.push_back( p );
+                        }
+                        else if( !cur.empty() )
+                        {
+                            if( cur.size() >= 2 )
+                                aInto.push_back( cur );
+
+                            cur.clear();
+                        }
+                    }
+
+                    if( cur.size() >= 2 )
+                        aInto.push_back( cur );
+                };
+
+    // Lanes: v constant, multiples of the step from the shape (both sides)
+    try
+    {
+        const double v0 = std::ceil( vmin / stepV ) * stepV;
+
+        for( double v = v0; v <= vmax; v += stepV )
+        {
+            if( hub && v < stepV / 2 )
+                continue;
+
+            // Sampled densely enough that the box cut keeps a lane's curve
+            fp::Path lane = chart.lane( umin, umax, v );
+            std::vector<VECTOR2D> pts;
+            fp::Path dense;
+
+            for( const fp::Prim& q : lane.p )
+            {
+                if( q.arc )
+                {
+                    dense.p.push_back( q );
+                    continue;
+                }
+
+                const int n = std::clamp( (int) std::ceil( q.length() / 1.0 ), 1, 400 );
+
+                for( int k = 0; k < n; k++ )
+                    dense.p.push_back( fp::Prim::line( q.at( (double) k / n ),
+                                                       q.at( (double) ( k + 1 ) / n ) ) );
+            }
+
+            keep( FieldPathPoints( dense ), out.m_lanes );
+        }
+
+        // Hops: u constant, straight
+        const double u0 = std::ceil( umin / stepU ) * stepU;
+
+        for( double u = u0; u <= umax; u += stepU )
+        {
+            fp::Path hop = chart.hop( u, hub ? 0.0 : vmin, vmax );
+            fp::Path dense;
+
+            for( const fp::Prim& q : hop.p )
+            {
+                const int n = std::clamp( (int) std::ceil( q.length() / 1.0 ), 1, 400 );
+
+                for( int k = 0; k < n; k++ )
+                    dense.p.push_back( fp::Prim::line( q.at( (double) k / n ),
+                                                       q.at( (double) ( k + 1 ) / n ) ) );
+            }
+
+            keep( FieldPathPoints( dense ), out.m_hops );
+        }
+
+        // The drawn curve itself (a stroke): its v = 0 lane between its ends
+        if( !hub && chart.kind == fp::Chart::STROKE )
+            out.m_shape = FieldPathPoints( chart.lane( 0, chart.cv.S * chart.scale, 0 ) );
+    }
+    catch( const std::exception& )
+    {
+    }
+
+    return out;
 }

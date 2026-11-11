@@ -1,0 +1,93 @@
+/*
+ * This program source code file is part of KiCad, a free EDA CAD application.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 2
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#ifndef FIELD_OVERLAY_H
+#define FIELD_OVERLAY_H
+
+#include <optional>
+#include <vector>
+
+#include <eda_item.h>
+#include <layer_ids.h>
+#include <math/vector2d.h>
+#include <wx/string.h>
+
+
+/**
+ * What Route Field draws over the whole board while it is active: some of the field's lanes
+ * and hops (thin, faint, in their layers' colours), the drawn shape and its handles (filled
+ * when snapped to a part), the pen's rubber band, the planned copper (faint, its layers'
+ * colours), the dots (vias where pads reach the field), and problem pads ringed.  One line of
+ * text by the shape says what the planner is doing.  Sizes that must read at any zoom are in
+ * screen pixels.
+ */
+class FIELD_OVERLAY : public EDA_ITEM
+{
+public:
+    struct HANDLE
+    {
+        VECTOR2I m_pos;
+        bool     m_snapped = false;
+        bool     m_hover = false;
+    };
+
+    struct TRACK
+    {
+        PCB_LAYER_ID          m_layer = F_Cu;
+        double                m_width = 0;
+        std::vector<VECTOR2D> m_pts;
+    };
+
+    struct RING
+    {
+        VECTOR2I m_pos;
+        int      m_radius = 0;
+    };
+
+    FIELD_OVERLAY();
+
+    EDA_ITEM* Clone() const override { return new FIELD_OVERLAY( *this ); }
+
+    wxString GetClass() const override { return wxT( "FIELD_OVERLAY" ); }
+
+    std::vector<int> ViewGetLayers() const override;
+
+    const BOX2I ViewBBox() const override;
+
+    void ViewDraw( int aLayer, KIGFX::VIEW* aView ) const override;
+
+    PCB_LAYER_ID                       m_laneLayer = In2_Cu;
+    PCB_LAYER_ID                       m_hopLayer = B_Cu;
+    std::vector<std::vector<VECTOR2D>> m_lanes;
+    std::vector<std::vector<VECTOR2D>> m_hops;
+    std::vector<VECTOR2D>              m_shape;       ///< The stroke's curve.
+    std::vector<VECTOR2I>              m_polyline;    ///< The stroke's clicked points.
+    std::optional<VECTOR2I>            m_rubber;      ///< The pen's next point.
+    std::vector<HANDLE>                m_handles;
+    std::vector<TRACK>                 m_copper;
+    std::vector<VECTOR2I>              m_dots;
+    int                                m_viaRadius = 0;
+    std::vector<RING>                  m_rings;
+    wxString                           m_label;
+    VECTOR2I                           m_labelPos;
+    bool                               m_stale = false;   ///< The copper is from before the
+                                                          ///< last change (planning).
+};
+
+#endif // FIELD_OVERLAY_H

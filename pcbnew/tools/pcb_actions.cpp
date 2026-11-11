@@ -3090,6 +3090,17 @@ TOOL_ACTION PCB_ACTIONS::routeBraid( TOOL_ACTION_ARGS()
         .Flags( AF_ACTIVATE )
         .Parameter( PNS::PNS_MODE_ROUTE_BRAID ) );
 
+TOOL_ACTION PCB_ACTIONS::routeField( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.RouteField.Start" )
+        .Scope( AS_GLOBAL )
+        .DefaultHotkey( MD_SHIFT + 'G' )
+        .FriendlyName( _( "Route Field" ) )
+        .Tooltip( _( "Draw a field (a hub or a stroke) and route the board from it "
+                     "(experimental)" ) )
+        .Icon( BITMAPS::ps_router )
+        .ToolbarState( TOOLBAR_STATE::TOGGLE )
+        .Flags( AF_ACTIVATE ) );
+
 TOOL_ACTION PCB_ACTIONS::routerSettingsDialog( TOOL_ACTION_ARGS()
         .Name( "pcbnew.InteractiveRouter.SettingsDialog" )
         .Scope( AS_GLOBAL )

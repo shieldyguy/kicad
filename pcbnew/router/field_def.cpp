@@ -119,6 +119,48 @@ VECTOR2I FieldSnapPoint( const FOOTPRINT* aFootprint, const FIELD_SNAP& aSnap )
 }
 
 
+FOOTPRINT* FieldFootprintAt( const BOARD* aBoard, const VECTOR2I& aPos )
+{
+    if( !aBoard )
+        return nullptr;
+
+    FOOTPRINT* best = nullptr;
+    double     bestArea = 0;
+
+    for( FOOTPRINT* fp : aBoard->Footprints() )
+    {
+        const SHAPE_POLY_SET& court = fp->GetCourtyard( fp->GetSide() == B_Cu ? B_CrtYd
+                                                                              : F_CrtYd );
+        bool in = false;
+        BOX2I box;
+
+        if( court.OutlineCount() > 0 )
+        {
+            in = court.Contains( aPos );
+            box = court.BBox();
+        }
+        else
+        {
+            box = fp->GetBoundingBox( false );
+            in = box.Contains( aPos );
+        }
+
+        if( !in )
+            continue;
+
+        const double area = (double) box.GetWidth() * box.GetHeight();
+
+        if( !best || area < bestArea )
+        {
+            best = fp;
+            bestArea = area;
+        }
+    }
+
+    return best;
+}
+
+
 bool FIELD_DEF::FollowSnaps( const BOARD* aBoard )
 {
     bool moved = false;
@@ -280,7 +322,9 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
         st.m_markedClasses = str( s, "marked_classes" );
         st.m_rounds = (int) num( s, "rounds", dflt.m_rounds );
 
-        for( const auto& [net, width] : s.value( "rail_widths", json::object() ).items() )
+        const json rails = s.value( "rail_widths", json::object() );
+
+        for( const auto& [net, width] : rails.items() )
         {
             if( width.is_number() )
                 st.m_railWidths[wxString::FromUTF8( net )] = width.get<double>();

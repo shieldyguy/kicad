@@ -140,6 +140,9 @@ FIELD_SNAP FieldMakeSnap( const FOOTPRINT* aFootprint, const VECTOR2I& aPoint );
 /// Where a snap is now.
 VECTOR2I FieldSnapPoint( const FOOTPRINT* aFootprint, const FIELD_SNAP& aSnap );
 
+/// The footprint under aPos (in its courtyard, else its box; the smallest of several), or null.
+FOOTPRINT* FieldFootprintAt( const BOARD* aBoard, const VECTOR2I& aPos );
+
 
 /**
  * The gestures of the Route Field tool on a field's shapes, apart from the canvas (so they are

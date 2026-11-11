@@ -141,7 +141,29 @@ struct FIELD_METERS
 
 FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, const BOARD* aBoard );
 
-/// A plan is worse than another: fewer connections, or more left out.
-bool FieldPlanWorse( const FIELD_METERS& aNew, int aOldConnections, int aOldLeftOut );
+/// A plan is worse than what was built: more connections missing, or more left out.
+bool FieldPlanWorse( const FIELD_METERS& aNew, int aOldConnections, int aOldNeeded,
+                     int aOldLeftOut );
+
+
+/// A path of the core's (mm) as a polyline in IU, arcs cut finely.
+std::vector<VECTOR2D> FieldPathPoints( const fp::Path& aPath );
+
+
+/// The field as the overlay draws it: some of its lanes and hops, and the drawn curve.
+struct FIELD_FAMILIES
+{
+    std::vector<std::vector<VECTOR2D>> m_lanes;   ///< IU, inside the board's box.
+    std::vector<std::vector<VECTOR2D>> m_hops;
+    std::vector<VECTOR2D>              m_shape;   ///< The stroke as the chart has it (IU).
+    double                             m_step = 0.0;   ///< mm between the lines drawn.
+};
+
+/**
+ * Lanes and hops of aChart over aBoard's box, every k-th of the pitch so that at most about
+ * aMaxLines of each are drawn.  Cheap (no planning): the overlay follows a drag with it.
+ */
+FIELD_FAMILIES FieldFamilies( const fp::ChartSpec& aChart, const BOX2I& aBoard, double aPitchMm,
+                              int aMaxLines = 48 );
 
 #endif // FIELD_SCENE_H

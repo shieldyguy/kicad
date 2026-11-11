@@ -283,6 +283,9 @@ public:
     static TOOL_ACTION routeDiffPair;
     static TOOL_ACTION routeBraid;
 
+    /// Route Field: draw a field (a hub or a stroke) and the board routes from it.
+    static TOOL_ACTION routeField;
+
     static TOOL_ACTION tuneSingleTrack;
     static TOOL_ACTION tuneDiffPair;
     static TOOL_ACTION tuneSkew;
