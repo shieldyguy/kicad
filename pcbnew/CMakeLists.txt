@@ -320,6 +320,7 @@ set( PCBNEW_MICROWAVE_SRCS
 
 set( PCBNEW_GENERATORS_SRCS
     generators/pcb_braid.cpp
+    generators/pcb_route_field.cpp
     generators/pcb_tuning_pattern.cpp
     generators/pcb_via_stack.cpp
     generators/pcb_via_stitch.cpp

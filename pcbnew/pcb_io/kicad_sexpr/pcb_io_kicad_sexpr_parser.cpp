@@ -1711,15 +1711,25 @@ void PCB_IO_KICAD_SEXPR_PARSER::resolveGroups( BOARD_ITEM* aParent )
         {
             // A braid is kept as a plain group, its definition in a custom property (so KiCad
             // without the braid router reads its copper as a group): a braid again here
-            auto braid = groupInfo->customProperties.find( wxT( "kicad_braid" ) );
+            // A route field (Route Field) is kept the same way, under "kicad_route_field"
+            static const std::vector<std::pair<wxString, wxString>> kept = {
+                { wxS( "kicad_braid" ), wxS( "braid" ) },
+                { wxS( "kicad_route_field" ), wxS( "route_field" ) } };
 
-            if( braid != groupInfo->customProperties.end()
-                && groupInfo->parent->Type() != PCB_FOOTPRINT_T )
+            for( const auto& [property, type] : kept )
             {
-                if( PCB_GENERATOR* gen = GENERATORS_MGR::Instance().CreateFromType( wxT( "braid" ) ) )
+                auto braid = groupInfo->customProperties.find( property );
+
+                if( group || braid == groupInfo->customProperties.end()
+                    || groupInfo->parent->Type() == PCB_FOOTPRINT_T )
+                {
+                    continue;
+                }
+
+                if( PCB_GENERATOR* gen = GENERATORS_MGR::Instance().CreateFromType( type ) )
                 {
                     STRING_ANY_MAP props( pcbIUScale.IU_PER_MM );
-                    props.emplace( "braid", wxAny( braid->second ) );
+                    props.emplace( std::string( type.ToUTF8() ), wxAny( braid->second ) );
                     gen->SetProperties( props );
                     groupInfo->customProperties.erase( braid );
                     group = gen;

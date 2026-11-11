@@ -3095,12 +3095,16 @@ void PCB_IO_KICAD_SEXPR::format( const PCB_GENERATOR* aGenerator ) const
     // A braid is kept as a plain group, its definition in a custom property: KiCad without the
     // braid router reads its copper as grouped tracks and vias (an unknown generator type
     // would refuse the whole file) and keeps the property when it saves
-    if( aGenerator->GetGeneratorType() == wxT( "braid" ) )
+    // A route field (Route Field) is kept the same way, its description in "kicad_route_field"
+    const bool isBraid = aGenerator->GetGeneratorType() == wxT( "braid" );
+    const bool isField = aGenerator->GetGeneratorType() == wxT( "route_field" );
+
+    if( isBraid || isField )
     {
         wxString      definition;
         wxArrayString braidMembers;
 
-        aGenerator->GetProperties().get_to( "braid", definition );
+        aGenerator->GetProperties().get_to( isBraid ? "braid" : "route_field", definition );
 
         for( EDA_ITEM* member : aGenerator->GetItems() )
             braidMembers.Add( member->m_Uuid.AsString() );
@@ -3123,7 +3127,9 @@ void PCB_IO_KICAD_SEXPR::format( const PCB_GENERATOR* aGenerator ) const
 
         m_out->Print( ")" );
         KICAD_FORMAT::FormatCustomProperties( m_out, *aGenerator );
-        m_out->Print( "(custom_property %s %s)", m_out->Quotew( wxT( "kicad_braid" ) ).c_str(),
+        m_out->Print( "(custom_property %s %s)",
+                      m_out->Quotew( isBraid ? wxT( "kicad_braid" )
+                                             : wxT( "kicad_route_field" ) ).c_str(),
                       m_out->Quotew( definition ).c_str() );
         m_out->Print( ")" );
         return;

@@ -22,6 +22,7 @@
 
 #include <collectors.h>
 #include <generators/pcb_braid.h>
+#include <generators/pcb_route_field.h>
 #include <generators/pcb_tuning_pattern.h>
 #include <generators/pcb_via_stack.h>
 #include <tool/tool_manager.h>
@@ -132,7 +133,7 @@ bool GENERATOR_TOOL::Init()
                 {
                     for( EDA_ITEM* item : aSel )
                     {
-                        if( dynamic_cast<PCB_BRAID*>( item ) )
+                        if( dynamic_cast<PCB_BRAID*>( item ) || dynamic_cast<PCB_ROUTE_FIELD*>( item ) )
                             return true;
                     }
 
@@ -439,7 +440,7 @@ int GENERATOR_TOOL::CheckBraids( const TOOL_EVENT& aEvent )
     if( m_checkingBraids || !brd || ( frame() && !frame()->ToolStackIsEmpty() ) )
         return 0;
 
-    std::vector<PCB_BRAID*> changed;
+    std::vector<PCB_GENERATOR*> changed;
 
     for( PCB_GENERATOR* generator : brd->Generators() )
     {
@@ -447,6 +448,12 @@ int GENERATOR_TOOL::CheckBraids( const TOOL_EVENT& aEvent )
 
         if( braid && !braid->IsLocked() && !braid->HasFlag( IN_EDIT ) && braid->PadsChanged( brd ) )
             changed.push_back( braid );
+
+        // A route field: a snapped part moved, or pads' nets changed (Update PCB)
+        PCB_ROUTE_FIELD* field = dynamic_cast<PCB_ROUTE_FIELD*>( generator );
+
+        if( field && !field->IsLocked() && !field->HasFlag( IN_EDIT ) && field->NeedsReplan( brd ) )
+            changed.push_back( field );
     }
 
     if( changed.empty() )
@@ -457,17 +464,22 @@ int GENERATOR_TOOL::CheckBraids( const TOOL_EVENT& aEvent )
     BOARD_COMMIT commit( this );
     wxString     attention;
 
-    for( PCB_BRAID* braid : changed )
+    for( PCB_GENERATOR* generator : changed )
     {
-        braid->EditStart( this, brd, &commit );
+        generator->EditStart( this, brd, &commit );
 
-        if( !braid->Update( this, brd, &commit ) )
+        if( !generator->Update( this, brd, &commit ) )
         {
+            PCB_BRAID*       braid = dynamic_cast<PCB_BRAID*>( generator );
+            PCB_ROUTE_FIELD* field = dynamic_cast<PCB_ROUTE_FIELD*>( generator );
+            const wxString   why = braid ? braid->Attention()
+                                         : field ? field->Attention() : wxString();
+
             attention += ( attention.IsEmpty() ? wxString() : wxString( wxS( "; " ) ) )
-                         + wxString::Format( _( "%s: %s" ), braid->GetName(), braid->Attention() );
+                         + wxString::Format( _( "%s: %s" ), generator->GetName(), why );
         }
 
-        braid->EditFinish( this, brd, &commit );
+        generator->EditFinish( this, brd, &commit );
     }
 
     // The same undo step as the change that moved the pads
@@ -479,7 +491,7 @@ int GENERATOR_TOOL::CheckBraids( const TOOL_EVENT& aEvent )
     {
         if( !attention.IsEmpty() )
         {
-            frame()->ShowInfoBarWarning( wxString::Format( _( "Braids kept as they were, they need "
+            frame()->ShowInfoBarWarning( wxString::Format( _( "Kept as they were, they need "
                                                               "attention: %s" ),
                                                            attention ) );
         }

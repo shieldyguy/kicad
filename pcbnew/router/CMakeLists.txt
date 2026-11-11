@@ -27,6 +27,9 @@ set( PCBNEW_PNS_SRCS
     braid_overlay.cpp
     braid_panel.cpp
     braid_settings.cpp
+    field_def.cpp
+    field_scene.cpp
+    field_worker.cpp
     pns_block_dragger.cpp
     pns_braid_arcs.cpp
     pns_braid_bundle.cpp
@@ -77,6 +80,9 @@ set( PCBNEW_PNS_QA_SRCS
     pns_algo_base.cpp
     pns_arc.cpp
     braid_settings.cpp
+    field_def.cpp
+    field_scene.cpp
+    field_worker.cpp
     pns_block_dragger.cpp
     pns_braid_arcs.cpp
     pns_braid_bundle.cpp
