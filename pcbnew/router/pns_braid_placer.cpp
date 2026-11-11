@@ -516,6 +516,43 @@ bool BRAID_PLACER::findEndPadOf( NET_HANDLE aNet, const ITEM* aExcept, const VEC
 }
 
 
+double BRAID_PLACER::destinationReachAt( const std::vector<VECTOR2I>& aSpine,
+                                         const VECTOR2I& aPos ) const
+{
+    double reach = m_destReach;
+
+    if( aSpine.size() < 2 )
+        return reach;
+
+    const VECTOR2D last = VECTOR2D( aSpine.back() - aSpine[aSpine.size() - 2] );
+
+    if( VECTOR2D( aPos - aSpine.back() ).Dot( last ) <= 0.0 )
+        return reach;
+
+    // Past the end: the start pads' half span more
+    double span = 0.0;
+
+    for( size_t i = 0; i < m_bundlePads.size(); i++ )
+    {
+        for( size_t j = i + 1; j < m_bundlePads.size(); j++ )
+        {
+            const ITEM* a = m_bundlePads[i].m_item;
+            const ITEM* b = m_bundlePads[j].m_item;
+
+            if( a && b && a->Kind() == ITEM::SOLID_T && b->Kind() == ITEM::SOLID_T )
+            {
+                const VECTOR2D d( static_cast<const SOLID*>( a )->Pos()
+                                  - static_cast<const SOLID*>( b )->Pos() );
+
+                span = std::max( span, d.EuclideanNorm() );
+            }
+        }
+    }
+
+    return reach + span / 2.0;
+}
+
+
 bool BRAID_PLACER::findDestination( NET_HANDLE aNet, const ITEM* aExcept,
                                     const std::vector<VECTOR2I>& aSpine, const LAYERS& aLayers,
                                     VECTOR2I& aPos, ITEM** aItem, bool& aBeside ) const
@@ -590,7 +627,7 @@ bool BRAID_PLACER::findDestination( NET_HANDLE aNet, const ITEM* aExcept,
             along += seg.Length();
         }
 
-        if( d > m_destReach )
+        if( d > destinationReachAt( aSpine, pos ) )
             continue;
 
         // The first along the spine; a pad on neither layer only when there is no other, the
@@ -1781,6 +1818,15 @@ std::vector<std::pair<wxString, wxString>> BRAID_PLACER::Status( bool aCountColl
             spacing += wxT( " " ) + _( "(clamped)" );
     }
 
+    // The spine had no room for the crossings as gentle as asked: they were made steeper
+    if( m_bundle->CrossingSteepened() && !m_bundle->Windows().empty() )
+    {
+        spacing += wxT( "; " ) + wxString::Format( _( "crossings steepened to %.1f times the "
+                                                      "shortest to fit the spine" ),
+                                                   MAX_CROSSING_SLOPE
+                                                           / m_bundle->CrossingSlopeUsed() );
+    }
+
     if( m_crossingLead > 0 )
     {
         spacing += wxT( "; " )
@@ -2776,6 +2822,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
         ITEM*    m_item = nullptr;
         bool     m_beside = false;
         double   m_off = 0.0;
+        double   m_reach = 0.0;
         bool     m_ok = false;
     };
 
@@ -2797,7 +2844,8 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
         for( size_t k = 0; k + 1 < spine.size(); k++ )
             f.m_off = std::min( f.m_off, (double) SEG( spine[k], spine[k + 1] ).Distance( f.m_pos ) );
 
-        anyReached |= f.m_off <= m_destReach;
+        f.m_reach = destinationReachAt( spine, f.m_pos );
+        anyReached |= f.m_off <= f.m_reach;
     }
 
     for( size_t i = 0; i < m_bundlePads.size(); i++ )
@@ -2810,7 +2858,7 @@ void BRAID_PLACER::buildFresh( bool aWithHead, const BRAID_BUNDLE* aPrevious )
         if( !found[i].m_ok )
             continue;
 
-        if( m_peelOffs && anyReached && found[i].m_off > m_destReach )
+        if( m_peelOffs && anyReached && found[i].m_off > found[i].m_reach )
         {
             m_notReached.push_back( { pad.m_net, endItem, found[i].m_off } );
             continue;
