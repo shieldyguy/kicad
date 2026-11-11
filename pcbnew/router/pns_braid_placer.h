@@ -1327,6 +1327,12 @@ private:
                           const std::vector<VECTOR2I>& aSpine, const LAYERS& aLayers,
                           VECTOR2I& aPos, ITEM** aItem, bool& aBeside ) const;
 
+    /// How far from the spine as drawn a pad at aPos may lie and be a destination: the
+    /// destination reach; past the spine's end, that and half the start pads' span (the end's
+    /// row is as tall as the start's: its outer pads lie that much further from a spine drawn
+    /// a little off its middle, and are the bundle's end all the same).
+    double destinationReachAt( const std::vector<VECTOR2I>& aSpine, const VECTOR2I& aPos ) const;
+
     /// A pad that can be no destination for the net leaving aStart: aStart itself, a pad on
     /// the same part (a twin), one aConnected holds (already joined by copper), or no pad.
     bool notDestination( const ITEM* aStart, const ITEM* aPad,

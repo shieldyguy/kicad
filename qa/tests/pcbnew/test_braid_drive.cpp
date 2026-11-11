@@ -2684,6 +2684,7 @@ private:
                                               return arcs;
                                           }() },
                          { "crossing_slope", placer->CrossingSlope() },
+                         { "crossing_slope_used", bundle->CrossingSlopeUsed() },
                          { "crossing_lead_mm", toMm( placer->CrossingLead() ) },
                          { "fan", { { "style", sharp ? "45" : "curved" },
                                     { "min_radius_mm", toMm( placer->FanMinRadius() ) },
@@ -3951,10 +3952,15 @@ BOOST_AUTO_TEST_CASE( HeroNudgeSays )
     BOOST_CHECK( first.contains( "warning" ) );
     BOOST_CHECK( !first.value( "stopped_by", "" ).empty() );
 
-    // Both nudged: both moved, stage 1 as asked
+    // Both nudged: stage 2 moved; stage 1 as asked, or, where that spot is not legal, as near
+    // as it is, saying what stopped it (since the spreads open and close on the curves too the
+    // stages start 0.8 mm later here, and 6 mm on reaches the bend before the VBUS underpass)
     BOOST_REQUIRE_EQUAL( snap["stages"].size(), 2 );
     BOOST_TEST_MESSAGE( "stages: " << snap["stages"].dump() );
-    BOOST_CHECK_CLOSE( snap["stages"][0]["nudge_mm"].get<double>(), 6.0, 2.0 );
+
+    if( std::abs( snap["stages"][0]["nudge_mm"].get<double>() - 6.0 ) > 0.12 )
+        BOOST_CHECK( !snap["stages"][0].value( "nudge_stopped_by", "" ).empty() );
+
     BOOST_CHECK_GT( snap["stages"][1]["nudge_mm"].get<double>(), 5.0 );
 
     bool line = false;

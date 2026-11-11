@@ -721,6 +721,13 @@ public:
     /// How long a spread takes to open or close along a straight (IU).
     double RampLength() const { return m_ramp; }
 
+    /// The crossing slope the stage windows were laid out at (PARAMS::m_crossingSlope, or
+    /// steeper when the spine had no room for the crossings as gentle as asked).
+    double CrossingSlopeUsed() const { return m_crossingUsed; }
+
+    /// Were the crossings made steeper than asked, for want of spine?
+    bool CrossingSteepened() const { return m_crossingUsed > m_params.m_crossingSlope + 1e-9; }
+
     /// The copper gap between neighbouring lanes where no via is near.
     int LaneGap() const { return m_laneGap; }
 
@@ -1081,8 +1088,20 @@ private:
                        std::vector<double>& aOut ) const;
 
     /// The first legal window start at or after aS0; aWhy, when given, says what made it later.
+    /// aLength is in the ramps' measure (rampU()): a window may stand on corners as well as
+    /// straights, a corner counting for as much of it as its inside lane keeps.
     double windowFrom( int aStage, double aS0, double aLength,
                        NUDGE_STOP* aWhy = nullptr ) const;
+
+    /// Where a window of aLength (rampU()'s measure) starting at aS0 ends.
+    double windowEnd( double aS0, double aLength ) const;
+
+    /// A window's length in rampU()'s measure.
+    double windowLength( double aS0, double aS1 ) const { return rampU( aS1 ) - rampU( aS0 ); }
+
+    /// The stage windows' motion for a crossing slope aSlope (a share of what the spacing
+    /// allows), per stage.
+    std::vector<double> windowMotion( double aSlope ) const;
     bool   viaSpotOk( double aS, const std::vector<std::pair<double, int>>& aLanes ) const;
     void   buildRuns( const std::vector<PAD_END>& aStart, const std::vector<PAD_END>& aEnd,
                       const std::set<int>& aStayDown );
@@ -1206,6 +1225,11 @@ private:
     PATH                        m_sp;       ///< The rounded spine.
     bool                        m_ignoreObstacles;   ///< Windows: on the straights regardless.
     double                      m_overrun;  ///< More spine the stages need, when they do.
+    double                      m_crossingUsed = 0.9;  ///< The windows' crossing slope.
+
+    /// The windows may stand on corners (windowFrom()): false while the layout tries the
+    /// straights alone.
+    mutable bool                m_windowsOnCorners = true;
     std::vector<VECTOR2I>       m_roundedSpine;
     std::vector<VECTOR2I>       m_deflectedSpine;
     std::vector<DEFLECTION>     m_deflections;
