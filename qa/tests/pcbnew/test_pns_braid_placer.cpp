@@ -3401,6 +3401,179 @@ BOOST_AUTO_TEST_CASE( BandCUnderpassHint )
 }
 
 
+/**
+ * Natural spines (the owner's report: "the middle example fails under most circumstances", and
+ * "a pretty severe regression in how much of a straight run we force"): what a person draws
+ * between a band's two connectors.  Straight between the rows, a millimetre or three off their
+ * middle, shorter at either end, one bend around what is in the way, wiggles of 20 to 60
+ * degrees a few millimetres apart, a bend right by the pads at each end, an S right after the
+ * start.  At the panel's defaults and at the owner's playground project's values (lane gap
+ * 1 mm, crossings 4.5 times the shortest, ramps at 12 degrees: gentle crossings and ramps that
+ * once needed straights the wiggles do not have), each must give a bundle that is accepted,
+ * every net connected, no collision, no stage run past the spine's end or squeezed, and its own
+ * lanes at their spacing.  Lanes open, close and cross on curves as on straights; crossings
+ * steepen only when the spine has no room for them as gentle as asked.
+ */
+struct NATURAL_SPINE
+{
+    const char*           m_name;
+    std::vector<VECTOR2D> m_pts;     ///< Board mm.
+};
+
+
+/// The natural spines between columns at x = 52 and 148 whose pads' middle is aY.
+static std::vector<NATURAL_SPINE> naturalSpines( double aY, bool aAroundHole )
+{
+    const double y = aY;
+
+    std::vector<NATURAL_SPINE> spines = {
+        { "straight",        { { 55, y }, { 145, y } } },
+        { "row to row",      { { 52, y }, { 148, y } } },
+        { "up 1",            { { 55, y - 1 }, { 145, y - 1 } } },
+        { "down 1",          { { 55, y + 1 }, { 145, y + 1 } } },
+        { "up 3",            { { 55, y - 3 }, { 145, y - 3 } } },
+        { "down 3",          { { 55, y + 3 }, { 145, y + 3 } } },
+        { "short 5",         { { 57, y }, { 143, y } } },
+        { "short 10",        { { 62, y }, { 138, y } } },
+        { "bump",            { { 55, y }, { 70, y }, { 78, y + 3 }, { 86, y }, { 145, y } } },
+        { "hat",             { { 55, y }, { 65, y }, { 72, y - 4 }, { 80, y - 4 }, { 88, y },
+                               { 145, y } } },
+        { "wiggle",          { { 55, y }, { 110, y }, { 117, y + 4 }, { 124, y },
+                               { 131, y - 4 }, { 145, y } } },
+        { "zigzag",          { { 55, y }, { 63, y + 3 }, { 71, y }, { 79, y + 3 }, { 87, y },
+                               { 145, y } } },
+        { "bent at the ends", { { 55, y - 3 }, { 58, y }, { 142, y }, { 145, y + 3 } } },
+        { "S at the start",  { { 55, y }, { 59, y }, { 65, y + 2 }, { 145, y + 2 } } },
+    };
+
+    if( aAroundHole )
+    {
+        spines.push_back( { "bend above the hole", { { 55, y }, { 100, 85 }, { 145, y } } } );
+        spines.push_back( { "bend below the hole", { { 55, y }, { 100, 95.5 }, { 145, y } } } );
+    }
+
+    return spines;
+}
+
+
+/**
+ * Draw every natural spine for the band aFrom -> aTo (pads' middle aY), at the defaults and at
+ * the owner's values, and check each.
+ */
+static void checkNaturalSpines( BRAID_TEST_BOARD_FIXTURE& aF, const wxString& aFrom,
+                                const wxString& aTo, double aY, bool aAroundHole )
+{
+    FOOTPRINT* from = aF.m_board->FindFootprintByReference( aFrom );
+    BOOST_REQUIRE( from && aF.m_board->FindFootprintByReference( aTo ) );
+
+    auto mm =
+            []( const VECTOR2D& aP )
+            {
+                return VECTOR2I( pcbIUScale.mmToIU( aP.x ), pcbIUScale.mmToIU( aP.y ) );
+            };
+
+    for( bool owners : { false, true } )
+    {
+        for( const NATURAL_SPINE& spine : naturalSpines( aY, aAroundHole ) )
+        {
+            BOOST_TEST_CONTEXT( aFrom << " -> " << aTo << ", " << spine.m_name << ", "
+                                      << ( owners ? "the owner's values" : "defaults" ) )
+            {
+                std::vector<PNS::ITEM*> items;
+
+                for( PAD* pad : from->Pads() )
+                {
+                    PNS::ITEM* item = aF.m_router.GetWorld()->FindItemByParent( pad );
+                    BOOST_REQUIRE( item );
+                    items.push_back( item );
+                }
+
+                PNS::SIZES_SETTINGS sizes( aF.m_router.Sizes() );
+                BOOST_REQUIRE( aF.m_iface.ImportSizes( sizes, items[0], nullptr,
+                                                       from->GetPosition() ) );
+                aF.m_router.UpdateSizes( sizes );
+
+                const VECTOR2I start = mm( spine.m_pts.front() );
+                const VECTOR2I end = mm( spine.m_pts.back() );
+
+                BOOST_REQUIRE( aF.m_router.StartRouting( start, nullptr, aF.m_front ) );
+
+                PNS::BRAID_PLACER* placer = dynamic_cast<PNS::BRAID_PLACER*>( aF.m_router.Placer() );
+                BOOST_REQUIRE( placer );
+                placer->SetThroughViasOnly( aF.m_throughOnly );
+                placer->SetBundlePads( items );
+
+                for( size_t k = 1; k < spine.m_pts.size(); k++ )
+                {
+                    const VECTOR2I p = mm( spine.m_pts[k] );
+                    BOOST_REQUIRE( aF.m_router.Move( p, nullptr ) );
+                    BOOST_CHECK( !aF.m_router.FixRoute( p, nullptr, false, false ) );
+                }
+
+                // Drawing finished: editing, where the panel's values apply
+                BOOST_CHECK( !aF.m_router.FixRoute( end, nullptr, true, false ) );
+                BOOST_REQUIRE( placer->IsEditing() );
+
+                if( owners )
+                {
+                    placer->SetLaneGap( pcbIUScale.mmToIU( 1.0 ) );
+                    placer->SetCrossingSlope( 0.20089285714285715 );
+                    placer->SetRampSlope( 0.2125565616700221 );
+                }
+
+                const PNS::BRAID_BUNDLE* bundle = placer->Bundle();
+                BOOST_REQUIRE( bundle );
+
+                std::string problems;
+
+                for( const PNS::BRAID_BUNDLE::PROBLEM& problem : bundle->Problems() )
+                    problems += std::string( " " ) + PNS::BRAID_BUNDLE::ProblemName( problem.m_kind );
+
+                BOOST_CHECK_MESSAGE( placer->CommitRefusal().IsEmpty(),
+                                     placer->CommitRefusal().ToStdString() );
+                BOOST_CHECK_EQUAL( placer->ConnectedNets(), (int) items.size() );
+                BOOST_CHECK_EQUAL( placer->Collisions(), 0 );
+                BOOST_CHECK_MESSAGE( problems.empty(), "problems:" << problems );
+
+                // Crossings made steeper than asked, for want of spine, are said
+                if( bundle->CrossingSteepened() )
+                    BOOST_CHECK( braidStatusSays( placer, wxT( "Spacing" ), wxT( "steepened" ) ) );
+
+                std::string why;
+
+                if( owners )
+                    BOOST_CHECK_MESSAGE( braidSpacingViolations( placer, why ) == 0, why );
+
+                BOOST_TEST_MESSAGE( aFrom << " " << spine.m_name << ( owners ? " (owner's)" : "" )
+                                    << ": " << bundle->Windows().size() << " stages, "
+                                    << bundle->ViaCount() << " vias, crossing slope "
+                                    << bundle->CrossingSlopeUsed() << ", connected "
+                                    << placer->ConnectedNets() << "/" << items.size() );
+
+                aF.m_router.StopRouting();
+            }
+        }
+    }
+}
+
+
+/// Band B, J3 -> J4, six nets fully reversed, a hole in the way: the natural spines.
+BOOST_AUTO_TEST_CASE( BandBNaturalSpines )
+{
+    setUp();
+    checkNaturalSpines( *this, wxT( "J3" ), wxT( "J4" ), 84 + 2.5 * 2.54, true );
+}
+
+
+/// The same for bands A (eight nets shuffled, two holes) and C (four nets, copper across).
+BOOST_AUTO_TEST_CASE( BandsACNaturalSpines )
+{
+    setUp();
+    checkNaturalSpines( *this, wxT( "J1" ), wxT( "J2" ), 52 + 3.5 * 2.54, false );
+    checkNaturalSpines( *this, wxT( "J5" ), wxT( "J6" ), 116 + 1.5 * 2.54, false );
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()
 
 
@@ -3847,6 +4020,19 @@ BOOST_AUTO_TEST_CASE( BandDEndsOnBackThroughVias )
     BOOST_CHECK_EQUAL( m_iface.m_vias, vias );
     BOOST_CHECK( std::count( m_iface.m_segmentLayers.begin(), m_iface.m_segmentLayers.end(),
                              B_Cu ) >= 3 );
+}
+
+
+/// The natural spines on the four-layer board's bands A to D (BandBNaturalSpines).
+BOOST_AUTO_TEST_CASE( NaturalSpines )
+{
+    using PnsBraidTestBoard::checkNaturalSpines;
+
+    setUp( wxT( "braid_test4/braid_test4" ) );
+    checkNaturalSpines( *this, wxT( "J1" ), wxT( "J2" ), 52 + 3.5 * 2.54, false );
+    checkNaturalSpines( *this, wxT( "J3" ), wxT( "J4" ), 84 + 2.5 * 2.54, true );
+    checkNaturalSpines( *this, wxT( "J5" ), wxT( "J6" ), 116 + 1.5 * 2.54, false );
+    checkNaturalSpines( *this, wxT( "J7" ), wxT( "J8" ), 138 + 1.0 * 2.54, false );
 }
 
 
