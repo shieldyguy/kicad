@@ -840,15 +840,16 @@ struct Field {
         const double vmin = ch && ch->has_vmin ? ch->vmin * ch->scale : -1e300; const double lmin = g->lane_min();
         struct BestS { int n = 0; double cost = 0, vt = 0; std::vector<Att> att; Path pts; bool sw = false; int TL = 0; bool set = false; } best;
         std::vector<bool> sws = {false}; if (opt->either && !pin_mode) sws.push_back(true);
-        // a field's tree branch: spines on lanes only (its accesses along the tree's copper each want a lane of their
-        // own level in the swapped view: most of a big rail's time, for branches the lanes reach as well)
-        if ((!ch || hint_bonus > 0) && !full_search && must && opt->lazy_either && sws.size() > 1) sws.pop_back();
         for (bool sw : sws) {
             // a field: spines on hops only when spines on lanes did not reach every terminal (the swapped view builds
             // a lane at every access's own level, two thirds of a field's planning time)
             // quick: a field, or a warm re-plan while dragging
             bool quick = (!ch || hint_bonus > 0) && !full_search;
             if (sw && quick && opt->lazy_either && best.set && best.n == (int)terms_.size()) break;
+            // a field's tree branch: spines on hops only when no spine on a lane joined it at all (its accesses along
+            // the tree's copper each want a lane of their own level in this view: most of a big rail's time); a
+            // terminal across a band needs it, since no lane crosses the band
+            if (sw && quick && opt->lazy_either && must && best.set) break;
             View vw{g, sw}; int TL = sw ? HOP : LANE, HL = sw ? LANE : HOP;
             for (Term *t : terms_) for (auto &a : t->use) vw.ab(a.u, a.v, a.a, a.b);
             std::vector<double> bs; double bmin = 1e300, bmax = -1e300;
@@ -1568,7 +1569,8 @@ struct Planner::Impl {
     FieldSpec field; bool use_field = false; V f_at; double f_rot = 0, f_scale = 1;
     std::vector<PinnedLane> pinned; std::vector<BandReport> bands; std::string pin_key;
     std::vector<HubDot> hub_dots;   // the hub's other pins: their places on the ring of dots
-    bool warm = false; std::map<int, Field::Hint> last_hints;   // warm start (dragging): the last plan's lanes and dots
+    bool warm = false; std::map<int, Field::Hint> last_hints;
+    bool opt_ring_inner = true;   // Options::hub_inner_to_part, kept here for make_grid   // warm start (dragging): the last plan's lanes and dots
     std::vector<std::unique_ptr<Chart>> pin_charts; std::map<int, std::unique_ptr<Grid>> pin_grids;
     void make_grid() {
         pinned.clear(); bands.clear(); pin_grids.clear(); pin_charts.clear();
@@ -1580,6 +1582,18 @@ struct Planner::Impl {
         std::string key; for (auto &pl : pinned) key += pl.net + "|";
         key += "#"; for (auto &h : hub_dots) key += h.ref + "." + h.num + "|";
         if (key != pin_key) { pin_key = key; base.reset(); base_reserve.reset(); }   // which nets fan depends on it
+        // a hub whose pins a band gathers keeps field lanes off its part (its pins' centres and a dot beyond),
+        // not off its rings: those are the band's own copper, planned first, and keep their ground themselves.  An
+        // inner zone out to the first ring took every lane within it all round the hub, also where no ring runs, so
+        // the part's other pins could leave only by long hops (G474: its east pins through the rings, its west row
+        // at blend 6)
+        for (auto &s : fs.shapes) if (s.type == "hub" && opt_ring_inner) {
+            std::string ref; for (auto &pl : pinned) if (pl.has_dot && dist(pl.hub, s.at) < 1e-6) { ref = pl.pin_ref; break; }
+            if (ref.empty()) continue;
+            double reach = 0; for (auto &pd : sc.pads) if (pd.ref == ref) reach = std::max(reach, dist(V(pd.x, pd.y), s.at));
+            double cap = reach + K.VD / 2 + K.CLR + K.W / 2;   // (the pins' centres, a dot's half and a clearance: the pads themselves keep lanes off them)
+            if (s.inner < 0 || s.inner > cap) { s.inner = cap; }
+        }
         for (auto &s : fs.shapes) if (s.band.on && s.inner < 0) {   // the band owns its corridor: the stroke's inner zone
             for (auto &b : bands) if (b.band == s.id && b.lanes > 0) s.inner = (b.lanes - 1) / 2.0 * b.pitch + b.pitch / 2 + K.PITCH;
         }
@@ -1604,6 +1618,7 @@ Planner::Planner(const Scene &s) : m(new Impl) {
     const Rules &r = s.rules;
     m->K.W = r.track; m->K.CLR = r.clearance; m->K.VD = r.via; m->K.EDGE = r.edge; m->K.PITCH = r.track + r.clearance;
     m->K.VV = r.via + r.clearance; m->K.SH = r.via / 2 + r.clearance + r.track / 2 + 0.02; m->K.VIA_COST = s.opt.via_cost; m->K.HOLE_CLR = r.hole_clearance;
+    m->opt_ring_inner = s.opt.hub_inner_to_part;
     if (!s.field.empty()) set_field(s.field); else set_chart(s.chart);
 }
 Planner::~Planner() {}
@@ -1791,7 +1806,16 @@ Plan Planner::plan() {
                 for (auto &sd : fg.saddles()) if (why.empty() && sd.level > fg.lane_min() && sd.at.x >= b.x0 && sd.at.x <= b.x1 && sd.at.y >= b.y0 && sd.at.y <= b.y1) {
                     char t[200]; snprintf(t, sizeof t, "lane cut at the saddle between %s and %s (level %.1f): its terminals lie on both sides", fs.shapes[sd.a].id.c_str(), fs.shapes[sd.b].id.c_str(), sd.level); why = t; pr.at = sd.at; pr.level = sd.level; }
             }
-            if (why.empty()) why = "the room between its terminals is taken by copper planned before it";
+            if (why.empty()) {   // name the nets whose lanes fill the box between its terminals
+                Box b; for (int pi : pp) b.add(I.bd.pads[pi].c()); b = b.grown(1.0);
+                std::map<std::string, double> len;
+                for (auto &np : out.nets) { if (np.name == lo.net) continue; for (auto &t : np.tracks) if (t.layer == LANE) for (auto &q : t.path.p) { V m = q.at(0.5); if (m.x >= b.x0 && m.x <= b.x1 && m.y >= b.y0 && m.y <= b.y1) len[np.name] += q.length(); } }
+                std::vector<std::pair<double, std::string>> v; for (auto &[n, l] : len) v.push_back({-l, n});
+                std::sort(v.begin(), v.end());
+                why = "the lanes between its terminals are taken by nets planned before it";
+                for (size_t i = 0; i < v.size() && i < 3; ++i) why += (i ? ", " : " (most: ") + v[i].second;
+                if (!v.empty()) why += ")";
+            }
             lo.reason = why; pr.what = lo.net + ": " + why; out.problems.push_back(pr);
         }
         out.lanes_built = (int)fg.lanes_built(); out.lane_build_s = fg.build_secs();

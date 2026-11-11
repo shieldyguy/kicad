@@ -54,6 +54,7 @@ struct Options {
     bool rescue = true;         // a field still missing nets after its rounds: one more, with the full search
     int drag_rounds = 1;        // a warm re-plan (dragging): at most this many rounds
     double steady = 4.0;        // warm start: how much better (mm) a new lane or dot must be to replace the old one
+    bool hub_inner_to_part = true; // a hub gathered by a band keeps field lanes off its part only (its rings keep their own)
     bool round_joins = true;    // a fillet at each hop-to-lane and stub-to-dot join where clearance allows
     double join_radius = 0.5;   // its radius (half of it where that does not fit)
 };

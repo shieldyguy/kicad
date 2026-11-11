@@ -1869,8 +1869,8 @@ static std::optional<fs::path> playground()
 /**
  * The core's numbers on real boards (its SCENE.md), drawn through the tool's gestures and
  * planned through the KiCad scene: G474 two hubs blended (48/48 signal, 34/34 rail), G474 and
- * Dock Mini hub plus stroke (47/48, 33/34), G474 hub with a banded tail (46/48 signal, 33/34
- * rail since core ceb8eba: VBUS's pads lie on both sides of the band; it was 45/48 and 34/34),
+ * Dock Mini hub plus stroke (47/48, 33/34), G474 hub with a banded tail (48/48 signal, 34/34
+ * rail since core a414eeb; it was 45/48 and 34/34 at d027616),
  * Keys Mini with a hub, an S tail, its band and gathers (32/32 since core ceb8eba; it was
  * 27/32).  Each DRC clean with the zones refilled, what is planned on the board as KiCad counts
  * it, saved and loaded the same.
@@ -1895,7 +1895,7 @@ BOOST_AUTO_TEST_CASE( Playground )
     const CASE cases[] = { { "g474_2hub_b6", 48, 34 },
                            { "g474_hubstroke", 47, 34 },
                            { "dock-mini_hubstroke", 33, 14 },
-                           { "g474_band", 46, 33 },
+                           { "g474_band", 48, 34 },
                            { "keys-mini_band", 32, 9 } };
 
     for( const CASE& c : cases )

@@ -590,7 +590,10 @@ LaneSet *FieldGrid::build(double v) const {
         std::vector<BX> entries, exits;
         for (auto &b : bxs) {
             int A = G[b.gi].shape; double d[16]; dists(b.x, d);
-            if (d[A] < v - 1e-6 || v < sh[A]->inner || v < sh[b.shapeB]->inner || !in_box(b.x)) continue;
+            // (in a blend zone the level is below either shape's distance: the inner zones are of the distances,
+            // "lanes nearer a shape than this are not used", not of the level)
+            double dBx = d[b.shapeB];
+            if (d[A] < v - 1e-6 || d[A] < sh[A]->inner - 1e-6 || dBx < sh[b.shapeB]->inner - 1e-6 || !in_box(b.x)) continue;
             bool ok = true; for (int k = 0; k < nsh; ++k) if (k != A && d[k] < v + K - 1e-6) ok = false;
             if (!ok) continue;
             V t = G[b.gi].q.tangent(std::max(0.0, std::min(1.0, prim_param(G[b.gi].q, b.x))));
@@ -824,8 +827,9 @@ bool FieldGrid::resolve(double &u, double &v) const {
 bool FieldGrid::inv(double u, double v, V &p) const {
     if (!resolve(u, v)) return false;
     V Fo, n; int k;
-    if (!(v >= vlow) || !hop_ray(u, Fo, n, k) || v < sh[k]->inner) return false;
+    if (!(v >= vlow) || !hop_ray(u, Fo, n, k) || v + K / 4 + 2 * F < sh[k]->inner) return false;
     V P0 = Fo + n * v;
+    bool below_inner = v < sh[k]->inner;   // (a blend zone's lane at this level may still lie past the inner zone)
     bool near_saddle = false;   // a lane there may be cut: within its circle the lane decides
     for (auto &s : sad) if (std::fabs(v - s.level) <= 3 * pitch + F + K && dist(P0, s.at) < 3 * pitch + 2 * F + K + pitch) near_saddle = true;
     // how far hop u runs clear: of its own shape's folds (a) and of the other shapes' seams or blend zones (b);
@@ -851,7 +855,7 @@ bool FieldGrid::inv(double u, double v, V &p) const {
     // past its own fold the hop is not in its shape's cell any more: no crossing there (the slow way below would
     // build the whole lane to find none)
     if (v > reach_of().a + 1e-3) return false;
-    if (!near_saddle && P0.x >= box.x0 && P0.x <= box.x1 && P0.y >= box.y0 && P0.y <= box.y1) {
+    if (!near_saddle && !below_inner && P0.x >= box.x0 && P0.x <= box.x1 && P0.y >= box.y0 && P0.y <= box.y1) {
         const Reach &r = reach_of(); double m = 1e-5;   // (the searches' resolution, kept on the safe side)
         bool ok = v <= r.a - m && v <= r.b - m;
         if (ok && F > 0) ok = v + F <= r.a - m && (K > 0 || v + F <= r.b - m);
@@ -865,7 +869,7 @@ bool FieldGrid::inv(double u, double v, V &p) const {
     // otherwise the first crossing of the ray with the built lane that is still in the shape's cell
     const LaneSet &L = lanes(v);
     if (L.comps.empty()) return false;
-    { int ci; double s0; if (L.locate(P0, EPS * 10, ci, s0)) { H.ok = true; H.p = P0; H.col = ci * COLK + s0; H.has_col = true; p = P0; return true; } }
+    if (!below_inner) { int ci; double s0; if (L.locate(P0, EPS * 10, ci, s0)) { H.ok = true; H.p = P0; H.col = ci * COLK + s0; H.has_col = true; p = P0; return true; } }
     double tlo = std::max(0.0, v - 1e-6), thi = v + K / 4 + 2 * F + 1e-6;
     Prim ray = Prim::line(Fo + n * tlo, Fo + n * thi);
     double best = 1e300; V bp; int bci = -1; double bs = 0;
@@ -885,6 +889,7 @@ bool FieldGrid::inv(double u, double v, V &p) const {
         });
     }
     if (bci < 0) return false;
+    if (best < sh[k]->inner - 1e-6) { H.ok = false; return false; }   // nearer the shape than its inner zone
     H.ok = true; H.p = bp; H.col = bci * COLK + bs; H.has_col = true; p = bp; return true;
 }
 
