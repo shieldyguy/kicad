@@ -1,0 +1,88 @@
+// The peel gather on Keys Mini: the same hub, tail and band, on a copy of the board with a
+// two-pad part P9 beside the band taking /MK8 and /BR8 off J4 (pads 17, 19 left without a net),
+// as the core's keys_peel fixture has it.
+// J on P9 with the band selected peels P9's band nets off on the way; routed, checked, saved and
+// loaded (the peel kept in kicad_route_field); J on P9 again takes the peel away.
+{
+ "board": "keys-mini/keys-mini-peel.kicad_pcb",
+ "out_board": "out.kicad_pcb",
+ "steps": [
+  {
+   "settings": {
+    "via": 0.6,
+    "drill": 0.32
+   }
+  },
+  {
+   "hub": "U1"
+  },
+  {
+   "shape": {
+    "id": "hub1",
+    "inner": 5.2
+   }
+  },
+  {
+   "stroke": {
+    "points": [
+     [
+      46,
+      70
+     ],
+     [
+      114,
+      70
+     ],
+     [
+      114,
+      28
+     ],
+     [
+      154,
+      28
+     ],
+     [
+      154,
+      70
+     ],
+     [
+      199,
+      70
+     ]
+    ],
+    "bend": 20,
+    "band_pitch": 0.55,
+    "ring_pitch": 2.0,
+    "peel": 6.0,
+    "approach": 1.0,
+    "fan": 18
+   }
+  },
+  {
+   "peel": [
+    "stroke1",
+    "P9"
+   ]
+  },
+  {
+   "route": true
+  },
+  {
+   "drc": {
+    "refill_zones": true
+   }
+  },
+  {
+   "reload": true
+  },
+  {
+   "peel": [
+    "stroke1",
+    "P9"
+   ]
+  },
+  {
+   "route": true
+  }
+ ]
+}

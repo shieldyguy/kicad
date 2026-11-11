@@ -1,7 +1,6 @@
 // Several shapes in one field: hubs on U1 and C1, a stroke past R1..R4 with round ends,
 // blended; routed, checked, saved and loaded; the stroke's first end turned open, planned again.
-// (Both ends open make a sided stroke; with other shapes the core's lanes on its far side come
-// out mirrored at d027616, so KiCad finds them unconnected: not used here.)
+// (Both ends open make a sided stroke: drive_open_stroke.json.)
 {
   "board": "field_test.kicad_pcb",
   "out_board": "out.kicad_pcb",

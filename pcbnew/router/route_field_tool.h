@@ -55,7 +55,14 @@ struct FIELD_RESULT;
  * meters and problems follow.  The field's own copper on the board is hidden while it is
  * edited (the overlay shows the plan).  Planning runs on a worker thread (FIELD_WORKER), so
  * the canvas stays live: a drag (or the blend dial) redraws the lanes and hops at once and
- * asks for a plan at every move (the newest request wins), and once more on release.
+ * asks for a warm plan at every move (the newest request wins: each net's last lane and dots
+ * tried first, one round), and a cold plan (every round) on release; only a cold plan is
+ * committed, and only after the self-check (fp::copper_joins) has counted what its copper
+ * really joins.
+ *
+ * Peels: with a band selected, J with the cursor on a part beside the band peels the band's
+ * nets that end on that part off the band on the way (J there again takes the peel away); J
+ * anywhere else toggles the band.
  *
  * One field per board: Route Field on a board that has one edits it.  A new field starts from
  * the settings the project kept (FIELD_PROJECT_SETTINGS).
@@ -86,10 +93,11 @@ private:
     void sceneChanged();
 
     /// The shapes changed: the overlay's families at once, then a plan (aPlan false: the
-    /// families only, as while the blend dial is dragged).
-    void shapeChanged( bool aPlan = true );
+    /// families only, as while a stroke is drawn).  aWarm: a step of a drag (a handle, a
+    /// stroke, the blend dial): planned warm, fast and steady; the release plans cold.
+    void shapeChanged( bool aPlan = true, bool aWarm = false );
 
-    void submit();
+    void submit( bool aWarm = false );
     void planned( std::shared_ptr<FIELD_RESULT> aResult );
 
     void updateOverlay();

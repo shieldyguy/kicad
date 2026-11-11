@@ -46,7 +46,8 @@ bool full_circle(const Prim &q) { return q.arc && std::fabs(q.sw) >= dm::TWO_PI 
 // the piece of q between parameters t0 < t1, its ends given exactly
 Prim prim_sub(const Prim &q, double t0, double t1, V a, V b) {
     if (!q.arc) return Prim::line(a, b);
-    if (getenv("FIELD_DEBUG") && (dist(q.c + polar(q.a0 + q.sw * t0) * q.r, a) > 1e-6 || dist(q.c + polar(q.a0 + q.sw * t1) * q.r, b) > 1e-6)) fprintf(stderr, "prim_sub: t %g..%g ends off by %g %g (r %g sw %g)\n", t0, t1, dist(q.c + polar(q.a0 + q.sw * t0) * q.r, a), dist(q.c + polar(q.a0 + q.sw * t1) * q.r, b), q.r, q.sw);
+    static const bool dbg = getenv("FIELD_DEBUG") != nullptr;
+    if (dbg && (dist(q.c + polar(q.a0 + q.sw * t0) * q.r, a) > 1e-6 || dist(q.c + polar(q.a0 + q.sw * t1) * q.r, b) > 1e-6)) fprintf(stderr, "prim_sub: t %g..%g ends off by %g %g (r %g sw %g)\n", t0, t1, dist(q.c + polar(q.a0 + q.sw * t0) * q.r, a), dist(q.c + polar(q.a0 + q.sw * t1) * q.r, b), q.r, q.sw);
     Prim o = Prim::arc_ang(q.c, q.r, q.a0 + q.sw * t0, q.sw * (t1 - t0));
     o.a = a; o.b = b; return o;
 }
@@ -202,7 +203,9 @@ void FieldGrid::dists(V q, double *d, int *) const {
     double mn = 1e300;
     for (auto &[lb, i] : m->cands(q, K)) {
         if (lb > mn + K + 1e-9) break;
-        const El &e = m->els[i]; V g; double x = Impl::el_dist(e, q, g);
+        const El &e = m->els[i];
+        if (lb >= d[e.shape]) continue;
+        V g; double x = Impl::el_dist(e, q, g);
         if (x < d[e.shape]) d[e.shape] = x;
         if (x < mn) mn = x;
     }
@@ -245,10 +248,13 @@ FieldGrid::FieldGrid(const FieldSpec &spec, const Box &board, double pitch_) : m
         if (f.kind == 0) { m->els.push_back({(int)k, 0, f.hub, f.hub, Prim()}); continue; }
         const Curve &C = f.cv();
         for (auto &q : C.pc) { if (q.arc) m->els.push_back({(int)k, 2, q.a, q.b, q}); else m->els.push_back({(int)k, 1, q.a, q.b, q}); }
+        // a round end on a hub's centre (a stroke drawn from a hub) adds nothing: the hub's own circles are its cap
+        // (two equal point elements would give every lane behind the hub twice, and cut it)
+        auto on_hub = [&](V p) { for (auto &h : sh) if (h->kind == 0 && dist(h->hub, p) < 1e-6) return true; return false; };
         if (!f.round0) m->els.push_back({(int)k, 1, C.p0 - C.t0 * f.E, C.p0, Prim::line(C.p0 - C.t0 * f.E, C.p0)});
-        else m->els.push_back({(int)k, 0, C.p0, C.p0, Prim()});
+        else if (!on_hub(C.p0)) m->els.push_back({(int)k, 0, C.p0, C.p0, Prim()});
         if (!f.round1) m->els.push_back({(int)k, 1, C.p1, C.p1 + C.t1 * f.E, Prim::line(C.p1, C.p1 + C.t1 * f.E)});
-        else m->els.push_back({(int)k, 0, C.p1, C.p1, Prim()});
+        else if (!on_hub(C.p1)) m->els.push_back({(int)k, 0, C.p1, C.p1, Prim()});
     }
     for (size_t i = 0; i < m->els.size(); ++i) m->all.push_back({-1e300, (int)i});
     m->gb = board.grown(6.0); m->cell = 0.5;
@@ -306,7 +312,9 @@ static void eval_phi(const FieldGrid::Impl &M, int nsh, double K, V q, Eval &e) 
     double mn = 1e300;
     for (auto &[lb, i] : M.cands(q, K)) {
         if (lb > mn + K + 1e-9) break;
-        const El &el = M.els[i]; V g; double x = FieldGrid::Impl::el_dist(el, q, g);
+        const El &el = M.els[i];
+        if (lb >= e.d[el.shape]) continue;   // (a lower bound past this shape's nearest so far: it cannot be nearer)
+        V g; double x = FieldGrid::Impl::el_dist(el, q, g);
         if (x < e.d[el.shape]) { e.d[el.shape] = x; e.gs[el.shape] = g; }
         if (x < mn) mn = x;
     }
@@ -820,9 +828,9 @@ bool FieldGrid::inv(double u, double v, V &p) const {
     V P0 = Fo + n * v;
     bool near_saddle = false;   // a lane there may be cut: within its circle the lane decides
     for (auto &s : sad) if (std::fabs(v - s.level) <= 3 * pitch + F + K && dist(P0, s.at) < 3 * pitch + 2 * F + K + pitch) near_saddle = true;
-    if (!near_saddle && P0.x >= box.x0 && P0.x <= box.x1 && P0.y >= box.y0 && P0.y <= box.y1) {
-        // how far hop u runs clear: of its own shape's folds (a) and of the other shapes' seams or blend zones (b);
-        // both limits are monotone along the ray, so one search per hop answers every level
+    // how far hop u runs clear: of its own shape's folds (a) and of the other shapes' seams or blend zones (b);
+    // both limits are monotone along the ray, so one search per hop answers every level
+    auto reach_of = [&]() -> const Reach & {
         auto it = reach.find(u);
         if (it == reach.end()) {
             int nsh = (int)sh.size();
@@ -838,7 +846,13 @@ bool FieldGrid::inv(double u, double v, V &p) const {
             Reach r; r.a = limit(own_ok); r.b = nsh > 1 ? limit(oth_ok) : 1e300;
             it = reach.emplace(u, r).first;
         }
-        const Reach &r = it->second; double m = 1e-5;   // (the searches' resolution, kept on the safe side)
+        return it->second;
+    };
+    // past its own fold the hop is not in its shape's cell any more: no crossing there (the slow way below would
+    // build the whole lane to find none)
+    if (v > reach_of().a + 1e-3) return false;
+    if (!near_saddle && P0.x >= box.x0 && P0.x <= box.x1 && P0.y >= box.y0 && P0.y <= box.y1) {
+        const Reach &r = reach_of(); double m = 1e-5;   // (the searches' resolution, kept on the safe side)
         bool ok = v <= r.a - m && v <= r.b - m;
         if (ok && F > 0) ok = v + F <= r.a - m && (K > 0 || v + F <= r.b - m);
         if (ok) { p = P0; return true; }
@@ -876,8 +890,10 @@ bool FieldGrid::inv(double u, double v, V &p) const {
 
 double FieldGrid::col(double u, double v) const {
     double nan = std::numeric_limits<double>::quiet_NaN();
-    if (!resolve(u, v)) return nan;
+    // (inv resolves the side itself: resolving here first and passing |v| on made inv resolve again, onto the
+    // + side, so a lane on a sided stroke's - side was looked up on its mirror image across the stroke)
     V p; if (!inv(u, v, p)) return nan;
+    if (!resolve(u, v)) return nan;
     Hit &H = hits[HitKey{v, u}];
     if (!H.has_col) { H.ok = true; H.p = p;
         const LaneSet &L = lanes(v); int ci; double s0;
@@ -1044,6 +1060,8 @@ FieldSpec field_spec_from_json(const js::Value &j) {
     for (auto &g : j["gathers"].a) {
         GatherSpec x; x.id = g["id"].str(); x.from = g["from"].str(); x.to = g["to"].str();
         x.blend = g["blend"].num(-1); x.ring_pitch = g["ring_pitch"].num(0); x.first_ring = g["first_ring"].num(-1); x.approach = g["approach"].num(1.0);
+        x.peel = g.has("peel") ? g["peel"].b : false;
+        if (g.has("nets")) for (auto &n : g["nets"].a) x.nets.push_back(n.str());
         f.gathers.push_back(x);
     }
     return f;

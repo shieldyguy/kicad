@@ -435,6 +435,53 @@ private:
             editor.MovePoint( arg.at( 0 ).get<int>(), arg.at( 1 ).get<int>(), at,
                               FieldFootprintAt( m_board.get(), at ) );
         }
+        else if( key == "peel" )
+        {
+            // ["stroke1", "P9"] or {"band": "stroke1", "part": "P9", "nets": [...],
+            // "approach": 0.6}: J on a part beside a selected band (on, or off again)
+            const json        a = arg.is_array() ? json( { { "band", arg.at( 0 ) },
+                                                           { "part", arg.at( 1 ) } } )
+                                                 : arg;
+            const std::string bandId = a.value( "band", std::string() );
+            const std::string ref = a.value( "part", std::string() );
+            const int         k = m_def.Find( wxString::FromUTF8( bandId ) );
+            FOOTPRINT*        part = m_board->FindFootprintByReference( wxString::FromUTF8( ref ) );
+
+            if( k < 0 )
+                return fail( "no shape " + bandId );
+
+            if( !part )
+                return fail( "no footprint " + ref );
+
+            if( !editor.TogglePeel( k, part ) )
+                return fail( "no peel: " + bandId + " is not a band, or " + ref
+                             + " is its own part or its hub's" );
+
+            bool on = false;
+
+            for( FIELD_PEEL& peel : m_def.m_shapes[k].m_peels )
+            {
+                if( peel.m_footprint != part->m_Uuid )
+                    continue;
+
+                on = true;
+
+                if( a.contains( "nets" ) )
+                {
+                    for( const json& n : a["nets"] )
+                        peel.m_nets.push_back( wxString::FromUTF8( n.get<std::string>() ) );
+                }
+
+                peel.m_approach = a.value( "approach", peel.m_approach );
+            }
+
+            r["on"] = on;
+            r["peels"] = (int) m_def.m_shapes[k].m_peels.size();
+        }
+        else if( key == "drag" )
+        {
+            return drag( r, arg );
+        }
         else if( key == "route" )
         {
             return route( r );
@@ -538,6 +585,127 @@ private:
         return r;
     }
 
+    // ---- Drag ----
+
+    /**
+     * A drag as the tool runs it: every move planned warm (fp::Planner::set_warm), the release
+     * planned cold.  {"point": ["hub1", 0], "path": [[x,y], ...]} drags a handle through the
+     * points (the last is where it is let go: on a part it snaps); {"shape": "stroke1",
+     * "path": [[dx,dy], ...]} drags a whole shape by each step; {"blend": [mm, ...]} drags the
+     * blend dial (the last is where it is let go).
+     */
+    json& drag( json& r, const json& aArg )
+    {
+        FIELD_EDITOR      editor( m_def );
+        const json        path = aArg.value( "path", aArg.value( "blend", json::array() ) );
+        int               shape = -1;
+        int               index = 0;
+
+        if( !path.is_array() || path.empty() )
+            throw MALFORMED( "a drag has a path (or blend values)" );
+
+        if( aArg.contains( "point" ) )
+        {
+            shape = m_def.Find( wxString::FromUTF8( aArg["point"].at( 0 ).get<std::string>() ) );
+            index = aArg["point"].at( 1 ).get<int>();
+        }
+        else if( aArg.contains( "shape" ) )
+        {
+            shape = m_def.Find( wxString::FromUTF8( aArg["shape"].get<std::string>() ) );
+        }
+        else if( !aArg.contains( "blend" ) )
+        {
+            throw MALFORMED( "a drag names a point, a shape or the blend" );
+        }
+
+        if( ( aArg.contains( "point" ) || aArg.contains( "shape" ) ) && shape < 0 )
+        {
+            r["ok"] = false;
+            r["why"] = "no such shape";
+            return r;
+        }
+
+        // The board as the planner sees it, built once for the drag (as the tool keeps it)
+        FIELD_DEF def = m_def;
+        def.FollowSnaps( m_board.get() );
+
+        auto scene = std::make_shared<FIELD_SCENE>();
+
+        if( !FieldBuildScene( m_board.get(), def,
+                              m_field ? m_field->CopperIds() : std::set<KIID>(), *scene ) )
+        {
+            r["ok"] = false;
+            r["why"] = utf8( scene->m_why );
+            return r;
+        }
+
+        json steps = json::array();
+        json release;
+        std::vector<double> warmSecs;
+
+        for( size_t k = 0; k < path.size(); k++ )
+        {
+            const bool last = k + 1 == path.size();
+
+            if( aArg.contains( "blend" ) )
+            {
+                m_def.m_blend = path[k].get<double>();
+            }
+            else if( aArg.contains( "point" ) )
+            {
+                const VECTOR2I at = jsonMm( path[k] );
+                editor.MovePoint( shape, index, at,
+                                  last ? FieldFootprintAt( m_board.get(), at ) : nullptr, last );
+            }
+            else
+            {
+                editor.MoveShape( shape, jsonMm( path[k] ) );
+            }
+
+            FIELD_SHAPES shapes;
+
+            if( !FieldShapes( m_def, shapes, nullptr, m_board.get(), scene.get() ) )
+                continue;
+
+            // A move: warm; let go: cold
+            std::shared_ptr<FIELD_RESULT> res = FIELD_WORKER::PlanNow( scene, shapes, m_planner,
+                                                                       m_plannerKey, !last );
+            json o = { { "ok", res->Ok() }, { "warm", res->m_warm },
+                       { "reused", res->m_reused }, { "seconds", res->m_seconds } };
+
+            if( res->Ok() )
+            {
+                const FIELD_METERS m = FieldMeters( res->m_plan, *scene, m_board.get(),
+                                                    &res->m_shapes );
+                o["connections"] = m.m_connections;
+                o["needed"] = m.m_needed;
+                o["left_out"] = (int) ( m.m_leftOut.size() + m.m_stuckPads.size() );
+            }
+            else
+            {
+                o["why"] = res->m_error;
+            }
+
+            if( last )
+            {
+                release = o;
+            }
+            else
+            {
+                warmSecs.push_back( res->m_seconds );
+                steps.push_back( o );
+            }
+        }
+
+        std::sort( warmSecs.begin(), warmSecs.end() );
+
+        r["steps"] = steps;
+        r["release"] = release;
+        r["warm_median_s"] = warmSecs.empty() ? 0.0 : warmSecs[warmSecs.size() / 2];
+        r["ok"] = release.value( "ok", false );
+        return r;
+    }
+
     // ---- Route ----
 
     json& route( json& r )
@@ -565,6 +733,11 @@ private:
             r["why"] = "the planner stopped: " + result->m_error;
             return r;
         }
+
+        // The self-check before commit, as the tool's Route runs it
+        fp::Plan plan = result->m_plan;
+        r["self_check_unjoined"] = FieldSelfCheck( plan, *scene );
+        result->m_plan = plan;
 
         const FIELD_METERS meters = FieldMeters( result->m_plan, *scene, m_board.get(),
                                                  &result->m_shapes );
@@ -639,6 +812,12 @@ private:
         r["vias"] = m.m_vias;
         r["planner_reused"] = aResult.m_reused;
         r["plan_s"] = aResult.m_seconds;
+        r["warm"] = aResult.m_warm;
+        r["plane"] = { { "removed_pct", m.m_planeCutPct }, { "longest_slot_mm", m.m_planeSlotMm },
+                       { "layer", utf8( m.m_planeLayer ) } };
+        r["joins"] = m.m_joins;
+        r["joins_rounded"] = m.m_joinsRounded;
+        r["copper_unjoined"] = m.m_copperUnjoined;
 
         json timing = json::object();
 
@@ -671,14 +850,46 @@ private:
         {
             kinds[utf8( p.m_kind )] += std::max( 1, p.m_count );
 
-            if( problems.size() < 40 )
-                problems.push_back( { { "kind", utf8( p.m_kind ) }, { "what", utf8( p.m_what ) } } );
+            if( problems.size() < 80 )
+            {
+                json q = { { "kind", utf8( p.m_kind ) }, { "what", utf8( p.m_what ) } };
+
+                // Where a click in the pane zooms to (mm), when it is somewhere
+                if( p.m_box.GetWidth() > 0 || p.m_box.GetHeight() > 0 )
+                    q["box"] = { mmPoint( p.m_box.GetOrigin() ), mmPoint( p.m_box.GetEnd() ) };
+
+                problems.push_back( q );
+            }
         }
 
         r["problems"] = problems;
         r["problem_kinds"] = kinds;
 
         json bands = json::array();
+
+        auto crossings = []( const fp::BandReport& b )
+                         {
+                             json a = json::array();
+
+                             for( const fp::BandCrossing& c : b.crossings )
+                                 a.push_back( { { "over", c.over }, { "under", c.under },
+                                                { "at", { c.at.x, c.at.y } } } );
+
+                             return a;
+                         };
+
+        auto swaps = []( const std::vector<fp::PinSwap>& v )
+                     {
+                         json a = json::array();
+
+                         for( const fp::PinSwap& w : v )
+                             a.push_back( { { "kind", w.kind }, { "ref", w.ref },
+                                            { "pins", { w.pin_a, w.pin_b } },
+                                            { "nets", { w.net_a, w.net_b } },
+                                            { "removes", w.removes }, { "after", w.after } } );
+
+                         return a;
+                     };
 
         for( const fp::BandReport& b : aResult.m_plan.bands )
         {
@@ -688,12 +899,22 @@ private:
                                { "arc_r", { b.r_min, b.r_max } },
                                { "hub_order_crossings", b.hub_order_crossings },
                                { "fan_order_crossings", b.fan_order_crossings },
+                               { "crossings", crossings( b ) },
+                               { "swaps", swaps( b.swaps ) },
+                               { "swap_plan", swaps( b.swap_plan ) },
+                               { "crossings_after_plan", b.crossings_after_plan },
+                               { "peeled", b.peeled },
                                { "notes", b.notes } } );
         }
 
         r["bands"] = bands;
+        r["band_lines"] = json::array();
+
+        for( const wxString& line : m.m_bands )
+            r["band_lines"].push_back( utf8( line ) );
 
         int signalLeft = 0;
+        int railLeft = 0;
 
         for( const FIELD_METERS::LEFT& l : m.m_leftOut )
         {
@@ -702,9 +923,15 @@ private:
             {
                 signalLeft += l.m_missing;
             }
+            else if( std::find( aScene.m_rails.begin(), aScene.m_rails.end(), l.m_net )
+                     != aScene.m_rails.end() )
+            {
+                railLeft += l.m_missing;
+            }
         }
 
         r["signal_missing"] = signalLeft;
+        r["rail_missing"] = railLeft;
     }
 
     void replaceCopper( PCB_ROUTE_FIELD* aField, const std::vector<BOARD_ITEM*>& aNew )
@@ -1386,7 +1613,11 @@ static void checkOnBoard( const json& aRoute, const json& aDrc )
     BOOST_CHECK_EQUAL( aDrc["errors"].get<int>(), 0 );
     BOOST_CHECK_EQUAL( aDrc["signal_connected"].get<int>(),
                        aRoute["signal_of"].get<int>() - aRoute["signal_missing"].get<int>() );
-    BOOST_CHECK_EQUAL( aDrc["rail_connected"].get<int>(), aDrc["rail_of"].get<int>() );
+    BOOST_CHECK_EQUAL( aDrc["rail_connected"].get<int>(),
+                       aDrc["rail_of"].get<int>() - aRoute["rail_missing"].get<int>() );
+
+    // The self-check before commit found nothing the core had not (it runs the same inside)
+    BOOST_CHECK_EQUAL( aRoute["self_check_unjoined"].get<int>(), 0 );
 }
 
 
@@ -1457,20 +1688,22 @@ BOOST_AUTO_TEST_CASE( Band )
     BOOST_CHECK_EQUAL( band["to"].get<std::string>(), "J1" );
     BOOST_CHECK_EQUAL( band["from"].get<std::string>(), "hub1" );
 
-    // The crossings at the hub, as many as the core counts, each naming its two nets
+    // The crossings at the hub, as many as the core counts (a spoke under another band net's
+    // ring), each naming its two nets and where it is
     int crossings = 0;
 
     for( const json& p : routed["problems"] )
     {
-        if( p["kind"].get<std::string>().find( "order crossing at the hub" ) == 0 )
+        if( p["kind"].get<std::string>() == "band crossing at the hub" )
         {
             crossings++;
-            BOOST_CHECK( p["what"].get<std::string>().find( " crosses " ) != std::string::npos
-                         || p["what"].get<std::string>().find( "other side" ) != std::string::npos );
+            BOOST_CHECK( p["what"].get<std::string>().find( " over " ) != std::string::npos );
+            BOOST_CHECK( p.contains( "box" ) );
         }
     }
 
     BOOST_CHECK_EQUAL( crossings, band["hub_order_crossings"].get<int>() );
+    BOOST_CHECK_EQUAL( crossings, (int) band["crossings"].size() );
     checkOnBoard( routed, drive.Step( 3 ) );
 
     const json reload = drive.Step( 4 );
@@ -1636,9 +1869,11 @@ static std::optional<fs::path> playground()
 /**
  * The core's numbers on real boards (its SCENE.md), drawn through the tool's gestures and
  * planned through the KiCad scene: G474 two hubs blended (48/48 signal, 34/34 rail), G474 and
- * Dock Mini hub plus stroke (47/48, 33/34), G474 hub with a banded tail (45/48), Keys Mini
- * with a hub, an S tail, its band and gathers (27/32 or better).  Each DRC clean with the
- * zones refilled, what is planned on the board as KiCad counts it, saved and loaded the same.
+ * Dock Mini hub plus stroke (47/48, 33/34), G474 hub with a banded tail (46/48 signal, 33/34
+ * rail since core ceb8eba: VBUS's pads lie on both sides of the band; it was 45/48 and 34/34),
+ * Keys Mini with a hub, an S tail, its band and gathers (32/32 since core ceb8eba; it was
+ * 27/32).  Each DRC clean with the zones refilled, what is planned on the board as KiCad counts
+ * it, saved and loaded the same.
  */
 BOOST_AUTO_TEST_CASE( Playground )
 {
@@ -1660,8 +1895,8 @@ BOOST_AUTO_TEST_CASE( Playground )
     const CASE cases[] = { { "g474_2hub_b6", 48, 34 },
                            { "g474_hubstroke", 47, 34 },
                            { "dock-mini_hubstroke", 33, 14 },
-                           { "g474_band", 45, 34 },
-                           { "keys-mini_band", 27, 9 } };
+                           { "g474_band", 46, 33 },
+                           { "keys-mini_band", 32, 9 } };
 
     for( const CASE& c : cases )
     {
@@ -1686,6 +1921,353 @@ BOOST_AUTO_TEST_CASE( Playground )
             BOOST_CHECK( !reload["needs_replan"].get<bool>() );
         }
     }
+}
+
+
+/**
+ * Mixed shapes with a stroke open at both ends (the core's field_test_open_stroke fixture):
+ * hubs on U1 and C1 and a sided stroke, blended.  Its far-side lanes are no longer mirrored
+ * (core 5162660): 12 of 12 signal and 3 of 3 rail joins, DRC clean, all of it connected as
+ * KiCad counts it, saved and loaded the same.
+ */
+BOOST_AUTO_TEST_CASE( OpenStroke )
+{
+    FIELD_DRIVE drive;
+    BOOST_REQUIRE( drive.Run( dataDir() / "drive_open_stroke.json", tempOut( "open_stroke" ) ) );
+
+    const json routed = stepOf( drive, "route" );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+    BOOST_CHECK( routed["field"].get<bool>() );
+    BOOST_CHECK_EQUAL( routed["shapes"].get<int>(), 3 );
+    BOOST_CHECK_EQUAL( routed["signal_of"].get<int>(), 12 );
+    BOOST_CHECK_EQUAL( routed["signal_missing"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( routed["rail_missing"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( routed["connections"].get<int>(), routed["needed"].get<int>() );
+
+    const FIELD_DEF& def = drive.Field()->Def();
+    BOOST_REQUIRE_EQUAL( def.m_shapes.size(), 3 );
+    BOOST_CHECK( !def.m_shapes[2].m_roundStart && !def.m_shapes[2].m_roundEnd );
+
+    const json drc = stepOf( drive, "drc" );
+    checkOnBoard( routed, drc );
+    BOOST_CHECK( drc["unconnected_nets"].empty()
+                 || drc["unconnected"].value( "signal", 0 ) == 0 );
+
+    const json reload = stepOf( drive, "reload" );
+    BOOST_CHECK( reload["same_description"].get<bool>() );
+    BOOST_CHECK( reload["same_copper"].get<bool>() );
+}
+
+
+/**
+ * The newer core's numbers in the pane: the share of the ground plane cut and its longest
+ * slot, the joins at vias and how many are rounded (rounded joins are on by default), and
+ * nothing the self-check before commit takes off.
+ */
+BOOST_AUTO_TEST_CASE( PlaneAndJoins )
+{
+    FIELD_DRIVE drive;
+    BOOST_REQUIRE( drive.Run( dataDir() / "drive_shapes.json", tempOut( "plane_joins" ) ) );
+
+    const json routed = stepOf( drive, "route" );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+    BOOST_CHECK_GT( routed["plane"]["removed_pct"].get<double>(), 0.0 );
+    BOOST_CHECK_LT( routed["plane"]["removed_pct"].get<double>(), 100.0 );
+    BOOST_CHECK_GE( routed["plane"]["longest_slot_mm"].get<double>(), 0.0 );
+    BOOST_CHECK_EQUAL( routed["plane"]["layer"].get<std::string>(), "In1.Cu" );
+    BOOST_CHECK_GT( routed["joins"].get<int>(), 0 );
+    BOOST_CHECK_GT( routed["joins_rounded"].get<int>(), 0 );
+    BOOST_CHECK_LE( routed["joins_rounded"].get<int>(), routed["joins"].get<int>() );
+    BOOST_CHECK_EQUAL( routed["copper_unjoined"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( routed["self_check_unjoined"].get<int>(), 0 );
+
+    // A plane slot, when the core reports one, comes with where it is
+    for( const json& p : routed["problems"] )
+    {
+        if( p["kind"].get<std::string>() == "plane slot" || p["kind"].get<std::string>() == "left out" )
+            BOOST_CHECK( p.contains( "box" ) );
+    }
+}
+
+
+/**
+ * The self-check refuses to count what the copper does not join: a plan with one signal net's
+ * tracks taken away loses that net's connections (done goes down, the net is left out, the
+ * meters say so), while the plan as planned loses nothing.
+ */
+BOOST_AUTO_TEST_CASE( SelfCheck )
+{
+    std::unique_ptr<BOARD> board = KI_TEST::ReadBoardFromFileOrStream(
+            ( dataDir() / "field_test.kicad_pcb" ).string() );
+    BOOST_REQUIRE( board );
+    board->BuildConnectivity();
+
+    FIELD_DEF    def;
+    FIELD_EDITOR ed( def );
+    ed.DropHub( VECTOR2I(), board->FindFootprintByReference( wxS( "U1" ) ) );
+
+    auto scene = std::make_shared<FIELD_SCENE>();
+    BOOST_REQUIRE( FieldBuildScene( board.get(), def, {}, *scene ) );
+
+    std::unique_ptr<fp::Planner> planner;
+    std::string                  key;
+    std::shared_ptr<FIELD_RESULT> result = FIELD_WORKER::PlanNow( scene, scene->m_shapes, planner,
+                                                                  key );
+    BOOST_REQUIRE( result->Ok() );
+
+    fp::Plan same = result->m_plan;
+    BOOST_CHECK_EQUAL( FieldSelfCheck( same, *scene ), 0 );
+    BOOST_CHECK_EQUAL( same.done, result->m_plan.done );
+
+    // One signal net with copper of its own: its tracks gone
+    fp::Plan    cut = result->m_plan;
+    std::string victim;
+
+    for( fp::NetPlan& np : cut.nets )
+    {
+        const bool signal = std::find( scene->m_signals.begin(), scene->m_signals.end(),
+                                       wxString::FromUTF8( np.name ) )
+                            != scene->m_signals.end();
+
+        if( signal && np.tracks.size() >= 2 )
+        {
+            victim = np.name;
+            np.tracks.clear();
+            break;
+        }
+    }
+
+    BOOST_REQUIRE( !victim.empty() );
+
+    const int taken = FieldSelfCheck( cut, *scene );
+
+    BOOST_CHECK_GT( taken, 0 );
+    BOOST_CHECK_EQUAL( cut.done, result->m_plan.done - taken );
+    BOOST_CHECK_EQUAL( cut.copper_unjoined, result->m_plan.copper_unjoined + taken );
+
+    const FIELD_METERS m = FieldMeters( cut, *scene, board.get() );
+    bool               listed = false;
+
+    for( const FIELD_METERS::LEFT& l : m.m_leftOut )
+        listed |= l.m_net == wxString::FromUTF8( victim );
+
+    BOOST_CHECK( listed );
+    BOOST_CHECK_EQUAL( m.m_copperUnjoined, cut.copper_unjoined );
+    BOOST_CHECK_EQUAL( m.m_connections,
+                       FieldMeters( result->m_plan, *scene, board.get() ).m_connections - taken );
+}
+
+
+/**
+ * A warm drag ending in a cold plan, as the tool plans while a hub is dragged and the blend
+ * dial turned: every move planned warm on the kept planner, the release cold; the cold plan
+ * routes the small board completely, and Route after it (cold, self-checked) is DRC clean.
+ */
+BOOST_AUTO_TEST_CASE( WarmDrag )
+{
+    FIELD_DRIVE drive;
+    BOOST_REQUIRE( drive.Run( dataDir() / "drive_drag.json", tempOut( "warm_drag" ) ) );
+
+    for( size_t from : { (size_t) 0, (size_t) 5 } )
+    {
+        const json drag = stepOf( drive, "drag", from );
+
+        BOOST_TEST_CONTEXT( "drag from step " << from )
+        {
+            BOOST_REQUIRE( drag["ok"].get<bool>() );
+            BOOST_REQUIRE_GE( drag["steps"].size(), 4 );
+
+            for( const json& st : drag["steps"] )
+            {
+                BOOST_CHECK( st["ok"].get<bool>() );
+                BOOST_CHECK( st["warm"].get<bool>() );
+                BOOST_CHECK( st["reused"].get<bool>() );   // the board's preparation kept
+                BOOST_CHECK_LE( st["connections"].get<int>(), st["needed"].get<int>() );
+            }
+
+            const json rel = drag["release"];
+
+            BOOST_CHECK( !rel["warm"].get<bool>() );
+            BOOST_CHECK( rel["reused"].get<bool>() );
+            BOOST_CHECK_EQUAL( rel["connections"].get<int>(), rel["needed"].get<int>() );
+        }
+    }
+
+    // The hub let go on C1 snaps to it again
+    const FIELD_DEF& def = drive.Field()->Def();
+    BOOST_REQUIRE_GE( def.m_shapes.size(), 2 );
+    BOOST_CHECK( !def.m_shapes[1].m_snaps.empty() );
+    BOOST_CHECK_EQUAL( def.m_blend, 3.0 );
+
+    const json routed = stepOf( drive, "route", 6 );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+    BOOST_CHECK( !routed["warm"].get<bool>() );
+    BOOST_CHECK_EQUAL( routed["connections"].get<int>(), routed["needed"].get<int>() );
+    checkOnBoard( routed, stepOf( drive, "drc", 6 ) );
+}
+
+
+/**
+ * Keys Mini (copied into qa data from the field playground): a hub on U1, an S tail to J4
+ * and its band of 18 nets: 32 of 32 signal and 9 of 9 rail, as the core gets from its
+ * pattern; DRC clean, all of it on the board as KiCad counts it, saved and loaded the same.
+ * The band's crossings at the hub are each named, and the pin swaps that would remove them
+ * are said in words.
+ */
+BOOST_AUTO_TEST_CASE( KeysMini )
+{
+    FIELD_DRIVE drive;
+    BOOST_REQUIRE( drive.Run( dataDir() / "drive_keys_mini.json", tempOut( "keys_mini" ) ) );
+
+    const json routed = stepOf( drive, "route" );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+    BOOST_CHECK_EQUAL( routed["signal_of"].get<int>(), 32 );
+    BOOST_CHECK_EQUAL( routed["signal_missing"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( routed["rail_of"].get<int>(), 9 );
+    BOOST_CHECK_EQUAL( routed["rail_missing"].get<int>(), 0 );
+    BOOST_REQUIRE_EQUAL( routed["bands"].size(), 1 );
+
+    const json band = routed["bands"][0];
+
+    BOOST_CHECK_EQUAL( band["lanes"].get<int>(), 18 );
+    BOOST_CHECK_EQUAL( band["to"].get<std::string>(), "J4" );
+    BOOST_CHECK_EQUAL( (int) band["crossings"].size(), band["hub_order_crossings"].get<int>() );
+
+    // (the result lists the first problems; problem_kinds counts them all)
+    BOOST_CHECK_EQUAL( routed["problem_kinds"].value( "band crossing at the hub", 0 ),
+                       band["hub_order_crossings"].get<int>() );
+
+    // Swaps: words in the pane, never applied (the band's nets and pads are as they were)
+    if( !band["swap_plan"].empty() )
+    {
+        bool said = false;
+
+        for( const json& line : routed["band_lines"] )
+            said |= line.get<std::string>().find( "pin swaps" ) != std::string::npos;
+
+        BOOST_CHECK( said );
+        BOOST_CHECK_LT( band["crossings_after_plan"].get<int>(),
+                        band["hub_order_crossings"].get<int>() );
+    }
+
+    checkOnBoard( routed, stepOf( drive, "drc" ) );
+
+    const json reload = stepOf( drive, "reload" );
+    BOOST_CHECK( reload["same_description"].get<bool>() );
+    BOOST_CHECK( reload["same_copper"].get<bool>() );
+    BOOST_CHECK( !reload["needs_replan"].get<bool>() );
+}
+
+
+/**
+ * The peel gather: J on P9 beside Keys Mini's band (P9 takes /MK8 and /BR8 off J4, as in the
+ * core's keys_peel fixture) puts P9's nets on the band and peels them off on the way: 32 of 32
+ * signal, as the core gets.  The peel is in the field's description and comes back from the
+ * file the same; J on P9 again takes it away (and those nets are left out).
+ */
+BOOST_AUTO_TEST_CASE( Peel )
+{
+    FIELD_DRIVE drive;
+    BOOST_REQUIRE( drive.Run( dataDir() / "drive_keys_peel.json", tempOut( "keys_peel" ) ) );
+
+    const json on = stepOf( drive, "peel" );
+
+    BOOST_REQUIRE( on["ok"].get<bool>() );
+    BOOST_CHECK( on["on"].get<bool>() );
+
+    const json routed = stepOf( drive, "route" );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+    BOOST_REQUIRE_EQUAL( routed["bands"].size(), 1 );
+    BOOST_CHECK_EQUAL( routed["bands"][0]["peeled"].get<int>(), 2 );
+    BOOST_CHECK_GE( routed["signal_of"].get<int>() - routed["signal_missing"].get<int>(), 31 );
+    checkOnBoard( routed, stepOf( drive, "drc" ) );
+
+    const json reload = stepOf( drive, "reload" );
+
+    BOOST_CHECK( reload["same_description"].get<bool>() );
+    BOOST_CHECK( reload["same_copper"].get<bool>() );
+    BOOST_CHECK( !reload["needs_replan"].get<bool>() );
+
+    // The second J: no peel any more, and the plan has none
+    const json off = stepOf( drive, "peel", 5 );
+    const json again = stepOf( drive, "route", 6 );
+
+    BOOST_CHECK( !off["on"].get<bool>() );
+    BOOST_REQUIRE( again["ok"].get<bool>() );
+    BOOST_CHECK_EQUAL( again["bands"][0]["peeled"].get<int>(), 0 );
+
+    // Without the peel P9's nets are not band nets (J4 does not have them) and the crowded
+    // hub leaves them out: the peel routes more
+    BOOST_CHECK_GT( routed["connections"].get<int>(), again["connections"].get<int>() );
+}
+
+
+/// A peel on a band: J beside it on, again off; not on a plain tail, nor on the band's own part
+/// or its hub's; kept in the description's JSON and read back the same.
+BOOST_AUTO_TEST_CASE( PeelGestures )
+{
+    std::unique_ptr<BOARD> board = KI_TEST::ReadBoardFromFileOrStream(
+            ( dataDir() / "field_test.kicad_pcb" ).string() );
+    BOOST_REQUIRE( board );
+
+    FOOTPRINT* u1 = board->FindFootprintByReference( wxS( "U1" ) );
+    FOOTPRINT* j1 = board->FindFootprintByReference( wxS( "J1" ) );
+    FOOTPRINT* c1 = board->FindFootprintByReference( wxS( "C1" ) );
+    BOOST_REQUIRE( u1 && j1 && c1 );
+
+    FIELD_DEF    def;
+    FIELD_EDITOR ed( def );
+
+    ed.DropHub( VECTOR2I(), u1 );
+    ed.PenClick( u1->GetPosition(), nullptr );
+    ed.PenClick( fromMm( 5, 15 ), nullptr );
+    BOOST_REQUIRE( ed.PenFinish( j1 ) );
+    BOOST_REQUIRE( def.m_shapes[1].m_band );
+
+    BOOST_CHECK( !ed.TogglePeel( 0, c1 ) );   // a hub
+    BOOST_CHECK( !ed.TogglePeel( 1, j1 ) );   // the band's own part
+    BOOST_CHECK( !ed.TogglePeel( 1, u1 ) );   // its hub's
+    BOOST_CHECK( ed.TogglePeel( 1, c1 ) );
+    BOOST_REQUIRE_EQUAL( def.m_shapes[1].m_peels.size(), 1 );
+    BOOST_CHECK( def.m_shapes[1].m_peels[0].m_reference == wxS( "C1" ) );
+
+    def.m_shapes[1].m_peels[0].m_nets = { wxS( "S1" ), wxS( "S2" ) };
+
+    FIELD_DEF again;
+    BOOST_REQUIRE( again.FromJson( def.ToJson() ) );
+    BOOST_CHECK( again == def );
+    BOOST_CHECK( def.ToJson().find( "\"peels\"" ) != std::string::npos );
+
+    // In the planner's terms: a peel gather from the band to C1, its nets as given
+    FIELD_SHAPES shapes;
+    BOOST_REQUIRE( FieldShapes( def, shapes, nullptr, board.get() ) );
+
+    int peels = 0;
+
+    for( const fp::GatherSpec& g : shapes.m_spec.gathers )
+    {
+        if( g.peel )
+        {
+            peels++;
+            BOOST_CHECK_EQUAL( g.to, "C1" );
+            BOOST_CHECK_EQUAL( g.from, utf8( def.m_shapes[1].m_id ) );
+            BOOST_CHECK_EQUAL( g.nets.size(), 2 );
+        }
+    }
+
+    BOOST_CHECK_EQUAL( peels, 1 );
+
+    BOOST_CHECK( ed.TogglePeel( 1, c1 ) );   // off again
+    BOOST_CHECK( def.m_shapes[1].m_peels.empty() );
+
+    // A plain tail has no peels
+    BOOST_CHECK( ed.ToggleBand( 1 ) );
+    BOOST_CHECK( !ed.TogglePeel( 1, c1 ) );
 }
 
 

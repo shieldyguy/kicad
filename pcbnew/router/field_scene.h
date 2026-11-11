@@ -115,7 +115,26 @@ struct FIELD_SCENE
                                              ///< plan with the same fp::Planner.
     FIELD_SHAPES          m_shapes;          ///< The shapes as they were when it was built.
     wxString              m_why;             ///< Why there is no scene (FieldBuildScene false).
+
+    /// The nets whose hub pins take no place on a hub's ring of dots (the ground: it has its
+    /// plane), as the planner skips them.
+    std::vector<std::string> SkipNets() const
+    {
+        return m_ground.IsEmpty() ? std::vector<std::string>()
+                                  : std::vector<std::string>{ std::string( m_ground.ToUTF8() ) };
+    }
 };
+
+
+/**
+ * The self-check on a plan about to be committed: fp::copper_joins() finds, net by net, the
+ * joins between its pads that its copper really makes (by geometry alone).  A signal net that
+ * claims more than that is not counted for the difference: aPlan's done goes down,
+ * copper_unjoined up, and the net is listed left out ("its copper does not join").  The core
+ * runs the same check inside every plan, so this finds something only when the plan changed
+ * on the way.  Returns the connections taken off.
+ */
+int FieldSelfCheck( fp::Plan& aPlan, const FIELD_SCENE& aScene );
 
 
 /**
@@ -165,6 +184,16 @@ struct FIELD_METERS
     int               m_tracks = 0;
     int               m_vias = 0;
     double            m_seconds = 0.0;
+    double            m_planeCutPct = 0.0; ///< Share of the ground plane the antipads cut.
+    double            m_planeSlotMm = 0.0; ///< The longest slot of merged antipads.
+    BOX2I             m_planeSlot;         ///< Where it is.
+    wxString          m_planeLayer;
+    int               m_joins = 0;         ///< Hop-to-lane and stub-to-dot joins at a via ...
+    int               m_joinsRounded = 0;  ///< ... and how many got a fillet.
+    int               m_copperUnjoined = 0;   ///< Joins planned that the self-check did not
+                                              ///< find in the copper (not counted).
+    bool              m_warm = false;      ///< A warm plan (while dragging): the release plan
+                                           ///< is the one that counts.
     std::vector<LEFT> m_leftOut;           ///< Nets left out, and why.
     std::vector<LEFT> m_stuckPads;         ///< Pads that cannot get out.
 
@@ -181,7 +210,8 @@ struct FIELD_METERS
 
     std::vector<PROBLEM> m_problems;
 
-    /// Each band in a line: its lanes and nets, the peel, the radii, the crossings.
+    /// Each band in a line: its lanes and nets, the peel, the radii, the crossings; then the
+    /// pin swaps that would remove the crossings (words only: nothing is swapped).
     std::vector<wxString> m_bands;
 };
 
@@ -200,19 +230,24 @@ struct FIELD_CROSSING
 };
 
 /**
- * The pairs of band nets whose order crosses: round the hub (the pins' order against the
- * band's, side by side; a pin on the other side of the stroke from its lane), and at the fan
- * (the pads' order across the band against the band's).  aSpec as planned (the pads' board).
+ * The band crossings, net by net: round the hub the core's own (a band net's spoke passing
+ * under another band net's ring: m_netA over, m_netB under, as the core names them), from
+ * aPlanned (a plan's bands) or else as the bands would be built now; at the fan the pairs whose
+ * pads' order across the band goes against the band's (peeled nets left out).  aSpec as planned
+ * (the pads' board); aSkipNets: nets whose hub pins take no place on the ring (ground).
  */
 std::vector<FIELD_CROSSING> FieldBandCrossings( const fp::FieldSpec& aSpec,
                                                 const std::vector<fp::PadIn>& aPads,
-                                                const fp::Rules& aRules );
+                                                const fp::Rules& aRules,
+                                                const std::vector<fp::BandReport>* aPlanned = nullptr,
+                                                const std::vector<std::string>& aSkipNets = {} );
 
 /// The pinned lanes of aSpec's bands (one exact path per net), as the planner will route them.
 std::vector<fp::PinnedLane> FieldBandLanes( const fp::FieldSpec& aSpec,
                                             const std::vector<fp::PadIn>& aPads,
                                             const fp::Rules& aRules,
-                                            std::vector<fp::BandReport>* aReports = nullptr );
+                                            std::vector<fp::BandReport>* aReports = nullptr,
+                                            const std::vector<std::string>& aSkipNets = {} );
 
 /// A plan is worse than what was built: more connections missing, or more left out.
 bool FieldPlanWorse( const FIELD_METERS& aNew, int aOldConnections, int aOldNeeded,
@@ -258,6 +293,7 @@ FIELD_FAMILIES FieldFamilies( const fp::ChartSpec& aChart, const BOX2I& aBoard, 
  */
 FIELD_FAMILIES FieldFamilies( const FIELD_SHAPES& aShapes, const BOX2I& aBoard,
                               const fp::Rules& aRules, const std::vector<fp::PadIn>* aPads,
-                              int aMaxLines = 48 );
+                              int aMaxLines = 48,
+                              const std::vector<std::string>& aSkipNets = {} );
 
 #endif // FIELD_SCENE_H

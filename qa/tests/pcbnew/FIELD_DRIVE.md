@@ -27,6 +27,13 @@ for the copper, and `PCB_ROUTE_FIELD` for the field kept on the board.
   Dock Mini hub plus stroke, G474 hub with a banded tail, Keys Mini hub with an S tail and its
   band) against the core's numbers, from `FIELD_PLAYGROUND` or
   `~/Desktop/shieldy/Dev-Embedded/braid-experiments/field-playground`; skipped when absent.
+- Checked-in jobs since core ceb8eba: `drive_open_stroke.json` (hubs and a stroke open at both
+  ends, the core's `field_test_open_stroke`: 12/12 signal, 3/3 rail), `drive_drag.json` (a warm
+  drag of a hub and of the blend dial, each ending in a cold plan, then Route),
+  `drive_keys_mini.json` (Keys Mini hub + S tail + band, 32/32 signal, 9/9 rail) and
+  `drive_keys_peel.json` (the same with P9 beside the band and a peel to it, 32/32). The Keys
+  Mini inputs are copies in `field_test/keys-mini/` (`keys-mini-peel` adds P9, taking `/MK8` and
+  `/BR8` off J4 as the core's `keys_peel` fixture does).
 
 ## Job
 
@@ -61,9 +68,11 @@ classes) and `.kicad_dru` (custom rules) are loaded from beside it.
 | `{"shape": {"id": "hub1", ...shape settings}}` | A shape's own settings, as the pane's Shape section sets them. |
 | `{"blend": 6}` | The blend dial, mm (0: crisp seams). |
 | `{"toggle_band": "stroke1"}`, `{"toggle_round": "stroke1"}` | J and S on a stroke: its band on or off (a tail ending on a part only); both ends round or open. |
+| `{"peel": ["stroke1", "P9"]}`, `{"peel": {"band": "stroke1", "part": "P9", "nets": [...], "approach": 0.6}}` | J with the cursor on a part beside a selected band: a peel to that part on (or off again). The signal nets the hub's part shares with P9 ride the band, outermost on P9's side, and leave it on the way (one bend of 45 degrees or less, straight in); `nets` limits them. Kept in the description (`peels` on the stroke). Result: `on`, `peels`. |
+| `{"drag": {"point": ["hub1", 0], "path": [[x,y], ...]}}`, `{"drag": {"shape": "stroke1", "path": [[dx,dy], ...]}}`, `{"drag": {"blend": [mm, ...]}}` | A drag as the tool runs it: each move planned warm (`fp::Planner::set_warm(true)`: every net's last lane and dots first, one round), the last point (or blend value) is where it is let go, planned cold. A handle let go on a part snaps there. Result: `steps` (each warm plan: `connections`, `needed`, `left_out`, `seconds`, `reused`), `release` (the cold plan), `warm_median_s`. |
 | `{"move_shape": ["stroke1", dx, dy]}`, `{"delete_shape": "hub2"}` | A shape dragged whole, or deleted (a hub's tails become free strokes). |
 | `{"move_point": [shape, index, x, y]}` | A handle dragged (an end dropped on a part snaps there; on a hub's handle a stroke becomes its tail). |
-| `{"route": true}` | Plan and commit: the field (`PCB_ROUTE_FIELD`, created or updated) and its copper. The result: `layers`, `rules` used, `ground`, `signals`, `rails`, `marked`, `notes`, `connections` of `needed` (`signal_of`, `rail_of`), `room` (lanes and hops used at the busiest cut, and room there), `tracks`, `vias`, `left_out` (net, reason, a pad when one pad is the trouble), `plan_s`, `timing_s`, `planner_reused`. The core's own plan JSON goes to `plan_N.json` in the out folder. |
+| `{"route": true}` | Plan and commit: the field (`PCB_ROUTE_FIELD`, created or updated) and its copper. The result: `layers`, `rules` used, `ground`, `signals`, `rails`, `marked`, `notes`, `connections` of `needed` (`signal_of`, `rail_of`), `room` (lanes and hops used at the busiest cut, and room there), `tracks`, `vias`, `left_out` (net, reason, a pad when one pad is the trouble), `plan_s`, `timing_s`, `planner_reused`, `warm` (false: Route plans cold), `plane` (`removed_pct` of the ground plane the antipads cut, `longest_slot_mm`, `layer`), `joins` and `joins_rounded` (hop-to-lane and stub-to-dot joins at a via, and how many got a fillet), `copper_unjoined` (the core's self-check), `self_check_unjoined` (the self-check before commit, `fp::copper_joins`: connections a net claims that its copper does not make are not counted and the net is left out), `signal_missing`, `rail_missing`. The core's own plan JSON goes to `plan_N.json` in the out folder. |
 | `{"drc": true}` / `{"drc": {"refill_zones": true}}` | KiCad's DRC in process (refilling every copper zone first when asked): `errors`, `by_kind`, `warnings`, `field_copper` (errors touching the field's copper), `unconnected` per class (signal, rail, ground, other) and `unconnected_nets`, and `signal_connected` of `signal_of`, `rail_connected` of `rail_of`, as KiCad counts them. |
 | `{"move_footprint": ["U1", dx, dy]}`, `{"rotate_footprint": ["U1", deg]}` | A part moved; then fields whose snapped parts moved or whose pads' nets changed plan again (`fields_checked`: `rebuilt`, `changed`, `why`, numbers). |
 | `{"pad_net": ["J1.3", "NET"]}` | A pad's net changed, as Update PCB would (the net made when new); fields checked as above. |
@@ -79,11 +88,31 @@ first row of pads).
 
 A lone hub, or a lone stroke with open ends, plans as the chart the first version planned (bit
 for bit); anything more is a field, planned through `fp::Planner::set_field`. The route result
-then also has `field`, `shapes`, `blend`, `problems` (kind and words, the band order crossings
-net by net), `problem_kinds` (counts), `bands` (the core's band reports) and `signal_missing`.
+then also has `field`, `shapes`, `blend`, `problems` (kind, words, and `box` in mm where the
+pane's click zooms to; the first 80), `problem_kinds` (counts of all), `bands` (the core's band
+reports: lanes, peel angles, radii, `hub_order_crossings`, `crossings` (over, under, at),
+`swaps`, `swap_plan`, `crossings_after_plan`, `peeled`, notes) and `band_lines` (the pane's
+words for each band, with the pin swaps that would remove its crossings: words only, nothing
+is swapped).
+
+Problem kinds the pane lists (each with a click-to-zoom box): the core's `saddle`, `lanes cut`,
+`fold arcs`, `dead end(s)`, `pad in inner zone`, `pad on a seam`, `band`, `left out` (a net
+that failed, where and why: crowded at a hub's centre, both sides of a band, a lane cut at a
+saddle, or the room taken by copper planned before it), `plane slot` (antipads merged into a
+slot of 4 mm or more in the ground plane; the box spans the slot); and KiCad's
+`band crossing at the hub` (one per crossing, the core's over and under nets) and
+`order crossing at the fan` (pad order against the band's, net by net).
 
 A step that does not go through says `"ok": false` and `why`; the test fails only for a
 malformed job or an exception.
+
+## Warm and cold plans in the tool
+
+While a handle, a whole stroke or the blend dial is dragged, every move asks the worker for a
+warm plan (0.04 to 0.3 s on these boards); the pane says it is a quick plan. Letting go asks for
+a cold plan (every round). Route commits only a cold plan (a warm one still showing is planned
+again cold first), and only after the self-check: a signal net counts only the joins its copper
+really makes. A warm plan may route slightly fewer nets; the cold one counts.
 
 ## status.json
 

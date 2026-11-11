@@ -71,6 +71,8 @@ struct GatherSpec {            // lanes from one family into another, in order
     double ring_pitch = 0;     // rings round the hub (0: twice the band pitch)
     double first_ring = -1;    // the innermost ring (-1: the hub's inner zone)
     double approach = 1.0;     // the straight into a pad
+    bool peel = false;         // a band -> a part beside it: the band's nets that end there leave it on the way (a peel)
+    std::vector<std::string> nets;   // a peel's nets (empty: the band's nets with a pad on that part)
 };
 
 struct ShapeSpec {

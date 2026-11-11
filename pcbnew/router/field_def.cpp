@@ -355,6 +355,26 @@ std::string FIELD_DEF::ToJson() const
             s["peel"] = shape.m_peel;
             s["approach"] = shape.m_approach;
             s["fan"] = shape.m_fan;
+
+            if( !shape.m_peels.empty() )
+            {
+                json peels = json::array();
+
+                for( const FIELD_PEEL& peel : shape.m_peels )
+                {
+                    json nets = json::array();
+
+                    for( const wxString& net : peel.m_nets )
+                        nets.push_back( utf8( net ) );
+
+                    peels.push_back( { { "fp", utf8( peel.m_footprint.AsString() ) },
+                                       { "ref", utf8( peel.m_reference ) },
+                                       { "nets", nets },
+                                       { "approach", peel.m_approach } } );
+                }
+
+                s["peels"] = peels;
+            }
         }
 
         s["inner"] = shape.m_inner;
@@ -447,6 +467,22 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
             shape.m_peel = num( s, "peel", dfltShape.m_peel );
             shape.m_approach = num( s, "approach", dfltShape.m_approach );
             shape.m_fan = num( s, "fan", dfltShape.m_fan );
+
+            for( const json& pj : s.value( "peels", json::array() ) )
+            {
+                FIELD_PEEL peel;
+                peel.m_footprint = KIID( str( pj, "fp" ) );
+                peel.m_reference = str( pj, "ref" );
+                peel.m_approach = num( pj, "approach", peel.m_approach );
+
+                for( const json& n : pj.value( "nets", json::array() ) )
+                {
+                    if( n.is_string() )
+                        peel.m_nets.push_back( wxString::FromUTF8( n.get<std::string>() ) );
+                }
+
+                shape.m_peels.push_back( peel );
+            }
 
             def.m_shapes.push_back( shape );
         }
@@ -931,6 +967,57 @@ bool FIELD_EDITOR::ToggleBand( int aShape )
 
     m_def.m_shapes[aShape].m_band = !m_def.m_shapes[aShape].m_band;
     return true;
+}
+
+
+bool FIELD_EDITOR::TogglePeel( int aShape, const FOOTPRINT* aPart )
+{
+    if( !aPart || aShape < 0 || aShape >= (int) m_def.m_shapes.size() )
+        return false;
+
+    FIELD_SHAPE& band = m_def.m_shapes[aShape];
+
+    if( !band.m_band || !band.CanBand() )
+        return false;
+
+    // Not the band's own part, nor its hub's
+    if( band.EndSnap()->m_footprint == aPart->m_Uuid )
+        return false;
+
+    const int hub = m_def.Find( band.m_from );
+
+    if( hub >= 0 )
+    {
+        for( const auto& [index, snap] : m_def.m_shapes[hub].m_snaps )
+        {
+            if( snap.m_footprint == aPart->m_Uuid )
+                return false;
+        }
+    }
+
+    for( size_t k = 0; k < band.m_peels.size(); k++ )
+    {
+        if( band.m_peels[k].m_footprint == aPart->m_Uuid )
+        {
+            band.m_peels.erase( band.m_peels.begin() + k );
+            return true;
+        }
+    }
+
+    FIELD_PEEL peel;
+    peel.m_footprint = aPart->m_Uuid;
+    peel.m_reference = aPart->GetReference();
+    band.m_peels.push_back( peel );
+    return true;
+}
+
+
+FOOTPRINT* FieldPeelFootprint( const BOARD* aBoard, const FIELD_PEEL& aPeel )
+{
+    FIELD_SNAP snap;
+    snap.m_footprint = aPeel.m_footprint;
+    snap.m_reference = aPeel.m_reference;
+    return FieldSnapFootprint( aBoard, snap );
 }
 
 

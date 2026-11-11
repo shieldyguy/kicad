@@ -56,6 +56,22 @@ struct FIELD_SNAP
 };
 
 
+/**
+ * A peel: a band's nets that also end on a part beside the band leave it on the way there (one
+ * gentle bend off the band and straight in), instead of riding it to its end.  The part is kept
+ * by UUID (and reference, to find it again).
+ */
+struct FIELD_PEEL
+{
+    KIID                  m_footprint;
+    wxString              m_reference;
+    std::vector<wxString> m_nets;            ///< Empty: every band net with a pad on the part.
+    double                m_approach = 0.6;  ///< The straight into a pad, mm.
+
+    bool operator==( const FIELD_PEEL& aOther ) const = default;
+};
+
+
 struct FIELD_SHAPE
 {
     enum class KIND
@@ -89,6 +105,7 @@ struct FIELD_SHAPE
     double   m_approach = 1.0;  ///< The fan's straight into a pad.
     double   m_fan = -1.0;      ///< A band ends this far before its part's first row of pads
                                 ///< (room for the fan); -1: from the pads' spread.
+    std::vector<FIELD_PEEL> m_peels;   ///< A band's peels to parts beside it.
 
     bool operator==( const FIELD_SHAPE& aOther ) const = default;
 
@@ -185,6 +202,9 @@ struct FIELD_DEF
 /// The footprint a snap names on aBoard (UUID, then reference), or null.
 FOOTPRINT* FieldSnapFootprint( const BOARD* aBoard, const FIELD_SNAP& aSnap );
 
+/// The part a peel names on aBoard (UUID, then reference), or null.
+FOOTPRINT* FieldPeelFootprint( const BOARD* aBoard, const FIELD_PEEL& aPeel );
+
 /// A snap of aPoint to aFootprint.
 FIELD_SNAP FieldMakeSnap( const FOOTPRINT* aFootprint, const VECTOR2I& aPoint );
 
@@ -277,6 +297,12 @@ public:
 
     /// A tail ending on a part: band <-> plain.  False when it cannot have one.
     bool ToggleBand( int aShape );
+
+    /**
+     * A band's peel to aPart on or off (J with the cursor on a part beside the selected band).
+     * False when aShape is not a band, or aPart is the band's own end part or its hub's part.
+     */
+    bool TogglePeel( int aShape, const FOOTPRINT* aPart );
 
     /// Delete everything drawn.
     void Clear();

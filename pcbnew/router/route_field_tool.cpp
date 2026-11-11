@@ -175,7 +175,7 @@ void ROUTE_FIELD_TOOL::sceneChanged()
 }
 
 
-void ROUTE_FIELD_TOOL::shapeChanged( bool aPlan )
+void ROUTE_FIELD_TOOL::shapeChanged( bool aPlan, bool aWarm )
 {
     m_families = FIELD_FAMILIES();
     m_shapes = FIELD_SHAPES();
@@ -184,11 +184,12 @@ void ROUTE_FIELD_TOOL::shapeChanged( bool aPlan )
         && FieldShapes( m_def, m_shapes, nullptr, board(), m_scene.get() ) )
     {
         m_families = FieldFamilies( m_shapes, board()->GetBoardEdgesBoundingBox(),
-                                    m_scene->m_scene.rules, &m_scene->m_scene.pads );
+                                    m_scene->m_scene.rules, &m_scene->m_scene.pads, 48,
+                                    m_scene->SkipNets() );
     }
 
     if( aPlan )
-        submit();
+        submit( aWarm );
 
     updateOverlay();
     updatePanel();
@@ -196,7 +197,7 @@ void ROUTE_FIELD_TOOL::shapeChanged( bool aPlan )
 }
 
 
-void ROUTE_FIELD_TOOL::submit()
+void ROUTE_FIELD_TOOL::submit( bool aWarm )
 {
     if( !m_scene || !m_worker )
         return;
@@ -224,7 +225,7 @@ void ROUTE_FIELD_TOOL::submit()
         return;
 
     m_shapes = shapes;
-    m_asked = m_worker->Submit( m_scene, shapes );
+    m_asked = m_worker->Submit( m_scene, shapes, aWarm );
 }
 
 
@@ -240,9 +241,14 @@ void ROUTE_FIELD_TOOL::planned( std::shared_ptr<FIELD_RESULT> aResult )
     m_result = aResult;
 
     if( aResult->Ok() )
+    {
         m_meters = FieldMeters( aResult->m_plan, *aResult->m_scene, board(), &aResult->m_shapes );
+        m_meters->m_warm = aResult->m_warm;
+    }
     else
+    {
         m_meters.reset();
+    }
 
     updateOverlay();
     updatePanel();
@@ -450,7 +456,8 @@ void ROUTE_FIELD_TOOL::updatePanel()
         return;
 
     wxString status;
-    wxString keys = wxString::Format( _( "Hub %c, pen %c; S round or open ends, J band." ),
+    wxString keys = wxString::Format( _( "Hub %c, pen %c; S round or open ends, J band (J on a "
+                                         "part beside a band: a peel)." ),
                                       KEY_HUB, KEY_PEN );
 
     if( m_scene && !m_scene->m_why.IsEmpty() )
@@ -468,6 +475,8 @@ void ROUTE_FIELD_TOOL::updatePanel()
                                    wxString::FromUTF8( m_result->m_error ) );
     else if( m_worker && ( !m_result || m_asked > m_result->m_id ) )
         status = _( "Planning..." );
+    else if( m_result && m_result->m_warm )
+        status = _( "A quick plan while dragging; let go for the full plan." );
     else
         status = _( "Planned.  Enter or Route puts it on the board." ) + wxS( "  " ) + keys;
 
@@ -533,6 +542,16 @@ void ROUTE_FIELD_TOOL::showShape()
             }
 
             words += wxString::Format( _( "; a band of %d nets" ), nets );
+
+            for( const FIELD_PEEL& peel : shape.m_peels )
+            {
+                const FOOTPRINT* part = FieldPeelFootprint( board(), peel );
+                words += wxString::Format( _( "; peels to %s" ),
+                                           part ? part->GetReference() : peel.m_reference );
+            }
+
+            if( shape.m_peels.empty() )
+                words += _( "; J on a part beside it peels its nets there" );
         }
         else if( shape.CanBand() )
         {
@@ -611,7 +630,8 @@ void ROUTE_FIELD_TOOL::connectPanel()
 
     events.m_zoomTo = [this]( const BOX2I& aBox ) { zoomTo( aBox ); };
 
-    // The blend: the overlay follows the dial, the plan follows when it is let go
+    // The blend: the overlay follows the dial and a warm plan with it, a cold plan when it is
+    // let go
     events.m_blend =
             [this]( double aMm, bool aFinal )
             {
@@ -619,7 +639,7 @@ void ROUTE_FIELD_TOOL::connectPanel()
                     return;
 
                 m_def.m_blend = aMm;
-                shapeChanged( aFinal );
+                shapeChanged( true, !aFinal );
 
                 if( aFinal )
                     keepSettings();
@@ -677,7 +697,15 @@ bool ROUTE_FIELD_TOOL::route()
         result = m_worker->Wait( m_asked );
     }
 
-    if( !result || !result->Ok() || result->m_id != m_asked )
+    // Only a cold plan is committed: a warm one (a drag's step) is planned again in full
+    if( result && result->Ok() && result->m_id == m_asked && result->m_warm )
+    {
+        wxBusyCursor busy;
+        submit( false );
+        result = m_worker->Wait( m_asked );
+    }
+
+    if( !result || !result->Ok() || result->m_id != m_asked || result->m_warm )
     {
         frame()->ShowInfoBarError( result && !result->Ok()
                                            ? wxString::Format( _( "The planner stopped: %s" ),
@@ -689,9 +717,13 @@ bool ROUTE_FIELD_TOOL::route()
 
     planned( result );
 
-    const FIELD_METERS       meters = FieldMeters( result->m_plan, *result->m_scene, board(),
+    // The self-check: a net counts only the joins its copper really makes
+    fp::Plan plan = result->m_plan;
+    const int unjoined = FieldSelfCheck( plan, *result->m_scene );
+
+    const FIELD_METERS       meters = FieldMeters( plan, *result->m_scene, board(),
                                                    &result->m_shapes );
-    std::vector<BOARD_ITEM*> made = FieldMakeCopper( result->m_plan, *result->m_scene, board() );
+    std::vector<BOARD_ITEM*> made = FieldMakeCopper( plan, *result->m_scene, board() );
     PCB_ROUTE_FIELD*         field = boardField();
     BOARD_COMMIT             commit( this );
 
@@ -716,7 +748,7 @@ bool ROUTE_FIELD_TOOL::route()
     }
 
     char digest[24];
-    snprintf( digest, sizeof digest, "%016llx", (unsigned long long) result->m_plan.digest );
+    snprintf( digest, sizeof digest, "%016llx", (unsigned long long) plan.digest );
 
     field->SetDef( m_def );
 
@@ -733,11 +765,19 @@ bool ROUTE_FIELD_TOOL::route()
     // Still editing: the new copper hides behind the overlay too
     hideCopper( true );
 
-    frame()->ShowInfoBarMsg( wxString::Format( _( "Route Field: %d of %d connections, %d tracks "
-                                                  "and %d vias on the board." ),
-                                               meters.m_connections, meters.m_needed,
-                                               meters.m_tracks, meters.m_vias ),
-                             true );
+    wxString words = wxString::Format( _( "Route Field: %d of %d connections, %d tracks and %d "
+                                          "vias on the board." ),
+                                       meters.m_connections, meters.m_needed, meters.m_tracks,
+                                       meters.m_vias );
+
+    if( unjoined > 0 )
+    {
+        words += wxString::Format( _( "  %d planned connections not counted: their copper does "
+                                      "not join." ),
+                                   unjoined );
+    }
+
+    frame()->ShowInfoBarMsg( words, true );
     return true;
 }
 
@@ -916,8 +956,8 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
                 continue;
             }
 
-            // Dragging a handle (or a whole stroke): the lanes and hops follow at once, a plan
-            // at every move
+            // Dragging a handle (or a whole stroke): the lanes and hops follow at once, a warm
+            // plan at every move
             const FIELD_DEF before = m_def;
             bool            cancelled = false;
             VECTOR2I        last = origin;
@@ -952,13 +992,14 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
                         m_editor.MoveShape( whole, at - last );
 
                     last = at;
-                    shapeChanged();
+                    shapeChanged( true, true );
                 }
             }
 
             if( cancelled )
                 m_def = before;
 
+            // Let go: the full plan, cold
             shapeChanged();
         }
         else if( evt->IsDblClick( BUT_LEFT ) )
@@ -1067,7 +1108,31 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
             }
             else if( key == KEY_BAND || key == std::tolower( KEY_BAND ) )
             {
-                if( m_editor.ToggleBand( m_editor.Selected() ) )
+                // On a part beside the selected band: a peel to that part on or off
+                const int        sel = m_editor.Selected();
+                const FOOTPRINT* part = footprintAt( pos );
+
+                if( part && sel >= 0 && sel < (int) m_def.m_shapes.size()
+                    && m_def.m_shapes[sel].m_band
+                    && m_editor.TogglePeel( sel, part ) )
+                {
+                    const FIELD_SHAPE& band = m_def.m_shapes[sel];
+                    bool               on = false;
+
+                    for( const FIELD_PEEL& peel : band.m_peels )
+                        on |= peel.m_footprint == part->m_Uuid;
+
+                    frame()->ShowInfoBarMsg( wxString::Format( on ? _( "Band %s: its nets that "
+                                                                       "end on %s peel off "
+                                                                       "there." )
+                                                                  : _( "Band %s: no peel to %s "
+                                                                       "now." ),
+                                                               band.m_id,
+                                                               part->GetReference() ),
+                                             true );
+                    shapeChanged();
+                }
+                else if( m_editor.ToggleBand( m_editor.Selected() ) )
                     shapeChanged();
                 else
                     frame()->ShowInfoBarMsg( _( "A band needs a tail (a stroke started on a "
