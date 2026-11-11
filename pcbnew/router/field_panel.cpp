@@ -749,8 +749,23 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
                                   aMeters->m_lanesUsed, aMeters->m_lanesRoom );
         text += wxString::Format( _( "Hops at the busiest cut: %d used, room for %d\n" ),
                                   aMeters->m_hopsUsed, aMeters->m_hopsRoom );
-        text += wxString::Format( _( "%d tracks, %d vias; planned in %.2f s\n" ),
-                                  aMeters->m_tracks, aMeters->m_vias, aMeters->m_seconds );
+        text += wxString::Format( _( "%d tracks, %d vias; planned in %.2f s%s\n" ),
+                                  aMeters->m_tracks, aMeters->m_vias, aMeters->m_seconds,
+                                  aMeters->m_warm ? _( " (quick, while dragging)" )
+                                                  : wxString() );
+        text += wxString::Format( _( "Ground plane %s: %.1f %% cut, longest slot %.1f mm\n" ),
+                                  aMeters->m_planeLayer, aMeters->m_planeCutPct,
+                                  aMeters->m_planeSlotMm );
+        text += wxString::Format( _( "Joins at vias: %d, %d rounded\n" ), aMeters->m_joins,
+                                  aMeters->m_joinsRounded );
+
+        if( aMeters->m_copperUnjoined > 0 )
+        {
+            text += wxString::Format( _( "Self-check: %d planned connections not counted (their "
+                                         "copper does not join)\n" ),
+                                      aMeters->m_copperUnjoined );
+        }
+
         text += wxString::Format( _( "Pads that cannot get out: %d" ),
                                   (int) aMeters->m_stuckPads.size() );
 

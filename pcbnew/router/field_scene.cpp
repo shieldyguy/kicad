@@ -796,6 +796,61 @@ std::vector<std::string> bandNets( const FIELD_SHAPE& aShape, const FIELD_DEF& a
         rows.push_back( { fp::dot( q - p1, n1 ), fp::dot( q - p1, t1 ), utf8( net ) } );
     }
 
+    // A peel's part beside the band: the signal nets the hub's part shares with it ride the
+    // band too, outermost on the side the part is on, the first the band passes outermost
+    // (they leave it first)
+    for( const FIELD_PEEL& peel : aShape.m_peels )
+    {
+        const FOOTPRINT* part = FieldPeelFootprint( aBoard, peel );
+
+        if( !part || part == &aPart )
+            continue;
+
+        const std::set<wxString> only( peel.m_nets.begin(), peel.m_nets.end() );
+
+        for( const PAD* pad : part->Pads() )
+        {
+            const wxString net = pad->GetNetname();
+
+            if( pad->GetNetCode() <= 0 || !hubNets.count( net ) || !signals.count( net )
+                || seen.count( net ) || ( !only.empty() && !only.count( net ) ) )
+            {
+                continue;
+            }
+
+            seen.insert( net );
+
+            // Its side of the stroke and how far along, at the stroke's nearest piece
+            const fp::V q = mmV( pad->GetPosition() );
+            double      best = 1e300, side = 1, along = 0, run = 0;
+
+            for( size_t k = 1; k < aPts.size(); k++ )
+            {
+                const fp::V  a = aPts[k - 1];
+                const fp::V  d = aPts[k] - a;
+                const double len = fp::norm( d );
+
+                if( len < 1e-9 )
+                    continue;
+
+                const fp::V  u = d * ( 1.0 / len );
+                const double t = std::clamp( fp::dot( q - a, u ), 0.0, len );
+                const double dd = fp::dist( q, a + u * t );
+
+                if( dd < best )
+                {
+                    best = dd;
+                    side = fp::dot( q - a, fp::perp( u ) ) >= 0 ? 1.0 : -1.0;
+                    along = run + t;
+                }
+
+                run += len;
+            }
+
+            rows.push_back( { side * ( 1e6 - along ), 0.0, utf8( net ) } );
+        }
+    }
+
     std::sort( rows.begin(), rows.end(),
                []( const ROW& a, const ROW& b )
                {
@@ -958,6 +1013,29 @@ bool FieldShapes( const FIELD_DEF& aDef, FIELD_SHAPES& aOut, wxString* aWhy, con
             fan.to = endRef;
             fan.approach = std::max( 0.0, shape->m_approach );
             spec.gathers.push_back( fan );
+
+            // Peels: the band's nets that also end on a part beside it leave on the way
+            for( const FIELD_PEEL& peel : shape->m_peels )
+            {
+                const FOOTPRINT* part = aBoard ? FieldPeelFootprint( aBoard, peel ) : nullptr;
+                const std::string ref = part ? utf8( part->GetReference() )
+                                             : utf8( peel.m_reference );
+
+                if( ref.empty() || ref == endRef )
+                    continue;
+
+                fp::GatherSpec g;
+                g.id = s.id + ":peel:" + ref;
+                g.from = s.id;
+                g.to = ref;
+                g.peel = true;
+                g.approach = std::max( 0.0, peel.m_approach );
+
+                for( const wxString& net : peel.m_nets )
+                    g.nets.push_back( utf8( net ) );
+
+                spec.gathers.push_back( g );
+            }
         }
 
         spec.shapes.push_back( s );
@@ -1772,10 +1850,36 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
         q.m_what = wxString::FromUTF8( p.what );
         q.m_count = p.count;
 
-        if( p.at.x != 0 || p.at.y != 0 )
-            q.m_box = around( p.at, 2.0 );
+        if( p.kind == "plane slot" )
+        {
+            // The slot itself, end to end
+            BOX2I box( iuV( aPlan.plane.run_from ), VECTOR2I( 0, 0 ) );
+            box.Merge( iuV( aPlan.plane.run_to ) );
+            box.Inflate( iu( 1.0 ) );
+            q.m_box = box;
+        }
+        else if( p.at.x != 0 || p.at.y != 0 )
+        {
+            q.m_box = around( p.at, p.kind == "left out" ? 1.5 : 2.0 );
+        }
 
         m.m_problems.push_back( q );
+    }
+
+    // The ground plane, the joins, the self-check
+    m.m_planeCutPct = aPlan.plane.removed_pct;
+    m.m_planeSlotMm = aPlan.plane.longest_run_mm;
+    m.m_planeLayer = wxString::FromUTF8( aScene.m_scene.layer_names[FIELD_GROUND] );
+    m.m_joins = aPlan.joins;
+    m.m_joinsRounded = aPlan.joins_rounded;
+    m.m_copperUnjoined = aPlan.copper_unjoined;
+
+    if( aPlan.plane.longest_run_mm > 0 )
+    {
+        BOX2I box( iuV( aPlan.plane.run_from ), VECTOR2I( 0, 0 ) );
+        box.Merge( iuV( aPlan.plane.run_to ) );
+        box.Inflate( iu( 1.0 ) );
+        m.m_planeSlot = box;
     }
 
     const FIELD_SHAPES& shapes = aShapes ? *aShapes : aScene.m_shapes;
@@ -1783,39 +1887,135 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
     if( shapes.m_field )
     {
         for( const FIELD_CROSSING& x : FieldBandCrossings( shapes.m_spec, aScene.m_scene.pads,
-                                                           aScene.m_scene.rules ) )
+                                                           aScene.m_scene.rules, &aPlan.bands,
+                                                           aScene.SkipNets() ) )
         {
             FIELD_METERS::PROBLEM q;
-            q.m_kind = x.m_atHub ? _( "order crossing at the hub" )
-                                 : _( "order crossing at the fan" );
-            q.m_what = x.m_netB.empty()
-                    ? wxString::Format( _( "band %s: %s's pin is on the other side of the "
-                                           "stroke from its lane" ),
-                                        wxString::FromUTF8( x.m_band ),
-                                        wxString::FromUTF8( x.m_netA ) )
-                    : wxString::Format( _( "band %s: %s crosses %s" ),
-                                        wxString::FromUTF8( x.m_band ),
-                                        wxString::FromUTF8( x.m_netA ),
-                                        wxString::FromUTF8( x.m_netB ) );
+
+            if( x.m_atHub )
+            {
+                q.m_kind = _( "band crossing at the hub" );
+                q.m_what = wxString::Format( _( "band %s: %s over %s (a spoke under the band)" ),
+                                             wxString::FromUTF8( x.m_band ),
+                                             wxString::FromUTF8( x.m_netA ),
+                                             wxString::FromUTF8( x.m_netB ) );
+            }
+            else
+            {
+                q.m_kind = _( "order crossing at the fan" );
+                q.m_what = wxString::Format( _( "band %s: %s crosses %s" ),
+                                             wxString::FromUTF8( x.m_band ),
+                                             wxString::FromUTF8( x.m_netA ),
+                                             wxString::FromUTF8( x.m_netB ) );
+            }
+
             q.m_count = 1;
             q.m_box = around( x.m_at, 1.5 );
             m.m_problems.push_back( q );
         }
     }
 
+    auto swapWords = [&]( const fp::PinSwap& w )
+                     {
+                         return wxString::Format( _( "%s %s.%s <-> %s.%s (%s, %s)" ),
+                                                  w.kind == "hub" ? _( "hub" ) : _( "connector" ),
+                                                  wxString::FromUTF8( w.ref ),
+                                                  wxString::FromUTF8( w.pin_a ),
+                                                  wxString::FromUTF8( w.ref ),
+                                                  wxString::FromUTF8( w.pin_b ),
+                                                  wxString::FromUTF8( w.net_a ),
+                                                  wxString::FromUTF8( w.net_b ) );
+                     };
+
     for( const fp::BandReport& b : aPlan.bands )
     {
-        m.m_bands.push_back( wxString::Format( _( "band %s: %d lanes at %.2f mm from %s into %s; "
-                                                  "peel %.0f/%.0f deg, arcs %.1f to %.1f mm; "
-                                                  "%d crossings at the hub, %d at the fan" ),
-                                               wxString::FromUTF8( b.band ), b.lanes, b.pitch,
-                                               wxString::FromUTF8( b.from ),
-                                               wxString::FromUTF8( b.to ), b.alpha_plus,
-                                               b.alpha_minus, b.r_min, b.r_max,
-                                               b.hub_order_crossings, b.fan_order_crossings ) );
+        wxString line = wxString::Format( _( "band %s: %d lanes at %.2f mm from %s into %s; "
+                                             "peel %.0f/%.0f deg, arcs %.1f to %.1f mm; "
+                                             "%d crossings at the hub, %d at the fan" ),
+                                          wxString::FromUTF8( b.band ), b.lanes, b.pitch,
+                                          wxString::FromUTF8( b.from ),
+                                          wxString::FromUTF8( b.to ), b.alpha_plus,
+                                          b.alpha_minus, b.r_min, b.r_max,
+                                          b.hub_order_crossings, b.fan_order_crossings );
+
+        if( b.peeled )
+            line += wxString::Format( _( "; %d nets peeled off" ), b.peeled );
+
+        m.m_bands.push_back( line );
+
+        // The swaps that would remove the crossings: words only
+        if( !b.swap_plan.empty() )
+        {
+            wxString plan = wxString::Format( _( "  pin swaps for band %s, %d crossings -> %d:" ),
+                                              wxString::FromUTF8( b.band ),
+                                              b.hub_order_crossings, b.crossings_after_plan );
+
+            for( const fp::PinSwap& w : b.swap_plan )
+                plan += wxS( "\n    " ) + swapWords( w );
+
+            m.m_bands.push_back( plan );
+        }
+        else if( !b.swaps.empty() )
+        {
+            m.m_bands.push_back( wxString::Format( _( "  best single pin swap for band %s: %s, "
+                                                      "%d crossings -> %d" ),
+                                                   wxString::FromUTF8( b.band ),
+                                                   swapWords( b.swaps.front() ),
+                                                   b.hub_order_crossings, b.swaps.front().after ) );
+        }
     }
 
     return m;
+}
+
+
+int FieldSelfCheck( fp::Plan& aPlan, const FIELD_SCENE& aScene )
+{
+    std::map<std::string, int> real;
+
+    try
+    {
+        real = fp::copper_joins( aScene.m_scene, aPlan );
+    }
+    catch( const std::exception& )
+    {
+        return 0;
+    }
+
+    std::map<std::string, int> pads, missing;
+
+    for( const fp::PadIn& p : aScene.m_scene.pads )
+        pads[p.net]++;
+
+    for( const fp::LeftOut& lo : aPlan.left_out )
+        missing[lo.net] += lo.missing;
+
+    int taken = 0;
+
+    for( const wxString& name : aScene.m_signals )
+    {
+        const std::string net( name.ToUTF8() );
+        const int         claimed = pads[net] - 1 - missing[net];
+        auto              it = real.find( net );
+        const int         got = it == real.end() ? 0 : it->second;
+
+        if( claimed <= 0 || got >= claimed )
+            continue;
+
+        const int d = claimed - got;
+
+        aPlan.done -= d;
+        aPlan.copper_unjoined += d;
+        taken += d;
+
+        fp::LeftOut lo;
+        lo.net = net;
+        lo.missing = d;
+        lo.reason = "planned, but its copper does not join (self-check before commit)";
+        aPlan.left_out.push_back( lo );
+    }
+
+    return taken;
 }
 
 
@@ -2032,16 +2232,22 @@ FIELD_FAMILIES FieldFamilies( const fp::ChartSpec& aChart, const BOX2I& aBoard, 
 std::vector<fp::PinnedLane> FieldBandLanes( const fp::FieldSpec& aSpec,
                                             const std::vector<fp::PadIn>& aPads,
                                             const fp::Rules& aRules,
-                                            std::vector<fp::BandReport>* aReports )
+                                            std::vector<fp::BandReport>* aReports,
+                                            const std::vector<std::string>& aSkipNets )
 {
     std::vector<fp::BandReport> reports;
     std::vector<fp::PinnedLane> out;
 
     try
     {
-        // As the planner calls it: the pitch and the gap between dots its own
+        // As the planner calls it: the pitch and the gap between dots its own, every hub pin
+        // on the ring of dots but the ground's, rings drawn back, the split chosen, peels
+        fp::BandOptions          opt;
+        std::vector<fp::HubDot>  others;
+
+        opt.skip_nets = aSkipNets;
         out = fp::build_bands( aSpec, aPads, aRules.track + aRules.clearance,
-                               aRules.via + aRules.clearance + 0.06, reports );
+                               aRules.via + aRules.clearance + 0.06, reports, opt, others );
     }
     catch( const std::exception& )
     {
@@ -2057,7 +2263,9 @@ std::vector<fp::PinnedLane> FieldBandLanes( const fp::FieldSpec& aSpec,
 
 std::vector<FIELD_CROSSING> FieldBandCrossings( const fp::FieldSpec& aSpec,
                                                 const std::vector<fp::PadIn>& aPads,
-                                                const fp::Rules& aRules )
+                                                const fp::Rules& aRules,
+                                                const std::vector<fp::BandReport>* aPlanned,
+                                                const std::vector<std::string>& aSkipNets )
 {
     std::vector<FIELD_CROSSING> out;
 
@@ -2072,16 +2280,21 @@ std::vector<FIELD_CROSSING> FieldBandCrossings( const fp::FieldSpec& aSpec,
                        return nullptr;
                    };
 
-    auto padOf = [&]( const std::string& aRef, const std::string& aNum ) -> const fp::PadIn*
-                 {
-                     for( const fp::PadIn& p : aPads )
-                     {
-                         if( p.ref == aRef && p.num == aNum )
-                             return &p;
-                     }
+    // Round the hub: the core's own crossings (a spoke under another band net's ring), as
+    // planned, else as the bands would be built now
+    std::vector<fp::BandReport> built;
 
-                     return nullptr;
-                 };
+    if( !aPlanned )
+    {
+        FieldBandLanes( aSpec, aPads, aRules, &built, aSkipNets );
+        aPlanned = &built;
+    }
+
+    for( const fp::BandReport& b : *aPlanned )
+    {
+        for( const fp::BandCrossing& c : b.crossings )
+            out.push_back( { b.band, true, c.over, c.under, c.at } );
+    }
 
     for( const fp::ShapeSpec& band : aSpec.shapes )
     {
@@ -2106,17 +2319,20 @@ std::vector<FIELD_CROSSING> FieldBandCrossings( const fp::FieldSpec& aSpec,
             }
             else if( g.from == band.id && !shapeOf( g.to ) )
             {
-                fan = &g;
+                if( !g.peel )
+                    fan = &g;
+
                 one.gathers.push_back( g );
             }
         }
 
-        if( !hub )
+        if( !hub || !fan )
             continue;
 
         one.shapes.push_back( *hub );
 
-        std::vector<fp::PinnedLane> lanes = FieldBandLanes( one, aPads, aRules );
+        std::vector<fp::PinnedLane> lanes = FieldBandLanes( one, aPads, aRules, nullptr,
+                                                            aSkipNets );
 
         if( lanes.empty() )
             continue;
@@ -2156,64 +2372,26 @@ std::vector<FIELD_CROSSING> FieldBandCrossings( const fp::FieldSpec& aSpec,
             continue;
         }
 
-        const fp::V P = hub->at;
-        const fp::V X = curve.t0;
-        const fp::V N0 = fp::perp( X );
+        // At the fan: the pads' order across the band against the band's (a peeled net leaves
+        // before the fan)
+        std::set<std::string> peelParts;
 
-        // Round the hub: each lane's side against its pin's, and on each side the rings'
-        // order against the pins' angles from straight behind
-        struct PIN
+        for( const fp::GatherSpec& g : one.gathers )
         {
-            std::string net;
-            int         side = 0;
-            double      phi = 0;
-            fp::V       at;
-        };
-
-        std::vector<PIN> pins;
-
-        for( const fp::PinnedLane& pl : lanes )
-        {
-            const fp::PadIn* pad = padOf( pl.pin_ref, pl.pin_num );
-
-            if( !pad )
-                continue;
-
-            const fp::V d = fp::V( pad->x, pad->y ) - P;
-            PIN         pin;
-
-            pin.net = pl.net;
-            pin.side = pl.side;
-            pin.phi = std::atan2( std::fabs( fp::dot( d, N0 ) ), -fp::dot( d, X ) );
-            pin.at = fp::V( pad->x, pad->y );
-
-            if( ( fp::dot( d, N0 ) >= 0 ? 1 : -1 ) != pl.side )
-                out.push_back( { band.id, true, pl.net, std::string(), pin.at } );
-
-            pins.push_back( pin );
+            if( g.peel )
+                peelParts.insert( g.to );
         }
 
-        for( size_t i = 0; i < pins.size(); i++ )
-        {
-            for( size_t j = i + 1; j < pins.size(); j++ )
-            {
-                if( pins[i].side != pins[j].side )
-                    continue;
+        auto peeled = [&]( const std::string& aNet )
+                      {
+                          for( const fp::PadIn& p : aPads )
+                          {
+                              if( p.net == aNet && peelParts.count( p.ref ) )
+                                  return true;
+                          }
 
-                const bool crossed = pins[i].side > 0 ? pins[i].phi < pins[j].phi - 1e-9
-                                                      : pins[i].phi > pins[j].phi + 1e-9;
-
-                if( crossed )
-                {
-                    out.push_back( { band.id, true, pins[i].net, pins[j].net,
-                                     ( pins[i].at + pins[j].at ) * 0.5 } );
-                }
-            }
-        }
-
-        // At the fan: the pads' order across the band against the band's
-        if( !fan )
-            continue;
+                          return false;
+                      };
 
         struct END
         {
@@ -2226,6 +2404,9 @@ std::vector<FIELD_CROSSING> FieldBandCrossings( const fp::FieldSpec& aSpec,
 
         for( const fp::PinnedLane& pl : lanes )
         {
+            if( peeled( pl.net ) )
+                continue;
+
             for( const fp::PadIn& p : aPads )
             {
                 if( p.net == pl.net && p.ref == fan->to )
@@ -2260,7 +2441,7 @@ std::vector<FIELD_CROSSING> FieldBandCrossings( const fp::FieldSpec& aSpec,
 
 FIELD_FAMILIES FieldFamilies( const FIELD_SHAPES& aShapes, const BOX2I& aBoard,
                               const fp::Rules& aRules, const std::vector<fp::PadIn>* aPads,
-                              int aMaxLines )
+                              int aMaxLines, const std::vector<std::string>& aSkipNets )
 {
     const double pitch = std::max( 0.05, aRules.track + aRules.clearance );
 
@@ -2277,7 +2458,7 @@ FIELD_FAMILIES FieldFamilies( const FIELD_SHAPES& aShapes, const BOX2I& aBoard,
     // The bands' pinned lanes, and their corridors kept as the planner keeps them
     if( aPads )
     {
-        for( const fp::PinnedLane& pl : FieldBandLanes( spec, *aPads, aRules, &out.m_bands ) )
+        for( const fp::PinnedLane& pl : FieldBandLanes( spec, *aPads, aRules, &out.m_bands, aSkipNets ) )
         {
             FIELD_FAMILIES::BAND_LANE lane;
             lane.m_net = wxString::FromUTF8( pl.net );

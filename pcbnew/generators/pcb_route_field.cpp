@@ -285,7 +285,11 @@ bool PCB_ROUTE_FIELD::TakeReplan( BOARD* aBoard, const FIELD_REPLAN& aPrep,
         return false;
     }
 
-    FIELD_METERS meters = FieldMeters( aResult.m_plan, *aPrep.m_scene, aBoard, &aResult.m_shapes );
+    // The self-check: a net counts only the joins its copper really makes
+    fp::Plan plan = aResult.m_plan;
+    FieldSelfCheck( plan, *aPrep.m_scene );
+
+    FIELD_METERS meters = FieldMeters( plan, *aPrep.m_scene, aBoard, &aResult.m_shapes );
 
     if( !Copper().empty() && FieldPlanWorse( meters, m_connections, m_needed, m_leftOut ) )
     {
@@ -297,10 +301,10 @@ bool PCB_ROUTE_FIELD::TakeReplan( BOARD* aBoard, const FIELD_REPLAN& aPrep,
         return false;
     }
 
-    aNew = FieldMakeCopper( aResult.m_plan, *aPrep.m_scene, aBoard );
+    aNew = FieldMakeCopper( plan, *aPrep.m_scene, aBoard );
 
     char digest[24];
-    snprintf( digest, sizeof digest, "%016llx", (unsigned long long) aResult.m_plan.digest );
+    snprintf( digest, sizeof digest, "%016llx", (unsigned long long) plan.digest );
 
     m_def = aPrep.m_def;
     TakeBuilt( meters, digest, aBoard );
@@ -441,6 +445,20 @@ std::string PCB_ROUTE_FIELD::Signature( BOARD* aBoard ) const
             else
             {
                 signature << index << ":-;";
+            }
+        }
+
+        // A peel's part moved: its nets leave the band somewhere else
+        for( const FIELD_PEEL& peel : shape.m_peels )
+        {
+            if( FOOTPRINT* fp = FieldPeelFootprint( aBoard, peel ) )
+            {
+                signature << "peel:" << fp->GetPosition().x << ',' << fp->GetPosition().y << '@'
+                          << fp->GetOrientation().AsDegrees() << ';';
+            }
+            else
+            {
+                signature << "peel:-;";
             }
         }
     }

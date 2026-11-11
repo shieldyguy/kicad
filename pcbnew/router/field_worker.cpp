@@ -53,7 +53,7 @@ void FIELD_WORKER::SetDone( DONE aDone )
 
 
 uint64_t FIELD_WORKER::Submit( std::shared_ptr<const FIELD_SCENE> aScene,
-                               const FIELD_SHAPES& aShapes )
+                               const FIELD_SHAPES& aShapes, bool aWarm )
 {
     uint64_t id;
 
@@ -64,6 +64,7 @@ uint64_t FIELD_WORKER::Submit( std::shared_ptr<const FIELD_SCENE> aScene,
         m_pending->m_id = id;
         m_pending->m_scene = std::move( aScene );
         m_pending->m_shapes = aShapes;
+        m_pending->m_warm = aWarm;
     }
 
     m_wake.notify_all();
@@ -103,13 +104,14 @@ bool FIELD_WORKER::Busy() const
 std::shared_ptr<FIELD_RESULT> FIELD_WORKER::PlanNow( std::shared_ptr<const FIELD_SCENE> aScene,
                                                      const FIELD_SHAPES& aShapes,
                                                      std::unique_ptr<fp::Planner>& aPlanner,
-                                                     std::string& aPlannerKey )
+                                                     std::string& aPlannerKey, bool aWarm )
 {
     auto result = std::make_shared<FIELD_RESULT>();
     auto t0 = std::chrono::steady_clock::now();
 
     result->m_scene = aScene;
     result->m_shapes = aShapes;
+    result->m_warm = aWarm;
 
     // A planner is kept for one board and one kind of shapes
     const std::string key = aScene->m_key + ( aShapes.m_field ? ":field" : ":chart" );
@@ -135,6 +137,8 @@ std::shared_ptr<FIELD_RESULT> FIELD_WORKER::PlanNow( std::shared_ptr<const FIELD
             aPlannerKey = key;
         }
 
+        // Warm while dragging (the last plan's lanes and dots first, one round); cold forgets
+        aPlanner->set_warm( aWarm );
         result->m_plan = aPlanner->plan();
     }
     catch( const std::exception& e )
@@ -168,7 +172,7 @@ void FIELD_WORKER::run()
         }
 
         std::shared_ptr<FIELD_RESULT> result = PlanNow( req->m_scene, req->m_shapes, m_planner,
-                                                        m_plannerKey );
+                                                        m_plannerKey, req->m_warm );
         result->m_id = req->m_id;
 
         DONE done;

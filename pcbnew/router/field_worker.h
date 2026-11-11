@@ -41,6 +41,9 @@ struct FIELD_RESULT
     std::string                        m_error;       ///< The planner threw: why.
     double                             m_seconds = 0.0;
     bool                               m_reused = false;   ///< The board's preparation reused.
+    bool                               m_warm = false;     ///< Planned warm (while dragging):
+                                                           ///< may route a little less than a
+                                                           ///< cold plan; never committed.
 
     bool Ok() const { return m_error.empty(); }
 };
@@ -64,8 +67,13 @@ public:
 
     void SetDone( DONE aDone );
 
-    /// Plan aShapes on aScene; returns the request's id.
-    uint64_t Submit( std::shared_ptr<const FIELD_SCENE> aScene, const FIELD_SHAPES& aShapes );
+    /**
+     * Plan aShapes on aScene; returns the request's id.  aWarm: a step of a drag (each net's
+     * last lane and dots tried first, one round: fast and steady); a cold plan (all rounds)
+     * follows on release.
+     */
+    uint64_t Submit( std::shared_ptr<const FIELD_SCENE> aScene, const FIELD_SHAPES& aShapes,
+                     bool aWarm = false );
 
     /// Block until request aId (or a later one) is done; its result, or null if none came.
     std::shared_ptr<FIELD_RESULT> Wait( uint64_t aId );
@@ -79,12 +87,13 @@ public:
     /**
      * Plan on the calling thread.  aPlanner is kept and reused when the board is the same (its
      * key) and the shapes are of the same kind (a chart, a field): only the shapes are set
-     * again (set_chart, set_field), the board's preparation is kept.
+     * again (set_chart, set_field), the board's preparation is kept.  aWarm: the planner warm
+     * (fp::Planner::set_warm) for this plan; a cold plan forgets the warm start.
      */
     static std::shared_ptr<FIELD_RESULT> PlanNow( std::shared_ptr<const FIELD_SCENE> aScene,
                                                   const FIELD_SHAPES& aShapes,
                                                   std::unique_ptr<fp::Planner>& aPlanner,
-                                                  std::string& aPlannerKey );
+                                                  std::string& aPlannerKey, bool aWarm = false );
 
 private:
     void run();
@@ -102,6 +111,7 @@ private:
         uint64_t                           m_id = 0;
         std::shared_ptr<const FIELD_SCENE> m_scene;
         FIELD_SHAPES                       m_shapes;
+        bool                               m_warm = false;
     };
 
     std::unique_ptr<REQUEST>           m_pending;

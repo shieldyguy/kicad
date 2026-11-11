@@ -71,9 +71,10 @@ struct FIELD_PANEL_EVENTS
  * plan when it is let go), the selected shape (its ends, its band, its lengths), the layer
  * roles, the spacing (lengths in the frame's units, 0 for "from the rules", the rules' value
  * shown beside), the marked nets and the rails, and the meters: connections, lanes and hops
- * used at the busiest cut against room, the bands, and the problems (pads that cannot get out,
- * nets left out and why, saddles, band order crossings with the nets named; click one to zoom
- * to it).  Route and Clear.  Keys pressed while the pane has the focus (and nothing is being
+ * used at the busiest cut against room, the share of the ground plane cut and its longest
+ * slot, the joins at vias and how many are rounded, the bands (with the pin swaps that would
+ * remove their crossings, in words), and the problems (pads that cannot get out, nets left out
+ * and why, saddles, plane slots, band crossings with the nets named; click one to zoom to it).  Route and Clear.  Keys pressed while the pane has the focus (and nothing is being
  * typed) go to the canvas, as the Braid pane's do.
  */
 class FIELD_PANEL : public wxPanel
