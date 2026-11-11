@@ -5,7 +5,7 @@ namespace fp {
 
 // ---- the curve
 
-static void near_piece(const Curve &C, int i, V q, double &d, double &s) {
+void near_piece(const Curve &C, int i, V q, double &d, double &s) {
     int n = (int)C.pc.size();
     if (i < 0) { double t = std::min(0.0, dot(q - C.p0, C.t0)); V p = C.p0 + C.t0 * t; d = dist(q, p); s = t; return; }
     if (i >= n) { double t = std::max(0.0, dot(q - C.p1, C.t1)); V p = C.p1 + C.t1 * t; d = dist(q, p); s = C.S + t; return; }
@@ -78,7 +78,7 @@ static bool arc_from(V P, V T, V J, Prim &out) {   // from P with tangent T to J
     out = Prim::arc_cse(c, P, J, k > 0);
     return true;
 }
-static bool biarc(V P0, V T0, V P1, V T1, std::vector<Prim> &out) {
+bool biarc(V P0, V T0, V P1, V T1, std::vector<Prim> &out) {
     V v = P1 - P0; V t = T0 + T1; double vv = dot(v, v);
     if (vv <= 0) return false;
     double den = 2 * (1 - dot(T0, T1)); double d;

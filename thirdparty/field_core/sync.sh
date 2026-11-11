@@ -7,7 +7,7 @@
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CORE="${1:-$HOME/Desktop/shieldy/Dev-Embedded/braid-field/field/core}"
-FILES="board.cpp board.h chart.cpp chart.h detmath.h field.cpp field.h field_json.cpp field_json.h geom.h json.h parts.h"
+FILES="band.cpp band.h board.cpp board.h chart.cpp chart.h detmath.h field.cpp field.h field_json.cpp field_json.h geom.h grid.cpp grid.h json.h parts.h"
 for f in $FILES; do
     cp "$CORE/$f" "$HERE/field_core/$f"
 done

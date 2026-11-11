@@ -61,6 +61,7 @@ Scene scene_from_json(const js::Value &j) {
         s.copper.push_back(cu);
     }
     s.chart = chart_spec_from_json(j["chart"]);
+    if (j.has("field")) s.field = field_spec_from_json(j["field"]);
     for (auto &m : j["marked"].a) s.marked.push_back(m.str());
     const js::Value &o = j["options"];
     s.opt.front_join = o["front_join"].num(3.0); s.opt.dogleg = o["dogleg"].boolean(true); s.opt.either = o["either"].boolean(true);
@@ -137,6 +138,25 @@ js::Value plan_to_json(const Plan &p, const Scene &s) {
         o.set("fits", f.fits); o.set("depths", f.depths); fans.push(o);
     }
     j.set("fans", fans);
+    if (!p.problems.empty() || p.lanes_built) {
+        js::Value pr = js::Value::array();
+        for (auto &q : p.problems) {
+            js::Value o = js::Value::object(); o.set("kind", q.kind); o.set("at", P2(q.at)); o.set("level", q.level);
+            if (q.count) o.set("count", q.count);
+            o.set("what", q.what); pr.push(o);
+        }
+        j.set("problems", pr);
+        js::Value gi = js::Value::object(); gi.set("lanes_built", p.lanes_built); gi.set("lane_build_s", p.lane_build_s); j.set("grid", gi);
+        js::Value bs = js::Value::array();
+        for (auto &b : p.bands) {
+            js::Value o = js::Value::object(); o.set("band", b.band); o.set("from", b.from); o.set("to", b.to); o.set("lanes", b.lanes); o.set("pitch", b.pitch);
+            js::Value pd = js::Value::array(); pd.push(b.alpha_plus); pd.push(b.alpha_minus); o.set("peel_deg", pd);
+            o.set("ring_pitch", b.ring_pitch); o.set("first_ring", b.first_ring); o.set("arc_r_min", b.r_min); o.set("arc_r_max", b.r_max);
+            o.set("funnel_mm", b.funnel_len); o.set("hub_order_crossings", b.hub_order_crossings); o.set("fan_order_crossings", b.fan_order_crossings); o.set("fan_far_row", b.fan_far);
+            js::Value nt = js::Value::array(); for (auto &x : b.notes) nt.push(x); o.set("notes", nt); bs.push(o);
+        }
+        if (!p.bands.empty()) j.set("bands", bs);
+    }
     js::Value tm = js::Value::object();
     for (auto &[k, v] : p.timing) tm.set(k, v);
     j.set("timing_s", tm);

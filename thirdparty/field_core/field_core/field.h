@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 #include "chart.h"
+#include "band.h"
+#include "grid.h"
 #include "geom.h"
 
 namespace fp {
@@ -54,6 +56,7 @@ struct Scene {
     std::vector<Keepout> keepouts;
     std::vector<CopperIn> copper;
     ChartSpec chart;
+    FieldSpec field;                      // several shapes and a blend; when it has shapes it is used, not the chart
     std::vector<std::string> marked;
     Options opt;
 };
@@ -78,6 +81,9 @@ struct Plan {
     std::string retried, chart_name;
     int lanes_busiest_cut = 0, lanes_room_there = 0, hops_busiest_cut = 0, hops_room_there = 0;
     std::vector<std::pair<std::string, double>> timing;   // seconds per phase
+    std::vector<Problem> problems;          // a field's: saddles, fold arcs, pads in an inner zone
+    std::vector<BandReport> bands;            // a field's bands and gathers: peel angles, radii, order crossings
+    int lanes_built = 0; double lane_build_s = 0;   // a field's lanes built while planning, and the time
     uint64_t digest = 0;
 };
 
@@ -88,7 +94,9 @@ public:
     explicit Planner(const Scene &scene);
     ~Planner();
     void set_chart(const ChartSpec &spec);
-    void set_placement(V at, double rotate_deg, double scale);
+    void set_placement(V at, double rotate_deg, double scale);   // the chart's, or the whole field's
+    void set_field(const FieldSpec &field);                       // several shapes and a blend (replaces the chart)
+    const Grid *grid() const;                                     // what the planner plans on
     Plan plan();
     struct Impl;
 private:
@@ -98,5 +106,6 @@ private:
 inline Plan plan(const Scene &s) { Planner p(s); return p.plan(); }
 
 uint64_t plan_digest(const Plan &p);
+FieldSpec place_field(const FieldSpec &f, V at, double rot_deg, double scale);
 
 }  // namespace fp
