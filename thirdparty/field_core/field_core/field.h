@@ -54,6 +54,9 @@ struct Options {
     bool rescue = true;         // a field still missing nets after its rounds: one more, with the full search
     int drag_rounds = 1;        // a warm re-plan (dragging): at most this many rounds
     double steady = 4.0;        // warm start: how much better (mm) a new lane or dot must be to replace the old one
+    bool ground_first = false;  // a field: every ground pad's via reserved before the signals plan (else only those that missed one)
+    bool ground_front = true;   // a ground pad with no room for a via: a front track to its net's nearest via or through-hole pad
+    double ground_front_reach = 8.0;   // mm
     bool hub_inner_to_part = true; // a hub gathered by a band keeps field lanes off its part only (its rings keep their own)
     bool round_joins = true;    // a fillet at each hop-to-lane and stub-to-dot join where clearance allows
     double join_radius = 0.5;   // its radius (half of it where that does not fit)
@@ -104,6 +107,7 @@ struct Plan {
     // merged into one slot (where the return current must go round), with where it is
     struct PlaneReport { double removed_pct = 0, longest_run_mm = 0; V run_from, run_to; int antipads = 0, merged_groups = 0; } plane;
     int joins = 0, joins_rounded = 0;         // hop-to-lane and stub-to-dot joins at a via, and how many got a fillet
+    int ground_pads = 0, ground_unjoined = 0, ground_fronted = 0;   // ground pads; those reaching no plane; joined by a front track
     int copper_unjoined = 0;                  // joins the planner counted that the self-check did not find in the copper
     uint64_t digest = 0;
 };
@@ -134,6 +138,10 @@ uint64_t plan_digest(const Plan &p);
 // (pads less the groups its pads, tracks and vias form; a via joins every layer).  Planner::plan counts a net only
 // for what this finds (the shortfall goes to left_out and Plan::copper_unjoined).
 std::map<std::string, int> copper_joins(const Scene &s, const Plan &p);
+// ground: the ground pads (ref, pad) whose copper in the plan reaches no via and no through-hole pad of their net (so
+// not the plane).  Planner::plan counts them (Plan::ground_unjoined), lists them in left_out and marks each as a
+// problem "ground pad".
+std::vector<std::pair<std::string, std::string>> ground_unreached(const Scene &s, const Plan &p);
 FieldSpec place_field(const FieldSpec &f, V at, double rot_deg, double scale);
 
 }  // namespace fp

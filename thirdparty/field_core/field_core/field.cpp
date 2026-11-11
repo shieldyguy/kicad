@@ -718,8 +718,9 @@ struct Field {
         }
         if (opt->fan) build_fans(need);
     }
-    void reserve_ground() {   // a ground pad's dot kept free while the signals plan
+    void reserve_ground(const std::set<int> *only = nullptr) {   // a ground pad's dot kept free while the signals plan
         for (auto &[net, c] : power_want) {
+            if (only) { bool in = false; for (int pi : c) if (only->count(pi)) in = true; if (!in) continue; }
             bool fanned = false; for (int pi : c) if (fans.count(pi)) fanned = true;
             if (fanned) continue;
             auto cc = dot_cands(c, net, true);
@@ -737,6 +738,34 @@ struct Field {
             return ma < mb;
         });
         for (auto &[net, c] : pw) { if (placed_first.count(c[0])) continue; if (!place_dot(c, net, 2)) nodot.push_back({net, c[0]}); }
+        // a ground pad with no room for a via of its own: a front track to the nearest of its net's vias or
+        // through-hole pads that one fits to (a straight, or out along the pad's axis and turned)
+        if (opt->ground_front) {
+            std::vector<std::tuple<int, int>> still;
+            for (auto &[net, pi] : nodot) if (!ground_front(net, pi)) still.push_back({net, pi}); else ground_fronted += 1;
+            nodot = still;
+        }
+    }
+    int ground_fronted = 0;
+    bool ground_front(int net, int pi0) {
+        std::vector<int> c; for (auto &[n2, cc] : power_want) if (n2 == net && std::find(cc.begin(), cc.end(), pi0) != cc.end()) c = cc;
+        if (c.empty()) c = {pi0};
+        std::vector<std::pair<double, V>> tg;
+        for (auto &v : vias) if (v.net == net) tg.push_back({0, v.p});
+        for (int pj : bd->byn[net]) if (pad(pj).tht) tg.push_back({0, pad(pj).c()});
+        for (int pi : c) {
+            const Pad &p = pad(pi); double w = stub_w(net, &p);
+            for (auto &t : tg) t.first = dist(t.second, p.c());
+            std::stable_sort(tg.begin(), tg.end(), [](const std::pair<double, V> &a, const std::pair<double, V> &b) { return a.first < b.first; });
+            for (auto &[d, q] : tg) {
+                if (d > opt->ground_front_reach) break;
+                Path pts; double rr;
+                if (leave_ok(p, q, net, w, pts, rr)) { add_trk(F, pts, net, w); return true; }
+                Path st2 = Path::seg(p.c(), q);
+                if (trk_ok(F, st2, net, w)) { add_trk(F, st2, net, w); return true; }
+            }
+        }
+        return false;
     }
 
     // -- step 3: the plan
@@ -1503,6 +1532,36 @@ static std::map<std::string, int> joins_by_copper(const Board &bd, const Plan &p
     return out;
 }
 
+// ground: a pad reaches the plane when its copper (front tracks, as joined above) holds a via or a through-hole pad
+// of the net (both pass through the plane layer).  Returns the pads that do not, as indices into bd.pads.
+static std::vector<int> ground_unreached(const Board &bd, const Plan &pl, double via_d, int gnd) {
+    std::vector<int> out; if (gnd < 0 || gnd >= (int)bd.byn.size()) return out;
+    const std::string &nm = bd.net_names[gnd];
+    struct It { int lay; Shape s; Box bb; bool plane; int pad; };
+    std::vector<It> items;
+    for (int pi : bd.byn[gnd]) { const Pad &p = bd.pads[pi]; items.push_back({p.tht ? 7 : 1, p.shape, p.shape.bb, p.tht, pi}); }
+    for (auto &n : pl.nets) if (n.name == nm) {
+        for (auto &t : n.tracks) { if (t.layer < 0 || t.layer >= NLAYERS) continue; Shape sh = Shape::track(t.path, t.width / 2); items.push_back({1 << t.layer, sh, sh.bb, false, -1}); }
+        for (auto &v : n.vias) { Shape sh = Shape::disk(v.at, via_d / 2); items.push_back({7, sh, sh.bb, true, -1}); }
+    }
+    int n = (int)items.size(); std::vector<int> par(n); for (int i = 0; i < n; ++i) par[i] = i;
+    auto find = [&](int i) { while (par[i] != i) { par[i] = par[par[i]]; i = par[i]; } return i; };
+    for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) {
+        if (!(items[i].lay & items[j].lay) || !items[i].bb.grown(1e-3).meets(items[j].bb) || find(i) == find(j)) continue;
+        if (d_shape(items[i].s, items[j].s) <= 1e-3) par[find(i)] = find(j);
+    }
+    std::set<int> reach; for (int i = 0; i < n; ++i) if (items[i].plane) reach.insert(find(i));
+    for (int i = 0; i < n; ++i) if (items[i].pad >= 0 && !reach.count(find(i))) out.push_back(items[i].pad);
+    return out;
+}
+
+std::vector<std::pair<std::string, std::string>> ground_unreached(const Scene &sc, const Plan &pl) {
+    Board bd; bd.build(sc); std::vector<std::pair<std::string, std::string>> out;
+    for (auto &n : sc.nets) if (n.cls == NetIn::GROUND) { auto it = bd.net_id.find(n.name); if (it == bd.net_id.end()) continue;
+        for (int pi : ground_unreached(bd, pl, sc.rules.via, it->second)) out.push_back({bd.pads[pi].ref, bd.pads[pi].num}); }
+    return out;
+}
+
 std::map<std::string, int> copper_joins(const Scene &sc, const Plan &pl) { Board bd; bd.build(sc); return joins_by_copper(bd, pl, sc.rules.via); }
 
 // the ground plane: antipads (a via or through-hole pad of another net, grown by the clearance) cut it; the share
@@ -1654,6 +1713,9 @@ Plan Planner::plan() {
             }
         }
         I.base->prepare(I.sc.marked);
+        // a field: every ground pad's via kept free before the signals plan (a ground pin between two signal pins of
+        // a fine-pitch part is boxed in by their stubs and hops if it waits until after them; G474 U3.2, C3.2)
+        if (I.use_field && I.sc.opt.ground_first) I.base->reserve_ground();
         I.prep_secs = now() - t0;
     }
     double t1 = now();
@@ -1673,6 +1735,7 @@ Plan Planner::plan() {
         f.plan_all();
     };
     std::unique_ptr<Field> best; std::vector<int> first;
+    std::set<int> gfirst;   // a field: ground pads that found no via in some round (their vias kept first after)
     // hints: a warm planner starts from its last plan (steadiness); otherwise each round after the first starts from
     // the round before (the same search, only faster: the old lane sets the bar)
     std::map<int, Field::Hint> round_hints;
@@ -1690,16 +1753,19 @@ Plan Planner::plan() {
             for (auto &x : f->failed) if (std::find(ifirst.begin(), ifirst.end(), x.first) == ifirst.end()) ifirst.push_back(x.first);
         } else {
             f.reset(new Field(*I.base));
+            if (!gfirst.empty()) f->reserve_ground(&gfirst);   // ground pads that found no via in a round before: theirs kept first
             if (warm) { f->hints = &I.last_hints; f->hint_bonus = I.sc.opt.steady; }
             else if (I.use_field && r > 0) { f->hints = &round_hints; f->hint_bonus = 0; }
             run(*f, first); f->rounds = r + 1;
             if (I.use_field && !warm) round_hints = f->make_hints();
         }
-        bool fail = !f->failed.empty();
+        size_t g0 = gfirst.size();
+        if (I.use_field) for (auto &nd : f->nodot) gfirst.insert(std::get<1>(nd));
+        bool fail = !f->failed.empty() || (I.use_field && gfirst.size() > g0);
         if (getenv("FIELD_ROUNDS")) { fprintf(stderr, "round %d (%.2f s): %d connections, failed", r + 1, now() - t1, f->done + f->joined); for (auto &x : f->failed) fprintf(stderr, " %s", I.bd.net_names[x.first].c_str()); fprintf(stderr, "\n"); }
         std::vector<int> nf; for (auto &x : f->failed) nf.push_back(x.first);
         for (int n : first) if (std::find(nf.begin(), nf.end(), n) == nf.end()) nf.push_back(n);
-        if (!best || f->done + f->joined > best->done + best->joined || (incr && f->done + f->joined == best->done + best->joined && f->nodot.size() < best->nodot.size())) best = std::move(f);
+        if (!best || f->done + f->joined > best->done + best->joined || ((incr || I.use_field) && f->done + f->joined == best->done + best->joined && f->nodot.size() < best->nodot.size())) best = std::move(f);
         if (!fail && !(incr && !best->nodot.empty())) break;
         if (incr && best->failed.empty() && best->nodot.empty()) break;
         first = nf;
@@ -1709,11 +1775,12 @@ Plan Planner::plan() {
     std::vector<int> fl;
     for (int k = 0; I.use_field && !warm && k < I.sc.opt.rescue_rounds && !best->failed.empty(); ++k) {
         std::unique_ptr<Field> f(new Field(*I.base)); f->full_search = true;
+        if (!gfirst.empty()) f->reserve_ground(&gfirst);
         run(*f, fl); f->rounds = best->rounds + 1; f->retried = "rescue (full search)";
         std::vector<int> nf; for (auto &x : f->failed) nf.push_back(x.first);
         for (int n : fl) if (std::find(nf.begin(), nf.end(), n) == nf.end()) nf.push_back(n);
         fl = nf;
-        if (f->done + f->joined > best->done + best->joined) best = std::move(f);
+        if (f->done + f->joined > best->done + best->joined || (f->done + f->joined == best->done + best->joined && f->nodot.size() < best->nodot.size())) best = std::move(f);
     }
     double t2 = now();
     out.timing.push_back({"plan", t2 - t1});
@@ -1759,6 +1826,23 @@ Plan Planner::plan() {
         LeftOut lo; lo.net = I.bd.net_names[n]; lo.missing = miss; lo.reason = "no spine reaches every terminal";
         out.left_out.push_back(lo);
     }
+    {   // ground: every ground pad must reach the plane (a via or a through-hole pad in its copper); one that does
+        // not is counted, listed and marked, never silent
+        int gnd = -1; for (auto &nn : I.sc.nets) if (nn.cls == NetIn::GROUND) { auto it = I.bd.net_id.find(nn.name); if (it != I.bd.net_id.end()) gnd = it->second; }
+        if (gnd >= 0) {
+            out.ground_pads = (int)I.bd.byn[gnd].size();
+            auto miss = ground_unreached(I.bd, out, I.K.VD, gnd);
+            out.ground_unjoined = (int)miss.size(); out.ground_fronted = f.ground_fronted;
+            for (int pi : miss) {
+                const Pad &pd = I.bd.pads[pi]; bool listed = false;
+                for (auto &nd : f.nodot) if (std::get<1>(nd) == pi) listed = true;   // (listed below: no place for its via)
+                if (!listed) { LeftOut lo; lo.net = I.bd.net_names[gnd]; lo.ref = pd.ref; lo.pad = pd.num; lo.missing = 1; lo.reason = "its copper reaches no via and no through-hole pad (self-check)"; out.left_out.push_back(lo); }
+                Problem pr; pr.kind = "ground pad"; pr.at = pd.c();
+                pr.what = pd.ref + "." + pd.num + " (" + I.bd.net_names[gnd] + ") reaches no plane: no room for its via, and no front track to a via or through-hole pad of its net fits";
+                out.problems.push_back(pr);
+            }
+        }
+    }
     {   // the self-check: a net counts only the joins its copper really makes
         auto real = joins_by_copper(I.bd, out, I.K.VD);
         std::map<int, int> miss; for (auto &[n, m] : f.failed) miss[n] += m;
@@ -1779,7 +1863,7 @@ Plan Planner::plan() {
         const FieldGrid &fg = *static_cast<const FieldGrid *>(I.grid.get());
         density_field(f, fg, I.bd, out);
         std::vector<V> pc; for (auto &p : I.bd.pads) pc.push_back(p.c());
-        out.problems = fg.problems(pc);
+        { auto fp2 = fg.problems(pc); out.problems.insert(out.problems.end(), fp2.begin(), fp2.end()); }
         // why each net left out failed, where a person can see it: a pin crowded at a hub's centre, a lane cut at a
         // saddle between two shapes, or the room between its terminals taken by copper planned before it
         FieldSpec fs = place_field(I.field, I.f_at, I.f_rot, I.f_scale);

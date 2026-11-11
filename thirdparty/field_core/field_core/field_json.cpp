@@ -72,7 +72,9 @@ Scene scene_from_json(const js::Value &j) {
     s.opt.via_cost = o["via_cost"].num(2.0);
     s.opt.incremental = (int)o["incremental"].num(0); s.opt.field_rounds = (int)o["field_rounds"].num(6); s.opt.ground_learned = o.has("ground_learned") ? o["ground_learned"].b : true; s.opt.retry_margin = o["retry_margin"].num(3.0);
     s.opt.lazy_either = o.has("lazy_either") ? o["lazy_either"].b : true; s.opt.steady = o["steady"].num(4.0); s.opt.spine_budget = (int)o["spine_budget"].num(120);
-    s.opt.round_joins = o.has("round_joins") ? o["round_joins"].b : true; s.opt.join_radius = o["join_radius"].num(0.5); s.opt.drag_rounds = (int)o["drag_rounds"].num(1); s.opt.rescue = o.has("rescue") ? o["rescue"].b : true; s.opt.rescue_rounds = (int)o["rescue_rounds"].num(3); s.opt.hub_inner_to_part = o.has("hub_inner_to_part") ? o["hub_inner_to_part"].b : true; if (!s.opt.rescue) s.opt.rescue_rounds = 0;
+    s.opt.round_joins = o.has("round_joins") ? o["round_joins"].b : true; s.opt.join_radius = o["join_radius"].num(0.5); s.opt.drag_rounds = (int)o["drag_rounds"].num(1); s.opt.rescue = o.has("rescue") ? o["rescue"].b : true; s.opt.rescue_rounds = (int)o["rescue_rounds"].num(3); s.opt.hub_inner_to_part = o.has("hub_inner_to_part") ? o["hub_inner_to_part"].b : true;
+    s.opt.ground_first = o.has("ground_first") ? o["ground_first"].b : false;
+    s.opt.ground_front = o.has("ground_front") ? o["ground_front"].b : true; s.opt.ground_front_reach = o["ground_front_reach"].num(8.0); if (!s.opt.rescue) s.opt.rescue_rounds = 0;
     return s;
 }
 
@@ -95,7 +97,7 @@ js::Value plan_to_json(const Plan &p, const Scene &s) {
     j.set("chart", p.chart_name);
     js::Value sum = js::Value::object();
     sum.set("connections", p.done + p.joined); sum.set("done", p.done); sum.set("joined", p.joined);
-    sum.set("signal_connections_of", p.signal_conn_of); sum.set("rounds", p.rounds); sum.set("retried", p.retried); sum.set("copper_unjoined", p.copper_unjoined); sum.set("joins", p.joins); sum.set("joins_rounded", p.joins_rounded);
+    sum.set("signal_connections_of", p.signal_conn_of); sum.set("rounds", p.rounds); sum.set("retried", p.retried); sum.set("copper_unjoined", p.copper_unjoined); sum.set("ground_pads", p.ground_pads); sum.set("ground_unjoined", p.ground_unjoined); sum.set("ground_fronted", p.ground_fronted); sum.set("joins", p.joins); sum.set("joins_rounded", p.joins_rounded);
     j.set("summary", sum);
     js::Value room = js::Value::object();
     room.set("lanes_busiest_cut", p.lanes_busiest_cut); room.set("lanes_room_there", p.lanes_room_there);

@@ -1616,6 +1616,9 @@ static void checkOnBoard( const json& aRoute, const json& aDrc )
     BOOST_CHECK_EQUAL( aDrc["rail_connected"].get<int>(),
                        aDrc["rail_of"].get<int>() - aRoute["rail_missing"].get<int>() );
 
+    // Every ground pad reaches the plane, as KiCad counts it
+    BOOST_CHECK_EQUAL( aDrc["unconnected"].value( "ground", 0 ), 0 );
+
     // The self-check before commit found nothing the core had not (it runs the same inside)
     BOOST_CHECK_EQUAL( aRoute["self_check_unjoined"].get<int>(), 0 );
 }
