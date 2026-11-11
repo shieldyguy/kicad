@@ -54,6 +54,10 @@ struct Options {
     bool rescue = true;         // a field still missing nets after its rounds: one more, with the full search
     int drag_rounds = 1;        // a warm re-plan (dragging): at most this many rounds
     double steady = 4.0;        // warm start: how much better (mm) a new lane or dot must be to replace the old one
+    int negotiate = 4;          // a net left without a lane: it and the (up to) this many nets holding its room re-planned together
+    bool escape_all = false;    // escape places for a dense part's signal pins too (else its rail and ground pins only)
+    bool escape_soft = true;    // an escape place keeps other nets' vias off, not their lanes
+    bool escape = false;        // dense parts: every pin's escape place (signal, rail, ground) allocated together first
     bool ground_first = false;  // a field: every ground pad's via reserved before the signals plan (else only those that missed one)
     bool ground_front = true;   // a ground pad with no room for a via: a front track to its net's nearest via or through-hole pad
     double ground_front_reach = 8.0;   // mm

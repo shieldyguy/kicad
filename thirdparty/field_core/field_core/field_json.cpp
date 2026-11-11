@@ -73,6 +73,7 @@ Scene scene_from_json(const js::Value &j) {
     s.opt.incremental = (int)o["incremental"].num(0); s.opt.field_rounds = (int)o["field_rounds"].num(6); s.opt.ground_learned = o.has("ground_learned") ? o["ground_learned"].b : true; s.opt.retry_margin = o["retry_margin"].num(3.0);
     s.opt.lazy_either = o.has("lazy_either") ? o["lazy_either"].b : true; s.opt.steady = o["steady"].num(4.0); s.opt.spine_budget = (int)o["spine_budget"].num(120);
     s.opt.round_joins = o.has("round_joins") ? o["round_joins"].b : true; s.opt.join_radius = o["join_radius"].num(0.5); s.opt.drag_rounds = (int)o["drag_rounds"].num(1); s.opt.rescue = o.has("rescue") ? o["rescue"].b : true; s.opt.rescue_rounds = (int)o["rescue_rounds"].num(3); s.opt.hub_inner_to_part = o.has("hub_inner_to_part") ? o["hub_inner_to_part"].b : true;
+    s.opt.escape = o.has("escape") ? o["escape"].b : false; s.opt.escape_all = o.has("escape_all") ? o["escape_all"].b : false; s.opt.escape_soft = o.has("escape_soft") ? o["escape_soft"].b : true; s.opt.negotiate = (int)o["negotiate"].num(4);
     s.opt.ground_first = o.has("ground_first") ? o["ground_first"].b : false;
     s.opt.ground_front = o.has("ground_front") ? o["ground_front"].b : true; s.opt.ground_front_reach = o["ground_front_reach"].num(8.0); if (!s.opt.rescue) s.opt.rescue_rounds = 0;
     return s;

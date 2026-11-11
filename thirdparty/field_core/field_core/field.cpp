@@ -541,8 +541,11 @@ struct Field {
         for (int i : best.fit) {
             int pi = g[i]; int net = need.at(pi); V q = best.got[i].first; const Path &pts = best.got[i].second;
             auto &r = resv[net];
-            r.push_back({F, st.add(F, Shape::track(pts, K.W / 2), net)});
-            for (int L = 0; L < NLAYERS; ++L) r.push_back({L, st.add(L, Shape::disk(q, K.VD / 2), net)});
+            bool soft = opt->escape_soft && dense(pi) && !(2 * pad(pi).side <= 0.45 && pad(pi).elong >= 1.5);   // (a pin only the escape rule fans)
+            if (!soft) {
+                r.push_back({F, st.add(F, Shape::track(pts, K.W / 2), net)});
+                for (int L = 0; L < NLAYERS; ++L) r.push_back({L, st.add(L, Shape::disk(q, K.VD / 2), net)});
+            } else r.push_back({F, st.add(F, Shape::track(pts, K.W / 2), net)});   // its stub kept, its via a place other vias keep off
             rvias[vcell(q)].push_back({q, net});
             has_fan_resv[pi] = 1; fan_resv[pi] = q;
         }
@@ -562,7 +565,8 @@ struct Field {
         std::vector<std::tuple<std::string, int, int>> keys; std::map<std::tuple<std::string, int, int>, std::vector<int>> sides;
         for (auto &[pi, net] : need_list) {
             const Pad &p = pad(pi);
-            if (p.tht || p.elong < 1.5 || 2 * p.side > 0.45 || marked.count(net) || no_fan.count(net) || no_fan_pad.count(pi)) continue;
+            if (p.tht || marked.count(net) || no_fan.count(net) || no_fan_pad.count(pi)) continue;
+            if (dense(pi) ? p.elong < 1.25 : (p.elong < 1.5 || 2 * p.side > 0.45)) continue;   // (a dense part: every elongated pin)
             int ang = (int)dm::pymod(dm::pyround(dm::degrees(dm::atan2(p.ax.y, p.ax.x))), 360);
             double proj = (p.x - p.fx) * p.ax.x + (p.y - p.fy) * p.ax.y;
             auto key = std::make_tuple(p.ref, ang, (int)dm::pyround(proj / 0.1));
@@ -692,6 +696,7 @@ struct Field {
     }
 
     void fanout() {
+        find_dense();
         const int ALL = 7; std::vector<std::pair<int, int>> need;
         auto add_need = [&](int pi, int net) { for (auto &x : need) if (x.first == pi) { x.second = net; return; } need.push_back({pi, net}); };
         std::vector<int> nets = bd->signal; for (int n : bd->power) nets.push_back(n);
@@ -709,14 +714,31 @@ struct Field {
                     }
                     continue;
                 }
-                if (!sig) { power_want.push_back({net, c}); if (c.size() == 1) add_need(c[0], net); continue; }
+                if (!sig) { power_want.push_back({net, c}); if (c.size() == 1) add_need(c[0], net); else for (int pi : c) if (dense(pi)) add_need(pi, net); continue; }
                 Term t; t.pads = c; t.smd = true;
                 if (opt->front_hops) for (int pi : c) { Access a; a.xy = pad(pi).c(); a.on = 1 << F; a.pad = pi; t.acc.push_back(a); }
                 terms[net].push_back(t);
-                if (c.size() == 1) add_need(c[0], net);
+                if (c.size() == 1) add_need(c[0], net); else for (int pi : c) if (dense(pi)) add_need(pi, net);
             }
         }
         if (opt->fan) build_fans(need);
+    }
+    // dense parts: a part with four or more pads whose pins are nearer each other than a via and its clearances and
+    // a little: their escapes are allocated together, every pin's (signal, rail, ground), before any lane is planned
+    std::set<std::string> dense_refs;
+    void find_dense() {
+        dense_refs.clear(); if (!opt->escape) return;
+        std::map<std::string, std::vector<int>> by;
+        for (auto &p : bd->pads) if (p.net >= 0 && p.net != bd->nc_net && !bd->byn[p.net].empty()) by[p.ref].push_back(p.idx);
+        for (auto &[ref, ps] : by) {
+            if (ps.size() < 4) continue;
+            double m = 1e300; for (size_t i = 0; i < ps.size(); ++i) for (size_t j = i + 1; j < ps.size(); ++j) m = std::min(m, dist(pad(ps[i]).c(), pad(ps[j]).c()));
+            if (m < K.VV + 0.35) dense_refs.insert(ref);
+        }
+    }
+    bool dense(int pi) const {
+        if (!dense_refs.count(pad(pi).ref)) return false;
+        int n = pad(pi).net; return opt->escape_all || (n >= 0 && !bd->is_true_signal[n]);   // (else rails and ground only: planned last)
     }
     void reserve_ground(const std::set<int> *only = nullptr) {   // a ground pad's dot kept free while the signals plan
         for (auto &[net, c] : power_want) {
@@ -1403,6 +1425,21 @@ struct Field {
         plan_list(order);
         power();
     }
+    // ---- negotiation: a net that found no lane between its terminals names the nets holding the room there; it
+    // and they are ripped up and planned again together, it first.  Kept only if the board gains; a net ripped
+    // twice keeps its copper after (the history: no endless swapping).  Only the group, never the board.
+    std::map<int, int> ripped_times;
+    std::vector<int> holders(int n, int k) const {
+        Box b; for (int pi : bd->byn[n]) b.add(pad(pi).c()); b = b.grown(1.0);
+        std::map<int, double> len;
+        for (auto &t : tracks) { if (t.stage != 1 || t.net == n || !bd->is_signal[t.net] || pins.count(t.net) || marked.count(t.net)) continue;
+            for (auto &q : t.path.p) { V m = q.at(0.5); if (m.x >= b.x0 && m.x <= b.x1 && m.y >= b.y0 && m.y <= b.y1) len[t.net] += q.length(); } }
+        for (auto &v : vias) if (v.stage == 1 && v.net != n && bd->is_signal[v.net] && !pins.count(v.net) && v.p.x >= b.x0 && v.p.x <= b.x1 && v.p.y >= b.y0 && v.p.y <= b.y1) len[v.net] += 0.5;
+        std::vector<std::pair<double, int>> o; for (auto &[m, l] : len) { auto rt = ripped_times.find(m); if (rt == ripped_times.end() || rt->second < 2) o.push_back({-l, m}); }
+        std::sort(o.begin(), o.end());
+        std::vector<int> out; for (size_t i = 0; i < o.size() && (int)i < k; ++i) out.push_back(o[i].second);
+        return out;
+    }
     std::set<int> placed_first;   // ground pads whose via was placed before the signals (power() skips them)
 };
 
@@ -1782,6 +1819,38 @@ Plan Planner::plan() {
         fl = nf;
         if (f->done + f->joined > best->done + best->joined || (f->done + f->joined == best->done + best->joined && f->nodot.size() < best->nodot.size())) best = std::move(f);
     }
+    // negotiation, round the nets still failed (counted passes; deterministic)
+    int negotiated = 0;
+    for (int pass = 0; I.sc.opt.negotiate > 0 && pass < 3 && !best->failed.empty(); ++pass) {
+        bool any = false;
+        std::vector<int> fails; for (auto &x : best->failed) fails.push_back(x.first);
+        for (int fnet : fails) {
+            bool still = false; for (auto &x : best->failed) if (x.first == fnet) still = true;
+            if (!still || best->pins.count(fnet)) continue;
+            bool won = false;
+            for (int k : {I.sc.opt.negotiate, 2 * I.sc.opt.negotiate}) {
+                std::vector<int> h = best->holders(fnet, k); if (h.empty()) break;
+                std::set<int> grp(h.begin(), h.end()); grp.insert(fnet);
+                std::vector<int> order = {fnet}; for (int n : h) order.push_back(n);
+                // the group planned again, the nets that failed in the try before first (a few tries, counted)
+                for (int tri = 0; tri < 4 && !won; ++tri) {
+                    std::unique_ptr<Field> f(new Field(*best));
+                    f->rip(grp, false); f->plan_list(order);
+                    for (int n : h) f->ripped_times[n] += 1;
+                    std::vector<int> lost; for (auto &x : f->failed) if (grp.count(x.first)) lost.push_back(x.first);
+                    if (getenv("FIELD_ROUNDS")) { fprintf(stderr, "negotiate %s try %d:", I.bd.net_names[fnet].c_str(), tri); for (int n : order) fprintf(stderr, " %s", I.bd.net_names[n].c_str()); fprintf(stderr, ": %d -> %d, lost", best->done + best->joined, f->done + f->joined); for (int n : lost) fprintf(stderr, " %s", I.bd.net_names[n].c_str()); fprintf(stderr, "\n"); }
+                    if (f->done + f->joined > best->done + best->joined) { best = std::move(f); any = true; won = true; ++negotiated; break; }
+                    if (lost.empty()) break;
+                    std::vector<int> o2 = lost; for (int n : order) if (std::find(lost.begin(), lost.end(), n) == lost.end()) o2.push_back(n);
+                    if (o2 == order) break;
+                    order = o2;
+                }
+                if (won) break;
+            }
+        }
+        if (!any) break;
+    }
+    if (negotiated) best->retried += (best->retried.empty() ? "" : "; ") + std::string("negotiated ") + std::to_string(negotiated);
     double t2 = now();
     out.timing.push_back({"plan", t2 - t1});
     if (!best->nodot.empty() && !incr && !(I.use_field && I.sc.opt.ground_learned)) {   // a ground pad found no place for its via: plan again with every ground dot kept free first
