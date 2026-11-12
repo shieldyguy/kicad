@@ -41,6 +41,8 @@ public:
     bool     m_overwriteInput;   ///< The output may be the input board.
     bool     m_saveField;        ///< Keep the field (shapes and copper) in the output board.
     bool     m_strict;           ///< Left-out nets or DRC errors make a nonzero exit.
+    bool     m_noMoveParts;      ///< The planner leaves every part where it is (else the
+                                 ///< field's own setting, on by default).
 };
 
 #endif

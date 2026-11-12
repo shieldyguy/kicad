@@ -143,6 +143,7 @@ private:
     std::vector<LENGTH>       m_lengths;
     wxTextCtrl*               m_markedNets = nullptr;
     wxTextCtrl*               m_markedClasses = nullptr;
+    wxCheckBox*               m_moveParts = nullptr;
     wxTextCtrl*               m_rails = nullptr;
     wxStaticText*             m_meters = nullptr;
     wxStaticText*             m_status = nullptr;

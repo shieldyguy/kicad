@@ -9,7 +9,7 @@ never written by this command.
 
     kicad-cli pcb route-field BOARD.kicad_pcb [-f FIELD.json] [-o OUT.kicad_pcb]
         [--report REPORT.json] [--plan PLAN.json] [--scene SCENE.json]
-        [--save-field] [--strict] [--overwrite-input]
+        [--save-field] [--strict] [--overwrite-input] [--no-move-parts]
 
 Example (from `kicad-b/build`):
 
@@ -30,6 +30,8 @@ Example (from `kicad-b/build`):
 - `--report`: the JSON report (below). Written on failure too, with `ok: false` and `why`.
 - `--plan`: the field engine's plan JSON. `--scene`: the exact scene it planned
   (`fp::scene_json_text`), replayable outside KiCad.
+- `--no-move-parts`: leave every part where it is (the field's `move_parts` setting turned off
+  for this run). Without it the field's own setting holds, on by default: see Moving parts.
 - `--strict`: exit 5 when nets are left out, DRC finds errors, or KiCad finds the field's nets
   (signal, rail, ground) unconnected. The board and report are still written.
 
@@ -70,16 +72,38 @@ left out means the tool's default. `//` comments are allowed.
   planner's choice, as in FIELD_DRIVE.md.
 - `settings`: `pitch`, `track`, `clearance`, `via`, `drill` (0: from the rules), `min_radius`,
   `hub_radius`, `bend_radius`, `marked_nets`, `marked_classes`, `rail_widths` (`{"+5V": 0.5}`),
-  `rounds`. `layers`: layer names; empty takes the default.
+  `rounds`, `move_parts` (true by default). `layers`: layer names; empty takes the default.
 - Fixtures, each the field of a FieldDrive job: `qa/data/pcbnew/field_test/field_*.json`
-  (`field_keys_*` go with `keys-mini/*.kicad_pcb`, the rest with `field_test.kicad_pcb`).
+  (`field_keys_*` go with `keys-mini/*.kicad_pcb`, `field_dock.json` with
+  `dock-mini/dock-mini.kicad_pcb`, the rest with `field_test.kicad_pcb`).
+
+## Moving parts
+
+When a cold plan would leave a net out, the field engine may move a small part near it (3 or
+fewer surface pads; a locked footprint, or one with a through pad or hole, never moves) 0.5 to
+2 mm along the board's axes, re-plan the moved board, and keep the move when fewer nets are
+left out. The plan's copper is then the moved board's, so the move is applied to the footprint
+in the output board with the copper. The scene sends every footprint's courtyard (the box of its
+side's CrtYd) so a move keeps clear of the other parts. Each move is printed:
+
+    Route Field: R1 moved 0.5 mm down: lands MCU_SWCLK
+
+and listed in the report's `moves`. Routing the output again starts from the moved board: when
+it completes nothing moves (no drift). A replan made because the board changed (the field's
+regenerate) never moves parts; only Route (the tool's, or this command) does. Example: the Dock
+fixture (`dock-mini/dock-mini.kicad_pcb` with `field_dock.json`) moves R1 0.5 mm down and routes
+48 of 48; with `--no-move-parts` MCU_SWCLK is left out.
 
 ## The report
 
 - `ok`, `board`, `output`, `copied`, `field_source` (file or board), `field_saved`,
-  `fields_on_board`, `strict`, `strict_failures` (why `--strict` would fail; empty: it passes).
+  `fields_on_board`, `strict`, `strict_failures` (why `--strict` would fail; empty: it passes),
+  `move_parts` (whether the planner was let move parts).
+- `moves`: the parts the plan moved, each `{ref, dx, dy, rotate, reason, words}` (mm, KiCad's
+  axes, y down; `rotate` degrees about the footprint's origin, 0 for now; `reason` the engine's,
+  `words` the line printed). Empty when nothing moved.
 - `summary`: `signal`, `rail`, `ground` (ground pads reaching the plane), `connections`, each
-  `{done, of}`; `left_out` (count), `problems` (count), `drc_errors`, `drc_by_kind`,
+  `{done, of}`; `left_out` (count), `moves` (count), `problems` (count), `drc_errors`, `drc_by_kind`,
   `unconnected` (per class: signal, rail, ground, other), `kicad_signal_connected`,
   `kicad_rail_connected` (as KiCad counts them after the refill).
 - `timing_s`: `load`, `route`, `refill`, `drc`, `save`, `total`.
@@ -89,7 +113,7 @@ left out means the tool's default. `//` comments are allowed.
   `missing` or `pad`, `at` and `box` in mm), `problems` (all of them: `kind`, `what`, `box`),
   `problem_kinds`, `bands`, `band_lines`, `plane` (`removed_pct`, `longest_slot_mm`, `layer`,
   `slot_box`), `joins`, `joins_rounded`, `self_check_unjoined`, `tracks`, `vias`, `items`,
-  `plan_s`, `timing_s` (the engine's phases), `notes`.
+  `plan_s`, `timing_s` (the engine's phases, `moves` among them), `notes`, `moves` (as above).
 - `drc`: `errors`, `by_kind`, `warnings`, `violations` (the first 100: `kind`, `words`, `at`,
   `field_copper`), `field_copper` (errors touching the field's copper), `unconnected` per class,
   `unconnected_total`, `unconnected_nets`, `signal_connected` of `signal_of`, `rail_connected`

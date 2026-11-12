@@ -1,0 +1,11 @@
+// drive_dock_move.json with Move parts off: nothing moves and MCU_SWCLK is left out.
+{
+  "board": "dock-mini/dock-mini.kicad_pcb",
+  "settings": {"move_parts": false},
+  "steps": [
+    {"hub": [20, 12]},
+    {"stroke": {"points": [[14, 20], [10, 27], [6, 34]], "round": [true, false]}},
+    {"route": true},
+    {"drc": {"refill_zones": true}}
+  ]
+}

@@ -23,6 +23,7 @@ JOB_PCB_ROUTE_FIELD::JOB_PCB_ROUTE_FIELD() :
         JOB( "route_field", false ),
         m_overwriteInput( false ),
         m_saveField( false ),
-        m_strict( false )
+        m_strict( false ),
+        m_noMoveParts( false )
 {
 }

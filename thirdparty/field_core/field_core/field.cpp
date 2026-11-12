@@ -1989,7 +1989,7 @@ static Plan::PlaneReport plane_report(const Board &bd, const Plan &pl, const Con
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 struct Planner::Impl {
-    Scene sc; Board bd; Consts K; Chart ch; bool have_chart = false;
+    Scene sc; Board bd; Consts K; Chart ch; bool have_chart = false; ChartSpec chart_spec;
     std::unique_ptr<Field> base, base_reserve;
     double prep_secs = 0;
     std::unique_ptr<Grid> grid;
@@ -2108,7 +2108,7 @@ Planner::Planner(const Scene &s) : m(new Impl) {
     if (!s.field.empty()) set_field(s.field); else set_chart(s.chart);
 }
 Planner::~Planner() {}
-void Planner::set_chart(const ChartSpec &spec) { m->ch = make_chart(spec, m->bd.box); m->have_chart = true; m->use_field = false; m->make_grid(); }
+void Planner::set_chart(const ChartSpec &spec) { m->chart_spec = spec; m->ch = make_chart(spec, m->bd.box); m->have_chart = true; m->use_field = false; m->make_grid(); }
 void Planner::set_placement(V at, double rot, double sc) {
     if (m->use_field) { m->f_at = at; m->f_rot = rot; m->f_scale = sc > 0 ? sc : 1; m->make_grid(); }
     else { m->ch.set_placement(at, rot, sc); m->make_grid(); }
@@ -2221,7 +2221,127 @@ static EgressReport board_egress(const Board &bd, const Scene &sc, const Consts 
 }
 EgressReport Planner::egress_board() { return board_egress(m->bd, m->sc, m->K); }
 
+// ============================================================================================ moving parts
+
+// polygons meet: an edge of one crosses an edge of the other, or one holds a corner of the other
+static bool polys_meet(const std::vector<V> &a, const std::vector<V> &b) {
+    if (a.size() < 3 || b.size() < 3) return false;
+    auto inside = [](const std::vector<V> &P, V q) { bool in = false; for (size_t i = 0, j = P.size() - 1; i < P.size(); j = i++) {
+        if (((P[i].y > q.y) != (P[j].y > q.y)) && (q.x < (P[j].x - P[i].x) * (q.y - P[i].y) / (P[j].y - P[i].y) + P[i].x)) in = !in; } return in; };
+    auto cross_seg = [](V p1, V p2, V q1, V q2) { auto o = [](V a, V b, V c) { double v = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x); return (v > 1e-12) - (v < -1e-12); };
+        int a1 = o(p1, p2, q1), a2 = o(p1, p2, q2), b1 = o(q1, q2, p1), b2 = o(q1, q2, p2); return a1 * a2 < 0 && b1 * b2 < 0; };
+    for (size_t i = 0; i < a.size(); ++i) for (size_t k = 0; k < b.size(); ++k) if (cross_seg(a[i], a[(i + 1) % a.size()], b[k], b[(k + 1) % b.size()])) return true;
+    return inside(a, b[0]) || inside(b, a[0]);
+}
+static std::vector<V> pad_corners(const PadIn &p) {
+    if (p.kind == PadIn::POLY) return p.poly;
+    std::vector<V> o; V c0 = p.a, c1 = p.kind == PadIn::OVAL ? p.b : p.a; double r = p.r;
+    o.push_back(V(std::min(c0.x, c1.x) - r, std::min(c0.y, c1.y) - r)); o.push_back(V(std::max(c0.x, c1.x) + r, std::min(c0.y, c1.y) - r));
+    o.push_back(V(std::max(c0.x, c1.x) + r, std::max(c0.y, c1.y) + r)); o.push_back(V(std::min(c0.x, c1.x) - r, std::max(c0.y, c1.y) + r));
+    return o;
+}
+static void move_pad(PadIn &p, V d) { p.x += d.x; p.y += d.y; p.fx += d.x; p.fy += d.y; p.a = p.a + d; p.b = p.b + d; for (auto &q : p.poly) q = q + d; }
+
 Plan Planner::plan() {
+    Plan out = plan_fixed();
+    Impl &I = *m;
+    if (I.warm || !I.sc.opt.moves) return out;
+    std::set<std::string> lo; for (auto &l : out.left_out) if (l.ref.empty()) lo.insert(l.net);   // (nets left out, not ground pads)
+    if (lo.empty()) return out;
+    double t0 = now();
+    // the parts, their courtyards and whether they may move
+    std::map<std::string, std::vector<int>> padsof; for (size_t i = 0; i < I.sc.pads.size(); ++i) padsof[I.sc.pads[i].ref].push_back((int)i);
+    std::map<std::string, const PartIn *> given; for (auto &p : I.sc.parts) given[p.ref] = &p;
+    auto courtyard = [&](const Scene &sc, const std::string &ref) {
+        auto g = given.find(ref);
+        if (g != given.end() && !g->second->courtyard.empty()) return g->second->courtyard;
+        Box b; for (int i : padsof[ref]) for (V q : pad_corners(sc.pads[i])) b.add(q);
+        b = b.grown(0.25); return std::vector<V>{V(b.x0, b.y0), V(b.x1, b.y0), V(b.x1, b.y1), V(b.x0, b.y1)};
+    };
+    auto movable = [&](const std::string &ref) {
+        auto g = given.find(ref); if (g != given.end() && g->second->fixed >= 0) return g->second->fixed == 0;
+        const auto &ps = padsof[ref]; if (ps.empty() || ps.size() > 3) return false;
+        for (int i : ps) if (I.sc.pads[i].tht) return false;
+        return true;
+    };
+    Scene cur = I.sc; cur.opt.moves = false;
+    std::vector<Move> done_moves; Plan best = out; int trials = 0;
+    auto left = [](const Plan &p) { int n = 0; for (auto &l : p.left_out) if (l.ref.empty()) n += std::max(1, l.missing); return n; };
+    for (int step = 0; step < I.sc.opt.move_parts && left(best) > 0 && trials < I.sc.opt.move_trials; ++step) {
+        std::set<std::string> lnets; for (auto &l : best.left_out) if (l.ref.empty()) lnets.insert(l.net);
+        // candidate parts: movable ones with a pad near a left-out net's pads, nearest first
+        std::vector<V> lp; for (auto &p : cur.pads) if (lnets.count(p.net)) lp.push_back(V(p.x, p.y));
+        std::vector<std::pair<double, std::string>> cand;
+        for (auto &[ref, ps] : padsof) {
+            if (!movable(ref)) continue; bool done = false; for (auto &mv : done_moves) if (mv.ref == ref) done = true; if (done) continue;
+            double dm = 1e300; for (int i : ps) for (V q : lp) dm = std::min(dm, dist(V(cur.pads[i].x, cur.pads[i].y), q));
+            if (dm < I.sc.opt.move_reach) cand.push_back({dm, ref});
+        }
+        std::sort(cand.begin(), cand.end()); if (cand.size() > 3) cand.resize(3);
+        // the moves: smallest first; each direction ordered away from the nearest left-out pad
+        struct Try { double d; int rank; std::string ref; V dv; };
+        std::vector<Try> tries;
+        for (size_t ci = 0; ci < cand.size(); ++ci) {
+            const std::string &ref = cand[ci].second; V c; for (int i : padsof[ref]) c = c + V(cur.pads[i].x, cur.pads[i].y); c = c * (1.0 / padsof[ref].size());
+            V nq = lp[0]; for (V q : lp) if (dist(q, c) < dist(nq, c)) nq = q; V away = c - nq; if (norm(away) > 0) away = unit(away);
+            std::vector<V> dirs = {V(1, 0), V(-1, 0), V(0, 1), V(0, -1)};
+            std::stable_sort(dirs.begin(), dirs.end(), [&](V a, V b) { return dot(a, away) > dot(b, away) + 1e-12; });
+            auto g = given.find(ref); double mm = g != given.end() && g->second->max_move >= 0 ? g->second->max_move : I.sc.opt.move_max;
+            for (double d : {0.5, 1.0, 1.5, 2.0}) { if (d > mm + 1e-9) break; for (size_t k = 0; k < dirs.size(); ++k) tries.push_back({d, (int)(ci * 4 + k), ref, dirs[k] * d}); }
+        }
+        // each move scored by how much farther it takes the part from the left-out pins' ways out (a stub's room
+        // along each pad's axis, 3 mm): the moves that clear them first
+        std::vector<Prim> ways;
+        for (auto &bp : I.bd.pads) if (bp.net >= 0 && lnets.count(I.bd.net_names[bp.net]) && !bp.tht) ways.push_back(Prim::line(bp.c(), bp.c() + bp.ax * (bp.half + 3.0)));
+        auto clear_of = [&](const std::vector<V> &cy) { double m = 1e300; for (auto &w : ways) { for (V q : cy) m = std::min(m, d_pt_prim(q, w));
+            for (size_t i = 0; i < cy.size(); ++i) { Prim e = Prim::line(cy[i], cy[(i + 1) % cy.size()]); m = std::min(m, std::min(d_pt_prim(w.a, e), d_pt_prim(w.b, e))); } } return m; };
+        std::map<std::string, double> base_clear; for (auto &c : cand) base_clear[c.second] = clear_of(courtyard(cur, c.second));
+        std::vector<double> gain(tries.size());
+        for (size_t i = 0; i < tries.size(); ++i) { auto cy = courtyard(cur, tries[i].ref); for (auto &q : cy) q = q + tries[i].dv; gain[i] = clear_of(cy) - base_clear[tries[i].ref]; }
+        std::vector<size_t> ord(tries.size()); for (size_t i = 0; i < ord.size(); ++i) ord[i] = i;
+        std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { const Try &x = tries[a], &y = tries[b];
+            if (std::fabs(x.d - y.d) > 1e-12) return x.d < y.d;
+            bool gx = gain[a] > 1e-6, gy = gain[b] > 1e-6; if (gx != gy) return gx;
+            if (std::fabs(gain[a] - gain[b]) > 1e-9) return gain[a] > gain[b];
+            return x.rank < y.rank; });
+        { std::vector<Try> t2; for (size_t i : ord) t2.push_back(tries[i]); tries.swap(t2); }
+        bool moved_one = false;
+        for (auto &t : tries) {
+            if (trials >= I.sc.opt.move_trials) break;
+            // legal: the moved courtyard inside the board, off every other courtyard, hole and keepout
+            std::vector<V> cy = courtyard(cur, t.ref); for (auto &q : cy) q = q + t.dv;
+            bool ok = true;
+            for (V q : cy) if (!I.bd.region.point_free(q, 0)) ok = false;
+            for (int i : padsof[t.ref]) { const PadIn &p = cur.pads[i]; if (!I.bd.region.point_free(V(p.x, p.y) + t.dv, I.K.EDGE + std::max(p.w, p.h) / 2)) ok = false; }
+            for (auto &[ref2, ps2] : padsof) { if (!ok) break; if (ref2 == t.ref) continue; if (polys_meet(cy, courtyard(cur, ref2))) ok = false; }
+            for (size_t h = 0; ok && h < cur.hole_at.size(); ++h) { std::vector<V> hb; double r = cur.hole_d[h] / 2; V c = cur.hole_at[h];
+                hb = {c + V(-r, -r), c + V(r, -r), c + V(r, r), c + V(-r, r)}; if (polys_meet(cy, hb)) ok = false; }
+            for (auto &k : cur.keepouts) if (ok && (k.layers & 1) && polys_meet(cy, k.poly)) ok = false;
+            if (!ok) continue;
+            ++trials;
+            Scene s2 = cur; for (int i : padsof[t.ref]) move_pad(s2.pads[i], t.dv);
+            for (auto &pp : s2.parts) if (pp.ref == t.ref) for (auto &q : pp.courtyard) q = q + t.dv;
+            Planner P2(s2);
+            if (I.use_field) { P2.set_field(I.field); if (norm(I.f_at) > 0 || I.f_rot != 0 || I.f_scale != 1) P2.set_placement(I.f_at, I.f_rot, I.f_scale); }
+            else P2.set_chart(I.chart_spec);
+            Plan q = P2.plan_fixed();
+            if (getenv("FIELD_ROUNDS")) fprintf(stderr, "move %s by %.2f,%.2f: %d left out (was %d)\n", t.ref.c_str(), t.dv.x, t.dv.y, left(q), left(best));
+            if (left(q) < left(best)) {
+                std::string why; for (auto &n : lnets) { bool still = false; for (auto &l : q.left_out) if (l.net == n) still = true; if (!still) why += (why.empty() ? "" : ", ") + n; }
+                Move mv; mv.ref = t.ref; mv.dx = t.dv.x; mv.dy = t.dv.y; mv.reason = "lands " + (why.empty() ? std::string("more joins") : why) + " (left out with it where it was)";
+                done_moves.push_back(mv); best = q; cur = s2; moved_one = true; break;
+            }
+        }
+        if (!moved_one) break;
+    }
+    if (done_moves.empty()) { out.timing.push_back({"moves", now() - t0}); return out; }
+    best.moves = done_moves; best.timing.push_back({"moves", now() - t0});
+    double tot = 0; for (auto &[k, v] : out.timing) if (k == "total") tot = v;
+    for (auto &[k, v] : best.timing) if (k == "total") v += tot;
+    return best;
+}
+
+Plan Planner::plan_fixed() {
     Impl &I = *m; Plan out; double t0 = now();
     bool reused = (bool)I.base;
     if (!I.base) {

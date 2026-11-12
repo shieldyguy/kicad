@@ -436,6 +436,17 @@ void FIELD_PANEL::build()
                           "width without being named here." ),
                        wxTE_MULTILINE );
 
+    // Parts
+    heading( _( "Parts" ) );
+
+    m_moveParts = new wxCheckBox( m_scroll, wxID_ANY, _( "Move parts" ) );
+    m_moveParts->SetToolTip( _( "When a net would be left out, the planner may move a small "
+                                "part near it (3 or fewer surface pads, not locked) 0.5 to 2 mm "
+                                "along the board's axes.  Route moves the part with the copper; "
+                                "one undo puts both back.  The pane lists each move and why." ) );
+    m_moveParts->Bind( wxEVT_CHECKBOX, [this]( wxCommandEvent& ) { changed(); } );
+    col->Add( m_moveParts, 0, wxLEFT | wxRIGHT | wxTOP, gap * 2 );
+
     m_scroll->SetSizer( col );
     m_scroll->FitInside();
 
@@ -670,6 +681,7 @@ void FIELD_PANEL::ShowSettings( const FIELD_SETTINGS& aSettings, const BOARD* aB
 
     m_markedNets->ChangeValue( aSettings.m_markedNets );
     m_markedClasses->ChangeValue( aSettings.m_markedClasses );
+    m_moveParts->SetValue( aSettings.m_moveParts );
 
     wxString rails;
 
@@ -703,6 +715,7 @@ FIELD_SETTINGS FIELD_PANEL::ReadSettings( const FIELD_SETTINGS& aBase ) const
 
     st.m_markedNets = m_markedNets->GetValue();
     st.m_markedClasses = m_markedClasses->GetValue();
+    st.m_moveParts = m_moveParts->GetValue();
     st.m_railWidths.clear();
 
     wxStringTokenizer lines( m_rails->GetValue(), wxS( "\n" ) );
@@ -790,8 +803,23 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
                                       aMeters->m_copperUnjoined );
         }
 
+        // Parts the plan moves (Route moves them with the copper; one undo puts them back)
+        if( !aMeters->m_moves.empty() )
+        {
+            text += _( "Parts Route moves (a cold plan's; one undo puts them back):\n" );
+
+            for( const FIELD_METERS::MOVED& mv : aMeters->m_moves )
+                text += wxS( "- " ) + mv.m_words + wxS( "\n" );
+        }
+
         text += wxString::Format( _( "Pads that cannot get out: %d" ),
                                   (int) aMeters->m_stuckPads.size() );
+
+        for( const FIELD_METERS::MOVED& mv : aMeters->m_moves )
+        {
+            m_left->Append( mv.m_words );
+            m_leftBoxes.push_back( mv.m_to );
+        }
 
         for( const FIELD_METERS::LEFT& l : aMeters->m_stuckPads )
         {

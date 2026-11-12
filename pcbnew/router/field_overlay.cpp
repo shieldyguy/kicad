@@ -108,6 +108,30 @@ void FIELD_OVERLAY::ViewDraw( int aLayer, VIEW* aView ) const
     for( const RING& ring : m_rings )
         gal->DrawCircle( ring.m_pos, std::max<double>( ring.m_radius, 10 * px ) );
 
+    // Parts the plan moves: the courtyard where it is (faint) and where it goes, its pads
+    // there, a line from one to the other
+    for( const MOVED& mv : m_moved )
+    {
+        gal->SetIsFill( false );
+        gal->SetIsStroke( true );
+        gal->SetLineWidth( 1.5 * px );
+        gal->SetStrokeColor( aux.WithAlpha( 0.35 ) );
+        gal->DrawRectangle( VECTOR2D( mv.m_from.GetOrigin() ), VECTOR2D( mv.m_from.GetEnd() ) );
+
+        gal->SetLineWidth( 2.5 * px );
+        gal->SetStrokeColor( magenta );
+        gal->DrawRectangle( VECTOR2D( mv.m_to.GetOrigin() ), VECTOR2D( mv.m_to.GetEnd() ) );
+        gal->DrawLine( VECTOR2D( mv.m_from.Centre() ), VECTOR2D( mv.m_to.Centre() ) );
+
+        gal->SetLineWidth( 1.5 * px );
+
+        for( const std::vector<VECTOR2I>& pad : mv.m_pads )
+        {
+            for( size_t k = 0; k < pad.size(); k++ )
+                gal->DrawLine( pad[k], pad[( k + 1 ) % pad.size()] );
+        }
+    }
+
     // The bands: their nets' lanes, a tight bundle
     if( !m_bandLanes.empty() )
     {

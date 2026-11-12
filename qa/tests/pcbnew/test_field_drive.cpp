@@ -261,6 +261,7 @@ private:
             else if( key == "marked_nets" ) st.m_markedNets = wxString::FromUTF8( value.get<std::string>() );
             else if( key == "marked_classes" ) st.m_markedClasses = wxString::FromUTF8( value.get<std::string>() );
             else if( key == "rounds" ) st.m_rounds = value.get<int>();
+            else if( key == "move_parts" ) st.m_moveParts = value.get<bool>();
             else if( key == "rail_widths" )
             {
                 st.m_railWidths.clear();
@@ -2335,6 +2336,186 @@ BOOST_AUTO_TEST_CASE( CliRouteField )
     // The input is never the output unless asked
     BOOST_CHECK_EQUAL( run( board, false, false ), CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT );
     BOOST_CHECK( fileText( board ) == inputBefore );
+}
+
+
+/// Where a footprint is (mm), or nothing.
+static std::optional<VECTOR2D> footAt( const BOARD* aBoard, const char* aRef )
+{
+    const FOOTPRINT* foot = aBoard ? aBoard->FindFootprintByReference( wxString::FromUTF8( aRef ) )
+                                   : nullptr;
+
+    if( !foot )
+        return std::nullopt;
+
+    return VECTOR2D( pcbIUScale.IUTomm( foot->GetPosition().x ),
+                     pcbIUScale.IUTomm( foot->GetPosition().y ) );
+}
+
+
+/// Dock Mini's R1 where the fixture has it (mm).
+static const VECTOR2D DOCK_R1( 16, 13.3001 );
+
+
+/**
+ * The router may move a part (core 1be314e): on Dock Mini a hub on U1 and a stroke down its west
+ * side leave MCU_SWCLK out with every part where it is; the planner moves R1 0.5 mm down and
+ * lands it.  The report says so in words, R1 is there on the board, nothing is left out, and
+ * KiCad's DRC (courtyard overlaps as errors, the zones refilled) finds nothing, with every
+ * ground pad on the plane.  Routed again from the moved board nothing moves (no drift).
+ */
+BOOST_AUTO_TEST_CASE( MovesAPart )
+{
+    FIELD_DRIVE drive;
+    BOOST_REQUIRE( drive.Run( dataDir() / "drive_dock_move.json", tempOut( "dock_move" ) ) );
+
+    // Courtyard overlaps are errors on this board: a move onto another part would fail DRC
+    BOOST_CHECK_EQUAL( drive.Board()->GetDesignSettings().GetSeverity( DRCE_OVERLAPPING_FOOTPRINTS ),
+                       RPT_SEVERITY_ERROR );
+
+    const json routed = drive.Step( 2 );
+    const json drc = drive.Step( 3 );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+    BOOST_REQUIRE_EQUAL( routed["moves"].size(), 1 );
+
+    const json& mv = routed["moves"][0];
+
+    BOOST_CHECK_EQUAL( mv["ref"].get<std::string>(), "R1" );
+    BOOST_CHECK_SMALL( mv["dy"].get<double>() - 0.5, 1e-9 );
+    BOOST_CHECK_SMALL( mv["dx"].get<double>(), 1e-9 );
+    BOOST_CHECK_SMALL( mv["rotate"].get<double>(), 1e-9 );
+    BOOST_CHECK_EQUAL( mv["words"].get<std::string>(), "R1 moved 0.5 mm down: lands MCU_SWCLK" );
+
+    // Nothing left out, all of it on the board as KiCad counts it, DRC clean
+    BOOST_CHECK( routed["left_out"].empty() );
+    BOOST_CHECK_EQUAL( routed["signal_missing"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( routed["rail_missing"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( routed["connections"].get<int>(), routed["needed"].get<int>() );
+    checkOnBoard( routed, drc );
+    BOOST_CHECK_EQUAL( drc["unconnected_total"].get<int>(), 0 );
+    BOOST_CHECK( drc["by_kind"].empty() );
+
+    // The reload: the moved board is the field's board (no replan asked for)
+    const json reload = drive.Step( 4 );
+
+    BOOST_CHECK( reload["same_description"].get<bool>() );
+    BOOST_CHECK( reload["same_copper"].get<bool>() );
+    BOOST_CHECK( !reload["needs_replan"].get<bool>() );
+
+    // Routed again: the moved place is the start, nothing moves, the same count
+    const json again = drive.Step( 5 );
+
+    BOOST_REQUIRE( again["ok"].get<bool>() );
+    BOOST_CHECK( again["moves"].empty() );
+    BOOST_CHECK( again["left_out"].empty() );
+    checkOnBoard( again, drive.Step( 6 ) );
+
+    std::optional<VECTOR2D> r1 = footAt( drive.Board(), "R1" );
+
+    BOOST_REQUIRE( r1 );
+    BOOST_CHECK_SMALL( r1->x - DOCK_R1.x, 1e-6 );
+    BOOST_CHECK_SMALL( r1->y - ( DOCK_R1.y + 0.5 ), 1e-6 );
+
+    // And saved so
+    std::unique_ptr<BOARD> out = KI_TEST::ReadBoardFromFileOrStream( drive.OutBoard().string() );
+    r1 = footAt( out.get(), "R1" );
+
+    BOOST_REQUIRE( r1 );
+    BOOST_CHECK_SMALL( r1->y - ( DOCK_R1.y + 0.5 ), 1e-6 );
+}
+
+
+/// The same with Move parts off: R1 stays, MCU_SWCLK is left out (and says why), DRC clean.
+BOOST_AUTO_TEST_CASE( MovePartsOff )
+{
+    FIELD_DRIVE drive;
+    BOOST_REQUIRE( drive.Run( dataDir() / "drive_dock_nomove.json", tempOut( "dock_nomove" ) ) );
+
+    const json routed = drive.Step( 2 );
+    const json drc = drive.Step( 3 );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+    BOOST_CHECK( routed["moves"].empty() );
+    BOOST_REQUIRE_EQUAL( routed["left_out"].size(), 1 );
+    BOOST_CHECK_EQUAL( routed["left_out"][0]["net"].get<std::string>(), "MCU_SWCLK" );
+    BOOST_CHECK_EQUAL( drc["errors"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( drc["unconnected"].value( "ground", 0 ), 0 );
+    BOOST_CHECK( !drive.Field()->Def().m_settings.m_moveParts );
+
+    std::optional<VECTOR2D> r1 = footAt( drive.Board(), "R1" );
+
+    BOOST_REQUIRE( r1 );
+    BOOST_CHECK_SMALL( r1->x - DOCK_R1.x, 1e-6 );
+    BOOST_CHECK_SMALL( r1->y - DOCK_R1.y, 1e-6 );
+}
+
+
+/**
+ * kicad-cli pcb route-field on the Dock case: by default R1 moves (in the output board and the
+ * report's "moves", in words); --no-move-parts leaves it where it is and the net out.
+ */
+BOOST_AUTO_TEST_CASE( CliMoveParts )
+{
+    const fs::path out = tempOut( "cli_moves" );
+    const fs::path board = dataDir() / "dock-mini" / "dock-mini.kicad_pcb";
+
+    fs::create_directories( out );
+
+    auto run = [&]( const char* aName, bool aNoMove )
+               {
+                   PCBNEW_JOBS_HANDLER                  handler( nullptr );
+                   std::unique_ptr<JOB_PCB_ROUTE_FIELD> job = std::make_unique<JOB_PCB_ROUTE_FIELD>();
+
+                   job->m_filename = wxPath( board );
+                   job->m_fieldFile = wxPath( dataDir() / "field_dock.json" );
+                   job->m_outputBoard = wxPath( out / ( std::string( aName ) + ".kicad_pcb" ) );
+                   job->m_reportPath = wxPath( out / ( std::string( aName ) + ".json" ) );
+                   job->m_noMoveParts = aNoMove;
+                   return handler.JobRouteField( job.get() );
+               };
+
+    // Moved
+    BOOST_REQUIRE_EQUAL( run( "moved", false ), CLI::EXIT_CODES::SUCCESS );
+
+    const json moved = loadJobText( out / "moved.json" );
+
+    BOOST_CHECK( moved["move_parts"].get<bool>() );
+    BOOST_REQUIRE_EQUAL( moved["moves"].size(), 1 );
+    BOOST_CHECK_EQUAL( moved["moves"][0]["ref"].get<std::string>(), "R1" );
+    BOOST_CHECK_EQUAL( moved["moves"][0]["words"].get<std::string>(),
+                       "R1 moved 0.5 mm down: lands MCU_SWCLK" );
+    BOOST_CHECK_EQUAL( moved["summary"]["moves"].get<int>(), 1 );
+    BOOST_CHECK_EQUAL( moved["summary"]["left_out"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( moved["summary"]["drc_errors"].get<int>(), 0 );
+    BOOST_CHECK( moved["summary"]["unconnected"].empty() );
+
+    {
+        std::unique_ptr<BOARD> b = KI_TEST::ReadBoardFromFileOrStream( ( out / "moved.kicad_pcb" ).string() );
+        std::optional<VECTOR2D> r1 = footAt( b.get(), "R1" );
+
+        BOOST_REQUIRE( r1 );
+        BOOST_CHECK_SMALL( r1->y - ( DOCK_R1.y + 0.5 ), 1e-6 );
+    }
+
+    // --no-move-parts
+    BOOST_REQUIRE_EQUAL( run( "kept", true ), CLI::EXIT_CODES::SUCCESS );
+
+    const json kept = loadJobText( out / "kept.json" );
+
+    BOOST_CHECK( !kept["move_parts"].get<bool>() );
+    BOOST_CHECK( kept["moves"].empty() );
+    BOOST_CHECK_EQUAL( kept["summary"]["moves"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( kept["summary"]["left_out"].get<int>(), 1 );
+    BOOST_CHECK_EQUAL( kept["summary"]["drc_errors"].get<int>(), 0 );
+
+    {
+        std::unique_ptr<BOARD> b = KI_TEST::ReadBoardFromFileOrStream( ( out / "kept.kicad_pcb" ).string() );
+        std::optional<VECTOR2D> r1 = footAt( b.get(), "R1" );
+
+        BOOST_REQUIRE( r1 );
+        BOOST_CHECK_SMALL( r1->y - DOCK_R1.y, 1e-6 );
+    }
 }
 
 

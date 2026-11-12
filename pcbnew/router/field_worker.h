@@ -35,7 +35,9 @@
 struct FIELD_RESULT
 {
     uint64_t                           m_id = 0;      ///< The request's.
-    std::shared_ptr<const FIELD_SCENE> m_scene;
+    std::shared_ptr<const FIELD_SCENE> m_scene;   ///< The scene planned on; when the plan
+                                                  ///< moved parts, the moved board's
+                                                  ///< (FieldMovedScene).
     FIELD_SHAPES                       m_shapes;      ///< What was planned on.
     fp::Plan                           m_plan;
     std::string                        m_error;       ///< The planner threw: why.
@@ -111,7 +113,9 @@ private:
     struct REQUEST
     {
         uint64_t                           m_id = 0;
-        std::shared_ptr<const FIELD_SCENE> m_scene;
+        std::shared_ptr<const FIELD_SCENE> m_scene;   ///< The scene planned on; when the plan
+                                                  ///< moved parts, the moved board's
+                                                  ///< (FieldMovedScene).
         FIELD_SHAPES                       m_shapes;
         bool                               m_warm = false;
     };

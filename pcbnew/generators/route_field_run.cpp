@@ -27,10 +27,12 @@
 
 #include <base_units.h>
 #include <board.h>
+#include <board_commit.h>
 #include <board_connected_item.h>
 #include <board_design_settings.h>
 #include <drc/drc_engine.h>
 #include <drc/drc_item.h>
+#include <footprint.h>
 #include <math/util.h>
 #include <zone.h>
 #include <zone_filler.h>
@@ -402,6 +404,17 @@ json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
         }
     }
 
+    // The parts the plan moved, each in words ("R1 moved 0.5 mm down: lands MCU_SWCLK")
+    json moves = json::array();
+
+    for( const fp::Move& mv : aResult.m_plan.moves )
+    {
+        moves.push_back( { { "ref", mv.ref }, { "dx", mv.dx }, { "dy", mv.dy },
+                           { "rotate", mv.rotate }, { "reason", mv.reason },
+                           { "words", utf8( FieldMoveWords( mv ) ) } } );
+    }
+
+    r["moves"] = moves;
     r["signal_missing"] = signalLeft;
     r["rail_missing"] = railLeft;
     return r;
@@ -409,6 +422,33 @@ json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
 
 
 // ---- Route ----
+
+
+std::vector<FOOTPRINT*> FieldApplyMoves( BOARD* aBoard, const std::vector<fp::Move>& aMoves,
+                                         BOARD_COMMIT* aCommit )
+{
+    std::vector<FOOTPRINT*> moved;
+
+    for( const fp::Move& mv : aMoves )
+    {
+        FOOTPRINT* foot = aBoard->FindFootprintByReference( wxString::FromUTF8( mv.ref ) );
+
+        if( !foot )
+            continue;
+
+        if( aCommit )
+            aCommit->Modify( foot );
+
+        foot->Move( VECTOR2I( pcbIUScale.mmToIU( mv.dx ), pcbIUScale.mmToIU( mv.dy ) ) );
+
+        if( mv.rotate != 0 )
+            foot->Rotate( foot->GetPosition(), EDA_ANGLE( mv.rotate, DEGREES_T ) );
+
+        moved.push_back( foot );
+    }
+
+    return moved;
+}
 
 
 void FieldReplaceCopper( BOARD* aBoard, PCB_ROUTE_FIELD* aField,
@@ -492,6 +532,9 @@ FIELD_ROUTED FieldRoute( BOARD* aBoard, const FIELD_DEF& aDef, PCB_ROUTE_FIELD* 
 
     char digest[24];
     snprintf( digest, sizeof digest, "%016llx", (unsigned long long) result->m_plan.digest );
+
+    // The plan is the moved board's: its parts go where it has them first
+    FieldApplyMoves( aBoard, result->m_plan.moves );
 
     aField->SetDef( def );
     FieldReplaceCopper( aBoard, aField, made );

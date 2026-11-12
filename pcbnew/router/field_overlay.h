@@ -25,6 +25,7 @@
 
 #include <eda_item.h>
 #include <layer_ids.h>
+#include <math/box2.h>
 #include <math/vector2d.h>
 #include <wx/string.h>
 
@@ -35,7 +36,8 @@
  * round, stroke points square; the selected shape's brighter),
  * the bands' lanes (a tight bundle in the lane layer's colour), saddles where two shapes meet,
  * the pen's rubber band, the planned copper (faint, its layers' colours), the dots (vias where
- * pads reach the field), and problem pads ringed.  One line of text by the first shape says
+ * pads reach the field), problem pads ringed, and a part the plan moves (where it was faint,
+ * where it goes bright with its pads there, an arrow between).  One line of text by the first shape says
  * what the planner is doing.  Sizes that must read at any zoom are in screen pixels.
  */
 class FIELD_OVERLAY : public EDA_ITEM
@@ -60,6 +62,14 @@ public:
     {
         VECTOR2I m_pos;
         int      m_radius = 0;
+    };
+
+    /// A part the plan moves: its courtyard where it is and where it goes, its pads there.
+    struct MOVED
+    {
+        BOX2I                              m_from;
+        BOX2I                              m_to;
+        std::vector<std::vector<VECTOR2I>> m_pads;
     };
 
     FIELD_OVERLAY();
@@ -91,6 +101,7 @@ public:
     std::vector<VECTOR2I>              m_dots;
     int                                m_viaRadius = 0;
     std::vector<RING>                  m_rings;
+    std::vector<MOVED>                 m_moved;
     wxString                           m_label;
     VECTOR2I                           m_labelPos;
     bool                               m_stale = false;   ///< The copper is from before the

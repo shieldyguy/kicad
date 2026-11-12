@@ -449,7 +449,8 @@ std::string FIELD_DEF::ToJson() const
                       { "marked_nets", utf8( st.m_markedNets ) },
                       { "marked_classes", utf8( st.m_markedClasses ) },
                       { "rail_widths", rails },
-                      { "rounds", st.m_rounds } };
+                      { "rounds", st.m_rounds },
+                      { "move_parts", st.m_moveParts } };
 
     return j.dump();
 }
@@ -572,6 +573,9 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
         st.m_markedNets = str( s, "marked_nets" );
         st.m_markedClasses = str( s, "marked_classes" );
         st.m_rounds = (int) num( s, "rounds", dflt.m_rounds );
+        st.m_moveParts = s.contains( "move_parts" ) && s["move_parts"].is_boolean()
+                                 ? s["move_parts"].get<bool>()
+                                 : dflt.m_moveParts;
 
         const json rails = s.value( "rail_widths", json::object() );
 

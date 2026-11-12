@@ -41,6 +41,7 @@
 #include <wx/utils.h>
 
 #include <generators/pcb_route_field.h>
+#include <generators/route_field_run.h>
 
 #include "field_overlay.h"
 #include "field_panel.h"
@@ -531,6 +532,51 @@ void ROUTE_FIELD_TOOL::updateOverlay()
         }
     }
 
+    // Parts the plan moves: where each was (faint) and goes, its pads there, a line between
+    o.m_moved.clear();
+
+    if( m_result && m_result->Ok() && m_meters && !m_result->m_warm )
+    {
+        for( const FIELD_METERS::MOVED& mv : m_meters->m_moves )
+        {
+            FIELD_OVERLAY::MOVED om;
+            om.m_from = mv.m_from;
+            om.m_to = mv.m_to;
+
+            for( const fp::PadIn& p : m_result->m_scene->m_scene.pads )
+            {
+                if( wxString::FromUTF8( p.ref ) != mv.m_ref )
+                    continue;
+
+                std::vector<VECTOR2I> outline;
+
+                if( p.kind == fp::PadIn::POLY && p.poly.size() >= 3 )
+                {
+                    for( const fp::V& q : p.poly )
+                        outline.emplace_back( pcbIUScale.mmToIU( q.x ), pcbIUScale.mmToIU( q.y ) );
+                }
+                else
+                {
+                    const double r = p.r;
+                    const double x0 = std::min( p.a.x, p.kind == fp::PadIn::OVAL ? p.b.x : p.a.x ) - r;
+                    const double x1 = std::max( p.a.x, p.kind == fp::PadIn::OVAL ? p.b.x : p.a.x ) + r;
+                    const double y0 = std::min( p.a.y, p.kind == fp::PadIn::OVAL ? p.b.y : p.a.y ) - r;
+                    const double y1 = std::max( p.a.y, p.kind == fp::PadIn::OVAL ? p.b.y : p.a.y ) + r;
+
+                    for( const fp::V& q : { fp::V( x0, y0 ), fp::V( x1, y0 ), fp::V( x1, y1 ),
+                                            fp::V( x0, y1 ) } )
+                    {
+                        outline.emplace_back( pcbIUScale.mmToIU( q.x ), pcbIUScale.mmToIU( q.y ) );
+                    }
+                }
+
+                om.m_pads.push_back( outline );
+            }
+
+            o.m_moved.push_back( om );
+        }
+    }
+
     if( m_meters )
     {
         for( const FIELD_METERS::LEFT& l : m_meters->m_stuckPads )
@@ -611,6 +657,18 @@ void ROUTE_FIELD_TOOL::updatePanel()
         status = _( "Planning..." );
     else if( m_result && m_result->m_warm )
         status = _( "A quick plan while dragging; let go for the full plan." );
+    else if( m_meters && !m_meters->m_moves.empty() )
+    {
+        wxString refs;
+
+        for( const FIELD_METERS::MOVED& mv : m_meters->m_moves )
+            refs += ( refs.IsEmpty() ? wxString() : wxString( wxS( ", " ) ) ) + mv.m_ref;
+
+        status = wxString::Format( _( "Planned, with parts moved.  Enter or Route puts it on the "
+                                      "board and moves %s (one undo puts them back)." ),
+                                   refs )
+                 + wxS( "  " ) + keys;
+    }
     else
         status = _( "Planned.  Enter or Route puts it on the board." ) + wxS( "  " ) + keys;
 
@@ -868,12 +926,20 @@ bool ROUTE_FIELD_TOOL::route()
         field->AddItem( item );
     }
 
+    // The plan is the moved board's: the parts it moved go in the same commit as the copper
+    // (one undo puts them back together), before the field takes the board's signature
+    const std::vector<FOOTPRINT*> moved = FieldApplyMoves( board(), plan.moves, &commit );
+
     field->TakeBuilt( meters, digest, board() );
     commit.Push( _( "Route Field" ) );
     keepSettings();
 
-    // Still editing: the new copper hides behind the overlay too
-    hideCopper( true );
+    // Still editing: the new copper hides behind the overlay too; parts moved: the board the
+    // next plan starts from is the moved one
+    if( moved.empty() )
+        hideCopper( true );
+    else
+        sceneChanged();
 
     wxString words = wxString::Format( _( "Route Field: %d of %d connections, %d tracks and %d "
                                           "vias on the board." ),
@@ -886,6 +952,9 @@ bool ROUTE_FIELD_TOOL::route()
                                       "not join." ),
                                    unjoined );
     }
+
+    for( const FIELD_METERS::MOVED& mv : meters.m_moves )
+        words += wxS( "  " ) + mv.m_words + wxS( "." );
 
     frame()->ShowInfoBarMsg( words, true );
     return true;

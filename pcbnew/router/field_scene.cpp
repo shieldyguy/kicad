@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <optional>
 
 #include <base_units.h>
 #include <board.h>
@@ -205,7 +206,19 @@ std::string sceneKey( const fp::Scene& aS )
     for( const std::string& m : aS.marked )
         h.s( m );
 
+    for( const fp::PartIn& pt : aS.parts )
+    {
+        h.s( pt.ref );
+        h.i( pt.fixed );
+        h.d( pt.max_move );
+
+        for( const fp::V& q : pt.courtyard )
+            h.v( q );
+    }
+
     const fp::Options& o = aS.opt;
+
+    h.i( o.moves );
 
     for( double x : { o.front_join, o.radius, o.fan_radius, o.fan_slope, o.tail_bias, o.via_cost } )
         h.d( x );
@@ -1854,9 +1867,61 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
         sc.copper.push_back( cu );
     }
 
+    // The parts, for the planner's moves: each footprint's courtyard (the box of its side's
+    // CrtYd, board coordinates; none: the core takes its pads' box) and whether it must stay
+    // (locked, or holding a hole: a through pad or a non-plated hole)
+    for( const FOOTPRINT* foot : aBoard->Footprints() )
+    {
+        const wxString ref = foot->GetReference();
+
+        if( ref.IsEmpty() )
+            continue;
+
+        fp::PartIn   part;
+        BOX2I        own, any;
+        const PCB_LAYER_ID side = foot->IsFlipped() ? B_CrtYd : F_CrtYd;
+
+        part.ref = utf8( ref );
+
+        for( const BOARD_ITEM* item : foot->GraphicalItems() )
+        {
+            if( item->GetLayer() != F_CrtYd && item->GetLayer() != B_CrtYd )
+                continue;
+
+            const BOX2I b = item->GetBoundingBox();
+
+            any.Merge( b );
+
+            if( item->GetLayer() == side )
+                own.Merge( b );
+        }
+
+        const BOX2I& box = own.GetWidth() > 0 || own.GetHeight() > 0 ? own : any;
+
+        if( box.GetWidth() > 0 && box.GetHeight() > 0 )
+        {
+            const fp::V a = mmV( box.GetOrigin() );
+            const fp::V b = mmV( box.GetEnd() );
+
+            part.courtyard = { fp::V( a.x, a.y ), fp::V( b.x, a.y ), fp::V( b.x, b.y ),
+                               fp::V( a.x, b.y ) };
+        }
+
+        bool fixed = foot->IsLocked();
+
+        for( const PAD* pad : foot->Pads() )
+            fixed |= pad->GetAttribute() == PAD_ATTRIB::PTH || pad->GetAttribute() == PAD_ATTRIB::NPTH;
+
+        if( fixed )
+            part.fixed = 1;
+
+        sc.parts.push_back( part );
+    }
+
     // The options (the core's defaults, as its own cases run)
     sc.opt.radius = std::max( 0.05, st.m_minRadius );
     sc.opt.rounds = std::max( 1, st.m_rounds );
+    sc.opt.moves = st.m_moveParts;
 
     aOut.m_key = sceneKey( sc );
 
@@ -2174,10 +2239,169 @@ std::vector<BOARD_ITEM*> FieldMakeCopper( const fp::Plan& aPlan, const FIELD_SCE
 // ---- Meters ----
 
 
+FIELD_SCENE FieldMovedScene( const FIELD_SCENE& aScene, const std::vector<fp::Move>& aMoves )
+{
+    FIELD_SCENE out = aScene;
+
+    for( const fp::Move& mv : aMoves )
+    {
+        const fp::V  d( mv.dx, mv.dy );
+        const double t = mv.rotate * M_PI / 180.0;
+        const double c = std::cos( t );
+        const double sn = std::sin( t );
+
+        // About the footprint's origin (moved), as KiCad turns a footprint: y down, positive
+        // anticlockwise on screen
+        auto turn = [&]( fp::V& aP, const fp::V& aO )
+                    {
+                        if( mv.rotate == 0 )
+                            return;
+
+                        const double x = aP.x - aO.x;
+                        const double y = aP.y - aO.y;
+                        aP = fp::V( aO.x + x * c + y * sn, aO.y - x * sn + y * c );
+                    };
+
+        std::optional<fp::V> origin;
+
+        for( fp::PadIn& p : out.m_scene.pads )
+        {
+            if( p.ref != mv.ref )
+                continue;
+
+            p.x += d.x;
+            p.y += d.y;
+            p.fx += d.x;
+            p.fy += d.y;
+            p.a = p.a + d;
+            p.b = p.b + d;
+
+            for( fp::V& q : p.poly )
+                q = q + d;
+
+            const fp::V o( p.fx, p.fy );
+            fp::V       at( p.x, p.y );
+
+            origin = o;
+            turn( at, o );
+            turn( p.a, o );
+            turn( p.b, o );
+
+            for( fp::V& q : p.poly )
+                turn( q, o );
+
+            p.x = at.x;
+            p.y = at.y;
+
+            if( std::fmod( std::fabs( mv.rotate ), 180.0 ) == 90.0 )
+                std::swap( p.w, p.h );
+        }
+
+        for( fp::PartIn& part : out.m_scene.parts )
+        {
+            if( part.ref != mv.ref )
+                continue;
+
+            for( fp::V& q : part.courtyard )
+            {
+                q = q + d;
+
+                if( origin )
+                    turn( q, *origin );
+            }
+        }
+    }
+
+    out.m_key = sceneKey( out.m_scene );
+    return out;
+}
+
+
+wxString FieldMoveWords( const fp::Move& aMove )
+{
+    auto along = []( double aMm, const wxString& aPlus, const wxString& aMinus )
+                 {
+                     return wxString::Format( wxS( "%s mm %s" ),
+                                              wxString::FromCDouble( std::round( std::fabs( aMm ) * 100 ) / 100 ),
+                                              aMm > 0 ? aPlus : aMinus );
+                 };
+
+    std::vector<wxString> parts;
+
+    if( std::fabs( aMove.dx ) >= 0.0005 )
+        parts.push_back( along( aMove.dx, _( "right" ), _( "left" ) ) );
+
+    if( std::fabs( aMove.dy ) >= 0.0005 )
+        parts.push_back( along( aMove.dy, _( "down" ), _( "up" ) ) );
+
+    if( std::fabs( aMove.rotate ) >= 0.0005 )
+    {
+        parts.push_back( wxString::Format( _( "turned %s degrees" ),
+                                           wxString::FromCDouble( aMove.rotate ) ) );
+    }
+
+    wxString how;
+
+    for( size_t k = 0; k < parts.size(); k++ )
+        how += ( k == 0 ? wxString() : wxString( _( " and " ) ) ) + parts[k];
+
+    if( how.IsEmpty() )
+        how = _( "in place" );
+
+    // The core's reason ends by saying the net was left out where the part was: the line says
+    // only what the move lands
+    std::string reason = aMove.reason;
+    const size_t cut = reason.find( " (" );
+
+    if( cut != std::string::npos )
+        reason = reason.substr( 0, cut );
+
+    return wxString::Format( _( "%s moved %s: %s" ), wxString::FromUTF8( aMove.ref ), how,
+                             wxString::FromUTF8( reason ) );
+}
+
+
 FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, const BOARD* aBoard,
                           const FIELD_SHAPES* aShapes )
 {
     FIELD_METERS m;
+
+    // The parts the plan moves: where each was and goes (its courtyard, else its pads)
+    for( const fp::Move& mv : aPlan.moves )
+    {
+        FIELD_METERS::MOVED moved;
+        BOX2I               to;
+
+        moved.m_ref = wxString::FromUTF8( mv.ref );
+        moved.m_words = FieldMoveWords( mv );
+
+        for( const fp::PartIn& part : aScene.m_scene.parts )
+        {
+            if( part.ref == mv.ref )
+            {
+                for( const fp::V& q : part.courtyard )
+                    to.Merge( VECTOR2I( pcbIUScale.mmToIU( q.x ), pcbIUScale.mmToIU( q.y ) ) );
+            }
+        }
+
+        if( !to.IsValid() || ( to.GetWidth() == 0 && to.GetHeight() == 0 ) )
+        {
+            for( const fp::PadIn& p : aScene.m_scene.pads )
+            {
+                if( p.ref == mv.ref )
+                {
+                    const int h = pcbIUScale.mmToIU( std::max( p.w, p.h ) / 2 );
+                    const VECTOR2I c( pcbIUScale.mmToIU( p.x ), pcbIUScale.mmToIU( p.y ) );
+                    to.Merge( BOX2I( c - VECTOR2I( h, h ), VECTOR2I( 2 * h, 2 * h ) ) );
+                }
+            }
+        }
+
+        moved.m_to = to;
+        moved.m_from = to;
+        moved.m_from.Move( -VECTOR2I( pcbIUScale.mmToIU( mv.dx ), pcbIUScale.mmToIU( mv.dy ) ) );
+        m.m_moves.push_back( moved );
+    }
 
     m.m_connections = aPlan.done + aPlan.joined;
     m.m_signalOf = aScene.m_signalOf;

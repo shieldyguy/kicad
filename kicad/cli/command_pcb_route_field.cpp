@@ -31,6 +31,7 @@
 #define ARG_OVERWRITE_INPUT "--overwrite-input"
 #define ARG_SAVE_FIELD "--save-field"
 #define ARG_STRICT "--strict"
+#define ARG_NO_MOVE_PARTS "--no-move-parts"
 
 CLI::PCB_ROUTE_FIELD_COMMAND::PCB_ROUTE_FIELD_COMMAND() :
         COMMAND( "route-field" )
@@ -80,6 +81,13 @@ CLI::PCB_ROUTE_FIELD_COMMAND::PCB_ROUTE_FIELD_COMMAND() :
             .help( UTF8STDSTR( _( "Exit nonzero when nets are left out, DRC finds errors, or "
                                   "the field's nets are unconnected" ) ) )
             .flag();
+
+    m_argParser.add_argument( ARG_NO_MOVE_PARTS )
+            .help( UTF8STDSTR( _( "Leave every part where it is.  Without it, when a net would "
+                                  "be left out the planner may move a small part near it (3 or "
+                                  "fewer surface pads, not locked) 0.5 to 2 mm; the moves are in "
+                                  "the output board and listed in the report" ) ) )
+            .flag();
 }
 
 
@@ -96,6 +104,7 @@ int CLI::PCB_ROUTE_FIELD_COMMAND::doPerform( KIWAY& aKiway )
     job->m_overwriteInput = m_argParser.get<bool>( ARG_OVERWRITE_INPUT );
     job->m_saveField = m_argParser.get<bool>( ARG_SAVE_FIELD );
     job->m_strict = m_argParser.get<bool>( ARG_STRICT );
+    job->m_noMoveParts = m_argParser.get<bool>( ARG_NO_MOVE_PARTS );
 
     if( !wxFile::Exists( job->m_filename ) )
     {

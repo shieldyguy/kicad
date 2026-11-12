@@ -28,7 +28,9 @@
 #include <wx/string.h>
 
 class BOARD;
+class BOARD_COMMIT;
 class BOARD_ITEM;
+class FOOTPRINT;
 class PCB_ROUTE_FIELD;
 struct FIELD_DEF;
 struct FIELD_METERS;
@@ -38,6 +40,7 @@ struct FIELD_SCENE;
 namespace fp
 {
 class Planner;
+struct Move;
 }
 
 
@@ -69,6 +72,16 @@ nlohmann::json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aR
                                const FIELD_METERS& aMeters, int aMaxProblems = 80 );
 
 
+/**
+ * A plan's moved parts (fp::Plan::moves) applied to aBoard: each footprint of that reference
+ * moved by (dx, dy) mm and turned by rotate degrees about its origin.  With aCommit each is
+ * modified in it (so one undo puts the parts back with the copper).  The footprints moved; a
+ * reference not on the board is skipped.
+ */
+std::vector<FOOTPRINT*> FieldApplyMoves( BOARD* aBoard, const std::vector<fp::Move>& aMoves,
+                                         BOARD_COMMIT* aCommit = nullptr );
+
+
 /// aField's copper replaced by aNew (added to aBoard and to the field); connectivity rebuilt.
 void FieldReplaceCopper( BOARD* aBoard, PCB_ROUTE_FIELD* aField,
                          const std::vector<BOARD_ITEM*>& aNew );
@@ -96,7 +109,8 @@ struct FIELD_ROUTED
 
 /**
  * Route aDef on aBoard as the tool's Route does: the scene (aField's own copper left out), a
- * cold plan (aPlanner kept and reused for the same board), the self-check, the copper made and
+ * cold plan (aPlanner kept and reused for the same board), the self-check, the parts the plan
+ * moved moved on the board (FieldApplyMoves; the report's "moves"), the copper made and
  * put into aField (made, named "Field" and added to aBoard when null), its description and
  * numbers taken.  Not routed (m_ok false, m_why): the board does not fit a field, nothing to
  * plan, or the planner stopped; then the board is untouched.

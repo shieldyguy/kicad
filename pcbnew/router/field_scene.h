@@ -209,6 +209,17 @@ struct FIELD_METERS
     bool              m_warm = false;      ///< A warm plan (while dragging): the release plan
                                            ///< is the one that counts.
     std::vector<LEFT> m_leftOut;           ///< Nets left out, and why.
+
+    /// A part the plan moves (fp::Plan::moves): in words, and where it was and goes.
+    struct MOVED
+    {
+        wxString m_ref;
+        wxString m_words;      ///< "R1 moved 0.5 mm down: lands MCU_SWCLK"
+        BOX2I    m_from;       ///< Its courtyard (else its pads) where it was ...
+        BOX2I    m_to;         ///< ... and where the plan has it.
+    };
+
+    std::vector<MOVED> m_moves;
     std::vector<LEFT> m_stuckPads;         ///< Pads that cannot get out.
 
     /// What a person drawing the field should know: the core's problems (saddles, lanes cut,
@@ -228,6 +239,17 @@ struct FIELD_METERS
     /// pin swaps that would remove the crossings (words only: nothing is swapped).
     std::vector<wxString> m_bands;
 };
+
+/**
+ * aScene with aMoves (a plan's moved parts) applied: their pads and courtyards moved by
+ * (dx, dy) and turned by rotate about the footprint's origin, so a plan made for the moved board
+ * is checked, measured and made into copper against that board.
+ */
+FIELD_SCENE FieldMovedScene( const FIELD_SCENE& aScene, const std::vector<fp::Move>& aMoves );
+
+/// A plan's move in words: "R1 moved 0.5 mm down: lands MCU_SWCLK".
+wxString FieldMoveWords( const fp::Move& aMove );
+
 
 FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, const BOARD* aBoard,
                           const FIELD_SHAPES* aShapes = nullptr );

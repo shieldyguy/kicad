@@ -3523,6 +3523,9 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
     // An old save's parts, converted once (as the tool does)
     FieldMigrate( def, brd );
 
+    if( job->m_noMoveParts )
+        def.m_settings.m_moveParts = false;
+
     const FIELD_LAYERS layers = FieldLayers( brd, def.m_settings );
 
     if( !layers.Ok() )
@@ -3650,6 +3653,7 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
         { "connections", { { "done", route.value( "connections", 0 ) },
                            { "of", route.value( "needed", 0 ) } } },
         { "left_out", leftOut },
+        { "moves", (int) route["moves"].size() },
         { "problems", (int) route["problems"].size() },
         { "drc_errors", drcErrors },
         { "drc_by_kind", drc.value( "by_kind", json::object() ) },
@@ -3682,6 +3686,8 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
                     { "strict", job->m_strict },
                     { "strict_failures", strictWhy },
                     { "timing_s", timing },
+                    { "moves", route["moves"] },
+                    { "move_parts", def.m_settings.m_moveParts },
                     { "route", route },
                     { "drc", drc },
                     { "field", FieldDefToFile( def ) } };
@@ -3702,6 +3708,15 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
                               summary["ground"]["done"].get<int>(), groundPads, leftOut, drcErrors,
                               drc.value( "unconnected_total", 0 ), timing["total"].get<double>() ),
             RPT_SEVERITY_INFO );
+
+    // Each part the plan moved, in words
+    for( const json& mv : route["moves"] )
+    {
+        m_reporter->Report( wxS( "Route Field: " ) + wxString::FromUTF8( mv.value( "words", std::string() ) )
+                                    + wxS( "\n" ),
+                            RPT_SEVERITY_INFO );
+    }
+
     m_reporter->Report( wxString::Format( _( "Saved the routed board to %s\n" ), outFn.GetFullPath() ),
                         RPT_SEVERITY_ACTION );
 

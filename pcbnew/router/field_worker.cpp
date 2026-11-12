@@ -218,6 +218,12 @@ std::shared_ptr<FIELD_RESULT> FIELD_WORKER::PlanNow( std::shared_ptr<const FIELD
         // Warm while dragging (the last plan's lanes and dots first, one round); cold forgets
         aPlanner->set_warm( aWarm );
         result->m_plan = aPlanner->plan();
+
+        // Parts moved (a cold plan that left a net out without it): the plan is the moved
+        // board's, so is the scene it is checked and made into copper against
+        if( !result->m_plan.moves.empty() )
+            result->m_scene = std::make_shared<FIELD_SCENE>( FieldMovedScene( *aScene,
+                                                                               result->m_plan.moves ) );
     }
     catch( const std::exception& e )
     {

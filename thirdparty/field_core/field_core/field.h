@@ -35,6 +35,10 @@ struct PadIn {
 };
 
 struct Keepout { int layers = 7; std::vector<V> poly; };   // layers: bit per Layer
+// a part the planner may move (only when a net is left out without it): its courtyard (board coordinates; absent:
+// its pads' box grown 0.25 mm) and whether it is fixed (-1: by default, a part of 3 or fewer surface pads may move)
+struct PartIn { std::string ref; int fixed = -1; std::vector<V> courtyard; double max_move = -1; };
+struct Move { std::string ref, reason; double dx = 0, dy = 0, rotate = 0; };
 struct CopperIn { int layers = 1; std::string net; Path path; double width = 0; bool via = false; V at; double size = 0; };
 
 struct Options {
@@ -65,6 +69,11 @@ struct Options {
     double maze_weight = 1.0;   // the maze's A* heuristic weight (>1: greedier, fewer cells, paths a little longer)
     double maze_soft_weight = 3; // a search that may cross other copper: its heuristic weight times this (greedier still)
     double maze_escape_len = 0.8; // laying a pin row's nets in order: each later pin's way out (this far past its pad) kept clear
+    bool moves = true;          // a net left out: try moving one small part near it (and say so in Plan::moves)
+    double move_max = 2.0;      // the farthest a part moves (mm)
+    double move_reach = 2.5;    // parts with a pad this near a left-out net's pads are tried
+    int move_trials = 8;        // re-plans tried, at most (a count)
+    int move_parts = 2;         // parts moved, at most
     int maze_order_calls = 40;  // the orders pass's own budget of maze searches
     int maze_orders = 24;       // still left out: it and the nets its way crosses laid by the maze in up to this many orders
     bool maze_first = true;     // the maze stage before negotiation (else after it and the restarts)
@@ -120,6 +129,7 @@ struct Scene {
     std::vector<std::string> marked;
     Options opt;
     std::vector<SwapGroup> swappable;     // pins that may trade nets (a band's crossings are scored against swaps of them)
+    std::vector<PartIn> parts;            // parts and their courtyards (moves: see Options::moves)
 };
 
 struct Track { int layer = F; Path path; double width = 0; };
@@ -149,6 +159,7 @@ struct EgressReport {
 
 struct Plan {
     std::vector<NetPlan> nets;
+    std::vector<Move> moves;              // parts the planner moved to land nets left out without (apply them to the footprints)
     std::vector<LeftOut> left_out;
     std::vector<FanGroup> fans;
     int done = 0, joined = 0, rounds = 0, signal_conn_of = 0;
@@ -186,6 +197,7 @@ public:
     // unless another is better by more than Options::steady mm (a cold plan is unchanged; off by default)
     void set_warm(bool on);
     Plan plan();
+    Plan plan_fixed();            // the plan with every part where it is (plan() is this, then moves if a net is left out)
     // the egress report alone (milliseconds: no lane is planned): every pad's via sites, the tight pads, the tight sets
     EgressReport egress();
     EgressReport egress_board();   // on a plain straight grid (independent of the shapes drawn)

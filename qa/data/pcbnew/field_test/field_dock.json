@@ -1,0 +1,10 @@
+// kicad-cli pcb route-field fixture: drive_dock_move.json's field (a hub on Dock Mini's U1 and a
+// stroke down its west side; routing it moves R1 0.5 mm down unless --no-move-parts).
+{
+ "version": 3,
+ "units": "mm",
+ "shapes": [
+  {"kind": "hub", "id": "hub", "points": [[20, 12]]},
+  {"kind": "stroke", "id": "stroke", "points": [[14, 20], [10, 27], [6, 34]], "round": [true, false]}
+ ]
+}

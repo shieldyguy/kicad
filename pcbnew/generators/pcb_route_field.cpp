@@ -264,7 +264,12 @@ bool PCB_ROUTE_FIELD::PrepareReplan( BOARD* aBoard, FIELD_REPLAN& aOut, wxString
     aOut.m_signature = Signature( aBoard );
     aOut.m_scene = std::make_shared<FIELD_SCENE>();
 
-    if( !FieldBuildScene( aBoard, aOut.m_def, CopperIds(), *aOut.m_scene ) )
+    // Planned again because the board changed: no part is moved (only Route moves parts, where
+    // the person sees it and one undo puts them back)
+    FIELD_DEF planned = aOut.m_def;
+    planned.m_settings.m_moveParts = false;
+
+    if( !FieldBuildScene( aBoard, planned, CopperIds(), *aOut.m_scene ) )
     {
         aWhy = aOut.m_scene->m_why;
         return false;

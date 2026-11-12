@@ -172,6 +172,8 @@ struct FIELD_SETTINGS
     wxString m_markedClasses;      ///< Net class names, the same.
     std::map<wxString, double> m_railWidths;   ///< Per net: a rail at this width (mm).
     int      m_rounds = 4;         ///< Planning rounds (nets that failed go first next round).
+    bool     m_moveParts = true;   ///< A net left out: the planner may move a small part
+                                   ///< (3 or fewer surface pads, not locked) 0.5 to 2 mm.
 
     bool operator==( const FIELD_SETTINGS& aOther ) const = default;
 };
