@@ -70,13 +70,21 @@ VECTOR2I point( const json& aJson )
 } // namespace
 
 
-const FIELD_SNAP* FIELD_SHAPE::EndSnap() const
+bool FIELD_SHAPE::HasBandNet( const wxString& aNet ) const
 {
-    if( m_kind != KIND::STROKE || m_points.size() < 2 )
-        return nullptr;
+    return std::find( m_bandNets.begin(), m_bandNets.end(), aNet ) != m_bandNets.end();
+}
 
-    auto it = m_snaps.find( (int) m_points.size() - 1 );
-    return it != m_snaps.end() ? &it->second : nullptr;
+
+bool FIELD_SHAPE::IsPeeled( const wxString& aNet ) const
+{
+    for( const FIELD_PEEL& peel : m_peels )
+    {
+        if( std::find( peel.m_nets.begin(), peel.m_nets.end(), aNet ) != peel.m_nets.end() )
+            return true;
+    }
+
+    return false;
 }
 
 
@@ -162,7 +170,9 @@ void FIELD_DEF::Tidy()
         if( shape.IsHub() )
         {
             shape.m_from.clear();
-            shape.m_band = false;
+            shape.m_bandNets.clear();
+            shape.m_peels.clear();
+            shape.m_oldBand = false;
             continue;
         }
 
@@ -176,15 +186,71 @@ void FIELD_DEF::Tidy()
             }
             else if( !shape.m_points.empty() )
             {
-                // The tail leaves from its hub: its first point is the hub's (no snap of its own)
+                // The tail leaves from its hub: its first point is the hub's
                 shape.m_points.front() = m_shapes[hub].m_points.front();
-                shape.m_snaps.erase( 0 );
+                shape.m_oldSnaps.erase( 0 );
             }
         }
 
+        // A band only on a tail, each net once; a peel's nets only the band's, each in one peel
         if( !shape.CanBand() )
-            shape.m_band = false;
+            shape.m_bandNets.clear();
+
+        std::set<wxString> named;
+        std::vector<wxString> nets;
+
+        for( const wxString& net : shape.m_bandNets )
+        {
+            if( !net.IsEmpty() && named.insert( net ).second )
+                nets.push_back( net );
+        }
+
+        shape.m_bandNets = nets;
+
+        std::set<wxString> peeled;
+
+        for( FIELD_PEEL& peel : shape.m_peels )
+        {
+            std::vector<wxString> keep;
+
+            for( const wxString& net : peel.m_nets )
+            {
+                if( named.count( net ) && peeled.insert( net ).second )
+                    keep.push_back( net );
+            }
+
+            peel.m_nets = keep;
+        }
+
+        // (an old save's peel by part keeps its place until it is converted)
+        std::erase_if( shape.m_peels,
+                       []( const FIELD_PEEL& aPeel )
+                       {
+                           return aPeel.m_nets.empty() && aPeel.m_oldReference.IsEmpty()
+                                  && aPeel.m_oldFootprint == niluuid;
+                       } );
+
+        if( !shape.CanBand() )
+            shape.m_peels.clear();
     }
+}
+
+
+bool FIELD_DEF::HasOldParts() const
+{
+    for( const FIELD_SHAPE& shape : m_shapes )
+    {
+        if( !shape.m_oldSnaps.empty() || shape.m_oldBand )
+            return true;
+
+        for( const FIELD_PEEL& peel : shape.m_peels )
+        {
+            if( !peel.m_oldReference.IsEmpty() || peel.m_oldFootprint != niluuid )
+                return true;
+        }
+    }
+
+    return false;
 }
 
 
@@ -203,19 +269,6 @@ FOOTPRINT* FieldSnapFootprint( const BOARD* aBoard, const FIELD_SNAP& aSnap )
         return aBoard->FindFootprintByReference( aSnap.m_reference );
 
     return nullptr;
-}
-
-
-FIELD_SNAP FieldMakeSnap( const FOOTPRINT* aFootprint, const VECTOR2I& aPoint )
-{
-    FIELD_SNAP snap;
-    snap.m_footprint = aFootprint->m_Uuid;
-    snap.m_reference = aFootprint->GetReference();
-
-    VECTOR2I offset = aPoint - aFootprint->GetPosition();
-    RotatePoint( offset, -aFootprint->GetOrientation() );
-    snap.m_offset = offset;
-    return snap;
 }
 
 
@@ -269,38 +322,6 @@ FOOTPRINT* FieldFootprintAt( const BOARD* aBoard, const VECTOR2I& aPos )
 }
 
 
-bool FIELD_DEF::FollowSnaps( const BOARD* aBoard )
-{
-    bool moved = false;
-
-    for( FIELD_SHAPE& shape : m_shapes )
-    {
-        for( const auto& [index, snap] : shape.m_snaps )
-        {
-            if( index < 0 || index >= (int) shape.m_points.size() )
-                continue;
-
-            if( FOOTPRINT* fp = FieldSnapFootprint( aBoard, snap ) )
-            {
-                VECTOR2I at = FieldSnapPoint( fp, snap );
-
-                if( at != shape.m_points[index] )
-                {
-                    shape.m_points[index] = at;
-                    moved = true;
-                }
-            }
-        }
-    }
-
-    // Tails follow their hubs
-    if( moved )
-        Tidy();
-
-    return moved;
-}
-
-
 void FIELD_DEF::Move( const VECTOR2I& aDelta )
 {
     for( FIELD_SHAPE& shape : m_shapes )
@@ -330,24 +351,39 @@ std::string FIELD_DEF::ToJson() const
 
         s["points"] = pts;
 
-        json snaps = json::array();
-
-        for( const auto& [index, snap] : shape.m_snaps )
+        // An old save's snaps, kept only until they are converted (FieldMigrate())
+        if( !shape.m_oldSnaps.empty() )
         {
-            snaps.push_back( { { "index", index },
-                               { "fp", utf8( snap.m_footprint.AsString() ) },
-                               { "ref", utf8( snap.m_reference ) },
-                               { "offset", point( snap.m_offset ) } } );
+            json snaps = json::array();
+
+            for( const auto& [index, snap] : shape.m_oldSnaps )
+            {
+                snaps.push_back( { { "index", index },
+                                   { "fp", utf8( snap.m_footprint.AsString() ) },
+                                   { "ref", utf8( snap.m_reference ) },
+                                   { "offset", point( snap.m_offset ) } } );
+            }
+
+            s["snaps"] = snaps;
         }
 
-        s["snaps"] = snaps;
         s["id"] = utf8( shape.m_id );
 
         if( shape.m_kind == FIELD_SHAPE::KIND::STROKE )
         {
             s["round"] = json::array( { shape.m_roundStart, shape.m_roundEnd } );
             s["from"] = utf8( shape.m_from );
-            s["band"] = shape.m_band;
+            // The band: its nets by name (an old save's band flag until it is converted)
+            json band = json::array();
+
+            for( const wxString& net : shape.m_bandNets )
+                band.push_back( utf8( net ) );
+
+            if( shape.m_bandNets.empty() && shape.m_oldBand )
+                s["band"] = true;
+            else
+                s["band"] = band;
+
             s["bend"] = shape.m_bend;
             s["band_pitch"] = shape.m_bandPitch;
             s["ring_pitch"] = shape.m_ringPitch;
@@ -367,10 +403,16 @@ std::string FIELD_DEF::ToJson() const
                     for( const wxString& net : peel.m_nets )
                         nets.push_back( utf8( net ) );
 
-                    peels.push_back( { { "fp", utf8( peel.m_footprint.AsString() ) },
-                                       { "ref", utf8( peel.m_reference ) },
-                                       { "nets", nets },
-                                       { "approach", peel.m_approach } } );
+                    json p = { { "nets", nets }, { "approach", peel.m_approach } };
+
+                    // An old save's part, kept only until it is converted
+                    if( !peel.m_oldReference.IsEmpty() || peel.m_oldFootprint != niluuid )
+                    {
+                        p["fp"] = utf8( peel.m_oldFootprint.AsString() );
+                        p["ref"] = utf8( peel.m_oldReference );
+                    }
+
+                    peels.push_back( p );
                 }
 
                 s["peels"] = peels;
@@ -440,7 +482,7 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
                 snap.m_footprint = KIID( str( sn, "fp" ) );
                 snap.m_reference = str( sn, "ref" );
                 snap.m_offset = point( sn.at( "offset" ) );
-                shape.m_snaps[sn.value( "index", 0 )] = snap;
+                shape.m_oldSnaps[sn.value( "index", 0 )] = snap;
             }
 
             // Version 2: ids, ends, tails, bands and per-shape lengths (version 1 had none)
@@ -458,7 +500,21 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
             }
 
             shape.m_from = str( s, "from" );
-            shape.m_band = s.value( "band", false );
+
+            // The band: its nets by name (an old save: true, the nets then found from parts)
+            if( auto it = s.find( "band" ); it != s.end() && it->is_array() )
+            {
+                for( const json& n : *it )
+                {
+                    if( n.is_string() )
+                        shape.m_bandNets.push_back( wxString::FromUTF8( n.get<std::string>() ) );
+                }
+            }
+            else if( it != s.end() && it->is_boolean() )
+            {
+                shape.m_oldBand = it->get<bool>();
+            }
+
             shape.m_bend = num( s, "bend", dfltShape.m_bend );
             shape.m_inner = num( s, "inner", dfltShape.m_inner );
             shape.m_bandPitch = num( s, "band_pitch", dfltShape.m_bandPitch );
@@ -471,8 +527,13 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
             for( const json& pj : s.value( "peels", json::array() ) )
             {
                 FIELD_PEEL peel;
-                peel.m_footprint = KIID( str( pj, "fp" ) );
-                peel.m_reference = str( pj, "ref" );
+
+                if( pj.contains( "fp" ) || pj.contains( "ref" ) )
+                {
+                    peel.m_oldFootprint = pj.contains( "fp" ) ? KIID( str( pj, "fp" ) ) : niluuid;
+                    peel.m_oldReference = str( pj, "ref" );
+                }
+
                 peel.m_approach = num( pj, "approach", peel.m_approach );
 
                 for( const json& n : pj.value( "nets", json::array() ) )
@@ -577,22 +638,12 @@ int FIELD_EDITOR::HubAt( const VECTOR2I& aPos ) const
 }
 
 
-int FIELD_EDITOR::DropHub( const VECTOR2I& aPos, const FOOTPRINT* aOn )
+int FIELD_EDITOR::DropHub( const VECTOR2I& aPos )
 {
     FIELD_SHAPE hub;
     hub.m_kind = FIELD_SHAPE::KIND::HUB;
     hub.m_id = m_def.NewId( FIELD_SHAPE::KIND::HUB );
-
-    if( aOn )
-    {
-        // Where it was put, not the part's origin: it follows the part from there
-        hub.m_points.push_back( aPos );
-        hub.m_snaps[0] = FieldMakeSnap( aOn, aPos );
-    }
-    else
-    {
-        hub.m_points.push_back( aPos );
-    }
+    hub.m_points.push_back( aPos );
 
     m_def.m_shapes.push_back( hub );
     m_drawing = -1;
@@ -601,7 +652,7 @@ int FIELD_EDITOR::DropHub( const VECTOR2I& aPos, const FOOTPRINT* aOn )
 }
 
 
-void FIELD_EDITOR::PenClick( const VECTOR2I& aPos, const FOOTPRINT* aOn )
+void FIELD_EDITOR::PenClick( const VECTOR2I& aPos )
 {
     if( m_drawing < 0 || m_drawing >= (int) m_def.m_shapes.size() )
     {
@@ -620,10 +671,6 @@ void FIELD_EDITOR::PenClick( const VECTOR2I& aPos, const FOOTPRINT* aOn )
         else
         {
             stroke.m_points.push_back( aPos );
-
-            // The first end on a footprint (a connector): it follows the footprint
-            if( aOn )
-                stroke.m_snaps[0] = FieldMakeSnap( aOn, aPos );
         }
 
         m_def.m_shapes.push_back( stroke );
@@ -650,10 +697,7 @@ void FIELD_EDITOR::PenBack()
     FIELD_SHAPE& stroke = m_def.m_shapes[m_drawing];
 
     if( stroke.m_points.size() > 1 )
-    {
-        stroke.m_snaps.erase( (int) stroke.m_points.size() - 1 );
         stroke.m_points.pop_back();
-    }
 }
 
 
@@ -667,7 +711,7 @@ void FIELD_EDITOR::PenCancel()
 }
 
 
-bool FIELD_EDITOR::PenFinish( const FOOTPRINT* aLastOn )
+bool FIELD_EDITOR::PenFinish()
 {
     if( m_drawing < 0 || m_drawing >= (int) m_def.m_shapes.size() )
     {
@@ -694,23 +738,9 @@ bool FIELD_EDITOR::PenFinish( const FOOTPRINT* aLastOn )
     {
         // Dropped on a hub: the stroke becomes its tail, turned round to leave from it
         std::reverse( stroke.m_points.begin(), stroke.m_points.end() );
-
-        std::map<int, FIELD_SNAP> snaps;
-
-        for( const auto& [index, snap] : stroke.m_snaps )
-            snaps[last - index] = snap;
-
-        stroke.m_snaps = snaps;
         stroke.m_from = m_def.m_shapes[hub].m_id;
     }
-    else if( aLastOn )
-    {
-        // The last end on a footprint: snapped (inner points never are)
-        stroke.m_snaps[last] = FieldMakeSnap( aLastOn, stroke.m_points[last] );
-    }
 
-    // A tail ending on a part: a band, at once (the toggle takes it away)
-    stroke.m_band = stroke.CanBand();
     m_def.Tidy();
     m_selected = shapeIndex;
     return true;
@@ -776,8 +806,7 @@ int FIELD_EDITOR::HitShape( const VECTOR2I& aPos, int aReach ) const
 }
 
 
-void FIELD_EDITOR::MovePoint( int aShape, int aIndex, const VECTOR2I& aPos, const FOOTPRINT* aOn,
-                              bool aDrop )
+void FIELD_EDITOR::MovePoint( int aShape, int aIndex, const VECTOR2I& aPos, bool aDrop )
 {
     if( aShape < 0 || aShape >= (int) m_def.m_shapes.size() )
         return;
@@ -791,8 +820,6 @@ void FIELD_EDITOR::MovePoint( int aShape, int aIndex, const VECTOR2I& aPos, cons
     const int  last = (int) shape.m_points.size() - 1;
     const bool end = hub || aIndex == 0 || aIndex == last;
 
-    shape.m_snaps.erase( aIndex );
-
     // A stroke's end dropped on a hub's handle: the stroke becomes its tail (not while it
     // passes over)
     const int onHub = !hub && end && aDrop ? HubAt( aPos ) : -1;
@@ -802,29 +829,9 @@ void FIELD_EDITOR::MovePoint( int aShape, int aIndex, const VECTOR2I& aPos, cons
         shape.m_points[aIndex] = m_def.m_shapes[onHub].m_points.front();
 
         if( aIndex == last && !shape.IsTail() )
-        {
             std::reverse( shape.m_points.begin(), shape.m_points.end() );
 
-            std::map<int, FIELD_SNAP> snaps;
-
-            for( const auto& [index, snap] : shape.m_snaps )
-                snaps[last - index] = snap;
-
-            shape.m_snaps = snaps;
-        }
-
         shape.m_from = m_def.m_shapes[onHub].m_id;
-    }
-    else if( aDrop && aOn && end )
-    {
-        // A hub or a stroke's end stays where it was dropped, and follows the part from there
-        const VECTOR2I at = aPos;
-
-        shape.m_points[aIndex] = at;
-        shape.m_snaps[aIndex] = FieldMakeSnap( aOn, at );
-
-        if( aIndex == 0 && shape.IsTail() )
-            shape.m_from.clear();
     }
     else
     {
@@ -839,10 +846,6 @@ void FIELD_EDITOR::MovePoint( int aShape, int aIndex, const VECTOR2I& aPos, cons
                 shape.m_from.clear();
         }
     }
-
-    // A band stays only on a tail that still ends on a part; a tail newly ending on one gets it
-    if( !hub && aIndex == last && shape.CanBand() && !shape.m_band && aDrop && aOn )
-        shape.m_band = true;
 
     m_def.Tidy();
 }
@@ -864,7 +867,6 @@ void FIELD_EDITOR::MoveShape( int aShape, const VECTOR2I& aDelta )
         shape.m_points[i] += aDelta;
     }
 
-    shape.m_snaps.clear();
     m_def.Tidy();
 }
 
@@ -904,19 +906,6 @@ void FIELD_EDITOR::DeletePoint( int aShape, int aIndex )
     }
 
     shape.m_points.erase( shape.m_points.begin() + aIndex );
-
-    // Snaps follow their points' new indices
-    std::map<int, FIELD_SNAP> snaps;
-
-    for( const auto& [index, snap] : shape.m_snaps )
-    {
-        if( index < aIndex )
-            snaps[index] = snap;
-        else if( index > aIndex )
-            snaps[index - 1] = snap;
-    }
-
-    shape.m_snaps = snaps;
 
     // The first point of a tail gone: the stroke is free
     if( aIndex == 0 )
@@ -958,67 +947,66 @@ bool FIELD_EDITOR::ToggleRound( int aShape, int aEnd )
 }
 
 
-bool FIELD_EDITOR::ToggleBand( int aShape )
+bool FIELD_EDITOR::SetBand( int aShape, const std::vector<wxString>& aNets )
 {
-    if( aShape < 0 || aShape >= (int) m_def.m_shapes.size()
+    if( aShape < 0 || aShape >= (int) m_def.m_shapes.size() || !m_def.m_shapes[aShape].CanBand() )
+        return false;
+
+    m_def.m_shapes[aShape].m_bandNets = aNets;
+    m_def.Tidy();
+    return true;
+}
+
+
+bool FIELD_EDITOR::ToggleBandNet( int aShape, const wxString& aNet )
+{
+    if( aNet.IsEmpty() || aShape < 0 || aShape >= (int) m_def.m_shapes.size()
         || !m_def.m_shapes[aShape].CanBand() )
     {
         return false;
     }
 
-    m_def.m_shapes[aShape].m_band = !m_def.m_shapes[aShape].m_band;
+    std::vector<wxString>& nets = m_def.m_shapes[aShape].m_bandNets;
+    auto                   it = std::find( nets.begin(), nets.end(), aNet );
+
+    if( it != nets.end() )
+        nets.erase( it );
+    else
+        nets.push_back( aNet );
+
+    m_def.Tidy();
     return true;
 }
 
 
-bool FIELD_EDITOR::TogglePeel( int aShape, const FOOTPRINT* aPart )
+bool FIELD_EDITOR::TogglePeelNet( int aShape, const wxString& aNet )
 {
-    if( !aPart || aShape < 0 || aShape >= (int) m_def.m_shapes.size() )
+    if( aShape < 0 || aShape >= (int) m_def.m_shapes.size() )
         return false;
 
     FIELD_SHAPE& band = m_def.m_shapes[aShape];
 
-    if( !band.m_band || !band.CanBand() )
+    if( !band.IsBand() || !band.HasBandNet( aNet ) )
         return false;
 
-    // Not the band's own part, nor its hub's
-    if( band.EndSnap()->m_footprint == aPart->m_Uuid )
-        return false;
-
-    const int hub = m_def.Find( band.m_from );
-
-    if( hub >= 0 )
+    for( FIELD_PEEL& peel : band.m_peels )
     {
-        for( const auto& [index, snap] : m_def.m_shapes[hub].m_snaps )
-        {
-            if( snap.m_footprint == aPart->m_Uuid )
-                return false;
-        }
-    }
+        auto it = std::find( peel.m_nets.begin(), peel.m_nets.end(), aNet );
 
-    for( size_t k = 0; k < band.m_peels.size(); k++ )
-    {
-        if( band.m_peels[k].m_footprint == aPart->m_Uuid )
+        if( it != peel.m_nets.end() )
         {
-            band.m_peels.erase( band.m_peels.begin() + k );
+            peel.m_nets.erase( it );
+            m_def.Tidy();
             return true;
         }
     }
 
-    FIELD_PEEL peel;
-    peel.m_footprint = aPart->m_Uuid;
-    peel.m_reference = aPart->GetReference();
-    band.m_peels.push_back( peel );
+    if( band.m_peels.empty() )
+        band.m_peels.emplace_back();
+
+    band.m_peels.front().m_nets.push_back( aNet );
+    m_def.Tidy();
     return true;
-}
-
-
-FOOTPRINT* FieldPeelFootprint( const BOARD* aBoard, const FIELD_PEEL& aPeel )
-{
-    FIELD_SNAP snap;
-    snap.m_footprint = aPeel.m_footprint;
-    snap.m_reference = aPeel.m_reference;
-    return FieldSnapFootprint( aBoard, snap );
 }
 
 

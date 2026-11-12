@@ -77,11 +77,13 @@ void FIELD_PANEL::build()
         tools.Add( _( "Pen (I)" ) );
         m_tool = new wxRadioBox( m_scroll, wxID_ANY, _( "Draw" ), wxDefaultPosition,
                                  wxDefaultSize, tools, 2, wxRA_SPECIFY_COLS );
-        m_tool->SetToolTip( _( "Hub (C): each click on a part or empty space drops another "
-                               "hub.  Pen (I): each stroke is another one; click points, "
-                               "double-click or Enter ends it; an end on a part follows that part.  "
-                               "Start a stroke on a hub's handle to pull a tail out of it; a "
-                               "tail that ends on a part becomes a band (J).  S: the selected "
+        m_tool->SetToolTip( _( "Hub (C): each click drops another hub.  Pen (I): each stroke "
+                               "is another one; click points, double-click or Enter ends it.  "
+                               "Shapes stay where they are put when parts move.  Start a stroke "
+                               "on a hub's handle to pull a tail out of it.  A tail carries a "
+                               "band of the nets named: select their pads before Route Field, "
+                               "then J; J on a pad adds or removes its net; Shift+J on a pad "
+                               "peels its net off on the way.  S: the selected "
                                "stroke's free ends round or open.  Click a shape to select "
                                "it, drag a handle (or a stroke) to move it, Delete removes the "
                                "handle under the cursor or the selected shape." ) );
@@ -182,18 +184,20 @@ void FIELD_PANEL::build()
                                 "straight on past it).  S over an end's handle turns that end, "
                                 "else both.  A tail is always round at its hub." ) );
         }
-        m_band = new wxCheckBox( m_scroll, wxID_ANY, _( "Band (J)" ) );
-        m_band->SetToolTip( _( "A tail that ends on a part: its lanes a tight band, one net "
-                               "each (the nets between the hub's part and that part), gathered "
-                               "from rings round the hub and fanned into the part's pads." ) );
+        m_band = new wxStaticText( m_scroll, wxID_ANY, wxEmptyString );
+        m_band->SetToolTip( _( "A tail's band: its lanes a tight bundle, one net each, gathered "
+                               "from rings round the hub and fanned into the pads of the part "
+                               "where the nets end.  J with pads selected before Route Field: a "
+                               "band of their nets; J on a pad: its net on or off; Shift+J on a "
+                               "pad: its net peels off on the way." ) );
 
         wxBoxSizer* ends = new wxBoxSizer( wxHORIZONTAL );
         ends->Add( m_roundStart, 0, wxRIGHT, gap * 2 );
         ends->Add( m_roundEnd, 0 );
         col->Add( ends, 0, wxLEFT | wxRIGHT | wxTOP, gap * 2 );
-        col->Add( m_band, 0, wxLEFT | wxRIGHT | wxTOP, gap * 2 );
+        col->Add( m_band, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, gap * 2 );
 
-        for( wxCheckBox* box : { m_roundStart, m_roundEnd, m_band } )
+        for( wxCheckBox* box : { m_roundStart, m_roundEnd } )
         {
             box->Bind( wxEVT_CHECKBOX,
                        [this]( wxCommandEvent& )
@@ -517,8 +521,29 @@ void FIELD_PANEL::ShowShape( const FIELD_SHAPE* aShape, const wxString& aDescrip
         m_roundStart->SetValue( aShape->IsTail() || aShape->m_roundStart );
         m_roundStart->Enable( !aShape->IsTail() );
         m_roundEnd->SetValue( aShape->m_roundEnd );
-        m_band->SetValue( aShape->m_band );
-        m_band->Enable( aShape->CanBand() );
+
+        // The band's nets by name (a peeled net marked)
+        wxString band;
+
+        if( aShape->IsBand() )
+        {
+            band = wxString::Format( _( "Band (J), %d nets:" ), (int) aShape->m_bandNets.size() );
+
+            for( const wxString& net : aShape->m_bandNets )
+            {
+                band += wxS( " " ) + net;
+
+                if( aShape->IsPeeled( net ) )
+                    band += _( " (peels)" );
+            }
+        }
+        else
+        {
+            band = aShape->CanBand() ? _( "No band (J)." ) : _( "No band: a tail can have one." );
+        }
+
+        m_band->SetLabel( band );
+        m_band->Wrap( std::max( 100, m_scroll->GetClientSize().x - FromDIP( 16 ) ) );
     }
 
     for( SHAPE_LENGTH& len : m_shapeLengths )
@@ -526,7 +551,7 @@ void FIELD_PANEL::ShowShape( const FIELD_SHAPE* aShape, const wxString& aDescrip
         const bool show = aShape && ( aShape->IsHub() ? len.m_hub
                                                       : !len.m_hub
                                                                 && ( !len.m_band
-                                                                     || aShape->m_band ) );
+                                                                     || aShape->IsBand() ) );
 
         len.m_label->Show( show );
         len.m_text->Show( show );
@@ -560,7 +585,6 @@ void FIELD_PANEL::ReadShape( FIELD_SHAPE& aShape ) const
             aShape.m_roundStart = m_roundStart->GetValue();
 
         aShape.m_roundEnd = m_roundEnd->GetValue();
-        aShape.m_band = m_band->GetValue() && aShape.CanBand();
     }
 
     const FIELD_SHAPE dflt;

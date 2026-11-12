@@ -1,8 +1,9 @@
-// The peel gather on Keys Mini: the same hub, tail and band, on a copy of the board with a
-// two-pad part P9 beside the band taking /MK8 and /BR8 off J4 (pads 17, 19 left without a net),
-// as the core's keys_peel fixture has it.
-// J on P9 with the band selected peels P9's band nets off on the way; routed, checked, saved and
-// loaded (the peel kept in kicad_route_field); J on P9 again takes the peel away.
+// The peel gather on Keys Mini: the same hub and tail, on a copy of the board with a two-pad
+// part P9 beside the band taking /MK8 and /BR8 off J4 (pads 17, 19 left without a net), as the
+// core's keys_peel fixture has it.  The band names J4's 16 nets and /MK8, /BR8; Shift+J on the
+// pads of those two (the "peel" step) peels them off on the way, to P9 where their pads are;
+// routed, checked, saved and loaded (the peel kept in kicad_route_field); Shift+J again stops
+// the peel, and J with J4's 16 nets alone takes the two off the band.
 {
  "board": "keys-mini/keys-mini-peel.kicad_pcb",
  "out_board": "out.kicad_pcb",
@@ -55,14 +56,14 @@
     "ring_pitch": 2.0,
     "peel": 6.0,
     "approach": 1.0,
-    "fan": 18
+    "fan": 18,
+    "band": ["/BR4", "/SCAN0", "/MK4", "/SCAN1", "/BR5", "/SCAN2", "/MK5", "/SCAN3", "/BR6",
+              "/SCAN4", "/MK6", "/SCAN5", "/BR7", "/SCAN6", "/MK7", "/SCAN7",
+             "/MK8", "/BR8"]
    }
   },
   {
-   "peel": [
-    "stroke1",
-    "P9"
-   ]
+   "peel": {"band": "stroke1", "nets": ["/MK8", "/BR8"]}
   },
   {
    "route": true
@@ -76,10 +77,11 @@
    "reload": true
   },
   {
-   "peel": [
-    "stroke1",
-    "P9"
-   ]
+   "peel": {"band": "stroke1", "nets": ["/MK8", "/BR8"]}
+  },
+  {
+   "band": {"id": "stroke1", "nets": ["/BR4", "/SCAN0", "/MK4", "/SCAN1", "/BR5", "/SCAN2", "/MK5", "/SCAN3", "/BR6",
+              "/SCAN4", "/MK6", "/SCAN5", "/BR7", "/SCAN6", "/MK7", "/SCAN7"]}
   },
   {
    "route": true

@@ -167,13 +167,13 @@ void FIELD_OVERLAY::ViewDraw( int aLayer, VIEW* aView ) const
         gal->DrawLine( *m_rubberFrom, *m_rubber );
     }
 
-    // Handles: hubs round, stroke points square; filled when snapped to a part, bigger under
-    // the cursor, ringed when their shape is selected
+    // Handles: hubs round, stroke points square (hollow: shapes do not belong to parts),
+    // bigger under the cursor, ringed when their shape is selected
     for( const HANDLE& h : m_handles )
     {
         const double half = ( h.m_hover ? 7 : 5 ) * px;
 
-        gal->SetIsFill( h.m_snapped );
+        gal->SetIsFill( false );
         gal->SetFillColor( aux );
         gal->SetIsStroke( true );
         gal->SetStrokeColor( aux );

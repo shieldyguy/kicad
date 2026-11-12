@@ -6,8 +6,8 @@ the blend, Route, DRC with the zones refilled, parts moved and nets changed (the
 again as the generator tool would), a save and load, and a real `.kicad_pcb` out with a
 `status.json` beside it.
 
-It drives the same code the tool does: `FIELD_EDITOR` for the gestures (a hub dropped on a
-part snaps to it; a stroke's ends on parts snap), `FieldBuildScene` for the board as the
+It drives the same code the tool does: `FIELD_EDITOR` for the gestures (shapes do not belong
+to parts: a part moved leaves them where they are), `FieldBuildScene` for the board as the
 planner sees it, the vendored core (`thirdparty/field_core`) for the plan, `FieldMakeCopper`
 for the copper, and `PCB_ROUTE_FIELD` for the field kept on the board.
 
@@ -27,6 +27,8 @@ for the copper, and `PCB_ROUTE_FIELD` for the field kept on the board.
   Dock Mini hub plus stroke, G474 hub with a banded tail, Keys Mini hub with an S tail and its
   band) against the core's numbers, from `FIELD_PLAYGROUND` or
   `~/Desktop/shieldy/Dev-Embedded/braid-experiments/field-playground`; skipped when absent.
+  The playground's band jobs predate named band nets: the case runs a copy of each with its
+  band's nets named (the nets the old part rule gave).
 - Checked-in jobs since core ceb8eba: `drive_open_stroke.json` (hubs and a stroke open at both
   ends, the core's `field_test_open_stroke`: 12/12 signal, 3/3 rail), `drive_drag.json` (a warm
   drag of a hub and of the blend dial, each ending in a cold plan, then Route),
@@ -61,30 +63,39 @@ classes) and `.kicad_dru` (custom rules) are loaded from beside it.
 
 | step | does |
 |---|---|
-| `{"hub": "U1"}` | Another hub, on U1's centre, snapped to U1 (it follows U1). Its id is `hub1`, `hub2`, ... in the order dropped. |
-| `{"hub": [x, y]}` | Another hub at a point, not snapped. |
-| `{"stroke": [[x,y], [x,y], ...]}` | Another stroke (`stroke1`, ...): the pen's points clicked in order, then Enter. A first point on a hub's handle (within 0.5 mm) pulls a tail out of that hub; a last point on one makes the stroke its tail. An end on a part (its courtyard, else its box) snaps to it; a tail ending on a part has a band. Two points: a straight stroke; more: a bent one (smooth through the points, or with a bend radius > 0 straight runs with rounded corners; a band is never smooth). Result: `id`, `snaps`, `tail_of`, `band`. |
+| `{"hub": "U1"}` | Another hub, at U1's position (it stays there if U1 moves). Its id is `hub1`, `hub2`, ... in the order dropped. |
+| `{"hub": [x, y]}` | Another hub at a point. |
+| `{"stroke": [[x,y], [x,y], ...]}` | Another stroke (`stroke1`, ...): the pen's points clicked in order, then Enter. A first point on a hub's handle (within 0.5 mm) pulls a tail out of that hub; a last point on one makes the stroke its tail. A tail has a band when its settings name nets (`"band": ["NET", ...]`). Two points: a straight stroke; more: a bent one (smooth through the points, or with a bend radius > 0 straight runs with rounded corners; a band is never smooth). Result: `id`, `tail_of`, `band`, `band_nets`. |
 | `{"stroke": {"points": [...], ...shape settings}}` | The same, with the stroke's own settings (below). |
 | `{"shape": {"id": "hub1", ...shape settings}}` | A shape's own settings, as the pane's Shape section sets them. |
 | `{"blend": 6}` | The blend dial, mm (0: crisp seams). |
-| `{"toggle_band": "stroke1"}`, `{"toggle_round": "stroke1"}` | J and S on a stroke: its band on or off (a tail ending on a part only); both ends round or open. |
-| `{"peel": ["stroke1", "P9"]}`, `{"peel": {"band": "stroke1", "part": "P9", "nets": [...], "approach": 0.6}}` | J with the cursor on a part beside a selected band: a peel to that part on (or off again). The signal nets the hub's part shares with P9 ride the band, outermost on P9's side, and leave it on the way (one bend of 45 degrees or less, straight in); `nets` limits them. Kept in the description (`peels` on the stroke). Result: `on`, `peels`. |
-| `{"drag": {"point": ["hub1", 0], "path": [[x,y], ...]}}`, `{"drag": {"shape": "stroke1", "path": [[dx,dy], ...]}}`, `{"drag": {"blend": [mm, ...]}}` | A drag as the tool runs it: each move planned warm (`fp::Planner::set_warm(true)`: every net's last lane and dots first, one round), the last point (or blend value) is where it is let go, planned cold. A handle let go on a part snaps there. Result: `steps` (each warm plan: `connections`, `needed`, `left_out`, `seconds`, `reused`), `release` (the cold plan), `warm_median_s`. |
+| `{"band": {"id": "stroke1", "nets": ["NET", ...]}}` | J on a tail with those nets' pads selected: its band's nets replaced (an empty list: J with nothing selected on a band, the band gone). Result: `band`. |
+| `{"toggle_round": "stroke1"}` | S on a stroke: both ends round or open. |
+| `{"peel": {"band": "stroke1", "nets": [...], "approach": 0.6}}` | Shift+J on a pad of each net named, with the band selected: that net leaves the band on the way (or rides it again). It leaves for its pad nearest the band (not its hub pin, not on the part the band ends on), outermost on that pad's side (one bend of 45 degrees or less, straight in). Kept in the description (`peels` on the stroke: `{"nets": [...], "approach": 0.6}`). Result: `on`, `peeled`. |
+| `{"drag": {"point": ["hub1", 0], "path": [[x,y], ...]}}`, `{"drag": {"shape": "stroke1", "path": [[dx,dy], ...]}}`, `{"drag": {"blend": [mm, ...]}}` | A drag as the tool runs it: each move planned warm (`fp::Planner::set_warm(true)`: every net's last lane and dots first, one round), the last point (or blend value) is where it is let go, planned cold. Result: `steps` (each warm plan: `connections`, `needed`, `left_out`, `seconds`, `reused`), `release` (the cold plan), `warm_median_s`. |
 | `{"move_shape": ["stroke1", dx, dy]}`, `{"delete_shape": "hub2"}` | A shape dragged whole, or deleted (a hub's tails become free strokes). |
-| `{"move_point": [shape, index, x, y]}` | A handle dragged (an end dropped on a part snaps there; on a hub's handle a stroke becomes its tail). |
+| `{"move_point": [shape, index, x, y]}` | A handle dragged (an end dropped on a hub's handle: the stroke becomes its tail). |
 | `{"route": true}` | Plan and commit: the field (`PCB_ROUTE_FIELD`, created or updated) and its copper. The result: `layers`, `rules` used, `ground`, `signals`, `rails`, `marked`, `notes`, `connections` of `needed` (`signal_of`, `rail_of`), `room` (lanes and hops used at the busiest cut, and room there), `tracks`, `vias`, `left_out` (net, reason, a pad when one pad is the trouble), `plan_s`, `timing_s`, `planner_reused`, `warm` (false: Route plans cold), `plane` (`removed_pct` of the ground plane the antipads cut, `longest_slot_mm`, `layer`), `joins` and `joins_rounded` (hop-to-lane and stub-to-dot joins at a via, and how many got a fillet), `copper_unjoined` (the core's self-check), `self_check_unjoined` (the self-check before commit, `fp::copper_joins`: connections a net claims that its copper does not make are not counted and the net is left out), `signal_missing`, `rail_missing`. The core's own plan JSON goes to `plan_N.json` in the out folder. |
 | `{"drc": true}` / `{"drc": {"refill_zones": true}}` | KiCad's DRC in process (refilling every copper zone first when asked): `errors`, `by_kind`, `warnings`, `field_copper` (errors touching the field's copper), `unconnected` per class (signal, rail, ground, other) and `unconnected_nets`, and `signal_connected` of `signal_of`, `rail_connected` of `rail_of`, as KiCad counts them. |
-| `{"move_footprint": ["U1", dx, dy]}`, `{"rotate_footprint": ["U1", deg]}` | A part moved; then fields whose snapped parts moved or whose pads' nets changed plan again (`fields_checked`: `rebuilt`, `changed`, `why`, numbers). |
+| `{"move_footprint": ["U1", dx, dy]}`, `{"rotate_footprint": ["U1", deg]}` | A part moved; then fields whose parts moved or whose pads' nets changed plan again (`fields_checked`: `rebuilt`, `changed`, `why`, numbers). |
 | `{"pad_net": ["J1.3", "NET"]}` | A pad's net changed, as Update PCB would (the net made when new); fields checked as above. |
 | `{"keepout": [x0, y0, x1, y1]}` | A rule area on every copper layer, no tracks, no vias. |
 | `{"regenerate": true}` | The field planned again on demand (`regenerated`). A plan that would be worse (more connections missing, or more left out) is not put in: the old copper stays, the field needs attention, `why` says why. |
 | `{"reload": true}` | Saved to `reload.kicad_pcb` and loaded again: `same_description`, `same_copper`, `members`, `needs_replan` (false: nothing changed). |
 
 Shape settings (lengths mm; left out: the planner's choice): `round` (true, or
-`[first, last]`), `band` (true/false), `bend` (corner radius), `inner` (lanes nearer than this
+`[first, last]`), `band` (the band's nets by name; empty: no band), `peels`
+(`[{"nets": [...], "approach": 0.6}]`), `bend` (corner radius), `inner` (lanes nearer than this
 unused), `band_pitch`, `ring_pitch`, `first_ring`, `peel` (the gather's least radius),
-`approach` (the fan's straight into a pad), `fan` (the band ends this far before its part's
-first row of pads).
+`approach` (the fan's straight into a pad), `fan` (the band ends this far before its end
+part's first row of pads).
+
+Where a band's nets end is read from their pads, not stored: a net's pin at the hub is its pad
+nearest the hub; the band ends on the part, of those holding the riding nets' other pads and
+under the stroke's end or within 5 mm of it, with the most of the band's nets; a peeled net
+leaves for its pad nearest the band. A field saved before this (snaps, `"band": true`, peels by
+part) is converted once when it meets its board (`FieldMigrate`): the old rule names the nets,
+then the parts are let go.
 
 A lone hub, or a lone stroke with open ends, plans as the chart the first version planned (bit
 for bit); anything more is a field, planned through `fp::Planner::set_field`. The route result

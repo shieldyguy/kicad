@@ -32,7 +32,7 @@
 /**
  * What Route Field draws over the whole board while it is active: some of the field's lanes
  * and hops (thin, faint, in their layers' colours), the drawn shapes and their handles (hubs
- * round, stroke points square; filled when snapped to a part; the selected shape's brighter),
+ * round, stroke points square; the selected shape's brighter),
  * the bands' lanes (a tight bundle in the lane layer's colour), saddles where two shapes meet,
  * the pen's rubber band, the planned copper (faint, its layers' colours), the dots (vias where
  * pads reach the field), and problem pads ringed.  One line of text by the first shape says
@@ -44,7 +44,6 @@ public:
     struct HANDLE
     {
         VECTOR2I m_pos;
-        bool     m_snapped = false;
         bool     m_hover = false;
         bool     m_selected = false;   ///< Its shape is the selected one.
         bool     m_hub = false;        ///< A hub (round), else a stroke's point (square).

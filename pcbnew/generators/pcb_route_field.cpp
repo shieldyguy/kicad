@@ -260,7 +260,7 @@ bool PCB_ROUTE_FIELD::PrepareReplan( BOARD* aBoard, FIELD_REPLAN& aOut, wxString
 {
     aOut = FIELD_REPLAN();
     aOut.m_def = m_def;
-    aOut.m_def.FollowSnaps( aBoard );
+    FieldMigrate( aOut.m_def, aBoard );
     aOut.m_signature = Signature( aBoard );
     aOut.m_scene = std::make_shared<FIELD_SCENE>();
 
@@ -433,35 +433,23 @@ std::string PCB_ROUTE_FIELD::Signature( BOARD* aBoard ) const
 {
     std::ostringstream signature;
 
-    for( const FIELD_SHAPE& shape : m_def.m_shapes )
-    {
-        for( const auto& [index, snap] : shape.m_snaps )
-        {
-            if( FOOTPRINT* fp = FieldSnapFootprint( aBoard, snap ) )
-            {
-                signature << index << ':' << fp->GetPosition().x << ',' << fp->GetPosition().y
-                          << '@' << fp->GetOrientation().AsDegrees() << ';';
-            }
-            else
-            {
-                signature << index << ":-;";
-            }
-        }
+    // Every part where it is (the field routes between their pads; its shapes stay put), in an
+    // order a save and load keeps
+    std::vector<std::string> parts;
 
-        // A peel's part moved: its nets leave the band somewhere else
-        for( const FIELD_PEEL& peel : shape.m_peels )
-        {
-            if( FOOTPRINT* fp = FieldPeelFootprint( aBoard, peel ) )
-            {
-                signature << "peel:" << fp->GetPosition().x << ',' << fp->GetPosition().y << '@'
-                          << fp->GetOrientation().AsDegrees() << ';';
-            }
-            else
-            {
-                signature << "peel:-;";
-            }
-        }
+    for( FOOTPRINT* fp : aBoard->Footprints() )
+    {
+        std::ostringstream part;
+        part << std::string( fp->GetReference().ToUTF8() ) << '@' << fp->GetPosition().x << ','
+             << fp->GetPosition().y << '@' << KiROUND( fp->GetOrientation().AsDegrees() * 1000 )
+             << ( fp->IsFlipped() ? "b" : "" );
+        parts.push_back( part.str() );
     }
+
+    std::sort( parts.begin(), parts.end() );
+
+    for( const std::string& p : parts )
+        signature << p << ';';
 
     std::vector<std::string> pads;
 
@@ -621,7 +609,18 @@ std::string PCB_ROUTE_FIELD::ToJson() const
 {
     json j;
     j["version"] = 1;
-    j["field"] = json::parse( m_def.ToJson() );
+    // An old save's parts are converted when there is a board to convert them on
+    if( const BOARD* board = GetBoard(); board && m_def.HasOldParts() )
+    {
+        FIELD_DEF def = m_def;
+        FieldMigrate( def, board );
+        j["field"] = json::parse( def.ToJson() );
+    }
+    else
+    {
+        j["field"] = json::parse( m_def.ToJson() );
+    }
+
     j["built"] = { { "connections", m_connections },
                    { "needed", m_needed },
                    { "left_out", m_leftOut },

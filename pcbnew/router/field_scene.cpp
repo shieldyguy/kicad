@@ -634,7 +634,7 @@ double strokeBend( const FIELD_SHAPE& aShape, const FIELD_SETTINGS& aSettings )
 {
     double r = aShape.m_bend >= 0 ? aShape.m_bend : aSettings.m_bendRadius;
 
-    if( aShape.m_band && r <= 0 )
+    if( aShape.IsBand() && r <= 0 )
         r = 2.0;
 
     return r;
@@ -662,31 +662,271 @@ void strokeCurve( const std::vector<fp::V>& aPts, double aBend, std::vector<fp::
 }
 
 
-/**
- * A band's stroke trimmed back from its part: its end aFan before the part's first row of the
- * band's pads (the nets the hub's part shares with it), so the fan has room to spread the lanes
- * across the pads.  aFan from the shape, else from how far the pads spread across the stroke.
- */
-void trimForFan( const FIELD_SHAPE& aShape, const FIELD_DEF& aDef, const BOARD* aBoard,
-                 const FOOTPRINT& aPart, std::vector<fp::V>& aPts )
+/// The pads of a net on aBoard (not NPTH), in the board's footprint and pad order.
+std::vector<const PAD*> netPads( const BOARD* aBoard, const wxString& aNet )
 {
-    if( aPts.size() < 2 )
+    std::vector<const PAD*> out;
+
+    for( const FOOTPRINT* foot : aBoard->Footprints() )
+    {
+        for( const PAD* pad : foot->Pads() )
+        {
+            if( pad->GetNetCode() > 0 && pad->GetAttribute() != PAD_ATTRIB::NPTH
+                && pad->GetNetname() == aNet )
+            {
+                out.push_back( pad );
+            }
+        }
+    }
+
+    return out;
+}
+
+
+/// The distance from aQ to a polyline, and the side (+1 left of it, as fp::perp turns) and
+/// how far along it the nearest point is.
+double polyDist( const std::vector<fp::V>& aPts, const fp::V& aQ, double* aSide = nullptr,
+                 double* aAlong = nullptr )
+{
+    double best = 1e300, side = 1, along = 0, run = 0;
+
+    for( size_t k = 1; k < aPts.size(); k++ )
+    {
+        const fp::V  a = aPts[k - 1];
+        const fp::V  d = aPts[k] - a;
+        const double len = fp::norm( d );
+
+        if( len < 1e-9 )
+            continue;
+
+        const fp::V  u = d * ( 1.0 / len );
+        const double t = std::clamp( fp::dot( aQ - a, u ), 0.0, len );
+        const double dd = fp::dist( aQ, a + u * t );
+
+        if( dd < best )
+        {
+            best = dd;
+            side = fp::dot( aQ - a, fp::perp( u ) ) >= 0 ? 1.0 : -1.0;
+            along = run + t;
+        }
+
+        run += len;
+    }
+
+    if( aSide )
+        *aSide = side;
+
+    if( aAlong )
+        *aAlong = along;
+
+    return best;
+}
+
+
+/**
+ * Where a band's nets end, read from their pads and the stroke (no part is stored): each net's
+ * pin at the hub (its pad nearest the hub), the hub's part (the part most of those pins are
+ * on), the part the band ends on (its fan's), and the part each peeled net leaves the band for.
+ */
+struct BAND_ENDS
+{
+    std::vector<wxString>          m_nets;      ///< The band's nets with pads (signals only
+                                                ///< when the scene is known).
+    std::map<wxString, const PAD*> m_hubPin;
+    const FOOTPRINT*               m_hubPart = nullptr;
+    const FOOTPRINT*               m_endPart = nullptr;
+    std::map<wxString, const PAD*> m_peelPad;   ///< A peeled net: the pad it leaves for.
+    std::map<wxString, std::vector<const PAD*>> m_pads;   ///< Each net's pads.
+};
+
+
+/// How far the stroke's end may be from the box of a part's band pads (outside its courtyard)
+/// for the band to end on that part.
+constexpr double END_REACH_MM = 5.0;
+
+
+BAND_ENDS bandEnds( const FIELD_SHAPE& aShape, const FIELD_DEF& aDef, const BOARD* aBoard,
+                    const FIELD_SCENE* aScene, const std::vector<fp::V>& aPts )
+{
+    BAND_ENDS out;
+
+    if( !aBoard || aPts.size() < 2 )
+        return out;
+
+    const int   hub = aDef.Find( aShape.m_from );
+    const fp::V P = hub >= 0 && !aDef.m_shapes[hub].m_points.empty()
+                            ? mmV( aDef.m_shapes[hub].m_points.front() )
+                            : aPts.front();
+    const fp::V end = aPts.back();
+
+    std::set<wxString> signals;
+
+    if( aScene )
+        signals.insert( aScene->m_signals.begin(), aScene->m_signals.end() );
+
+    std::map<wxString, std::vector<const PAD*>> pads;
+
+    for( const wxString& net : aShape.m_bandNets )
+    {
+        if( aScene && !signals.count( net ) )
+            continue;
+
+        std::vector<const PAD*> p = netPads( aBoard, net );
+
+        if( p.empty() )
+            continue;
+
+        // Its pin at the hub: its pad nearest the hub
+        const PAD* pin = nullptr;
+        double     best = 1e300;
+
+        for( const PAD* pad : p )
+        {
+            const double d = fp::dist( mmV( pad->GetPosition() ), P );
+
+            if( d < best )
+            {
+                best = d;
+                pin = pad;
+            }
+        }
+
+        out.m_nets.push_back( net );
+        out.m_hubPin[net] = pin;
+        pads[net] = std::move( p );
+    }
+
+    // The hub's part: the most hub pins (the nearest to the hub of those level)
+    {
+        std::map<const FOOTPRINT*, int> count;
+
+        for( const auto& [net, pin] : out.m_hubPin )
+            count[pin->GetParentFootprint()]++;
+
+        int    most = 0;
+        double near = 1e300;
+
+        for( const auto& [foot, n] : count )
+        {
+            const double d = fp::dist( mmV( foot->GetPosition() ), P );
+
+            if( foot && ( n > most || ( n == most && d < near ) ) )
+            {
+                most = n;
+                near = d;
+                out.m_hubPart = foot;
+            }
+        }
+    }
+
+    // The part it ends on: of the parts holding the far end of a riding (not peeled) net, those
+    // under the stroke's end or within reach of it, the one with the most of the band's nets
+    // (the nearest of those level)
+    struct CAND
+    {
+        int   nets = 0;
+        BOX2I box;
+    };
+
+    std::map<const FOOTPRINT*, CAND> cands;
+
+    for( const wxString& net : out.m_nets )
+    {
+        if( aShape.IsPeeled( net ) )
+            continue;
+
+        std::set<const FOOTPRINT*> counted;
+
+        for( const PAD* pad : pads[net] )
+        {
+            const FOOTPRINT* foot = pad->GetParentFootprint();
+
+            if( pad == out.m_hubPin[net] || !foot || foot == out.m_hubPart )
+                continue;
+
+            CAND& c = cands[foot];
+
+            if( counted.insert( foot ).second )
+                c.nets++;
+
+            if( c.box.GetWidth() == 0 && c.box.GetHeight() == 0 && c.box.GetOrigin() == VECTOR2I() )
+                c.box = pad->GetBoundingBox();
+            else
+                c.box.Merge( pad->GetBoundingBox() );
+        }
+    }
+
+    const VECTOR2I   endIU( iu( end.x ), iu( end.y ) );
+    const FOOTPRINT* under = FieldFootprintAt( aBoard, endIU );
+    double           bestDist = 1e300;
+    int              most = 0;
+
+    for( const auto& [foot, c] : cands )
+    {
+        const double d = mm( KiROUND( c.box.Distance( endIU ) ) );
+
+        if( foot != under && d > END_REACH_MM )
+            continue;
+
+        if( c.nets > most || ( c.nets == most && d < bestDist ) )
+        {
+            most = c.nets;
+            bestDist = d;
+            out.m_endPart = foot;
+        }
+    }
+
+    // A peeled net leaves for its pad nearest the band (not its hub pin, not on the end part)
+    for( const wxString& net : out.m_nets )
+    {
+        if( !aShape.IsPeeled( net ) )
+            continue;
+
+        const PAD* best = nullptr;
+        double     bestD = 1e300;
+
+        for( const PAD* pad : pads[net] )
+        {
+            if( pad == out.m_hubPin[net] || pad->GetParentFootprint() == out.m_endPart )
+                continue;
+
+            const double d = polyDist( aPts, mmV( pad->GetPosition() ) );
+
+            if( d < bestD )
+            {
+                bestD = d;
+                best = pad;
+            }
+        }
+
+        if( best )
+            out.m_peelPad[net] = best;
+    }
+
+    out.m_pads = std::move( pads );
+    return out;
+}
+
+
+/**
+ * A band's stroke trimmed back from its end part: its end aFan before the part's first row of
+ * the pads it shares with the hub's part, so the fan has room to spread the lanes across the
+ * pads.  aFan from the shape, else from how far the pads spread across the stroke.
+ */
+void trimForFan( const FIELD_SHAPE& aShape, const BAND_ENDS& aEnds, std::vector<fp::V>& aPts )
+{
+    if( aPts.size() < 2 || !aEnds.m_endPart )
         return;
 
-    // The hub's part's nets: the band's
+    // The hub's part's nets: the pads the fan measures
     std::set<wxString> hubNets;
-    const int          hub = aDef.Find( aShape.m_from );
 
-    if( hub >= 0 && !aDef.m_shapes[hub].m_snaps.empty() )
+    if( aEnds.m_hubPart )
     {
-        if( const FOOTPRINT* foot = FieldSnapFootprint( aBoard,
-                                                        aDef.m_shapes[hub].m_snaps.begin()->second ) )
+        for( const PAD* pad : aEnds.m_hubPart->Pads() )
         {
-            for( const PAD* pad : foot->Pads() )
-            {
-                if( pad->GetNetCode() > 0 )
-                    hubNets.insert( pad->GetNetname() );
-            }
+            if( pad->GetNetCode() > 0 )
+                hubNets.insert( pad->GetNetname() );
         }
     }
 
@@ -695,7 +935,7 @@ void trimForFan( const FIELD_SHAPE& aShape, const FIELD_DEF& aDef, const BOARD* 
     const fp::V n1 = fp::perp( t1 );
     double      dmin = 1e300, spread = 0;
 
-    for( const PAD* pad : aPart.Pads() )
+    for( const PAD* pad : aEnds.m_endPart->Pads() )
     {
         if( pad->GetNetCode() <= 0 || ( !hubNets.empty() && !hubNets.count( pad->GetNetname() ) ) )
             continue;
@@ -731,42 +971,17 @@ void trimForFan( const FIELD_SHAPE& aShape, const FIELD_DEF& aDef, const BOARD* 
 }
 
 
-/// The footprint a hub of aDef is snapped to, or null.
-const FOOTPRINT* hubPart( const FIELD_DEF& aDef, const wxString& aHub, const BOARD* aBoard )
-{
-    const int hub = aDef.Find( aHub );
-
-    if( hub < 0 || aDef.m_shapes[hub].m_snaps.empty() )
-        return nullptr;
-
-    return FieldSnapFootprint( aBoard, aDef.m_shapes[hub].m_snaps.begin()->second );
-}
-
-
 /**
- * A band's nets: the signal nets its hub's part shares with aPart, in their order across
- * aPart's pads as the band arrives (aPts' last direction; the near row first where two pads
- * are level).  The planner reads the order from the other side when that crosses less.
+ * A band's nets in their order across the band: the riding nets in their order across the end
+ * part's pads as the band arrives (aPts' last direction; the near row first where two pads are
+ * level); peeled nets outermost on the side their pad is on, the first the band passes
+ * outermost (they leave it first); a net with neither by its pad nearest the band's end.  The
+ * planner reads the order from the other side when that crosses less.
  */
-std::vector<std::string> bandNets( const FIELD_SHAPE& aShape, const FIELD_DEF& aDef,
-                                   const BOARD* aBoard, const FIELD_SCENE& aScene,
-                                   const FOOTPRINT& aPart, const std::vector<fp::V>& aPts )
+std::vector<std::string> bandOrder( const FIELD_SHAPE& aShape, const BAND_ENDS& aEnds,
+                                    const std::vector<fp::V>& aPts )
 {
-    std::vector<std::string> out;
-    const FOOTPRINT*         hub = hubPart( aDef, aShape.m_from, aBoard );
-
-    if( !hub )
-        return out;
-
-    std::set<wxString> hubNets;
-
-    for( const PAD* pad : hub->Pads() )
-    {
-        if( pad->GetNetCode() > 0 )
-            hubNets.insert( pad->GetNetname() );
-    }
-
-    const std::set<wxString> signals( aScene.m_signals.begin(), aScene.m_signals.end() );
+    const std::set<wxString> band( aEnds.m_nets.begin(), aEnds.m_nets.end() );
     const fp::V              p1 = aPts.back();
     const fp::V              t1 = fp::unit( aPts.back() - aPts[aPts.size() - 2] );
     const fp::V              n1 = fp::perp( t1 );
@@ -780,75 +995,90 @@ std::vector<std::string> bandNets( const FIELD_SHAPE& aShape, const FIELD_DEF& a
     std::vector<ROW>   rows;
     std::set<wxString> seen;
 
-    for( const PAD* pad : aPart.Pads() )
+    if( aEnds.m_endPart )
     {
-        const wxString net = pad->GetNetname();
-
-        if( pad->GetNetCode() <= 0 || !hubNets.count( net ) || !signals.count( net )
-            || seen.count( net ) )
-        {
-            continue;
-        }
-
-        seen.insert( net );
-
-        const fp::V q = mmV( pad->GetPosition() );
-        rows.push_back( { fp::dot( q - p1, n1 ), fp::dot( q - p1, t1 ), utf8( net ) } );
-    }
-
-    // A peel's part beside the band: the signal nets the hub's part shares with it ride the
-    // band too, outermost on the side the part is on, the first the band passes outermost
-    // (they leave it first)
-    for( const FIELD_PEEL& peel : aShape.m_peels )
-    {
-        const FOOTPRINT* part = FieldPeelFootprint( aBoard, peel );
-
-        if( !part || part == &aPart )
-            continue;
-
-        const std::set<wxString> only( peel.m_nets.begin(), peel.m_nets.end() );
-
-        for( const PAD* pad : part->Pads() )
+        for( const PAD* pad : aEnds.m_endPart->Pads() )
         {
             const wxString net = pad->GetNetname();
 
-            if( pad->GetNetCode() <= 0 || !hubNets.count( net ) || !signals.count( net )
-                || seen.count( net ) || ( !only.empty() && !only.count( net ) ) )
+            if( pad->GetNetCode() <= 0 || !band.count( net ) || seen.count( net ) )
+                continue;
+
+            seen.insert( net );
+
+            const fp::V q = mmV( pad->GetPosition() );
+            rows.push_back( { fp::dot( q - p1, n1 ), fp::dot( q - p1, t1 ), utf8( net ) } );
+        }
+    }
+
+    // Peeled nets, part by part in the order the band's peels name them, each part's pads in
+    // their order
+    std::vector<const FOOTPRINT*> parts;
+
+    for( const FIELD_PEEL& peel : aShape.m_peels )
+    {
+        for( const wxString& net : peel.m_nets )
+        {
+            auto it = aEnds.m_peelPad.find( net );
+
+            if( it != aEnds.m_peelPad.end()
+                && std::find( parts.begin(), parts.end(), it->second->GetParentFootprint() )
+                           == parts.end() )
+            {
+                parts.push_back( it->second->GetParentFootprint() );
+            }
+        }
+    }
+
+    for( const FOOTPRINT* part : parts )
+    {
+        for( const PAD* pad : part->Pads() )
+        {
+            const wxString net = pad->GetNetname();
+            auto           it = aEnds.m_peelPad.find( net );
+
+            if( pad->GetNetCode() <= 0 || it == aEnds.m_peelPad.end()
+                || it->second->GetParentFootprint() != part || seen.count( net ) )
             {
                 continue;
             }
 
             seen.insert( net );
 
-            // Its side of the stroke and how far along, at the stroke's nearest piece
-            const fp::V q = mmV( pad->GetPosition() );
-            double      best = 1e300, side = 1, along = 0, run = 0;
-
-            for( size_t k = 1; k < aPts.size(); k++ )
-            {
-                const fp::V  a = aPts[k - 1];
-                const fp::V  d = aPts[k] - a;
-                const double len = fp::norm( d );
-
-                if( len < 1e-9 )
-                    continue;
-
-                const fp::V  u = d * ( 1.0 / len );
-                const double t = std::clamp( fp::dot( q - a, u ), 0.0, len );
-                const double dd = fp::dist( q, a + u * t );
-
-                if( dd < best )
-                {
-                    best = dd;
-                    side = fp::dot( q - a, fp::perp( u ) ) >= 0 ? 1.0 : -1.0;
-                    along = run + t;
-                }
-
-                run += len;
-            }
-
+            double side = 1, along = 0;
+            polyDist( aPts, mmV( pad->GetPosition() ), &side, &along );
             rows.push_back( { side * ( 1e6 - along ), 0.0, utf8( net ) } );
         }
+    }
+
+    // The rest: by their pad nearest the band's end (not the hub pin)
+    for( const wxString& net : aEnds.m_nets )
+    {
+        if( seen.count( net ) )
+            continue;
+
+        seen.insert( net );
+
+        const PAD* hubPin = aEnds.m_hubPin.at( net );
+        double     best = 1e300;
+        fp::V      at = p1;
+
+        for( const PAD* pad : aEnds.m_pads.at( net ) )
+        {
+            if( pad == hubPin )
+                continue;
+
+            const fp::V  q = mmV( pad->GetPosition() );
+            const double d = fp::dist( q, p1 );
+
+            if( d < best )
+            {
+                best = d;
+                at = q;
+            }
+        }
+
+        rows.push_back( { fp::dot( at - p1, n1 ), fp::dot( at - p1, t1 ), utf8( net ) } );
     }
 
     std::sort( rows.begin(), rows.end(),
@@ -859,6 +1089,8 @@ std::vector<std::string> bandNets( const FIELD_SHAPE& aShape, const FIELD_DEF& a
 
                    return a.depth < b.depth;
                } );
+
+    std::vector<std::string> out;
 
     for( const ROW& r : rows )
         out.push_back( r.net );
@@ -937,7 +1169,7 @@ bool FieldShapes( const FIELD_DEF& aDef, FIELD_SHAPES& aOut, wxString* aWhy, con
     // A lone hub or open stroke: the chart, as the first version planned it
     const FIELD_SHAPE& first = *shapes.front();
 
-    if( shapes.size() == 1 && first.m_inner < 0 && !first.m_band && !first.m_roundStart
+    if( shapes.size() == 1 && first.m_inner < 0 && !first.IsBand() && !first.m_roundStart
         && !first.m_roundEnd && !first.IsTail() )
     {
         aOut.m_field = false;
@@ -951,6 +1183,9 @@ bool FieldShapes( const FIELD_DEF& aDef, FIELD_SHAPES& aOut, wxString* aWhy, con
 
     spec.blend = std::max( 0.0, aDef.m_blend );
     spec.least_radius = std::max( 0.05, st.m_minRadius );
+
+    // A banded hub's part, found from its band's pins (its inner zone keeps off that part)
+    std::map<std::string, const FOOTPRINT*> hubParts;
 
     for( const FIELD_SHAPE* shape : shapes )
     {
@@ -970,13 +1205,19 @@ bool FieldShapes( const FIELD_DEF& aDef, FIELD_SHAPES& aOut, wxString* aWhy, con
         s.type = "stroke";
 
         std::vector<fp::V> pts = strokePoints( *shape );
-        const FIELD_SNAP*  endSnap = shape->EndSnap();
-        const FOOTPRINT*   endFoot = endSnap && aBoard ? FieldSnapFootprint( aBoard, *endSnap )
-                                                       : nullptr;
+        const bool         band = shape->IsBand();
+        BAND_ENDS          ends;
 
-        // A band stops short of its part, leaving room for the fan
-        if( shape->m_band && shape->IsTail() && endFoot )
-            trimForFan( *shape, aDef, aBoard, *endFoot, pts );
+        // A band: where its nets end, from their pads; it stops short of its end part, leaving
+        // room for the fan
+        if( band && aBoard )
+        {
+            ends = bandEnds( *shape, aDef, aBoard, aScene, pts );
+            trimForFan( *shape, ends, pts );
+
+            if( ends.m_hubPart )
+                hubParts[utf8( shape->m_from )] = ends.m_hubPart;
+        }
 
         strokeCurve( pts, strokeBend( *shape, st ), s.pieces, s.polyline, s.radius, s.points );
 
@@ -984,17 +1225,23 @@ bool FieldShapes( const FIELD_DEF& aDef, FIELD_SHAPES& aOut, wxString* aWhy, con
         s.round0 = shape->IsTail() || shape->m_roundStart;
         s.round1 = shape->m_roundEnd;
 
-        std::string endRef = endFoot ? utf8( endFoot->GetReference() )
-                             : endSnap ? utf8( endSnap->m_reference ) : std::string();
-
-        if( shape->m_band && shape->IsTail() && !endRef.empty() )
+        if( band )
         {
             s.band.on = true;
             s.band.fit = true;
             s.band.pitch = std::max( 0.0, shape->m_bandPitch );
 
-            if( endFoot && aScene && pts.size() >= 2 )
-                s.band.nets = bandNets( *shape, aDef, aBoard, *aScene, *endFoot, pts );
+            // Its nets: those named, in their order across the band (without the board, as
+            // named)
+            if( aBoard && pts.size() >= 2 )
+            {
+                s.band.nets = bandOrder( *shape, ends, pts );
+            }
+            else
+            {
+                for( const wxString& net : shape->m_bandNets )
+                    s.band.nets.push_back( utf8( net ) );
+            }
 
             // Rings round the hub peel off into the band ...
             fp::GatherSpec rings;
@@ -1006,35 +1253,45 @@ bool FieldShapes( const FIELD_DEF& aDef, FIELD_SHAPES& aOut, wxString* aWhy, con
             rings.blend = shape->m_peel;
             spec.gathers.push_back( rings );
 
-            // ... and the band fans into its part's pads
-            fp::GatherSpec fan;
-            fan.id = s.id + ":fan";
-            fan.from = s.id;
-            fan.to = endRef;
-            fan.approach = std::max( 0.0, shape->m_approach );
-            spec.gathers.push_back( fan );
+            // ... and the band fans into the pads of the part it ends on
+            if( ends.m_endPart )
+            {
+                fp::GatherSpec fan;
+                fan.id = s.id + ":fan";
+                fan.from = s.id;
+                fan.to = utf8( ends.m_endPart->GetReference() );
+                fan.approach = std::max( 0.0, shape->m_approach );
+                spec.gathers.push_back( fan );
+            }
 
-            // Peels: the band's nets that also end on a part beside it leave on the way
+            // Peels: the peeled nets leave on the way, one gather per part their pads are on
+            std::map<std::string, size_t> peelOf;
+
             for( const FIELD_PEEL& peel : shape->m_peels )
             {
-                const FOOTPRINT* part = aBoard ? FieldPeelFootprint( aBoard, peel ) : nullptr;
-                const std::string ref = part ? utf8( part->GetReference() )
-                                             : utf8( peel.m_reference );
-
-                if( ref.empty() || ref == endRef )
-                    continue;
-
-                fp::GatherSpec g;
-                g.id = s.id + ":peel:" + ref;
-                g.from = s.id;
-                g.to = ref;
-                g.peel = true;
-                g.approach = std::max( 0.0, peel.m_approach );
-
                 for( const wxString& net : peel.m_nets )
-                    g.nets.push_back( utf8( net ) );
+                {
+                    auto it = ends.m_peelPad.find( net );
 
-                spec.gathers.push_back( g );
+                    if( it == ends.m_peelPad.end() )
+                        continue;
+
+                    const std::string ref = utf8( it->second->GetParentFootprint()->GetReference() );
+
+                    if( !peelOf.count( ref ) )
+                    {
+                        fp::GatherSpec g;
+                        g.id = s.id + ":peel:" + ref;
+                        g.from = s.id;
+                        g.to = ref;
+                        g.peel = true;
+                        g.approach = std::max( 0.0, peel.m_approach );
+                        peelOf[ref] = spec.gathers.size();
+                        spec.gathers.push_back( g );
+                    }
+
+                    spec.gathers[peelOf[ref]].nets.push_back( utf8( net ) );
+                }
             }
         }
 
@@ -1053,16 +1310,12 @@ bool FieldShapes( const FIELD_DEF& aDef, FIELD_SHAPES& aOut, wxString* aWhy, con
         for( const fp::GatherSpec& g : spec.gathers )
             banded |= g.from == s.id;
 
-        const int k = aDef.Find( wxString::FromUTF8( s.id ) );
+        auto part = hubParts.find( s.id );
 
-        if( !banded || k < 0 || aDef.m_shapes[k].m_snaps.empty() )
+        if( !banded || part == hubParts.end() )
             continue;
 
-        const FOOTPRINT* foot = FieldSnapFootprint( aBoard,
-                                                    aDef.m_shapes[k].m_snaps.begin()->second );
-
-        if( !foot )
-            continue;
+        const FOOTPRINT* foot = part->second;
 
         double reach = 0;
 
@@ -1079,6 +1332,142 @@ bool FieldShapes( const FIELD_DEF& aDef, FIELD_SHAPES& aOut, wxString* aWhy, con
         s.inner = reach + via + clearance;
     }
 
+    return true;
+}
+
+
+bool FieldMigrate( FIELD_DEF& aDef, const BOARD* aBoard )
+{
+    if( !aDef.HasOldParts() || !aBoard )
+        return false;
+
+    // Snapped points where their parts are now (as the old saves had them follow), once
+    for( FIELD_SHAPE& shape : aDef.m_shapes )
+    {
+        for( const auto& [index, snap] : shape.m_oldSnaps )
+        {
+            if( index < 0 || index >= (int) shape.m_points.size() )
+                continue;
+
+            if( const FOOTPRINT* foot = FieldSnapFootprint( aBoard, snap ) )
+                shape.m_points[index] = FieldSnapPoint( foot, snap );
+        }
+    }
+
+    aDef.Tidy();
+
+    // The signal nets, as the scene finds them (the old rule took signals only)
+    std::set<wxString> signals;
+    {
+        FIELD_DEF bare = aDef;
+
+        for( FIELD_SHAPE& shape : bare.m_shapes )
+        {
+            shape.m_oldBand = false;
+            shape.m_bandNets.clear();
+            shape.m_peels.clear();
+        }
+
+        FIELD_SCENE scene;
+        FieldBuildScene( aBoard, bare, {}, scene );
+        signals.insert( scene.m_signals.begin(), scene.m_signals.end() );
+    }
+
+    auto partNets = []( const FOOTPRINT* aFoot )
+                    {
+                        std::set<wxString> nets;
+
+                        for( const PAD* pad : aFoot->Pads() )
+                        {
+                            if( pad->GetNetCode() > 0 )
+                                nets.insert( pad->GetNetname() );
+                        }
+
+                        return nets;
+                    };
+
+    // The old rule, once: a band's nets were the signal nets its hub's part shares with the
+    // part its tail ends on, and a peel's part's nets the hub's part shares (all, or those the
+    // peel named)
+    for( FIELD_SHAPE& shape : aDef.m_shapes )
+    {
+        const int        hub = shape.IsTail() ? aDef.Find( shape.m_from ) : -1;
+        const auto       endSnap = shape.m_points.size() >= 2
+                                           ? shape.m_oldSnaps.find( (int) shape.m_points.size() - 1 )
+                                           : shape.m_oldSnaps.end();
+        const FOOTPRINT* hubFoot = hub >= 0 && !aDef.m_shapes[hub].m_oldSnaps.empty()
+                                           ? FieldSnapFootprint( aBoard,
+                                                     aDef.m_shapes[hub].m_oldSnaps.begin()->second )
+                                           : nullptr;
+        const FOOTPRINT* endFoot = endSnap != shape.m_oldSnaps.end()
+                                           ? FieldSnapFootprint( aBoard, endSnap->second )
+                                           : nullptr;
+
+        if( shape.m_oldBand && shape.m_bandNets.empty() && hubFoot && endFoot )
+        {
+            const std::set<wxString> hubNets = partNets( hubFoot );
+            std::set<wxString>       seen;
+
+            for( const PAD* pad : endFoot->Pads() )
+            {
+                const wxString net = pad->GetNetname();
+
+                if( pad->GetNetCode() > 0 && hubNets.count( net ) && signals.count( net )
+                    && seen.insert( net ).second )
+                {
+                    shape.m_bandNets.push_back( net );
+                }
+            }
+
+            for( FIELD_PEEL& peel : shape.m_peels )
+            {
+                if( peel.m_oldReference.IsEmpty() && peel.m_oldFootprint == niluuid )
+                    continue;
+
+                FIELD_SNAP named;
+                named.m_footprint = peel.m_oldFootprint;
+                named.m_reference = peel.m_oldReference;
+
+                const FOOTPRINT*         part = FieldSnapFootprint( aBoard, named );
+                const std::set<wxString> only( peel.m_nets.begin(), peel.m_nets.end() );
+
+                peel.m_nets.clear();
+
+                if( !part || part == endFoot )
+                    continue;
+
+                for( const PAD* pad : part->Pads() )
+                {
+                    const wxString net = pad->GetNetname();
+
+                    if( pad->GetNetCode() <= 0 || !hubNets.count( net ) || !signals.count( net )
+                        || seen.count( net ) || ( !only.empty() && !only.count( net ) ) )
+                    {
+                        continue;
+                    }
+
+                    seen.insert( net );
+                    shape.m_bandNets.push_back( net );
+                    peel.m_nets.push_back( net );
+                }
+            }
+        }
+    }
+
+    // The parts let go
+    for( FIELD_SHAPE& shape : aDef.m_shapes )
+    {
+        shape.m_oldSnaps.clear();
+        shape.m_oldBand = false;
+
+        for( FIELD_PEEL& peel : shape.m_peels )
+        {
+            peel.m_oldFootprint = niluuid;
+            peel.m_oldReference.clear();
+        }
+    }
+
+    aDef.Tidy();
     return true;
 }
 

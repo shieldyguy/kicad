@@ -88,14 +88,28 @@ struct FIELD_SCENE;
 
 /**
  * What the planner plans on for aDef (lengths from its settings).  False (aWhy) when nothing
- * complete is drawn.  With aBoard and aScene (its rules and signal nets): a band's nets are
- * the signal nets its hub's part shares with the part it ends on, in their order across that
- * part's pads; its stroke stops short of the part (room for the fan); and a hub with a banded
- * tail and no inner zone of its own gets one from its part (its pads' reach, a via and a
- * clearance beyond).
+ * complete is drawn.  A band's nets are those named on its stroke (with aScene, its signal nets
+ * among them: a ground or rail named is left off).  With aBoard, where each net ends is read from
+ * its pads: its pin at the hub is its pad nearest the hub; the part the band ends on (its fan)
+ * is, of the parts holding a riding net's other pads, those under the stroke's end or within
+ * 5 mm of it, the one with the most of the band's nets; a peeled net leaves for its pad nearest
+ * the band.  The nets go in their order across the end part's pads as the band arrives; its
+ * stroke stops short of that part (room for the fan); and a hub with a banded tail and no inner
+ * zone of its own gets one from the part most of the band's hub pins are on (its pads' reach, a
+ * via and a clearance beyond).
  */
 bool FieldShapes( const FIELD_DEF& aDef, FIELD_SHAPES& aOut, wxString* aWhy = nullptr,
                   const BOARD* aBoard = nullptr, const FIELD_SCENE* aScene = nullptr );
+
+
+/**
+ * An old save's parts converted, once (FIELD_DEF::HasOldParts()): snapped points moved to where
+ * their parts are now, a band's nets named by the old rule (the signal nets the hub's part
+ * shares with the part the tail ended on, and a peel's part's nets the hub's part shares), a
+ * peel's part turned into its nets; then the parts are let go.  False when there was nothing to
+ * convert (or no board).
+ */
+bool FieldMigrate( FIELD_DEF& aDef, const BOARD* aBoard );
 
 
 /// The board as the planner sees it, and what was decided on the way.

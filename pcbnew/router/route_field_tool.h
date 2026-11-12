@@ -31,6 +31,7 @@
 class FIELD_OVERLAY;
 class FIELD_PROJECT_SETTINGS;
 class FIELD_WORKER;
+class PAD;
 class PCB_EDIT_FRAME;
 class PCB_ROUTE_FIELD;
 struct FIELD_RESULT;
@@ -39,12 +40,11 @@ struct FIELD_RESULT;
 /**
  * Route Field: the person draws the field on the board and the board routes from it.
  *
- * Gestures on the canvas: with the hub (C), each click on a part or on empty space drops
- * another hub (on a part it snaps to it and follows it); with the pen (I), each stroke is
- * another one: clicks add points (the corners round themselves), a double-click or Enter ends
- * the stroke, an end clicked on a part snaps to it.  A stroke started on a hub's handle is its
- * tail; a tail ending on a part is a band (J toggles it).  S turns the selected stroke's free
- * ends round or open.  A click on a shape selects it (its settings show in the pane); dragging
+ * Gestures on the canvas: with the hub (C), each click drops another hub; with the pen (I),
+ * each stroke is another one: clicks add points (the corners round themselves), a double-click
+ * or Enter ends the stroke.  Shapes do not belong to parts: a part moved leaves them where they
+ * are.  A stroke started on a hub's handle is its tail.  S turns the selected stroke's free ends
+ * round or open.  A click on a shape selects it (its settings show in the pane); dragging
  * a handle moves it, dragging a stroke moves the stroke; Delete removes the handle under the
  * cursor, else the selected shape; Esc ends a stroke being drawn, then lets go of the
  * selection, then leaves.  Enter (or Route in the pane) plans and commits: the field and its
@@ -60,9 +60,18 @@ struct FIELD_RESULT;
  * committed, and only after the self-check (fp::copper_joins) has counted what its copper
  * really joins.
  *
- * Peels: with a band selected, J with the cursor on a part beside the band peels the band's
- * nets that end on that part off the band on the way (J there again takes the peel away); J
- * anywhere else toggles the band.
+ * Bands: a tail's band carries the nets named for it.  The tool keeps the board's selection
+ * as it was when the tool started (the nets of its pads, tracks, vias, zones and footprints'
+ * pads, and the nets highlighted, as the net inspector highlights the nets picked in it): its
+ * clicks draw, so pads cannot be selected while it runs.  With a tail selected:
+ *  - J with the cursor on a pad: that pad's net onto the band, or off it if it was on (a band
+ *    left with no nets is gone);
+ *  - else J: the band's nets become the kept selection's (replacing any it had), and the kept
+ *    selection is used up;
+ *  - else J on a band: the band is gone;
+ *  - else the pane says to select the nets' pads first.
+ * Peels: with a band selected, Shift+J with the cursor on a pad of one of its nets: that net
+ * leaves the band on the way (for its pad nearest the band), or rides it again.
  *
  * One field per board: Route Field on a board that has one edits it.  A new field starts from
  * the settings the project kept (FIELD_PROJECT_SETTINGS).
@@ -120,6 +129,15 @@ private:
 
     PCB_EDIT_FRAME* editFrame() const;
 
+    /// The nets of the board's selection and of the highlighted nets, in the order met.
+    std::vector<wxString> selectedNets();
+
+    /// The pad under aPos with a net, or null.
+    const PAD* padAt( const VECTOR2I& aPos ) const;
+
+    /// J (aShift: Shift+J) with the cursor at aPos.
+    void bandKey( const VECTOR2I& aPos, bool aShift );
+
     FIELD_DEF                          m_def;
     FIELD_EDITOR                       m_editor;
     int                                m_tool = 0;   ///< 0 hub, 1 pen.
@@ -137,6 +155,11 @@ private:
     std::vector<KIID>                  m_hidden;     ///< The copper hidden while editing.
     std::shared_ptr<int>               m_alive;      ///< Guards the worker's calls back.
     bool                               m_running = false;
+
+    std::vector<wxString>              m_picked;     ///< The nets selected when the tool
+                                                     ///< started (J makes a band of them).
+    wxString                           m_note;       ///< A word for the pane, until the next
+                                                     ///< change.
 
     std::unique_ptr<FIELD_PROJECT_SETTINGS> m_projectSettings;
 };

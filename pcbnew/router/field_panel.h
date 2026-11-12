@@ -153,7 +153,7 @@ private:
     wxStaticText*             m_shapeLabel = nullptr;
     wxCheckBox*               m_roundStart = nullptr;
     wxCheckBox*               m_roundEnd = nullptr;
-    wxCheckBox*               m_band = nullptr;
+    wxStaticText*             m_band = nullptr;     ///< The band's nets by name.
     std::vector<SHAPE_LENGTH> m_shapeLengths;
     bool                      m_shapeShown = false;
     bool                      m_syncing = false;

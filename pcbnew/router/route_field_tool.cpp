@@ -20,6 +20,7 @@
 #include "route_field_tool.h"
 
 #include <cctype>
+#include <set>
 
 #include <board.h>
 #include <board_commit.h>
@@ -31,7 +32,9 @@
 #include <project/project_file.h>
 #include <tool/actions.h>
 #include <tool/tool_manager.h>
+#include <netinfo.h>
 #include <tools/pcb_actions.h>
+#include <tools/pcb_selection_tool.h>
 #include <view/view.h>
 #include <view/view_controls.h>
 #include <widgets/wx_infobar.h>
@@ -108,6 +111,134 @@ PCB_EDIT_FRAME* ROUTE_FIELD_TOOL::editFrame() const
 }
 
 
+std::vector<wxString> ROUTE_FIELD_TOOL::selectedNets()
+{
+    std::vector<wxString> nets;
+    std::set<int>         seen;
+
+    auto take = [&]( const BOARD_CONNECTED_ITEM* aItem )
+                {
+                    if( aItem && aItem->GetNetCode() > 0 && seen.insert( aItem->GetNetCode() ).second )
+                        nets.push_back( aItem->GetNetname() );
+                };
+
+    if( PCB_SELECTION_TOOL* selTool = m_toolMgr->GetTool<PCB_SELECTION_TOOL>() )
+    {
+        for( EDA_ITEM* item : selTool->GetSelection() )
+        {
+            if( item->Type() == PCB_FOOTPRINT_T )
+            {
+                for( const PAD* pad : static_cast<FOOTPRINT*>( item )->Pads() )
+                    take( pad );
+            }
+            else if( BOARD_CONNECTED_ITEM* bci = dynamic_cast<BOARD_CONNECTED_ITEM*>( item ) )
+            {
+                take( bci );
+            }
+        }
+    }
+
+    // The nets highlighted (the net inspector highlights the nets picked in it)
+    if( KIGFX::RENDER_SETTINGS* rs = view()->GetPainter()->GetSettings();
+        rs && rs->IsHighlightEnabled() )
+    {
+        for( int code : rs->GetHighlightNetCodes() )
+        {
+            const NETINFO_ITEM* net = board()->FindNet( code );
+
+            if( code > 0 && net && seen.insert( code ).second )
+                nets.push_back( net->GetNetname() );
+        }
+    }
+
+    return nets;
+}
+
+
+const PAD* ROUTE_FIELD_TOOL::padAt( const VECTOR2I& aPos ) const
+{
+    for( const FOOTPRINT* foot : board()->Footprints() )
+    {
+        for( const PAD* pad : foot->Pads() )
+        {
+            if( pad->GetNetCode() > 0 && pad->HitTest( aPos ) )
+                return pad;
+        }
+    }
+
+    return nullptr;
+}
+
+
+void ROUTE_FIELD_TOOL::bandKey( const VECTOR2I& aPos, bool aShift )
+{
+    const int  sel = m_editor.Selected();
+    const PAD* pad = padAt( aPos );
+
+    m_note.clear();
+
+    if( sel < 0 || sel >= (int) m_def.m_shapes.size() || !m_def.m_shapes[sel].CanBand() )
+    {
+        m_note = _( "A band is on a tail: select a stroke started on a hub's handle, then J." );
+        updatePanel();
+        return;
+    }
+
+    const FIELD_SHAPE& shape = m_def.m_shapes[sel];
+
+    if( aShift )
+    {
+        // A peel: the band's net under the cursor leaves the band on the way, or rides again
+        if( !pad || !shape.IsBand() || !shape.HasBandNet( pad->GetNetname() ) )
+        {
+            m_note = _( "Shift+J on a pad of one of the band's nets peels that net off the "
+                        "band." );
+            updatePanel();
+            return;
+        }
+
+        const wxString net = pad->GetNetname();
+
+        m_editor.TogglePeelNet( sel, net );
+        m_note = wxString::Format( m_def.m_shapes[sel].IsPeeled( net )
+                                           ? _( "%s leaves the band on the way." )
+                                           : _( "%s rides the band to its end." ),
+                                   net );
+    }
+    else if( pad )
+    {
+        // The pad's net onto the band or off it
+        const wxString net = pad->GetNetname();
+        const bool     was = shape.HasBandNet( net );
+
+        m_editor.ToggleBandNet( sel, net );
+        m_note = wxString::Format( was ? _( "%s off the band." ) : _( "%s on the band." ), net );
+    }
+    else if( !m_picked.empty() )
+    {
+        // The nets selected when the tool started: the band's, used up
+        m_editor.SetBand( sel, m_picked );
+        m_note = wxString::Format( _( "A band of the %d nets selected." ),
+                                   (int) m_def.m_shapes[sel].m_bandNets.size() );
+        m_picked.clear();
+    }
+    else if( shape.IsBand() )
+    {
+        m_editor.SetBand( sel, {} );
+        m_note = _( "No band now." );
+    }
+    else
+    {
+        m_note = _( "Select the nets' pads first (before Route Field), or J on a pad to add its "
+                    "net." );
+        updatePanel();
+        return;
+    }
+
+    shapeChanged();
+}
+
+
 PCB_ROUTE_FIELD* ROUTE_FIELD_TOOL::boardField() const
 {
     for( PCB_GENERATOR* gen : board()->Generators() )
@@ -164,7 +295,8 @@ void ROUTE_FIELD_TOOL::sceneChanged()
     PCB_ROUTE_FIELD* field = boardField();
     auto             scene = std::make_shared<FIELD_SCENE>();
 
-    m_def.FollowSnaps( board() );
+    // An old save's parts, converted once
+    FieldMigrate( m_def, board() );
 
     FieldBuildScene( board(), m_def, field ? field->CopperIds() : std::set<KIID>(), *scene );
     m_scene = scene;
@@ -348,7 +480,6 @@ void ROUTE_FIELD_TOOL::updateOverlay()
 
             FIELD_OVERLAY::HANDLE h;
             h.m_pos = shape.m_points[i];
-            h.m_snapped = shape.m_snaps.count( i ) > 0;
             h.m_hover = m_hover && m_hover->first == s && m_hover->second == i;
             h.m_selected = selected;
             h.m_hub = shape.IsHub();
@@ -456,17 +587,20 @@ void ROUTE_FIELD_TOOL::updatePanel()
         return;
 
     wxString status;
-    wxString keys = wxString::Format( _( "Hub %c, pen %c; S round or open ends, J band (J on a "
-                                         "part beside a band: a peel)." ),
+    wxString keys = wxString::Format( _( "Hub %c, pen %c; S round or open ends; J: a band of the "
+                                         "nets selected, J on a pad its net on or off the band, "
+                                         "Shift+J on a pad a peel." ),
                                       KEY_HUB, KEY_PEN );
 
-    if( m_scene && !m_scene->m_why.IsEmpty() )
+    if( !m_note.IsEmpty() )
+        status = m_note;
+    else if( m_scene && !m_scene->m_why.IsEmpty() )
         status = m_scene->m_why;
     else if( m_editor.Drawing() )
         status = _( "Click points; double-click or Enter ends the stroke (on a hub's handle it "
-                    "becomes its tail; on a part it follows that part).  Esc ends it." );
+                    "becomes its tail).  Esc ends it." );
     else if( !m_def.Planned() )
-        status = ( m_tool == 0 ? _( "Click a part or empty space to drop a hub." )
+        status = ( m_tool == 0 ? _( "Click to drop a hub." )
                                : _( "Click points for a stroke (start on a hub's handle for a "
                                     "tail); double-click or Enter ends it." ) )
                  + wxS( "  " ) + keys;
@@ -505,18 +639,9 @@ void ROUTE_FIELD_TOOL::showShape()
     const FIELD_SHAPE& shape = m_def.m_shapes[k];
     wxString           words;
 
-    auto partOf = [&]( const FIELD_SNAP& aSnap )
-                  {
-                      const FOOTPRINT* foot = FieldSnapFootprint( board(), aSnap );
-                      return foot ? foot->GetReference() : aSnap.m_reference;
-                  };
-
     if( shape.IsHub() )
     {
-        words = shape.m_snaps.empty()
-                        ? wxString::Format( _( "Hub %s" ), shape.m_id )
-                        : wxString::Format( _( "Hub %s on %s" ), shape.m_id,
-                                            partOf( shape.m_snaps.begin()->second ) );
+        words = wxString::Format( _( "Hub %s" ), shape.m_id );
     }
     else
     {
@@ -524,38 +649,23 @@ void ROUTE_FIELD_TOOL::showShape()
                                                    shape.m_from )
                                : wxString::Format( _( "Stroke %s" ), shape.m_id );
 
-        if( const FIELD_SNAP* end = shape.EndSnap() )
-            words += wxString::Format( _( ", ending on %s" ), partOf( *end ) );
-
         words += wxString::Format( _( "; %s start, %s end" ),
                                    shape.IsTail() || shape.m_roundStart ? _( "round" ) : _( "open" ),
                                    shape.m_roundEnd ? _( "round" ) : _( "open" ) );
 
-        if( shape.m_band )
+        if( shape.IsBand() )
         {
-            int nets = 0;
-
-            for( const fp::BandReport& b : m_families.m_bands )
-            {
-                if( b.band == std::string( shape.m_id.ToUTF8() ) )
-                    nets = b.lanes;
-            }
-
-            words += wxString::Format( _( "; a band of %d nets" ), nets );
-
-            for( const FIELD_PEEL& peel : shape.m_peels )
-            {
-                const FOOTPRINT* part = FieldPeelFootprint( board(), peel );
-                words += wxString::Format( _( "; peels to %s" ),
-                                           part ? part->GetReference() : peel.m_reference );
-            }
-
-            if( shape.m_peels.empty() )
-                words += _( "; J on a part beside it peels its nets there" );
+            words += _( "; J replaces its nets with those selected, J on a pad adds or removes "
+                        "its net, Shift+J on a pad peels it" );
         }
         else if( shape.CanBand() )
         {
-            words += _( "; J makes it a band" );
+            words += m_picked.empty()
+                             ? _( "; select the nets' pads before Route Field, then J makes it a "
+                                  "band (or J on a pad)" )
+                             : wxString::Format( _( "; J makes it a band of the %d nets "
+                                                    "selected" ),
+                                                 (int) m_picked.size() );
         }
     }
 
@@ -797,6 +907,11 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
 
     m_running = true;
     m_alive = std::make_shared<int>( 0 );
+
+    // The selection as it is now: the nets a band can be made of (the tool's clicks draw, so
+    // nothing is selected while it runs)
+    m_picked = selectedNets();
+    m_note.clear();
     m_toolMgr->RunAction( ACTIONS::selectionClear );
 
     TOOL_EVENT         originalEvent = PCB_ACTIONS::routeField.MakeEvent();
@@ -813,6 +928,7 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
     if( aField )
     {
         m_def = aField->Def();
+        FieldMigrate( m_def, board() );
     }
     else if( m_def.m_shapes.empty() )
     {
@@ -849,8 +965,6 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
     connectPanel();
     sceneChanged();
 
-    auto footprintAt = [&]( const VECTOR2I& aPos ) { return FieldFootprintAt( board(), aPos ); };
-
     auto reach = [&]() { return KiROUND( view()->ToWorld( 8.0 ) ); };
 
     auto handleAt = [&]( const VECTOR2I& aPos ) { return m_editor.HitHandle( aPos, reach() ); };
@@ -869,7 +983,8 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
     auto finishPen =
             [&]( const VECTOR2I& aAt )
             {
-                m_editor.PenFinish( footprintAt( aAt ) );
+                (void) aAt;
+                m_editor.PenFinish();
                 shapeChanged();
             };
 
@@ -946,6 +1061,8 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
         }
         else if( evt->IsDrag( BUT_LEFT ) && !m_editor.Drawing() )
         {
+            m_note.clear();
+
             const VECTOR2I                     origin( evt->DragOrigin() );
             std::optional<std::pair<int, int>> grab = handleAt( origin );
             const int whole = grab ? -1 : m_editor.HitShape( origin, reach() );
@@ -978,7 +1095,7 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
                 else if( drag->IsMouseUp( BUT_LEFT ) )
                 {
                     if( grab )
-                        m_editor.MovePoint( grab->first, grab->second, at, footprintAt( at ), true );
+                        m_editor.MovePoint( grab->first, grab->second, at, true );
                     else
                         m_editor.MoveShape( whole, at - last );
 
@@ -987,7 +1104,7 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
                 else if( drag->IsDrag( BUT_LEFT ) || drag->IsMotion() )
                 {
                     if( grab )
-                        m_editor.MovePoint( grab->first, grab->second, at, nullptr, false );
+                        m_editor.MovePoint( grab->first, grab->second, at, false );
                     else
                         m_editor.MoveShape( whole, at - last );
 
@@ -1017,9 +1134,11 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
         }
         else if( evt->IsClick( BUT_LEFT ) )
         {
+            m_note.clear();
+
             if( m_editor.Drawing() )
             {
-                m_editor.PenClick( pos, nullptr );
+                m_editor.PenClick( pos );
                 shapeChanged( false );
                 continue;
             }
@@ -1035,13 +1154,13 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
 
             if( m_tool == 0 )
             {
-                m_editor.DropHub( pos, footprintAt( pos ) );
+                m_editor.DropHub( pos );
                 shapeChanged();
             }
             else
             {
-                // The first click on a part snaps that end to it; on a hub's handle a tail
-                m_editor.PenClick( pos, footprintAt( pos ) );
+                // The first click on a hub's handle starts a tail
+                m_editor.PenClick( pos );
                 m_editor.PenHover( pos );
                 shapeChanged( false );
             }
@@ -1108,36 +1227,7 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
             }
             else if( key == KEY_BAND || key == std::tolower( KEY_BAND ) )
             {
-                // On a part beside the selected band: a peel to that part on or off
-                const int        sel = m_editor.Selected();
-                const FOOTPRINT* part = footprintAt( pos );
-
-                if( part && sel >= 0 && sel < (int) m_def.m_shapes.size()
-                    && m_def.m_shapes[sel].m_band
-                    && m_editor.TogglePeel( sel, part ) )
-                {
-                    const FIELD_SHAPE& band = m_def.m_shapes[sel];
-                    bool               on = false;
-
-                    for( const FIELD_PEEL& peel : band.m_peels )
-                        on |= peel.m_footprint == part->m_Uuid;
-
-                    frame()->ShowInfoBarMsg( wxString::Format( on ? _( "Band %s: its nets that "
-                                                                       "end on %s peel off "
-                                                                       "there." )
-                                                                  : _( "Band %s: no peel to %s "
-                                                                       "now." ),
-                                                               band.m_id,
-                                                               part->GetReference() ),
-                                             true );
-                    shapeChanged();
-                }
-                else if( m_editor.ToggleBand( m_editor.Selected() ) )
-                    shapeChanged();
-                else
-                    frame()->ShowInfoBarMsg( _( "A band needs a tail (a stroke started on a "
-                                                "hub's handle) that ends on a part." ),
-                                             true );
+                bandKey( pos, evt->Modifier( MD_SHIFT ) != 0 );
             }
             else if( key == WXK_RETURN || key == WXK_NUMPAD_ENTER )
             {
@@ -1164,7 +1254,7 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
     // Leaving: a stroke being drawn ends, the copper shows again, the overlay and pane go,
     // the worker stops (a plan in progress finishes first)
     if( m_editor.Drawing() )
-        m_editor.PenFinish( nullptr );
+        m_editor.PenFinish();
 
     m_running = false;
     m_alive.reset();

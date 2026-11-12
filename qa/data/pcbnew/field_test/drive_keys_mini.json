@@ -1,5 +1,5 @@
 // Keys Mini (copied from braid-experiments/field-playground/keys-mini): a hub on U1 (the MCU),
-// an S tail out of it to J4 with its band of 18 nets, gathered from rings round U1 and fanned
+// an S tail out of it to J4 with its band of 18 nets (named: the nets U1 shares with J4), gathered from rings round U1 and fanned
 // into J4.  The core gets 32 of 32 signal and 9 of 9 rail from its pattern (core a87ab89); the
 // same drawn through the tool's gestures and planned through the KiCad scene.
 {
@@ -54,7 +54,9 @@
     "ring_pitch": 2.0,
     "peel": 6.0,
     "approach": 1.0,
-    "fan": 18
+    "fan": 18,
+    "band": ["/BR4", "/SCAN0", "/MK4", "/SCAN1", "/BR5", "/SCAN2", "/MK5", "/SCAN3", "/BR6",
+             "/SCAN4", "/MK6", "/SCAN5", "/BR7", "/SCAN6", "/MK7", "/SCAN7", "/BR8", "/MK8"]
    }
   },
   {

@@ -42,6 +42,7 @@
 #include <pcbnew_utils/board_file_utils.h>
 #include <pcbnew_utils/board_test_utils.h>
 #include <settings/settings_manager.h>
+#include <trigo.h>
 #include <zone.h>
 
 #include <generators/pcb_route_field.h>
@@ -58,6 +59,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -219,6 +221,9 @@ private:
             {
                 m_field = field;
                 m_def = field->Def();
+
+                // An old save's parts, converted once (as the tool and a replan do)
+                FieldMigrate( m_def, m_board.get() );
             }
         }
 
@@ -284,7 +289,30 @@ private:
                 }
             }
             else if( key == "fan" ) aShape.m_fan = value.get<double>();
-            else if( key == "band" ) aShape.m_band = value.get<bool>();
+            else if( key == "band" )
+            {
+                // The band's nets by name (an empty list: no band)
+                aShape.m_bandNets.clear();
+
+                for( const json& n : value )
+                    aShape.m_bandNets.push_back( wxString::FromUTF8( n.get<std::string>() ) );
+            }
+            else if( key == "peels" )
+            {
+                // [{"nets": [...], "approach": 0.6}, ...]
+                aShape.m_peels.clear();
+
+                for( const json& pj : value )
+                {
+                    FIELD_PEEL peel;
+                    peel.m_approach = pj.value( "approach", peel.m_approach );
+
+                    for( const json& n : pj.value( "nets", json::array() ) )
+                        peel.m_nets.push_back( wxString::FromUTF8( n.get<std::string>() ) );
+
+                    aShape.m_peels.push_back( peel );
+                }
+            }
             else if( key == "bend" ) aShape.m_bend = value.get<double>();
             else if( key == "inner" ) aShape.m_inner = value.get<double>();
             else if( key == "band_pitch" ) aShape.m_bandPitch = value.get<double>();
@@ -331,40 +359,34 @@ private:
                 if( !foot )
                     return fail( "no footprint " + arg.get<std::string>() );
 
-                editor.DropHub( foot->GetPosition(), foot );
+                // At the part's place (it stays there: shapes do not belong to parts)
+                editor.DropHub( foot->GetPosition() );
             }
             else
             {
-                const VECTOR2I at = jsonMm( arg );
-                editor.DropHub( at, nullptr );
+                editor.DropHub( jsonMm( arg ) );
             }
 
             const FIELD_SHAPE& hub = m_def.m_shapes.back();
 
             r["id"] = utf8( hub.m_id );
             r["at"] = mmPoint( hub.m_points.front() );
-            r["snapped"] = !hub.m_snaps.empty();
             r["shapes"] = (int) m_def.m_shapes.size();
         }
         else if( key == "stroke" )
         {
-            // {"stroke": [[x,y], ...]} or {"stroke": {"points": [...], "round": ..., ...}}:
-            // clicked in order, Enter.  The first click on a hub's handle pulls a tail out of
-            // it; an end on a footprint snaps; a tail ending on a part has a band
+            // {"stroke": [[x,y], ...]} or {"stroke": {"points": [...], "round": ...,
+            // "band": ["NET", ...], ...}}: clicked in order, Enter.  The first click on a hub's
+            // handle pulls a tail out of it; a tail's band carries the nets named
             const json pts = arg.is_object() ? arg.value( "points", json::array() ) : arg;
 
             if( !pts.is_array() || pts.size() < 2 )
                 throw MALFORMED( "a stroke has two points or more" );
 
             for( size_t k = 0; k < pts.size(); k++ )
-            {
-                const VECTOR2I at = jsonMm( pts[k] );
-                editor.PenClick( at, k == 0 ? FieldFootprintAt( m_board.get(), at ) : nullptr );
-            }
+                editor.PenClick( jsonMm( pts[k] ) );
 
-            const VECTOR2I last = jsonMm( pts.back() );
-
-            if( !editor.PenFinish( FieldFootprintAt( m_board.get(), last ) ) )
+            if( !editor.PenFinish() )
                 return fail( "the stroke has fewer than two points" );
 
             FIELD_SHAPE& stroke = m_def.m_shapes[editor.Selected()];
@@ -375,15 +397,13 @@ private:
                 m_def.Tidy();
             }
 
-            json snaps = json::array();
-
-            for( const auto& [index, snap] : stroke.m_snaps )
-                snaps.push_back( { { "index", index }, { "ref", utf8( snap.m_reference ) } } );
-
             r["id"] = utf8( stroke.m_id );
-            r["snaps"] = snaps;
             r["tail_of"] = utf8( stroke.m_from );
-            r["band"] = stroke.m_band;
+            r["band"] = stroke.IsBand();
+            r["band_nets"] = json::array();
+
+            for( const wxString& net : stroke.m_bandNets )
+                r["band_nets"].push_back( utf8( net ) );
             r["shapes"] = (int) m_def.m_shapes.size();
         }
         else if( key == "shape" )
@@ -396,22 +416,39 @@ private:
 
             setShape( m_def.m_shapes[k], arg );
             m_def.Tidy();
-            r["band"] = m_def.m_shapes[k].m_band;
+            r["band"] = m_def.m_shapes[k].IsBand();
         }
         else if( key == "blend" )
         {
             m_def.m_blend = arg.get<double>();
         }
-        else if( key == "toggle_band" || key == "toggle_round" || key == "delete_shape" )
+        else if( key == "band" )
+        {
+            // {"id": "stroke1", "nets": [...]}: J with those nets' pads selected (an empty list:
+            // J with nothing selected on a band, the band gone)
+            const int k = m_def.Find( wxString::FromUTF8( arg.value( "id", std::string() ) ) );
+
+            if( k < 0 )
+                return fail( "no shape " + arg.value( "id", std::string() ) );
+
+            std::vector<wxString> nets;
+
+            for( const json& n : arg.value( "nets", json::array() ) )
+                nets.push_back( wxString::FromUTF8( n.get<std::string>() ) );
+
+            if( !editor.SetBand( k, nets ) )
+                return fail( "the shape cannot have a band" );
+
+            r["band"] = m_def.m_shapes[k].IsBand();
+        }
+        else if( key == "toggle_round" || key == "delete_shape" )
         {
             const int k = m_def.Find( wxString::FromUTF8( arg.get<std::string>() ) );
 
             if( k < 0 )
                 return fail( "no shape " + arg.get<std::string>() );
 
-            if( key == "toggle_band" && !editor.ToggleBand( k ) )
-                return fail( "the shape cannot have a band" );
-            else if( key == "toggle_round" && !editor.ToggleRound( k ) )
+            if( key == "toggle_round" && !editor.ToggleRound( k ) )
                 return fail( "a hub has no ends" );
             else if( key == "delete_shape" )
                 editor.DeleteShape( k );
@@ -432,51 +469,35 @@ private:
         {
             // [shape, index, x, y]
             const VECTOR2I at = fromMm( arg.at( 2 ).get<double>(), arg.at( 3 ).get<double>() );
-            editor.MovePoint( arg.at( 0 ).get<int>(), arg.at( 1 ).get<int>(), at,
-                              FieldFootprintAt( m_board.get(), at ) );
+            editor.MovePoint( arg.at( 0 ).get<int>(), arg.at( 1 ).get<int>(), at );
         }
         else if( key == "peel" )
         {
-            // ["stroke1", "P9"] or {"band": "stroke1", "part": "P9", "nets": [...],
-            // "approach": 0.6}: J on a part beside a selected band (on, or off again)
-            const json        a = arg.is_array() ? json( { { "band", arg.at( 0 ) },
-                                                           { "part", arg.at( 1 ) } } )
-                                                 : arg;
-            const std::string bandId = a.value( "band", std::string() );
-            const std::string ref = a.value( "part", std::string() );
+            // {"band": "stroke1", "nets": [...], "approach": 0.6}: Shift+J on a pad of each net
+            // named, with the band selected: that net peels off on the way (or rides again)
+            const std::string bandId = arg.value( "band", std::string() );
             const int         k = m_def.Find( wxString::FromUTF8( bandId ) );
-            FOOTPRINT*        part = m_board->FindFootprintByReference( wxString::FromUTF8( ref ) );
 
             if( k < 0 )
                 return fail( "no shape " + bandId );
 
-            if( !part )
-                return fail( "no footprint " + ref );
+            for( const json& n : arg.value( "nets", json::array() ) )
+            {
+                if( !editor.TogglePeelNet( k, wxString::FromUTF8( n.get<std::string>() ) ) )
+                    return fail( "no peel: " + bandId + " is not a band, or "
+                                 + n.get<std::string>() + " is not one of its nets" );
+            }
 
-            if( !editor.TogglePeel( k, part ) )
-                return fail( "no peel: " + bandId + " is not a band, or " + ref
-                             + " is its own part or its hub's" );
-
-            bool on = false;
+            int peeled = 0;
 
             for( FIELD_PEEL& peel : m_def.m_shapes[k].m_peels )
             {
-                if( peel.m_footprint != part->m_Uuid )
-                    continue;
-
-                on = true;
-
-                if( a.contains( "nets" ) )
-                {
-                    for( const json& n : a["nets"] )
-                        peel.m_nets.push_back( wxString::FromUTF8( n.get<std::string>() ) );
-                }
-
-                peel.m_approach = a.value( "approach", peel.m_approach );
+                peel.m_approach = arg.value( "approach", peel.m_approach );
+                peeled += (int) peel.m_nets.size();
             }
 
-            r["on"] = on;
-            r["peels"] = (int) m_def.m_shapes[k].m_peels.size();
+            r["on"] = peeled > 0;
+            r["peeled"] = peeled;
         }
         else if( key == "drag" )
         {
@@ -627,7 +648,6 @@ private:
 
         // The board as the planner sees it, built once for the drag (as the tool keeps it)
         FIELD_DEF def = m_def;
-        def.FollowSnaps( m_board.get() );
 
         auto scene = std::make_shared<FIELD_SCENE>();
 
@@ -654,8 +674,7 @@ private:
             else if( aArg.contains( "point" ) )
             {
                 const VECTOR2I at = jsonMm( path[k] );
-                editor.MovePoint( shape, index, at,
-                                  last ? FieldFootprintAt( m_board.get(), at ) : nullptr, last );
+                editor.MovePoint( shape, index, at, last );
             }
             else
             {
@@ -712,8 +731,6 @@ private:
     {
         const std::set<KIID> own = m_field ? m_field->CopperIds() : std::set<KIID>();
         FIELD_DEF            def = m_def;
-
-        def.FollowSnaps( m_board.get() );
 
         auto scene = std::make_shared<FIELD_SCENE>();
 
@@ -1250,7 +1267,8 @@ BOOST_AUTO_TEST_CASE( Job )
 
 /**
  * The checked-in example: a hub on U1 routes the small board completely, DRC clean with the
- * zones refilled; the field survives a save and load; moving U1 (the hub's part) plans again.
+ * zones refilled; the field survives a save and load; moving U1 plans again (the hub stays
+ * where it was put: shapes do not belong to parts).
  */
 BOOST_AUTO_TEST_CASE( Example )
 {
@@ -1280,7 +1298,7 @@ BOOST_AUTO_TEST_CASE( Example )
     BOOST_CHECK( reload["same_copper"].get<bool>() );
     BOOST_CHECK( !reload["needs_replan"].get<bool>() );
 
-    // U1 moved: the hub follows it and the field plans again, still complete
+    // U1 moved: the field plans again, still complete
     const json moved = drive.Step( 4 );
 
     BOOST_REQUIRE_EQUAL( moved["fields_checked"].size(), 1 );
@@ -1294,11 +1312,11 @@ BOOST_AUTO_TEST_CASE( Example )
     FOOTPRINT*         u1 = drive.Board()->FindFootprintByReference( wxS( "U1" ) );
 
     BOOST_REQUIRE( u1 );
-    BOOST_CHECK( hub.m_points.front() == u1->GetPosition() );
+    BOOST_CHECK( hub.m_points.front() == u1->GetPosition() - fromMm( 2, 1 ) );
 }
 
 
-/// A stroke from J1 to R1..R4: its ends snap to their parts; it routes completely.
+/// A stroke from J1 to R1..R4: it routes completely.
 BOOST_AUTO_TEST_CASE( Stroke )
 {
     FIELD_DRIVE drive;
@@ -1308,7 +1326,7 @@ BOOST_AUTO_TEST_CASE( Stroke )
     const json routed = drive.Step( 1 );
     const json drc = drive.Step( 2 );
 
-    BOOST_CHECK_EQUAL( drawn["snaps"].size(), 2 );
+    BOOST_CHECK_EQUAL( drawn["tail_of"].get<std::string>(), "" );
     BOOST_CHECK( routed["ok"].get<bool>() );
     BOOST_CHECK_EQUAL( routed["connections"].get<int>(), routed["needed"].get<int>() );
     BOOST_CHECK_EQUAL( drc["errors"].get<int>(), 0 );
@@ -1383,18 +1401,18 @@ BOOST_AUTO_TEST_CASE( EditorGestures )
     ed.SetReach( pcbIUScale.mmToIU( 0.5 ) );
 
     // Each hub is another one
-    ed.DropHub( fromMm( 10, 10 ), nullptr );
-    ed.DropHub( fromMm( 30, 10 ), nullptr );
+    ed.DropHub( fromMm( 10, 10 ) );
+    ed.DropHub( fromMm( 30, 10 ) );
     BOOST_REQUIRE_EQUAL( def.m_shapes.size(), 2 );
     BOOST_CHECK( def.m_shapes[0].m_kind == FIELD_SHAPE::KIND::HUB );
     BOOST_CHECK( def.m_shapes[0].m_id != def.m_shapes[1].m_id );
     BOOST_CHECK_EQUAL( ed.Selected(), 1 );
 
     // And each stroke
-    ed.PenClick( fromMm( 0, 0 ), nullptr );
-    ed.PenClick( fromMm( 0, 0 ), nullptr );   // a double-click's first half: nothing
-    ed.PenClick( fromMm( 10, 0 ), nullptr );
-    ed.PenClick( fromMm( 20, 5 ), nullptr );
+    ed.PenClick( fromMm( 0, 0 ) );
+    ed.PenClick( fromMm( 0, 0 ) );   // a double-click's first half: nothing
+    ed.PenClick( fromMm( 10, 0 ) );
+    ed.PenClick( fromMm( 20, 5 ) );
     BOOST_CHECK( ed.Drawing() );
     BOOST_CHECK( ed.PenFinish() );
     BOOST_REQUIRE_EQUAL( def.m_shapes.size(), 3 );
@@ -1410,7 +1428,7 @@ BOOST_AUTO_TEST_CASE( EditorGestures )
     // A click on the stroke's line finds it
     BOOST_CHECK_EQUAL( ed.HitShape( fromMm( 5, 0.2 ), pcbIUScale.mmToIU( 0.5 ) ), 2 );
 
-    ed.MovePoint( 2, 1, fromMm( 10, 3 ), nullptr );
+    ed.MovePoint( 2, 1, fromMm( 10, 3 ) );
     BOOST_CHECK( def.m_shapes[2].m_points[1] == fromMm( 10, 3 ) );
 
     // Round ends: a stroke's toggle, not a hub's
@@ -1421,22 +1439,38 @@ BOOST_AUTO_TEST_CASE( EditorGestures )
     BOOST_CHECK( !ed.ToggleRound( 0 ) );
 
     // A tail: a stroke started on a hub's handle; dragging the hub takes it along
-    ed.PenClick( fromMm( 10.2, 10.1 ), nullptr );
-    ed.PenClick( fromMm( 10, 25 ), nullptr );
+    ed.PenClick( fromMm( 10.2, 10.1 ) );
+    ed.PenClick( fromMm( 10, 25 ) );
     BOOST_CHECK( ed.PenFinish() );
     BOOST_REQUIRE_EQUAL( def.m_shapes.size(), 4 );
     BOOST_CHECK( def.m_shapes[3].IsTail() );
     BOOST_CHECK( def.m_shapes[3].m_from == def.m_shapes[0].m_id );
     BOOST_CHECK( def.m_shapes[3].m_points.front() == fromMm( 10, 10 ) );
-    BOOST_CHECK( !def.m_shapes[3].m_band );            // it ends on no part: no band
-    BOOST_CHECK( !ed.ToggleBand( 3 ) );
+    BOOST_CHECK( !def.m_shapes[3].IsBand() );         // no nets named: no band
 
-    ed.MovePoint( 0, 0, fromMm( 12, 11 ), nullptr, false );
+    // A band: its nets by name, each once; a free stroke has none
+    BOOST_CHECK( !ed.SetBand( 2, { wxS( "A" ) } ) );
+    BOOST_CHECK( ed.SetBand( 3, { wxS( "A" ), wxS( "B" ), wxS( "A" ) } ) );
+    BOOST_CHECK( def.m_shapes[3].IsBand() );
+    BOOST_CHECK( def.m_shapes[3].m_bandNets == std::vector<wxString>( { wxS( "A" ), wxS( "B" ) } ) );
+
+    // J on a pad: its net on, then off
+    BOOST_CHECK( ed.ToggleBandNet( 3, wxS( "C" ) ) );
+    BOOST_CHECK( ed.ToggleBandNet( 3, wxS( "A" ) ) );
+    BOOST_CHECK( def.m_shapes[3].m_bandNets == std::vector<wxString>( { wxS( "B" ), wxS( "C" ) } ) );
+
+    // Shift+J on a pad: a band net peels; not a net off the band
+    BOOST_CHECK( ed.TogglePeelNet( 3, wxS( "C" ) ) );
+    BOOST_CHECK( def.m_shapes[3].IsPeeled( wxS( "C" ) ) );
+    BOOST_CHECK( !ed.TogglePeelNet( 3, wxS( "Z" ) ) );
+    BOOST_CHECK( !ed.TogglePeelNet( 2, wxS( "C" ) ) );
+
+    ed.MovePoint( 0, 0, fromMm( 12, 11 ), false );
     BOOST_CHECK( def.m_shapes[3].m_points.front() == fromMm( 12, 11 ) );
 
     // A stroke whose last end is dropped on a hub becomes its tail, turned round
-    ed.PenClick( fromMm( 40, 30 ), nullptr );
-    ed.PenClick( fromMm( 30.1, 10.2 ), nullptr );
+    ed.PenClick( fromMm( 40, 30 ) );
+    ed.PenClick( fromMm( 30.1, 10.2 ) );
     BOOST_CHECK( ed.PenFinish() );
     BOOST_REQUIRE_EQUAL( def.m_shapes.size(), 5 );
     BOOST_CHECK( def.m_shapes[4].m_from == def.m_shapes[1].m_id );
@@ -1453,6 +1487,18 @@ BOOST_AUTO_TEST_CASE( EditorGestures )
     BOOST_CHECK_EQUAL( again.ToJson(), def.ToJson() );
     BOOST_CHECK( again == def );
 
+    // In the JSON a band is a plain list of names, a peel its nets; no part anywhere
+    const std::string text = def.ToJson();
+    BOOST_CHECK( text.find( R"("band":["B","C"])" ) != std::string::npos );
+    BOOST_CHECK( text.find( R"("peels":[{"approach":0.6,"nets":["C"]}])" ) != std::string::npos );
+    BOOST_CHECK( text.find( "snaps" ) == std::string::npos );
+    BOOST_CHECK( text.find( "\"fp\"" ) == std::string::npos );
+
+    // J with nothing selected on a band: no band, no peels
+    BOOST_CHECK( ed.SetBand( 3, {} ) );
+    BOOST_CHECK( !def.m_shapes[3].IsBand() );
+    BOOST_CHECK( def.m_shapes[3].m_peels.empty() );
+
     // Deleting a hub sets its tails free
     ed.DeleteShape( 0 );
     BOOST_REQUIRE_EQUAL( def.m_shapes.size(), 4 );
@@ -1465,7 +1511,7 @@ BOOST_AUTO_TEST_CASE( EditorGestures )
     BOOST_CHECK_EQUAL( def.m_shapes.size(), 3 );
 
     // A stroke of one click is dropped
-    ed.PenClick( fromMm( 0, 0 ), nullptr );
+    ed.PenClick( fromMm( 0, 0 ) );
     BOOST_CHECK( !ed.PenFinish() );
     BOOST_CHECK_EQUAL( def.m_shapes.size(), 3 );
 
@@ -1491,6 +1537,7 @@ BOOST_AUTO_TEST_CASE( LoadsVersionOne )
     BOOST_CHECK( def.m_shapes[0].IsHub() );
     BOOST_CHECK( !def.m_shapes[0].m_id.IsEmpty() );
     BOOST_CHECK( def.m_shapes[0].m_inner < 0 );
+    BOOST_CHECK( def.HasOldParts() );   // its snap, converted when there is a board
 
     // A lone hub plans as the chart it always did
     FIELD_SHAPES shapes;
@@ -1513,7 +1560,7 @@ BOOST_AUTO_TEST_CASE( WorkerLatestWins )
 
     FIELD_DEF    def;
     FIELD_EDITOR ed( def );
-    ed.DropHub( fromMm( 20, 15 ), nullptr );
+    ed.DropHub( fromMm( 20, 15 ) );
 
     auto scene = std::make_shared<FIELD_SCENE>();
     BOOST_REQUIRE( FieldBuildScene( board.get(), def, {}, *scene ) );
@@ -1561,13 +1608,13 @@ BOOST_AUTO_TEST_CASE( OverlayFamilies )
 
         if( std::string( kind ) == "hub" )
         {
-            ed.DropHub( fromMm( 20, 15 ), nullptr );
+            ed.DropHub( fromMm( 20, 15 ) );
         }
         else
         {
-            ed.PenClick( fromMm( 2, 25 ), nullptr );
-            ed.PenClick( fromMm( 20, 10 ), nullptr );
-            ed.PenClick( fromMm( 38, 20 ), nullptr );
+            ed.PenClick( fromMm( 2, 25 ) );
+            ed.PenClick( fromMm( 20, 10 ) );
+            ed.PenClick( fromMm( 38, 20 ) );
             BOOST_REQUIRE( ed.PenFinish() );
         }
 
@@ -1670,9 +1717,10 @@ BOOST_AUTO_TEST_CASE( Shapes )
 
 
 /**
- * A tail pulled out of U1's hub and ended on J1: a band of the nets U1 shares with J1, in
- * order; its order crossings are named net by net; DRC clean, what is planned is on the board,
- * saved and loaded the same.  The band toggled off, the field routes completely.
+ * A tail pulled out of U1's hub and ended by J1, its band the nets named (S1..S8, U1 to J1):
+ * the band ends on J1 (found from those nets' pads), in order; its order crossings are named
+ * net by net; DRC clean, what is planned is on the board, saved and loaded the same.  The band
+ * taken away (J with nothing selected), the field routes completely.
  */
 BOOST_AUTO_TEST_CASE( Band )
 {
@@ -1683,8 +1731,7 @@ BOOST_AUTO_TEST_CASE( Band )
 
     BOOST_CHECK_EQUAL( drawn["tail_of"].get<std::string>(), "hub1" );
     BOOST_CHECK( drawn["band"].get<bool>() );
-    BOOST_REQUIRE_EQUAL( drawn["snaps"].size(), 1 );
-    BOOST_CHECK_EQUAL( drawn["snaps"][0]["ref"].get<std::string>(), "J1" );
+    BOOST_CHECK_EQUAL( drawn["band_nets"].size(), 8 );
 
     const json routed = drive.Step( 2 );
 
@@ -1743,13 +1790,13 @@ BOOST_AUTO_TEST_CASE( FieldOverlayFamilies )
     FIELD_DEF    def;
     FIELD_EDITOR ed( def );
 
-    ed.DropHub( board->FindFootprintByReference( wxS( "U1" ) )->GetPosition(),
-                board->FindFootprintByReference( wxS( "U1" ) ) );
-    ed.DropHub( board->FindFootprintByReference( wxS( "C1" ) )->GetPosition(),
-                board->FindFootprintByReference( wxS( "C1" ) ) );
-    ed.PenClick( fromMm( 20, 15 ), nullptr );
-    ed.PenClick( fromMm( 5, 15 ), nullptr );
-    BOOST_REQUIRE( ed.PenFinish( board->FindFootprintByReference( wxS( "J1" ) ) ) );
+    ed.DropHub( board->FindFootprintByReference( wxS( "U1" ) )->GetPosition() );
+    ed.DropHub( board->FindFootprintByReference( wxS( "C1" ) )->GetPosition() );
+    ed.PenClick( fromMm( 20, 15 ) );
+    ed.PenClick( fromMm( 5, 15 ) );
+    BOOST_REQUIRE( ed.PenFinish() );
+    BOOST_REQUIRE( ed.SetBand( 2, { wxS( "S1" ), wxS( "S2" ), wxS( "S3" ), wxS( "S4" ),
+                                    wxS( "S5" ), wxS( "S6" ), wxS( "S7" ), wxS( "S8" ) } ) );
     def.m_blend = 2;
 
     // A short tail: the fan and the peel kept small, so the funnel fits on its first straight
@@ -1772,7 +1819,7 @@ BOOST_AUTO_TEST_CASE( FieldOverlayFamilies )
     BOOST_REQUIRE_EQUAL( f.m_bands.size(), 1 );
     BOOST_CHECK_EQUAL( f.m_bands[0].lanes, 8 );
 
-    // The band's nets: those U1 shares with J1, the rail and ground left out
+    // The band's nets: those named
     const fp::ShapeSpec& tail = scene->m_shapes.m_spec.shapes[2];
     BOOST_CHECK_EQUAL( tail.band.nets.size(), 8 );
 
@@ -1885,6 +1932,10 @@ static std::optional<fs::path> playground()
  * Keys Mini with a hub, an S tail, its band and gathers (32/32 since core ceb8eba; it was
  * 27/32).  Each DRC clean with the zones refilled, what is planned on the board as KiCad counts
  * it, saved and loaded the same.
+ *
+ * The playground's band jobs predate named band nets (their tail ended on a part and the band
+ * took the nets between the parts): they are run with their bands' nets named, the nets that
+ * rule gave (G474: U1's six to H1; Keys Mini: U1's eighteen to J4), from a copy of the job.
  */
 BOOST_AUTO_TEST_CASE( Playground )
 {
@@ -1909,13 +1960,41 @@ BOOST_AUTO_TEST_CASE( Playground )
                            { "g474_band", 48, 34 },
                            { "keys-mini_band", 32, 9 } };
 
+    const std::map<std::string, std::vector<std::string>> bandNets = {
+        { "g474_band", { "SWDIO", "SWCLK", "SWO", "NRST", "VCP_RX", "VCP_TX" } },
+        { "keys-mini_band", { "/BR4", "/SCAN0", "/MK4", "/SCAN1", "/BR5", "/SCAN2", "/MK5",
+                              "/SCAN3", "/BR6", "/SCAN4", "/MK6", "/SCAN5", "/BR7", "/SCAN6",
+                              "/MK7", "/SCAN7", "/BR8", "/MK8" } } };
+
     for( const CASE& c : cases )
     {
         BOOST_TEST_CONTEXT( c.job )
         {
+            const fs::path jobs = *dir / "jobs";
+            const fs::path out = tempOut( std::string( "pg_" ) + c.job );
+            fs::path       job = jobs / ( std::string( c.job ) + ".json" );
+
+            // A band job: a copy with its tail's nets named, its board where the job says
+            if( auto named = bandNets.find( c.job ); named != bandNets.end() )
+            {
+                json j = loadJobText( job );
+
+                j["board"] = resolve( j["board"].get<std::string>(), jobs ).string();
+                j.erase( "out_dir" );
+
+                for( json& step : j["steps"] )
+                {
+                    if( step.contains( "stroke" ) && step["stroke"].is_object() )
+                        step["stroke"]["band"] = named->second;
+                }
+
+                fs::create_directories( out );
+                job = out / "job.json";
+                std::ofstream( job ) << j.dump( 1 ) << "\n";
+            }
+
             FIELD_DRIVE drive;
-            BOOST_REQUIRE( drive.Run( *dir / "jobs" / ( std::string( c.job ) + ".json" ),
-                                      tempOut( std::string( "pg_" ) + c.job ) ) );
+            BOOST_REQUIRE( drive.Run( job, out ) );
 
             const json routed = stepOf( drive, "route" );
             const json drc = stepOf( drive, "drc" );
@@ -2017,8 +2096,7 @@ BOOST_AUTO_TEST_CASE( SelfCheck )
 
     FIELD_DEF    def;
     FIELD_EDITOR ed( def );
-    ed.DropHub( board->FindFootprintByReference( wxS( "U1" ) )->GetPosition(),
-                board->FindFootprintByReference( wxS( "U1" ) ) );
+    ed.DropHub( board->FindFootprintByReference( wxS( "U1" ) )->GetPosition() );
 
     auto scene = std::make_shared<FIELD_SCENE>();
     BOOST_REQUIRE( FieldBuildScene( board.get(), def, {}, *scene ) );
@@ -2107,10 +2185,10 @@ BOOST_AUTO_TEST_CASE( WarmDrag )
         }
     }
 
-    // The hub let go on C1 snaps to it again
+    // The hub let go stays where it was let go (shapes do not belong to parts)
     const FIELD_DEF& def = drive.Field()->Def();
     BOOST_REQUIRE_GE( def.m_shapes.size(), 2 );
-    BOOST_CHECK( !def.m_shapes[1].m_snaps.empty() );
+    BOOST_CHECK( def.m_shapes[1].m_points.front() == fromMm( 27, 24 ) );
     BOOST_CHECK_EQUAL( def.m_blend, 3.0 );
 
     const json routed = stepOf( drive, "route", 6 );
@@ -2176,10 +2254,11 @@ BOOST_AUTO_TEST_CASE( KeysMini )
 
 
 /**
- * The peel gather: J on P9 beside Keys Mini's band (P9 takes /MK8 and /BR8 off J4, as in the
- * core's keys_peel fixture) puts P9's nets on the band and peels them off on the way: 32 of 32
- * signal, as the core gets.  The peel is in the field's description and comes back from the
- * file the same; J on P9 again takes it away (and those nets are left out).
+ * The peel gather: on Keys Mini's band, P9 beside it takes /MK8 and /BR8 off J4 (as in the
+ * core's keys_peel fixture).  The band names J4's 16 nets and those two; Shift+J on their pads
+ * peels them off on the way (to P9, found from their pads): 32 of 32 signal, as the core gets.
+ * The peel is in the field's description and comes back from the file the same; Shift+J again
+ * stops the peel, and J with J4's 16 nets alone takes them off the band (and they are left out).
  */
 BOOST_AUTO_TEST_CASE( Peel )
 {
@@ -2205,7 +2284,7 @@ BOOST_AUTO_TEST_CASE( Peel )
     BOOST_CHECK( reload["same_copper"].get<bool>() );
     BOOST_CHECK( !reload["needs_replan"].get<bool>() );
 
-    // The second J: no peel any more, and the plan has none
+    // The peel stopped and the two nets off the band: the plan has no peel
     const json off = stepOf( drive, "peel", 5 );
     const json again = stepOf( drive, "route", 6 );
 
@@ -2219,8 +2298,12 @@ BOOST_AUTO_TEST_CASE( Peel )
 }
 
 
-/// A peel on a band: J beside it on, again off; not on a plain tail, nor on the band's own part
-/// or its hub's; kept in the description's JSON and read back the same.
+/**
+ * A peel on a band: Shift+J on a band net's pad on, again off; not on a plain tail, nor for a
+ * net off the band; kept in the description's JSON (the nets by name) and read back the same.
+ * In the planner's terms the peel goes to the part the net's pad nearest the band is on, and
+ * the band ends on J1, where its riding nets' other pads are.
+ */
 BOOST_AUTO_TEST_CASE( PeelGestures )
 {
     std::unique_ptr<BOARD> board = KI_TEST::ReadBoardFromFileOrStream(
@@ -2228,58 +2311,172 @@ BOOST_AUTO_TEST_CASE( PeelGestures )
     BOOST_REQUIRE( board );
 
     FOOTPRINT* u1 = board->FindFootprintByReference( wxS( "U1" ) );
-    FOOTPRINT* j1 = board->FindFootprintByReference( wxS( "J1" ) );
-    FOOTPRINT* c1 = board->FindFootprintByReference( wxS( "C1" ) );
-    BOOST_REQUIRE( u1 && j1 && c1 );
+    BOOST_REQUIRE( u1 );
 
     FIELD_DEF    def;
     FIELD_EDITOR ed( def );
 
-    ed.DropHub( u1->GetPosition(), u1 );
-    ed.PenClick( u1->GetPosition(), nullptr );
-    ed.PenClick( fromMm( 5, 15 ), nullptr );
-    BOOST_REQUIRE( ed.PenFinish( j1 ) );
-    BOOST_REQUIRE( def.m_shapes[1].m_band );
+    ed.DropHub( u1->GetPosition() );
+    ed.PenClick( u1->GetPosition() );
+    ed.PenClick( fromMm( 5, 15 ) );
+    BOOST_REQUIRE( ed.PenFinish() );
+    BOOST_REQUIRE( def.m_shapes[1].IsTail() );
+    BOOST_CHECK( !ed.TogglePeelNet( 1, wxS( "T1" ) ) );   // a plain tail
 
-    BOOST_CHECK( !ed.TogglePeel( 0, c1 ) );   // a hub
-    BOOST_CHECK( !ed.TogglePeel( 1, j1 ) );   // the band's own part
-    BOOST_CHECK( !ed.TogglePeel( 1, u1 ) );   // its hub's
-    BOOST_CHECK( ed.TogglePeel( 1, c1 ) );
+    // S1..S8 run U1 to J1; T1 runs U1 to R1, beside the band
+    BOOST_REQUIRE( ed.SetBand( 1, { wxS( "S1" ), wxS( "S2" ), wxS( "S3" ), wxS( "S4" ), wxS( "S5" ),
+                                    wxS( "S6" ), wxS( "S7" ), wxS( "S8" ), wxS( "T1" ) } ) );
+
+    BOOST_CHECK( !ed.TogglePeelNet( 0, wxS( "T1" ) ) );   // a hub
+    BOOST_CHECK( !ed.TogglePeelNet( 1, wxS( "T2" ) ) );   // not a band net
+    BOOST_CHECK( ed.TogglePeelNet( 1, wxS( "T1" ) ) );
     BOOST_REQUIRE_EQUAL( def.m_shapes[1].m_peels.size(), 1 );
-    BOOST_CHECK( def.m_shapes[1].m_peels[0].m_reference == wxS( "C1" ) );
-
-    def.m_shapes[1].m_peels[0].m_nets = { wxS( "S1" ), wxS( "S2" ) };
+    BOOST_CHECK( def.m_shapes[1].m_peels[0].m_nets == std::vector<wxString>( { wxS( "T1" ) } ) );
 
     FIELD_DEF again;
     BOOST_REQUIRE( again.FromJson( def.ToJson() ) );
     BOOST_CHECK( again == def );
     BOOST_CHECK( def.ToJson().find( "\"peels\"" ) != std::string::npos );
 
-    // In the planner's terms: a peel gather from the band to C1, its nets as given
+    // In the planner's terms: a fan into J1, a peel gather from the band to R1 with T1
     FIELD_SHAPES shapes;
     BOOST_REQUIRE( FieldShapes( def, shapes, nullptr, board.get() ) );
 
     int peels = 0;
+    int fans = 0;
 
     for( const fp::GatherSpec& g : shapes.m_spec.gathers )
     {
         if( g.peel )
         {
             peels++;
-            BOOST_CHECK_EQUAL( g.to, "C1" );
+            BOOST_CHECK_EQUAL( g.to, "R1" );
             BOOST_CHECK_EQUAL( g.from, utf8( def.m_shapes[1].m_id ) );
-            BOOST_CHECK_EQUAL( g.nets.size(), 2 );
+            BOOST_CHECK( g.nets == std::vector<std::string>( { "T1" } ) );
+        }
+        else if( g.from == utf8( def.m_shapes[1].m_id ) )
+        {
+            fans++;
+            BOOST_CHECK_EQUAL( g.to, "J1" );
         }
     }
 
     BOOST_CHECK_EQUAL( peels, 1 );
+    BOOST_CHECK_EQUAL( fans, 1 );
+    BOOST_CHECK_EQUAL( shapes.m_spec.shapes[1].band.nets.size(), 9 );
 
-    BOOST_CHECK( ed.TogglePeel( 1, c1 ) );   // off again
+    BOOST_CHECK( ed.TogglePeelNet( 1, wxS( "T1" ) ) );   // off again
     BOOST_CHECK( def.m_shapes[1].m_peels.empty() );
 
-    // A plain tail has no peels
-    BOOST_CHECK( ed.ToggleBand( 1 ) );
-    BOOST_CHECK( !ed.TogglePeel( 1, c1 ) );
+    // T1 off the band takes nothing else with it; the band gone, no peels
+    BOOST_CHECK( ed.TogglePeelNet( 1, wxS( "T1" ) ) );
+    BOOST_CHECK( ed.ToggleBandNet( 1, wxS( "T1" ) ) );
+    BOOST_CHECK( def.m_shapes[1].m_peels.empty() );
+    BOOST_CHECK_EQUAL( def.m_shapes[1].m_bandNets.size(), 8 );
+    BOOST_CHECK( ed.SetBand( 1, {} ) );
+    BOOST_CHECK( !ed.TogglePeelNet( 1, wxS( "S1" ) ) );
+}
+
+
+/**
+ * A description saved before shapes stopped belonging to parts: a hub snapped to U1 and its
+ * tail ending on J1 with a band (true), and a peel to R1 by part.  It loads; with the board it
+ * is converted once by the old rule (the band's nets the signal nets U1 shares with J1, the
+ * peel's those U1 shares with R1) and the parts are let go: the save has no snaps and no parts,
+ * the band and the peel are lists of names, and the planner gets what the same field drawn in
+ * the new form gets.  The field's own save converts it too.
+ */
+BOOST_AUTO_TEST_CASE( MigratesOldSave )
+{
+    std::unique_ptr<BOARD> board = KI_TEST::ReadBoardFromFileOrStream(
+            ( dataDir() / "field_test.kicad_pcb" ).string() );
+    BOOST_REQUIRE( board );
+    board->BuildConnectivity();
+
+    FOOTPRINT* u1 = board->FindFootprintByReference( wxS( "U1" ) );
+    FOOTPRINT* j1 = board->FindFootprintByReference( wxS( "J1" ) );
+    BOOST_REQUIRE( u1 && j1 );
+
+    // The old save, as version 2 wrote it (the UUIDs are not this board's: found by reference)
+    const VECTOR2I end = fromMm( 5, 15 );
+    VECTOR2I       off = end - j1->GetPosition();
+    RotatePoint( off, -j1->GetOrientation() );
+
+    auto pt = []( const VECTOR2I& p ) { return json::array( { p.x, p.y } ); };
+
+    json old;
+    old["version"] = 2;
+    old["blend"] = 0;
+    old["shapes"] = json::array(
+            { { { "kind", "hub" }, { "id", "hub1" }, { "points", json::array( { pt( u1->GetPosition() ) } ) },
+                { "snaps", json::array( { { { "index", 0 }, { "fp", "00000000-0000-0000-0000-00000000abcd" },
+                                            { "ref", "U1" }, { "offset", pt( VECTOR2I() ) } } } ) } },
+              { { "kind", "stroke" }, { "id", "stroke1" }, { "from", "hub1" }, { "band", true },
+                { "fan", 4 },
+                { "points", json::array( { pt( u1->GetPosition() ), pt( end ) } ) },
+                { "snaps", json::array( { { { "index", 1 }, { "fp", "00000000-0000-0000-0000-00000000abce" },
+                                            { "ref", "J1" }, { "offset", pt( off ) } } } ) },
+                { "peels", json::array( { { { "fp", "00000000-0000-0000-0000-00000000abcf" },
+                                            { "ref", "R1" }, { "nets", json::array() },
+                                            { "approach", 0.6 } } } ) } } } );
+
+    FIELD_DEF def;
+    BOOST_REQUIRE( def.FromJson( old.dump() ) );
+    BOOST_REQUIRE_EQUAL( def.m_shapes.size(), 2 );
+    BOOST_CHECK( def.HasOldParts() );
+    BOOST_CHECK( !def.m_shapes[1].IsBand() );   // not yet: its nets come from the parts
+
+    // Unconverted, a save keeps what the old one said (nothing is lost before a board is there)
+    {
+        FIELD_DEF kept;
+        BOOST_REQUIRE( kept.FromJson( def.ToJson() ) );
+        BOOST_CHECK( kept == def );
+    }
+
+    BOOST_REQUIRE( FieldMigrate( def, board.get() ) );
+    BOOST_CHECK( !def.HasOldParts() );
+    BOOST_CHECK( !FieldMigrate( def, board.get() ) );   // once
+
+    const FIELD_SHAPE& band = def.m_shapes[1];
+
+    BOOST_CHECK( band.m_bandNets
+                 == std::vector<wxString>( { wxS( "S1" ), wxS( "S2" ), wxS( "S3" ), wxS( "S4" ),
+                                             wxS( "S5" ), wxS( "S6" ), wxS( "S7" ), wxS( "S8" ),
+                                             wxS( "T1" ) } ) );
+    BOOST_REQUIRE_EQUAL( band.m_peels.size(), 1 );
+    BOOST_CHECK( band.m_peels[0].m_nets == std::vector<wxString>( { wxS( "T1" ) } ) );
+
+    const std::string text = def.ToJson();
+    BOOST_CHECK( text.find( "snaps" ) == std::string::npos );
+    BOOST_CHECK( text.find( "\"ref\"" ) == std::string::npos );
+    BOOST_CHECK( text.find( "\"fp\"" ) == std::string::npos );
+    BOOST_CHECK( text.find( R"("band":["S1","S2","S3","S4","S5","S6","S7","S8","T1"])" )
+                 != std::string::npos );
+
+    // The same field drawn in the new form plans the same
+    FIELD_DEF    fresh;
+    FIELD_EDITOR ed( fresh );
+
+    ed.DropHub( u1->GetPosition() );
+    ed.PenClick( u1->GetPosition() );
+    ed.PenClick( end );
+    BOOST_REQUIRE( ed.PenFinish() );
+    fresh.m_shapes[1].m_fan = 4;
+    BOOST_REQUIRE( ed.SetBand( 1, band.m_bandNets ) );
+    BOOST_REQUIRE( ed.TogglePeelNet( 1, wxS( "T1" ) ) );
+    BOOST_CHECK( fresh == def );
+
+    // The field's own save converts an old description when it is on a board
+    PCB_ROUTE_FIELD* field = new PCB_ROUTE_FIELD( board.get() );
+    board->Add( field, ADD_MODE::APPEND );
+
+    FIELD_DEF oldDef;
+    BOOST_REQUIRE( oldDef.FromJson( old.dump() ) );
+    field->SetDef( oldDef );
+
+    const std::string saved = field->ToJson();
+    BOOST_CHECK( saved.find( "snaps" ) == std::string::npos );
+    BOOST_CHECK( saved.find( R"("band":["S1",)" ) != std::string::npos );
 }
 
 

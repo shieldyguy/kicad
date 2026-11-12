@@ -38,13 +38,20 @@ class FOOTPRINT;
  *
  * A field is a list of shapes (hubs and strokes, any number, mixed), a blend (how much the
  * shapes melt into one another: the smooth minimum's width, mm), the layer roles, and the
- * settings.  A stroke that leaves a hub is that hub's tail; a tail that ends on a part may be a
- * band (its lanes a tight bundle, one net each, gathered from the hub's rings and fanned into
- * the part).  Saved as JSON in the board file (PCB_ROUTE_FIELD); a field saved by the first
- * version (one shape) loads as a field of that one shape.
+ * settings.  A stroke that leaves a hub is that hub's tail; a tail may carry a band: its lanes a
+ * tight bundle, one net each, gathered from the hub's rings.  Which nets ride the band is a list
+ * of net names (the person's or an agent's); where each net's ends are is read from its pads.
+ * Saved as JSON in the board file (PCB_ROUTE_FIELD); a field saved by the first version (one
+ * shape) loads as a field of that one shape.
  *
- * Points are board coordinates (IU).  A point may be snapped to a footprint: it is then kept as
- * an offset in the footprint's own frame and follows the footprint when it moves or turns.
+ * Points are board coordinates (IU).  Shapes do not belong to parts: a point stays where it is
+ * put when a part moves.
+ */
+
+/**
+ * What a description saved before shapes stopped belonging to parts said about parts: a point
+ * snapped to a footprint (kept as an offset in the footprint's frame).  Read from old saves only
+ * and converted once (FieldMigrate(), field_scene.h); never written by a new save.
  */
 struct FIELD_SNAP
 {
@@ -57,16 +64,19 @@ struct FIELD_SNAP
 
 
 /**
- * A peel: a band's nets that also end on a part beside the band leave it on the way there (one
- * gentle bend off the band and straight in), instead of riding it to its end.  The part is kept
- * by UUID (and reference, to find it again).
+ * A peel: some of a band's nets leave it on the way (one gentle bend off the band and straight
+ * into a pad) instead of riding it to its end.  The nets by name, a subset of the band's; the
+ * place each leaves is found from its pads (the pad of that net nearest the band, not its hub
+ * pin and not on the band's end part), as the planner places a peel.
  */
 struct FIELD_PEEL
 {
-    KIID                  m_footprint;
-    wxString              m_reference;
-    std::vector<wxString> m_nets;            ///< Empty: every band net with a pad on the part.
+    std::vector<wxString> m_nets;
     double                m_approach = 0.6;  ///< The straight into a pad, mm.
+
+    // An old save's peel named a part, not nets: converted once by FieldMigrate()
+    KIID     m_oldFootprint = KIID( 0 );
+    wxString m_oldReference;
 
     bool operator==( const FIELD_PEEL& aOther ) const = default;
 };
@@ -82,7 +92,6 @@ struct FIELD_SHAPE
 
     KIND                     m_kind = KIND::HUB;
     std::vector<VECTOR2I>    m_points;
-    std::map<int, FIELD_SNAP> m_snaps;   ///< Point index -> its footprint.
 
     wxString m_id;              ///< Unique in its field ("hub1", "stroke2"): gathers name it.
 
@@ -92,8 +101,7 @@ struct FIELD_SHAPE
                                      ///< always round (round its hub).
     bool     m_roundEnd = false;     ///< Its last end, the same.
     wxString m_from;            ///< A tail: the hub it leaves (its first point is that hub's).
-    bool     m_band = false;    ///< A tail ending on a part: its lanes a tight band, one net each
-                                ///< ("fit": the nets between the hub's part and that part).
+    std::vector<wxString> m_bandNets;   ///< A tail's band: its nets by name (empty: no band).
     double   m_bend = -1.0;     ///< Corners rounded at this radius, mm; -1: the settings'.
 
     // Lengths, mm; -1 (or 0 where said) for the planner's choice
@@ -103,9 +111,15 @@ struct FIELD_SHAPE
     double   m_firstRing = -1.0;///< The innermost ring; -1: the hub's inner zone.
     double   m_peel = -1.0;     ///< The gather's least radius; -1: the blend, at least 1 mm.
     double   m_approach = 1.0;  ///< The fan's straight into a pad.
-    double   m_fan = -1.0;      ///< A band ends this far before its part's first row of pads
-                                ///< (room for the fan); -1: from the pads' spread.
-    std::vector<FIELD_PEEL> m_peels;   ///< A band's peels to parts beside it.
+    double   m_fan = -1.0;      ///< A band ends this far before its end part's first row of
+                                ///< pads (room for the fan); -1: from the pads' spread.
+    std::vector<FIELD_PEEL> m_peels;   ///< A band's nets that leave it on the way.
+
+    // An old save's snaps (point index -> footprint) and its band flag (the band's nets were
+    // then the nets between the hub's part and the part the tail ended on): converted once by
+    // FieldMigrate(), never written by a new save
+    std::map<int, FIELD_SNAP> m_oldSnaps;
+    bool                      m_oldBand = false;
 
     bool operator==( const FIELD_SHAPE& aOther ) const = default;
 
@@ -118,11 +132,17 @@ struct FIELD_SHAPE
     bool IsHub() const { return m_kind == KIND::HUB; }
     bool IsTail() const { return m_kind == KIND::STROKE && !m_from.IsEmpty(); }
 
-    /// A stroke's last end is on a part (a connector): the part's snap, or null.
-    const FIELD_SNAP* EndSnap() const;
+    /// A band can be had: the planner gathers a band from its hub's rings, so only a tail.
+    bool CanBand() const { return IsTail(); }
 
-    /// A band can be had: a tail whose last end is on a part.
-    bool CanBand() const { return IsTail() && EndSnap() != nullptr; }
+    /// It has a band: a tail with nets named for it.
+    bool IsBand() const { return IsTail() && !m_bandNets.empty(); }
+
+    /// The net is one of the band's.
+    bool HasBandNet( const wxString& aNet ) const;
+
+    /// The net is one of the band's peeled nets.
+    bool IsPeeled( const wxString& aNet ) const;
 };
 
 
@@ -159,7 +179,7 @@ struct FIELD_SETTINGS
 
 struct FIELD_DEF
 {
-    static constexpr int VERSION = 2;
+    static constexpr int VERSION = 3;
 
     std::vector<FIELD_SHAPE> m_shapes;
     double                   m_blend = 0.0;   ///< How much shapes blend: the smooth minimum's
@@ -182,16 +202,16 @@ struct FIELD_DEF
 
     /**
      * The shapes made consistent: ids given where missing or repeated, tails whose hub is gone
-     * made free strokes, every tail's first point on its hub, bands only on tails ending on a
-     * part.
+     * made free strokes, every tail's first point on its hub, bands only on tails (a band's nets
+     * named once each), a peel's nets only the band's, empty peels gone.
      */
     void Tidy();
 
-    /// Snapped points moved to where their footprints are on aBoard (tails follow their hubs).
-    /// True when any moved.
-    bool FollowSnaps( const BOARD* aBoard );
+    /// An old save's parts (snaps, a band flag, peels by part) not yet converted
+    /// (FieldMigrate()).
+    bool HasOldParts() const;
 
-    /// Every point moved by aDelta (snapped points too: their offsets are kept).
+    /// Every point moved by aDelta.
     void Move( const VECTOR2I& aDelta );
 
     std::string ToJson() const;
@@ -199,16 +219,10 @@ struct FIELD_DEF
 };
 
 
-/// The footprint a snap names on aBoard (UUID, then reference), or null.
+/// The footprint an old save's snap names on aBoard (UUID, then reference), or null.
 FOOTPRINT* FieldSnapFootprint( const BOARD* aBoard, const FIELD_SNAP& aSnap );
 
-/// The part a peel names on aBoard (UUID, then reference), or null.
-FOOTPRINT* FieldPeelFootprint( const BOARD* aBoard, const FIELD_PEEL& aPeel );
-
-/// A snap of aPoint to aFootprint.
-FIELD_SNAP FieldMakeSnap( const FOOTPRINT* aFootprint, const VECTOR2I& aPoint );
-
-/// Where a snap is now.
+/// Where an old save's snap is now.
 VECTOR2I FieldSnapPoint( const FOOTPRINT* aFootprint, const FIELD_SNAP& aSnap );
 
 /// The footprint under aPos (in its courtyard, else its box; the smallest of several), or null.
@@ -222,7 +236,7 @@ FOOTPRINT* FieldFootprintAt( const BOARD* aBoard, const VECTOR2I& aPos );
  *
  * A stroke started on a hub's handle is that hub's tail (its first point stays on the hub); a
  * stroke whose last end is dropped on a hub's handle becomes that hub's tail (turned round).  A
- * tail finished on a part offers a band, and has one at once (ToggleBand() takes it away).
+ * tail has a band when nets are named for it (SetBand(), ToggleBandNet()).
  */
 class FIELD_EDITOR
 {
@@ -233,23 +247,20 @@ public:
     void SetReach( int aReach ) { m_reach = aReach; }
     int  Reach() const { return m_reach; }
 
-    /// Drop another hub at aPos; on a footprint (aOn) it snaps to the footprint's centre.
-    /// Returns its index (it is selected).
-    int DropHub( const VECTOR2I& aPos, const FOOTPRINT* aOn );
+    /// Drop another hub at aPos.  Returns its index (it is selected).
+    int DropHub( const VECTOR2I& aPos );
 
-    /// The pen: a click.  The first starts another stroke: on a hub's handle a tail of that
-    /// hub, on a footprint snapped to it.  aOn: the footprint under the click, or null.
-    void PenClick( const VECTOR2I& aPos, const FOOTPRINT* aOn );
+    /// The pen: a click.  The first starts another stroke: on a hub's handle a tail of that hub.
+    void PenClick( const VECTOR2I& aPos );
 
     /// Where the pen would put its next point (the rubber band), or nothing.
     void PenHover( const std::optional<VECTOR2I>& aPos ) { m_hover = aPos; }
 
     /**
      * End the stroke (double-click, Enter).  A last end on a hub's handle makes it that hub's
-     * tail; else on a footprint (aLastOn) it snaps to it.  A tail ending on a part has a band.
-     * False when the stroke had fewer than two points (it is dropped).
+     * tail.  False when the stroke had fewer than two points (it is dropped).
      */
-    bool PenFinish( const FOOTPRINT* aLastOn = nullptr );
+    bool PenFinish();
 
     /// The stroke being drawn loses its last point (its first stays).
     void PenBack();
@@ -273,16 +284,14 @@ public:
     int HubAt( const VECTOR2I& aPos ) const;
 
     /**
-     * Move a point (a drag).  A snapped point dragged loses its snap unless dropped on a
-     * footprint (aOn): then it snaps there.  A hub moved takes its tails' first points along.
-     * A tail's first point dropped away from its hub leaves the hub (the stroke is free); a free
-     * stroke's end dropped on a hub's handle becomes its tail.  aDrop: the drag ends here (a
-     * move on the way snaps and attaches nothing).
+     * Move a point (a drag).  A hub moved takes its tails' first points along.  A tail's first
+     * point dropped away from its hub leaves the hub (the stroke is free); a free stroke's end
+     * dropped on a hub's handle becomes its tail.  aDrop: the drag ends here (a move on the way
+     * attaches nothing).
      */
-    void MovePoint( int aShape, int aIndex, const VECTOR2I& aPos, const FOOTPRINT* aOn,
-                    bool aDrop = true );
+    void MovePoint( int aShape, int aIndex, const VECTOR2I& aPos, bool aDrop = true );
 
-    /// A whole shape moved by aDelta (its snaps let go; a hub's tails follow).
+    /// A whole shape moved by aDelta (a hub's tails follow).
     void MoveShape( int aShape, const VECTOR2I& aDelta );
 
     /// Delete a point; a hub or a stroke left with one point goes entirely.
@@ -295,14 +304,25 @@ public:
     /// either is open).  False for a hub.
     bool ToggleRound( int aShape, int aEnd = -1 );
 
-    /// A tail ending on a part: band <-> plain.  False when it cannot have one.
-    bool ToggleBand( int aShape );
+    /**
+     * A tail's band: its nets are aNets (in that order, each once), replacing any it had; peeled
+     * nets no longer on the band stop peeling.  Empty aNets: no band.  False when aShape cannot
+     * have a band (not a tail).
+     */
+    bool SetBand( int aShape, const std::vector<wxString>& aNets );
 
     /**
-     * A band's peel to aPart on or off (J with the cursor on a part beside the selected band).
-     * False when aShape is not a band, or aPart is the band's own end part or its hub's part.
+     * A net onto a tail's band or off it (J on a pad of that net): on when it was not, off
+     * when it was (a band left with no nets is no band).  False when aShape cannot have a band
+     * or aNet is empty.
      */
-    bool TogglePeel( int aShape, const FOOTPRINT* aPart );
+    bool ToggleBandNet( int aShape, const wxString& aNet );
+
+    /**
+     * A band's net leaves the band on the way (a peel) or rides it to the end again (Shift+J on
+     * a pad of that net).  False when aShape is not a band or aNet is not one of its nets.
+     */
+    bool TogglePeelNet( int aShape, const wxString& aNet );
 
     /// Delete everything drawn.
     void Clear();
