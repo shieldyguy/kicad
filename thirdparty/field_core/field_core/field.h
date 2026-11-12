@@ -32,6 +32,7 @@ struct PadIn {
     enum Kind { CIRCLE, OVAL, POLY } kind = POLY;
     V a, b; double r = 0;         // circle: a, r;  oval: a-b, r;  poly: corner radius r (0: sharp)
     std::vector<V> poly;          // poly: corners (a rotated rectangle for rect pads)
+    double clearance = 0;         // the pad's (or its footprint's) own clearance, when larger than the rule (a fiducial)
 };
 
 struct Keepout { int layers = 7; std::vector<V> poly; };   // layers: bit per Layer
@@ -78,6 +79,11 @@ struct Options {
     int maze_orders = 24;       // still left out: it and the nets its way crosses laid by the maze in up to this many orders
     bool maze_first = true;     // the maze stage before negotiation (else after it and the restarts)
     bool maze_cross_rails = true; // the maze may cross a rail's copper too (the rail planned again after)
+    double front_way = 0.6;     // hops or lanes on the front: each surface pad's way out kept this far past it (mm)
+    bool front_way_signals = false; // ... signal pads' too (else only the ground's and the power plane's pads)
+    bool maze_plane_vias = true; // a crossing search may lift a plane via (ground or power) and seat it again elsewhere
+    bool maze_bands = true;     // a band's net left out: the maze may route it too (off its pinned lane)
+    double maze_ground_reach = 3.0; // a ground (or plane) pad without a via: the maze looks this far for a place
     bool maze_rails = true;     // the maze routes a rail left out too (at its width)
     int maze_calls = 40;        // the maze stage's searches, at most (a count)
     int maze_depth = 2;         // how many levels of nets crossed and planned again
@@ -130,6 +136,9 @@ struct Scene {
     Options opt;
     std::vector<SwapGroup> swappable;     // pins that may trade nets (a band's crossings are scored against swaps of them)
     std::vector<PartIn> parts;            // parts and their courtyards (moves: see Options::moves)
+    // a power plane (layers.power, e.g. "In2.Cu"): its rail ("power_net"; absent: the rail with the most pads) is
+    // planned as the ground is, a via from each pad (cluster) to the plane, not as tracks
+    std::string power_layer, power_net;
 };
 
 struct Track { int layer = F; Path path; double width = 0; };
@@ -157,7 +166,9 @@ struct EgressReport {
     std::vector<std::pair<int, V>> match;   // (pad index in the scene's pads, its site) for every matched pad
 };
 
+struct PlaneOut { std::string net, layer; int pads = 0, unjoined = 0; };
 struct Plan {
+    std::vector<PlaneOut> planes;         // every plane: its net and layer, its pads and how many reach it in no copper
     std::vector<NetPlan> nets;
     std::vector<Move> moves;              // parts the planner moved to land nets left out without (apply them to the footprints)
     std::vector<LeftOut> left_out;

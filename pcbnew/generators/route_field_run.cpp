@@ -229,6 +229,13 @@ json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
                     { "lane", aScene.m_scene.layer_names[FIELD_LANE] },
                     { "hop", aScene.m_scene.layer_names[FIELD_HOP] },
                     { "ground", aScene.m_scene.layer_names[FIELD_GROUND] } };
+
+    if( !aScene.m_scene.power_layer.empty() )
+        r["layers"]["power"] = aScene.m_scene.power_layer;
+
+    r["stack"] = aScene.m_layers.m_powerStack ? utf8( FIELD_STACK_POWER ) : utf8( FIELD_STACK_LANES );
+    r["stack_words"] = utf8( aScene.m_layers.m_stackWhy );
+    r["power_net"] = utf8( aScene.m_power );
     r["rules"] = { { "track", rules.track }, { "clearance", rules.clearance },
                    { "via", rules.via }, { "drill", rules.drill }, { "edge", rules.edge },
                    { "hole_clearance", rules.hole_clearance },
@@ -259,6 +266,19 @@ json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
     r["ground_pads"] = aResult.m_plan.ground_pads;
     r["ground_unjoined"] = aResult.m_plan.ground_unjoined;
     r["ground_fronted"] = aResult.m_plan.ground_fronted;
+
+    // Every plane: the ground, and the power plane on the power stack (its pads joined of all)
+    json planes = json::array();
+
+    for( const FIELD_METERS::PLANE& pl : m.m_planes )
+    {
+        planes.push_back( { { "net", utf8( pl.m_net ) }, { "layer", utf8( pl.m_layer ) },
+                            { "kind", pl.m_power ? "power" : "ground" },
+                            { "pads", pl.m_pads }, { "unjoined", pl.m_unjoined },
+                            { "joined", pl.m_pads - pl.m_unjoined } } );
+    }
+
+    r["planes"] = planes;
     r["room"] = { { "lanes_used", m.m_lanesUsed }, { "lanes_room", m.m_lanesRoom },
                   { "hops_used", m.m_hopsUsed }, { "hops_room", m.m_hopsRoom } };
     r["tracks"] = m.m_tracks;
@@ -523,6 +543,19 @@ FIELD_ROUTED FieldRoute( BOARD* aBoard, const FIELD_DEF& aDef, PCB_ROUTE_FIELD* 
 
     std::vector<BOARD_ITEM*> made = FieldMakeCopper( result->m_plan, *scene, aBoard );
 
+    // The planes the board has no zone for (the power plane, or a ground never poured): a zone
+    // each over the board, the board's own (not the field's copper)
+    json zonesAdded = json::array();
+
+    for( ZONE* zone : FieldPlaneZones( result->m_plan, aBoard ) )
+    {
+        zonesAdded.push_back( { { "net", utf8( zone->GetNetname() ) },
+                                { "layer", utf8( aBoard->GetLayerName( zone->GetLayer() ) ) } } );
+        aBoard->Add( zone, ADD_MODE::APPEND );
+    }
+
+    out.m_report["zones_added"] = zonesAdded;
+
     if( !aField )
     {
         aField = new PCB_ROUTE_FIELD( aBoard );
@@ -599,6 +632,9 @@ json FieldDrcJson( BOARD* aBoard, const FIELD_DEF& aDef, const PCB_ROUTE_FIELD* 
 
     if( !scene.m_ground.IsEmpty() )
         classes[scene.m_ground] = "ground";
+
+    if( !scene.m_power.IsEmpty() )
+        classes[scene.m_power] = "plane";
 
     auto classOf = [&]( const wxString& aNet ) -> std::string
                    {

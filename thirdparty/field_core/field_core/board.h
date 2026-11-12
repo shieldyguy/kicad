@@ -48,9 +48,10 @@ struct Index {
         std::vector<std::vector<int>> cells;
     } l[NLAYERS];
     mutable std::vector<uint32_t> stamp[NLAYERS]; mutable uint32_t cur = 0;
+    int map[NLAYERS] = {0, 1, 2};   // logical layer -> its copper (a stack with hops on the front: map[HOP] = F)
     void init(const Box &b, double cell);
     int add(int L, const Shape &s, int net);
-    void kill(int L, int i) { l[L].alive[i] = 0; }
+    void kill(int L, int i) { l[map[L]].alive[i] = 0; }
     bool ok(int L, const Shape &s, int net, double clr) const;
     bool ok_disk(int L, V c, double r, int net, double clr) const;   // the same for a disk, without building a shape
     template <class F> void each_near(int L, const Box &q, F f) const;

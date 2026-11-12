@@ -39,6 +39,13 @@ For one field routed from the command line (an agent's usual way), see `ROUTE_FI
   `drive_keys_peel.json` (the same with P9 beside the band and a peel to it, 32/32). The Keys
   Mini inputs are copies in `field_test/keys-mini/` (`keys-mini-peel` adds P9, taking `/MK8` and
   `/BR8` off J4 as the core's `keys_peel` fixture does).
+- The power-plane stack (core 9a1f30b): `drive_dock_power.json` (Dock Mini, a hub on U1: +5V
+  gets In2.Cu, 35/35 ground and 11/11 +5V pads joined, R1 moved 0.5 mm) and
+  `drive_g474_power.json` (G474, a hub on U1: +3V3 gets In2.Cu, 46/46 and 28/28; the board's
+  copy in `field_test/g474/`), each routed, DRC with the zones refilled (0 errors, nothing of
+  the field's nets unconnected) and reloaded (`PowerPlaneDock`, `PowerPlaneG474`);
+  `drive_dock_power_zone.json` pours VBUS_C on In2.Cu first and names no stack: the default is
+  the power plane for VBUS_C (`PowerPlaneByDefault`).
 
 ## Job
 
@@ -53,15 +60,35 @@ comments are allowed.
       "settings":  {"pitch": 0, "track": 0, "clearance": 0, "via": 0, "drill": 0,
                     "min_radius": 0.5, "hub_radius": 10, "bend_radius": 0,
                     "marked_nets": "USB_*", "marked_classes": "", "rounds": 4,
-                    "move_parts": true,
+                    "move_parts": true, "stack": "", "power_net": "",
                     "rail_widths": {"+5V": 0.5}},
       "steps": [ ... ]
     }
 
 `layers` and `settings` are optional and may also be steps. Lengths are mm; 0 is "from the
-rules". Layers left out take the defaults (parts F.Cu, ground the first inner layer holding a
-copper pour, lanes the next free inner layer, hops B.Cu). The board's `.kicad_pro` (net
+rules". Layers left out take the defaults of the stack (below). The board's `.kicad_pro` (net
 classes) and `.kicad_dru` (custom rules) are loaded from beside it.
+
+### The stack
+
+`stack` picks the layer stack (the pane's Stack, kicad-cli `--stack`):
+
+- `"lanes-in2"`: parts F.Cu, ground the first inner layer holding a ground pour (else any pour),
+  lanes the next free inner layer (In2), hops B.Cu, every rail routed as tracks.
+- `"power-plane"`: parts and hops F.Cu, lanes B.Cu, ground In1.Cu as before, and the other inner
+  layer (In2) a plane for one rail (`power_net`; empty: the net of a zone already on that layer,
+  else the rail with the most pads, as the core takes it). The rail is planned as the ground is: a
+  via to its plane from each pad (cluster), no tracks; its pads are counted on the plane, not as
+  rail connections. The scene sends `layers.power` (and `power_net` when named or poured). When
+  the board has no zone for a plane the plan counts on (the power plane, or a ground never
+  poured), Route adds one over the board's Edge.Cuts box (thermal pads, 0.2 mm, as the
+  playground's ground zone), in the same commit as the copper; a zone already there is used.
+- `""` (the default): the power plane when an inner layer already holds a copper zone of a net
+  other than ground (that layer, and that zone's net), else lanes on In2. The pane says which and
+  why (the line under Layers, and the first note).
+
+Every stack: a pad (or footprint) whose own clearance is larger than the rule (a fiducial's
+0.6 mm) sends it as the pad's `clearance`.
 
 ### Steps
 
@@ -79,13 +106,14 @@ classes) and `.kicad_dru` (custom rules) are loaded from beside it.
 | `{"drag": {"point": ["hub1", 0], "path": [[x,y], ...]}}`, `{"drag": {"shape": "stroke1", "path": [[dx,dy], ...]}}`, `{"drag": {"blend": [mm, ...]}}` | A drag as the tool runs it: each move planned warm (`fp::Planner::set_warm(true)`: every net's last lane and dots first, one round), the last point (or blend value) is where it is let go, planned cold. Result: `steps` (each warm plan: `connections`, `needed`, `left_out`, `seconds`, `reused`), `release` (the cold plan), `warm_median_s`. |
 | `{"move_shape": ["stroke1", dx, dy]}`, `{"delete_shape": "hub2"}` | A shape dragged whole, or deleted (a hub's tails become free strokes). |
 | `{"move_point": [shape, index, x, y]}` | A handle dragged (an end dropped on a hub's handle: the stroke becomes its tail). |
-| `{"route": true}` | Plan and commit: the field (`PCB_ROUTE_FIELD`, created or updated) and its copper. The result: `layers`, `rules` used, `ground`, `signals`, `rails`, `marked`, `notes`, `connections` of `needed` (`signal_of`, `rail_of`), `room` (lanes and hops used at the busiest cut, and room there), `tracks`, `vias`, `left_out` (net, reason, a pad when one pad is the trouble), `plan_s`, `timing_s`, `planner_reused`, `warm` (false: Route plans cold), `plane` (`removed_pct` of the ground plane the antipads cut, `longest_slot_mm`, `layer`), `joins` and `joins_rounded` (hop-to-lane and stub-to-dot joins at a via, and how many got a fillet), `copper_unjoined` (the core's self-check), `self_check_unjoined` (the self-check before commit, `fp::copper_joins`: connections a net claims that its copper does not make are not counted and the net is left out), `signal_missing`, `rail_missing`, `moves` (parts the plan moved, each `ref`, `dx`, `dy`, `rotate`, the engine's `reason` and the pane's `words`, e.g. "R1 moved 0.5 mm down: lands MCU_SWCLK"; the footprints are moved on the board with the copper; `move_parts` false in the settings: none). The core's own plan JSON goes to `plan_N.json` in the out folder. |
-| `{"drc": true}` / `{"drc": {"refill_zones": true}}` | KiCad's DRC in process (refilling every copper zone first when asked): `errors`, `by_kind`, `warnings`, `field_copper` (errors touching the field's copper), `unconnected` per class (signal, rail, ground, other) and `unconnected_nets`, and `signal_connected` of `signal_of`, `rail_connected` of `rail_of`, as KiCad counts them. |
+| `{"route": true}` | Plan and commit: the field (`PCB_ROUTE_FIELD`, created or updated) and its copper. The result: `layers`, `rules` used, `ground`, `signals`, `rails`, `marked`, `notes`, `connections` of `needed` (`signal_of`, `rail_of`), `room` (lanes and hops used at the busiest cut, and room there), `tracks`, `vias`, `left_out` (net, reason, a pad when one pad is the trouble), `plan_s`, `timing_s`, `planner_reused`, `warm` (false: Route plans cold), `plane` (`removed_pct` of the ground plane the antipads cut, `longest_slot_mm`, `layer`), `joins` and `joins_rounded` (hop-to-lane and stub-to-dot joins at a via, and how many got a fillet), `copper_unjoined` (the core's self-check), `self_check_unjoined` (the self-check before commit, `fp::copper_joins`: connections a net claims that its copper does not make are not counted and the net is left out), `signal_missing`, `rail_missing`, `stack` (`lanes-in2` or `power-plane`), `stack_words`, `power_net`, `planes` (each plane the plan counts on: `net`, `layer`, `kind` ground or power, `pads`, `unjoined`, `joined`), `zones_added` (`net`, `layer` of each plane zone Route added), `moves` (parts the plan moved, each `ref`, `dx`, `dy`, `rotate`, the engine's `reason` and the pane's `words`, e.g. "R1 moved 0.5 mm down: lands MCU_SWCLK"; the footprints are moved on the board with the copper; `move_parts` false in the settings: none). The core's own plan JSON goes to `plan_N.json` in the out folder. |
+| `{"drc": true}` / `{"drc": {"refill_zones": true}}` | KiCad's DRC in process (refilling every copper zone first when asked): `errors`, `by_kind`, `warnings`, `field_copper` (errors touching the field's copper), `unconnected` per class (signal, rail, ground, plane (the power plane's rail), other) and `unconnected_nets`, and `signal_connected` of `signal_of`, `rail_connected` of `rail_of`, as KiCad counts them. |
 | `{"move_footprint": ["U1", dx, dy]}`, `{"rotate_footprint": ["U1", deg]}` | A part moved; then fields whose parts moved or whose pads' nets changed plan again (`fields_checked`: `rebuilt`, `changed`, `why`, numbers). |
 | `{"pad_net": ["J1.3", "NET"]}` | A pad's net changed, as Update PCB would (the net made when new); fields checked as above. |
 | `{"keepout": [x0, y0, x1, y1]}` | A rule area on every copper layer, no tracks, no vias. |
+| `{"zone": {"net": "+3V3", "layer": "In2.Cu"}}` | A copper zone over the board's box, as a person pours a plane. |
 | `{"regenerate": true}` | The field planned again on demand (`regenerated`). A plan that would be worse (more connections missing, or more left out) is not put in: the old copper stays, the field needs attention, `why` says why. |
-| `{"reload": true}` | Saved to `reload.kicad_pcb` and loaded again: `same_description`, `same_copper`, `members`, `needs_replan` (false: nothing changed). |
+| `{"reload": true}` | Saved to `reload.kicad_pcb` and loaded again: `same_description`, `same_copper`, `members`, `needs_replan` (false: nothing changed), `zones` (each copper zone as `NET@LAYER`). |
 
 Shape settings (lengths mm; left out: the planner's choice): `round` (true, or
 `[first, last]`), `band` (the band's nets by name; empty: no band), `peels`

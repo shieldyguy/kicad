@@ -38,6 +38,7 @@
 #include <view/view.h>
 #include <view/view_controls.h>
 #include <widgets/wx_infobar.h>
+#include <zone.h>
 #include <wx/utils.h>
 
 #include <generators/pcb_route_field.h>
@@ -930,6 +931,13 @@ bool ROUTE_FIELD_TOOL::route()
     // (one undo puts them back together), before the field takes the board's signature
     const std::vector<FOOTPRINT*> moved = FieldApplyMoves( board(), plan.moves, &commit );
 
+    // A plane the board has no zone for (the power plane, or a ground never poured): a zone over
+    // the board in the same commit (one undo takes it back with the copper); fill to see it
+    const std::vector<ZONE*> zones = FieldPlaneZones( plan, board() );
+
+    for( ZONE* zone : zones )
+        commit.Add( zone );
+
     field->TakeBuilt( meters, digest, board() );
     commit.Push( _( "Route Field" ) );
     keepSettings();
@@ -955,6 +963,18 @@ bool ROUTE_FIELD_TOOL::route()
 
     for( const FIELD_METERS::MOVED& mv : meters.m_moves )
         words += wxS( "  " ) + mv.m_words + wxS( "." );
+
+    for( const FIELD_METERS::PLANE& pl : meters.m_planes )
+    {
+        words += wxString::Format( _( "  %s plane %s: %d of %d pads." ), pl.m_net, pl.m_layer,
+                                   pl.m_pads - pl.m_unjoined, pl.m_pads );
+    }
+
+    for( const ZONE* zone : zones )
+    {
+        words += wxString::Format( _( "  Added a %s zone on %s (fill zones to see it)." ),
+                                   zone->GetNetname(), board()->GetLayerName( zone->GetLayer() ) );
+    }
 
     frame()->ShowInfoBarMsg( words, true );
     return true;

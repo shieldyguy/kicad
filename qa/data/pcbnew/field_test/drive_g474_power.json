@@ -1,0 +1,13 @@
+// G474 on the power-plane stack: a hub on U1 (the STM32); +3V3 (the rail with the most pads)
+// gets In2.Cu as its plane, its zone added by Route.  DRC with the zones refilled, a reload.
+{
+  "board": "g474/g474.kicad_pcb",
+  "out_board": "out.kicad_pcb",
+  "settings": {"stack": "power-plane"},
+  "steps": [
+    {"hub": "U1"},
+    {"route": true},
+    {"drc": {"refill_zones": true}},
+    {"reload": true}
+  ]
+}

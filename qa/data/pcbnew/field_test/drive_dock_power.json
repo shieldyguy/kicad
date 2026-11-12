@@ -1,0 +1,14 @@
+// Dock Mini on the power-plane stack: a hub on U1 (the MCU); hops on F.Cu, lanes on B.Cu, the
+// ground plane In1.Cu and a power plane on In2.Cu for the rail with the most pads (+5V).  The
+// board has no zone on In2: Route adds one.  Then DRC with the zones refilled, and a reload.
+{
+  "board": "dock-mini/dock-mini.kicad_pcb",
+  "out_board": "out.kicad_pcb",
+  "settings": {"stack": "power-plane"},
+  "steps": [
+    {"hub": "U1"},
+    {"route": true},
+    {"drc": {"refill_zones": true}},
+    {"reload": true}
+  ]
+}

@@ -3526,12 +3526,27 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
     if( job->m_noMoveParts )
         def.m_settings.m_moveParts = false;
 
+    if( !job->m_stack.IsEmpty() )
+    {
+        if( job->m_stack != FIELD_STACK_LANES && job->m_stack != FIELD_STACK_POWER )
+        {
+            return fail( _( "--stack is lanes-in2 or power-plane, not " ) + job->m_stack,
+                         CLI::EXIT_CODES::ERR_ARGS );
+        }
+
+        def.m_settings.m_stack = job->m_stack;
+    }
+
+    if( !job->m_powerNet.IsEmpty() )
+        def.m_settings.m_powerNet = job->m_powerNet;
+
     const FIELD_LAYERS layers = FieldLayers( brd, def.m_settings );
 
     if( !layers.Ok() )
     {
-        return fail( _( "the board does not fit Route Field (F.Cu for parts, an inner ground "
-                        "plane, an inner lane layer, B.Cu for hops): " ) + layers.m_problem,
+        return fail( _( "the board does not fit Route Field (four copper layers: parts, an inner "
+                        "ground plane, lanes and hops, or on the power stack a power plane): " )
+                             + layers.m_problem,
                      CLI::EXIT_CODES::ERR_INVALID_INPUT_FILE );
     }
 
@@ -3642,7 +3657,30 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
     const int drcErrors = drc.value( "errors", 0 );
     const json unconnected = drc.value( "unconnected", json::object() );
     const int fieldUnconnected = unconnected.value( "signal", 0 ) + unconnected.value( "rail", 0 )
-                                 + unconnected.value( "ground", 0 );
+                                 + unconnected.value( "ground", 0 ) + unconnected.value( "plane", 0 );
+
+    // Each plane: its pads joined of all (the ground, and the power plane on its stack)
+    json     planes = json::array();
+    wxString planeWords;
+
+    for( const json& pl : route.value( "planes", json::array() ) )
+    {
+        const int pads = pl.value( "pads", 0 );
+        const int done = pads - pl.value( "unjoined", 0 );
+
+        planes.push_back( { { "net", pl.value( "net", std::string() ) },
+                            { "layer", pl.value( "layer", std::string() ) },
+                            { "kind", pl.value( "kind", std::string() ) },
+                            { "done", done }, { "of", pads } } );
+
+        if( pl.value( "kind", std::string() ) == "power" )
+        {
+            planeWords += wxString::Format( _( ", %s plane (%s) pads %d of %d" ),
+                                            wxString::FromUTF8( pl.value( "net", std::string() ) ),
+                                            wxString::FromUTF8( pl.value( "layer", std::string() ) ),
+                                            done, pads );
+        }
+    }
 
     json summary = {
         { "signal", { { "done", signalOf - route.value( "signal_missing", 0 ) },
@@ -3654,6 +3692,9 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
                            { "of", route.value( "needed", 0 ) } } },
         { "left_out", leftOut },
         { "moves", (int) route["moves"].size() },
+        { "stack", route.value( "stack", std::string() ) },
+        { "planes", planes },
+        { "zones_added", route.value( "zones_added", json::array() ) },
         { "problems", (int) route["problems"].size() },
         { "drc_errors", drcErrors },
         { "drc_by_kind", drc.value( "by_kind", json::object() ) },
@@ -3688,6 +3729,8 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
                     { "timing_s", timing },
                     { "moves", route["moves"] },
                     { "move_parts", def.m_settings.m_moveParts },
+                    { "stack", route.value( "stack", std::string() ) },
+                    { "planes", planes },
                     { "route", route },
                     { "drc", drc },
                     { "field", FieldDefToFile( def ) } };
@@ -3702,12 +3745,26 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
 
     m_reporter->Report(
             wxString::Format( _( "Route Field: signal %d of %d, rail %d of %d, ground pads %d of "
-                                 "%d; %d left out; DRC %d errors, %d unconnected; %.1f s\n" ),
+                                 "%d%s; %d left out; DRC %d errors, %d unconnected; %.1f s\n" ),
                               summary["signal"]["done"].get<int>(), signalOf,
                               summary["rail"]["done"].get<int>(), railOf,
-                              summary["ground"]["done"].get<int>(), groundPads, leftOut, drcErrors,
-                              drc.value( "unconnected_total", 0 ), timing["total"].get<double>() ),
+                              summary["ground"]["done"].get<int>(), groundPads, planeWords,
+                              leftOut, drcErrors, drc.value( "unconnected_total", 0 ),
+                              timing["total"].get<double>() ),
             RPT_SEVERITY_INFO );
+
+    m_reporter->Report( wxS( "Route Field: " )
+                                + wxString::FromUTF8( route.value( "stack_words", std::string() ) )
+                                + wxS( "\n" ),
+                        RPT_SEVERITY_INFO );
+
+    for( const json& z : route.value( "zones_added", json::array() ) )
+    {
+        m_reporter->Report( wxString::Format( _( "Route Field: added a %s zone on %s\n" ),
+                                              wxString::FromUTF8( z.value( "net", std::string() ) ),
+                                              wxString::FromUTF8( z.value( "layer", std::string() ) ) ),
+                            RPT_SEVERITY_INFO );
+    }
 
     // Each part the plan moved, in words
     for( const json& mv : route["moves"] )

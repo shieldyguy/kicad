@@ -150,6 +150,11 @@ struct FIELD_SHAPE
  * The settings of a field.  Lengths are millimetres; 0 means "from the rules" (the net
  * classes and the board's constraints), so a field that never touched them follows its rules.
  */
+/// The layer stacks, as FIELD_SETTINGS::m_stack names them (and kicad-cli --stack).
+#define FIELD_STACK_LANES wxS( "lanes-in2" )
+#define FIELD_STACK_POWER wxS( "power-plane" )
+
+
 struct FIELD_SETTINGS
 {
     // Layer roles, by name; empty: the default (FieldDefaultLayers())
@@ -174,6 +179,16 @@ struct FIELD_SETTINGS
     int      m_rounds = 4;         ///< Planning rounds (nets that failed go first next round).
     bool     m_moveParts = true;   ///< A net left out: the planner may move a small part
                                    ///< (3 or fewer surface pads, not locked) 0.5 to 2 mm.
+
+    /// The layer stack (FIELD_STACK_*): empty is the board's default (the power plane when an
+    /// inner layer already holds a zone of a net other than ground, else lanes on In2);
+    /// "lanes-in2": lanes on an inner layer, hops on the back, every rail routed as tracks;
+    /// "power-plane": hops on the parts' layer, lanes on the back, the second inner layer a
+    /// plane for one rail (its pads get vias to it).
+    wxString m_stack;
+    wxString m_powerNet;           ///< The power plane's rail; empty: the net of the zone
+                                   ///< already on the plane's layer, else the rail with the
+                                   ///< most pads.
 
     bool operator==( const FIELD_SETTINGS& aOther ) const = default;
 };

@@ -310,6 +310,55 @@ void FIELD_PANEL::build()
     wxFlexGridSizer* grid = new wxFlexGridSizer( 2, gap, gap );
     grid->AddGrowableCol( 1 );
 
+    // The stack first: it sets the roles' defaults
+    {
+        const wxString tip = _( "Lanes on In2, rails routed: lanes on the second inner layer, hops "
+                                "on the back, every rail routed as tracks.\n"
+                                "Power plane on In2: hops share the parts' layer, lanes on the "
+                                "back, and one rail (the plane net) gets the second inner layer as "
+                                "a plane: a via to it from each of its pads.  Route adds the "
+                                "plane's zone when the board has none.\n"
+                                "Default: the power plane when an inner layer already holds a "
+                                "zone of a net other than ground (that layer and net), else lanes "
+                                "on In2." );
+        wxStaticText* label = new wxStaticText( m_scroll, wxID_ANY, _( "Stack" ) );
+
+        m_stack = new wxChoice( m_scroll, wxID_ANY );
+        m_stack->Append( _( "Default" ) );
+        m_stack->Append( _( "Lanes on In2, rails routed" ) );
+        m_stack->Append( _( "Power plane on In2" ) );
+        m_stack->SetSelection( 0 );
+        label->SetToolTip( tip );
+        m_stack->SetToolTip( tip );
+        grid->Add( label, 0, wxALIGN_CENTER_VERTICAL );
+        grid->Add( m_stack, 1, wxEXPAND );
+        m_stack->Bind( wxEVT_CHOICE,
+                       [this]( wxCommandEvent& )
+                       {
+                           changed();
+                           giveBackFocus();
+                       } );
+
+        const wxString netTip = _( "The power plane's rail.  Empty: the net of the zone already on "
+                                   "the plane's layer, else the rail with the most pads." );
+        wxStaticText* netLabel = new wxStaticText( m_scroll, wxID_ANY, _( "Plane net" ) );
+
+        m_powerNet = new wxTextCtrl( m_scroll, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                     wxDefaultSize, wxTE_PROCESS_ENTER );
+        m_powerNet->SetHint( _( "most pads" ) );
+        netLabel->SetToolTip( netTip );
+        m_powerNet->SetToolTip( netTip );
+        grid->Add( netLabel, 0, wxALIGN_CENTER_VERTICAL );
+        grid->Add( m_powerNet, 1, wxEXPAND );
+        m_powerNet->Bind( wxEVT_TEXT_ENTER, [this]( wxCommandEvent& ) { changed(); } );
+        m_powerNet->Bind( wxEVT_KILL_FOCUS,
+                          [this]( wxFocusEvent& aEvent )
+                          {
+                              changed();
+                              aEvent.Skip();
+                          } );
+    }
+
     const wxString roles[4] = { _( "Parts" ), _( "Lanes" ), _( "Hops" ), _( "Ground plane" ) };
 
     for( int k : { FIELD_FRONT, FIELD_GROUND, FIELD_LANE, FIELD_HOP } )
@@ -326,6 +375,9 @@ void FIELD_PANEL::build()
     }
 
     col->Add( grid, 0, wxEXPAND | wxALL, gap * 2 );
+
+    m_stackWhy = new wxStaticText( m_scroll, wxID_ANY, wxEmptyString );
+    col->Add( m_stackWhy, 0, wxEXPAND | wxLEFT | wxRIGHT, gap * 2 );
 
     // Spacing
     heading( _( "Spacing (0: from the rules)" ) );
@@ -639,8 +691,34 @@ void FIELD_PANEL::ShowSettings( const FIELD_SETTINGS& aSettings, const BOARD* aB
 
     m_tool->SetSelection( aTool );
 
-    // The layers: the default first, then every copper layer
-    const FIELD_LAYERS deflt = FieldLayers( aBoard, FIELD_SETTINGS() );
+    // The stack, and what it comes to on this board
+    m_stack->SetSelection( aSettings.m_stack == FIELD_STACK_LANES   ? 1
+                           : aSettings.m_stack == FIELD_STACK_POWER ? 2
+                                                                    : 0 );
+    m_powerNet->ChangeValue( aSettings.m_powerNet );
+
+    {
+        const FIELD_LAYERS now = FieldLayers( aBoard, aSettings );
+        FIELD_SETTINGS     byDefault;
+
+        byDefault.m_powerNet = aSettings.m_powerNet;
+
+        const FIELD_LAYERS dflt = FieldLayers( aBoard, byDefault );
+
+        m_stack->SetString( 0, wxString::Format( _( "Default (%s)" ),
+                                                 dflt.m_powerStack ? _( "power plane" )
+                                                                   : _( "lanes on In2" ) ) );
+        m_stackWhy->SetLabel( now.Ok() ? now.m_stackWhy : now.m_problem );
+        m_stackWhy->Wrap( std::max( 100, m_scroll->GetClientSize().x - FromDIP( 16 ) ) );
+    }
+
+    // The layers: the default first (on the stack chosen), then every copper layer
+    FIELD_SETTINGS stackOnly;
+
+    stackOnly.m_stack = aSettings.m_stack;
+    stackOnly.m_powerNet = aSettings.m_powerNet;
+
+    const FIELD_LAYERS deflt = FieldLayers( aBoard, stackOnly );
     const wxString     names[4] = { aSettings.m_front, aSettings.m_lane, aSettings.m_hop,
                                     aSettings.m_ground };
 
@@ -716,6 +794,10 @@ FIELD_SETTINGS FIELD_PANEL::ReadSettings( const FIELD_SETTINGS& aBase ) const
     st.m_markedNets = m_markedNets->GetValue();
     st.m_markedClasses = m_markedClasses->GetValue();
     st.m_moveParts = m_moveParts->GetValue();
+    st.m_stack = m_stack->GetSelection() == 1   ? wxString( FIELD_STACK_LANES )
+                 : m_stack->GetSelection() == 2 ? wxString( FIELD_STACK_POWER )
+                                                : wxString();
+    st.m_powerNet = m_powerNet->GetValue().Trim().Trim( false );
     st.m_railWidths.clear();
 
     wxStringTokenizer lines( m_rails->GetValue(), wxS( "\n" ) );
@@ -771,6 +853,14 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
                                   aScene->m_ground.IsEmpty() ? wxString( _( "none" ) )
                                                              : aScene->m_ground );
 
+        if( aScene->m_layers.m_powerStack )
+        {
+            text += wxString::Format( _( "Power plane %s on %s\n" ),
+                                      aScene->m_power.IsEmpty() ? wxString( _( "(no rail)" ) )
+                                                                : aScene->m_power,
+                                      wxString::FromUTF8( aScene->m_scene.power_layer ) );
+        }
+
         for( const wxString& note : aScene->m_notes )
             text += wxS( "- " ) + note + wxS( "\n" );
     }
@@ -793,6 +883,14 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
         text += wxString::Format( _( "Ground plane %s: %.1f %% cut, longest slot %.1f mm\n" ),
                                   aMeters->m_planeLayer, aMeters->m_planeCutPct,
                                   aMeters->m_planeSlotMm );
+
+        // Each plane's pads that reach it (the ground, and the power plane on its stack)
+        for( const FIELD_METERS::PLANE& pl : aMeters->m_planes )
+        {
+            text += wxString::Format( _( "%s %s on %s: %d of %d pads joined\n" ),
+                                      pl.m_power ? _( "Power plane" ) : _( "Ground" ), pl.m_net,
+                                      pl.m_layer, pl.m_pads - pl.m_unjoined, pl.m_pads );
+        }
         text += wxString::Format( _( "Joins at vias: %d, %d rounded\n" ), aMeters->m_joins,
                                   aMeters->m_joinsRounded );
 

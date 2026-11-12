@@ -262,6 +262,8 @@ private:
             else if( key == "marked_classes" ) st.m_markedClasses = wxString::FromUTF8( value.get<std::string>() );
             else if( key == "rounds" ) st.m_rounds = value.get<int>();
             else if( key == "move_parts" ) st.m_moveParts = value.get<bool>();
+            else if( key == "stack" ) st.m_stack = wxString::FromUTF8( value.get<std::string>() );
+            else if( key == "power_net" ) st.m_powerNet = wxString::FromUTF8( value.get<std::string>() );
             else if( key == "rail_widths" )
             {
                 st.m_railWidths.clear();
@@ -591,6 +593,27 @@ private:
             zone->AppendCorner( VECTOR2I( a.x, b.y ), -1 );
             m_board->Add( zone );
         }
+        else if( key == "zone" )
+        {
+            // {"net": "+3V3", "layer": "In2.Cu"}: a copper zone over the board, as a person
+            // pours a plane
+            NETINFO_ITEM*      net = m_board->FindNet( wxString::FromUTF8( arg.value( "net", std::string() ) ) );
+            const PCB_LAYER_ID layer = m_board->GetLayerID( wxString::FromUTF8( arg.value( "layer", std::string() ) ) );
+            const BOX2I        box = m_board->GetBoardEdgesBoundingBox();
+
+            if( !net || layer == UNDEFINED_LAYER )
+                return fail( "no such net or layer: " + arg.dump() );
+
+            ZONE* zone = new ZONE( m_board.get() );
+            zone->SetLayer( layer );
+            zone->SetNet( net );
+            zone->AppendCorner( box.GetOrigin(), -1 );
+            zone->AppendCorner( VECTOR2I( box.GetRight(), box.GetTop() ), -1 );
+            zone->AppendCorner( box.GetEnd(), -1 );
+            zone->AppendCorner( VECTOR2I( box.GetLeft(), box.GetBottom() ), -1 );
+            m_board->Add( zone );
+            m_board->BuildConnectivity();
+        }
         else if( key == "regenerate" )
         {
             if( !m_field )
@@ -840,6 +863,17 @@ private:
             field = field ? field : dynamic_cast<PCB_ROUTE_FIELD*>( gen );
 
         r["field"] = field != nullptr;
+
+        // The planes as zones: each copper zone's net and layer
+        json zones = json::array();
+
+        for( const ZONE* z : again ? again->Zones() : ZONES() )
+        {
+            if( !z->GetIsRuleArea() )
+                zones.push_back( utf8( z->GetNetname() ) + "@" + utf8( again->GetLayerName( z->GetLayer() ) ) );
+        }
+
+        r["zones"] = zones;
 
         if( field && m_field )
         {
@@ -1352,6 +1386,9 @@ static void checkOnBoard( const json& aRoute, const json& aDrc )
 
     // Every ground pad reaches the plane, as KiCad counts it
     BOOST_CHECK_EQUAL( aDrc["unconnected"].value( "ground", 0 ), 0 );
+
+    // And every power plane pad reaches its plane (the power stack)
+    BOOST_CHECK_EQUAL( aDrc["unconnected"].value( "plane", 0 ), 0 );
 
     // The self-check before commit found nothing the core had not (it runs the same inside)
     BOOST_CHECK_EQUAL( aRoute["self_check_unjoined"].get<int>(), 0 );
@@ -2516,6 +2553,237 @@ BOOST_AUTO_TEST_CASE( CliMoveParts )
         BOOST_REQUIRE( r1 );
         BOOST_CHECK_SMALL( r1->y - DOCK_R1.y, 1e-6 );
     }
+}
+
+
+
+/**
+ * A board on the power-plane stack (core 2e63aa7): a hub on its MCU, routed, the zones refilled,
+ * KiCad's DRC, reloaded.  Nothing is left out; hops are on F.Cu and lanes on B.Cu; every pad of
+ * the ground and of the power plane's rail reaches its plane (the plan's count and KiCad's, with
+ * the zones refilled: real copper); the plane's zone was added on In2.Cu; DRC finds no error and
+ * nothing of the field's nets unconnected; the reload is the same board.
+ */
+static void checkPowerStack( const char* aJob, const char* aOut, const char* aPowerNet,
+                             int aOtherUnconnected )
+{
+    FIELD_DRIVE drive;
+    BOOST_REQUIRE( drive.Run( dataDir() / aJob, tempOut( aOut ) ) );
+
+    const json routed = drive.Step( 1 );
+    const json drc = drive.Step( 2 );
+    const json reload = drive.Step( 3 );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+    BOOST_CHECK_EQUAL( routed["stack"].get<std::string>(), "power-plane" );
+    BOOST_CHECK_EQUAL( routed["layers"]["hop"].get<std::string>(), "F.Cu" );
+    BOOST_CHECK_EQUAL( routed["layers"]["lane"].get<std::string>(), "B.Cu" );
+    BOOST_CHECK_EQUAL( routed["layers"]["ground"].get<std::string>(), "In1.Cu" );
+    BOOST_CHECK_EQUAL( routed["layers"]["power"].get<std::string>(), "In2.Cu" );
+    BOOST_CHECK_EQUAL( routed["power_net"].get<std::string>(), aPowerNet );
+
+    // Nothing left out
+    BOOST_CHECK( routed["left_out"].empty() );
+    BOOST_CHECK_EQUAL( routed["connections"].get<int>(), routed["needed"].get<int>() );
+
+    // The planes: the ground's and the power plane's pads all joined
+    BOOST_REQUIRE_EQUAL( routed["planes"].size(), 2 );
+    BOOST_CHECK_EQUAL( routed["planes"][0]["kind"].get<std::string>(), "ground" );
+    BOOST_CHECK_EQUAL( routed["planes"][1]["kind"].get<std::string>(), "power" );
+    BOOST_CHECK_EQUAL( routed["planes"][1]["net"].get<std::string>(), aPowerNet );
+    BOOST_CHECK_EQUAL( routed["planes"][1]["layer"].get<std::string>(), "In2.Cu" );
+
+    for( const json& pl : routed["planes"] )
+    {
+        BOOST_TEST_CONTEXT( pl.dump() )
+        {
+            BOOST_CHECK_GT( pl["pads"].get<int>(), 0 );
+            BOOST_CHECK_EQUAL( pl["unjoined"].get<int>(), 0 );
+        }
+    }
+
+    // The power plane's zone added (the ground's was there)
+    BOOST_REQUIRE_EQUAL( routed["zones_added"].size(), 1 );
+    BOOST_CHECK_EQUAL( routed["zones_added"][0]["net"].get<std::string>(), aPowerNet );
+    BOOST_CHECK_EQUAL( routed["zones_added"][0]["layer"].get<std::string>(), "In2.Cu" );
+
+    // KiCad: no error, the field's nets (ground and the power plane among them) all connected
+    // through the refilled zones
+    checkOnBoard( routed, drc );
+    BOOST_CHECK( drc["by_kind"].empty() );
+    BOOST_CHECK_EQUAL( drc["unconnected_total"].get<int>(), aOtherUnconnected );
+    BOOST_CHECK_EQUAL( drc["unconnected"].value( "other", 0 ), aOtherUnconnected );
+
+    // No track of the field on the planes' layers, and the power plane's pads are not tracked
+    for( const BOARD_ITEM* item : drive.Field()->Copper() )
+    {
+        if( item->Type() == PCB_VIA_T )
+            continue;
+
+        const PCB_TRACK* tr = static_cast<const PCB_TRACK*>( item );
+
+        BOOST_CHECK( tr->GetLayer() == F_Cu || tr->GetLayer() == B_Cu );
+
+        if( tr->GetLayer() != F_Cu && tr->GetLayer() != B_Cu )
+            break;
+    }
+
+    // The reload: the same field, copper and planes
+    BOOST_CHECK( reload["same_description"].get<bool>() );
+    BOOST_CHECK( reload["same_copper"].get<bool>() );
+    BOOST_CHECK( !reload["needs_replan"].get<bool>() );
+
+    const json zones = reload["zones"];
+
+    BOOST_CHECK( std::find( zones.begin(), zones.end(), std::string( aPowerNet ) + "@In2.Cu" )
+                 != zones.end() );
+    BOOST_CHECK( std::find( zones.begin(), zones.end(), json( "GND@In1.Cu" ) ) != zones.end() );
+
+    // The field keeps its stack
+    BOOST_CHECK( drive.Field()->Def().m_settings.m_stack == FIELD_STACK_POWER );
+}
+
+
+BOOST_AUTO_TEST_CASE( PowerPlaneDock )
+{
+    checkPowerStack( "drive_dock_power.json", "dock_power", "+5V", 0 );
+}
+
+
+/// G474: its CN2's shell pads are on one no-connect net, unconnected before any routing ("other").
+BOOST_AUTO_TEST_CASE( PowerPlaneG474 )
+{
+    checkPowerStack( "drive_g474_power.json", "g474_power", "+3V3", 1 );
+}
+
+
+/**
+ * The default stack: Dock Mini with a VBUS_C zone poured on In2.Cu (a net other than ground) and
+ * no stack named routes on the power plane, In2.Cu for VBUS_C (the zone's net, not +5V, the rail
+ * with the most pads), and adds no zone; without the zone the default is lanes on In2.
+ */
+BOOST_AUTO_TEST_CASE( PowerPlaneByDefault )
+{
+    {
+        std::unique_ptr<BOARD> brd = KI_TEST::ReadBoardFromFileOrStream(
+                ( dataDir() / "dock-mini" / "dock-mini.kicad_pcb" ).string() );
+        BOOST_REQUIRE( brd );
+
+        const FIELD_LAYERS plain = FieldLayers( brd.get(), FIELD_SETTINGS() );
+
+        BOOST_CHECK( plain.Ok() );
+        BOOST_CHECK( !plain.m_powerStack );
+        BOOST_CHECK( plain.m_layer[FIELD_LANE] == In2_Cu );
+        BOOST_CHECK( plain.m_layer[FIELD_HOP] == B_Cu );
+        BOOST_CHECK( plain.m_layer[FIELD_GROUND] == In1_Cu );
+    }
+
+    FIELD_DRIVE drive;
+    BOOST_REQUIRE( drive.Run( dataDir() / "drive_dock_power_zone.json", tempOut( "dock_power_zone" ) ) );
+
+    const json routed = drive.Step( 2 );
+    const json drc = drive.Step( 3 );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+    BOOST_CHECK_EQUAL( routed["stack"].get<std::string>(), "power-plane" );
+    BOOST_CHECK_EQUAL( routed["layers"]["power"].get<std::string>(), "In2.Cu" );
+    BOOST_CHECK_EQUAL( routed["power_net"].get<std::string>(), "VBUS_C" );
+    BOOST_CHECK( routed["zones_added"].empty() );
+    BOOST_CHECK( routed["stack_words"].get<std::string>().find( "the default" ) != std::string::npos );
+    BOOST_CHECK( drive.Field()->Def().m_settings.m_stack.IsEmpty() );
+
+    BOOST_CHECK( routed["left_out"].empty() );
+
+    for( const json& pl : routed["planes"] )
+        BOOST_CHECK_EQUAL( pl["unjoined"].get<int>(), 0 );
+
+    checkOnBoard( routed, drc );
+    BOOST_CHECK_EQUAL( drc["unconnected_total"].get<int>(), 0 );
+}
+
+
+/**
+ * kicad-cli pcb route-field --stack power-plane on Dock Mini with a hub on U1: the report and the
+ * printed line give each plane's pads, the plane's zone is in the output board, DRC is clean;
+ * --power-net names the rail; --stack lanes-in2 is today's stack, no plane added.
+ */
+BOOST_AUTO_TEST_CASE( CliPowerPlane )
+{
+    const fs::path out = tempOut( "cli_power" );
+    const fs::path board = dataDir() / "dock-mini" / "dock-mini.kicad_pcb";
+
+    fs::create_directories( out );
+
+    auto run = [&]( const char* aName, const char* aStack, const char* aNet )
+               {
+                   PCBNEW_JOBS_HANDLER                  handler( nullptr );
+                   std::unique_ptr<JOB_PCB_ROUTE_FIELD> job = std::make_unique<JOB_PCB_ROUTE_FIELD>();
+
+                   job->m_filename = wxPath( board );
+                   job->m_fieldFile = wxPath( dataDir() / "field_dock_hub.json" );
+                   job->m_outputBoard = wxPath( out / ( std::string( aName ) + ".kicad_pcb" ) );
+                   job->m_reportPath = wxPath( out / ( std::string( aName ) + ".json" ) );
+                   job->m_stack = wxString::FromUTF8( aStack );
+                   job->m_powerNet = wxString::FromUTF8( aNet );
+                   return handler.JobRouteField( job.get() );
+               };
+
+    auto zonesOf = [&]( const char* aName )
+                   {
+                       std::set<std::string> z;
+                       std::unique_ptr<BOARD> b = KI_TEST::ReadBoardFromFileOrStream(
+                               ( out / ( std::string( aName ) + ".kicad_pcb" ) ).string() );
+
+                       for( const ZONE* zone : b ? b->Zones() : ZONES() )
+                           z.insert( utf8( zone->GetNetname() ) + "@" + utf8( b->GetLayerName( zone->GetLayer() ) ) );
+
+                       return z;
+                   };
+
+    BOOST_REQUIRE_EQUAL( run( "power", "power-plane", "" ), CLI::EXIT_CODES::SUCCESS );
+
+    const json power = loadJobText( out / "power.json" );
+    const json& sum = power["summary"];
+
+    BOOST_CHECK_EQUAL( power["stack"].get<std::string>(), "power-plane" );
+    BOOST_CHECK_EQUAL( sum["stack"].get<std::string>(), "power-plane" );
+    BOOST_REQUIRE_EQUAL( sum["planes"].size(), 2 );
+
+    for( const json& pl : sum["planes"] )
+        BOOST_CHECK_EQUAL( pl["done"].get<int>(), pl["of"].get<int>() );
+
+    BOOST_CHECK_EQUAL( sum["planes"][1]["net"].get<std::string>(), "+5V" );
+    BOOST_CHECK_EQUAL( sum["planes"][1]["layer"].get<std::string>(), "In2.Cu" );
+    BOOST_CHECK_EQUAL( sum["left_out"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( sum["drc_errors"].get<int>(), 0 );
+    BOOST_CHECK( sum["unconnected"].empty() );
+    BOOST_CHECK( power["strict_failures"].empty() );
+    BOOST_CHECK_EQUAL( power["route"]["layers"]["hop"].get<std::string>(), "F.Cu" );
+    BOOST_CHECK_EQUAL( power["route"]["layers"]["lane"].get<std::string>(), "B.Cu" );
+    BOOST_CHECK( zonesOf( "power" ).count( "+5V@In2.Cu" ) );
+
+    // The rail named
+    BOOST_REQUIRE_EQUAL( run( "named", "power-plane", "VBUS_C" ), CLI::EXIT_CODES::SUCCESS );
+
+    const json named = loadJobText( out / "named.json" );
+
+    BOOST_CHECK_EQUAL( named["summary"]["planes"][1]["net"].get<std::string>(), "VBUS_C" );
+    BOOST_CHECK_EQUAL( named["summary"]["drc_errors"].get<int>(), 0 );
+    BOOST_CHECK( zonesOf( "named" ).count( "VBUS_C@In2.Cu" ) );
+
+    // Today's stack: lanes on In2, no power plane, no zone added
+    BOOST_REQUIRE_EQUAL( run( "lanes", "lanes-in2", "" ), CLI::EXIT_CODES::SUCCESS );
+
+    const json lanes = loadJobText( out / "lanes.json" );
+
+    BOOST_CHECK_EQUAL( lanes["stack"].get<std::string>(), "lanes-in2" );
+    BOOST_CHECK_EQUAL( lanes["summary"]["planes"].size(), 1 );
+    BOOST_CHECK_EQUAL( lanes["route"]["layers"]["lane"].get<std::string>(), "In2.Cu" );
+    BOOST_CHECK( lanes["summary"]["zones_added"].empty() );
+    BOOST_CHECK_EQUAL( zonesOf( "lanes" ).size(), 1 );
+
+    // A stack that is not one
+    BOOST_CHECK_EQUAL( run( "bad", "sideways", "" ), CLI::EXIT_CODES::ERR_ARGS );
 }
 
 

@@ -1,0 +1,12 @@
+// Dock Mini with a VBUS_C zone already poured on In2.Cu and no stack named: the default is the
+// power plane, on In2.Cu for VBUS_C (the zone's net, not the rail with the most pads); no zone is
+// added.  DRC with the zones refilled.
+{
+  "board": "dock-mini/dock-mini.kicad_pcb",
+  "steps": [
+    {"zone": {"net": "VBUS_C", "layer": "In2.Cu"}},
+    {"hub": "U1"},
+    {"route": true},
+    {"drc": {"refill_zones": true}}
+  ]
+}

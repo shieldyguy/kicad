@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <optional>
 
@@ -146,6 +147,9 @@ std::string sceneKey( const fp::Scene& aS )
     for( const std::string& name : aS.layer_names )
         h.s( name );
 
+    h.s( aS.power_layer );
+    h.s( aS.power_net );
+
     const fp::Rules& r = aS.rules;
 
     for( double x : { r.track, r.clearance, r.via, r.drill, r.edge, r.hole_clearance } )
@@ -164,7 +168,7 @@ std::string sceneKey( const fp::Scene& aS )
         h.s( p.num );
         h.s( p.net );
 
-        for( double x : { p.x, p.y, p.fx, p.fy, p.w, p.h, p.r } )
+        for( double x : { p.x, p.y, p.fx, p.fy, p.w, p.h, p.r, p.clearance } )
             h.d( x );
 
         h.i( p.tht );
@@ -522,47 +526,142 @@ FIELD_LAYERS FieldLayers( const BOARD* aBoard, const FIELD_SETTINGS& aSettings )
                      return layer;
                  };
 
-    auto hasPour = [&]( PCB_LAYER_ID aLayer )
-                   {
-                       for( const ZONE* zone : aBoard->Zones() )
-                       {
-                           if( !zone->GetIsRuleArea() && !zone->IsTeardropArea()
-                               && zone->IsOnLayer( aLayer ) && zone->GetNetCode() > 0 )
-                           {
-                               return true;
-                           }
-                       }
+    auto pours = [&]( PCB_LAYER_ID aLayer )
+                 {
+                     std::vector<const ZONE*> out;
 
-                       return false;
-                   };
+                     for( const ZONE* zone : aBoard->Zones() )
+                     {
+                         if( !zone->GetIsRuleArea() && !zone->IsTeardropArea()
+                             && zone->IsOnLayer( aLayer ) && zone->GetNetCode() > 0 )
+                         {
+                             out.push_back( zone );
+                         }
+                     }
+
+                     return out;
+                 };
+
+    auto hasPour = [&]( PCB_LAYER_ID aLayer ) { return !pours( aLayer ).empty(); };
+
+    // The biggest pour on aLayer whose net aKeep takes; empty when none
+    auto biggestPour = [&]( PCB_LAYER_ID aLayer, const std::function<bool( const wxString& )>& aKeep )
+                       {
+                           wxString net;
+                           double   best = -1;
+
+                           for( const ZONE* zone : pours( aLayer ) )
+                           {
+                               const double area = std::fabs( const_cast<ZONE*>( zone )->Outline()->Area() );
+
+                               if( aKeep( zone->GetNetname() ) && area > best )
+                               {
+                                   best = area;
+                                   net = zone->GetNetname();
+                               }
+                           }
+
+                           return net;
+                       };
+
+    auto groundName = []( const wxString& aNet )
+                      {
+                          const wxString u = aNet.Upper();
+                          return u.Contains( wxS( "GND" ) ) || u.Contains( wxS( "GROUND" ) )
+                                 || u == wxS( "VSS" );
+                      };
+
+    // The ground's pour: the first inner layer with a pour of a ground net (else with any pour)
+    wxString     groundNet;
+    PCB_LAYER_ID groundPour = UNDEFINED_LAYER;
+
+    for( bool anyNet : { false, true } )
+    {
+        for( PCB_LAYER_ID layer : inner )
+        {
+            if( groundPour != UNDEFINED_LAYER )
+                break;
+
+            const wxString net = biggestPour( layer, [&]( const wxString& n )
+                                                     {
+                                                         return anyNet || groundName( n );
+                                                     } );
+
+            if( !net.IsEmpty() )
+            {
+                groundNet = net;
+                groundPour = layer;
+            }
+        }
+    }
+
+    // A power zone: the first inner layer (not the ground's) with a pour of another net
+    PCB_LAYER_ID powerPour = UNDEFINED_LAYER;
+    wxString     powerPourNet;
+
+    for( PCB_LAYER_ID layer : inner )
+    {
+        if( layer == groundPour )
+            continue;
+
+        const wxString net = biggestPour( layer, [&]( const wxString& n )
+                                                 {
+                                                     return n != groundNet && !groundName( n );
+                                                 } );
+
+        if( !net.IsEmpty() )
+        {
+            powerPour = layer;
+            powerPourNet = net;
+            break;
+        }
+    }
+
+    // The stack: named, else the power plane when there is a power zone
+    out.m_stackByDefault = aSettings.m_stack != FIELD_STACK_LANES
+                           && aSettings.m_stack != FIELD_STACK_POWER;
+    out.m_powerStack = aSettings.m_stack == FIELD_STACK_POWER
+                       || ( out.m_stackByDefault && powerPour != UNDEFINED_LAYER );
 
     PCB_LAYER_ID front = named( aSettings.m_front );
     PCB_LAYER_ID ground = named( aSettings.m_ground );
     PCB_LAYER_ID lane = named( aSettings.m_lane );
     PCB_LAYER_ID hop = named( aSettings.m_hop );
+    PCB_LAYER_ID power = UNDEFINED_LAYER;
 
     if( front == UNDEFINED_LAYER )
         front = F_Cu;
 
-    if( hop == UNDEFINED_LAYER )
-        hop = front == B_Cu ? F_Cu : B_Cu;
+    const PCB_LAYER_ID back = front == B_Cu ? F_Cu : B_Cu;
+
+    if( out.m_powerStack )
+    {
+        // Hops share the parts' layer, lanes on the other outer layer
+        if( hop == UNDEFINED_LAYER )
+            hop = front;
+
+        if( lane == UNDEFINED_LAYER )
+            lane = back;
+    }
+    else if( hop == UNDEFINED_LAYER )
+    {
+        hop = back;
+    }
+
+    // The power plane's layer: the power zone's, unless the ground was named there
+    const PCB_LAYER_ID keepFree = out.m_powerStack && powerPour != ground ? powerPour
+                                                                          : UNDEFINED_LAYER;
 
     if( ground == UNDEFINED_LAYER )
     {
-        for( PCB_LAYER_ID layer : inner )
-        {
-            if( hasPour( layer ) && layer != lane )
-            {
-                ground = layer;
-                break;
-            }
-        }
+        if( groundPour != UNDEFINED_LAYER && groundPour != lane && groundPour != keepFree )
+            ground = groundPour;
 
         if( ground == UNDEFINED_LAYER )
         {
             for( PCB_LAYER_ID layer : inner )
             {
-                if( aBoard->GetLayerType( layer ) == LT_POWER && layer != lane )
+                if( hasPour( layer ) && layer != lane && layer != keepFree )
                 {
                     ground = layer;
                     break;
@@ -572,14 +671,75 @@ FIELD_LAYERS FieldLayers( const BOARD* aBoard, const FIELD_SETTINGS& aSettings )
 
         if( ground == UNDEFINED_LAYER )
         {
-            ground = inner.front() != lane ? inner.front() : inner.back();
+            for( PCB_LAYER_ID layer : inner )
+            {
+                if( aBoard->GetLayerType( layer ) == LT_POWER && layer != lane && layer != keepFree )
+                {
+                    ground = layer;
+                    break;
+                }
+            }
+        }
+
+        if( ground == UNDEFINED_LAYER )
+        {
+            for( PCB_LAYER_ID layer : inner )
+            {
+                if( layer != lane && layer != keepFree )
+                {
+                    ground = layer;
+                    break;
+                }
+            }
+
+            if( ground == UNDEFINED_LAYER )
+                ground = inner.front();
+
             out.m_notes.push_back( wxString::Format( _( "no inner layer holds a ground pour: "
                                                         "%s is taken as the ground plane" ),
                                                      aBoard->GetLayerName( ground ) ) );
         }
     }
 
-    if( lane == UNDEFINED_LAYER )
+    if( out.m_powerStack )
+    {
+        if( powerPour != UNDEFINED_LAYER && powerPour != ground && powerPour != lane )
+        {
+            power = powerPour;
+        }
+        else
+        {
+            for( PCB_LAYER_ID layer : inner )
+            {
+                if( layer != ground && layer != lane )
+                {
+                    power = layer;
+                    break;
+                }
+            }
+        }
+
+        // Its rail: named, else the net of a zone already there, else the planner's (the
+        // rail with the most pads)
+        if( !aSettings.m_powerNet.IsEmpty() )
+        {
+            if( aBoard->FindNet( aSettings.m_powerNet ) )
+                out.m_powerNet = aSettings.m_powerNet;
+            else
+                out.m_notes.push_back( wxString::Format( _( "no net %s: the power plane takes "
+                                                            "the rail with the most pads" ),
+                                                         aSettings.m_powerNet ) );
+        }
+
+        if( out.m_powerNet.IsEmpty() && power != UNDEFINED_LAYER )
+        {
+            out.m_powerNet = biggestPour( power, [&]( const wxString& n )
+                                                 {
+                                                     return n != groundNet && !groundName( n );
+                                                 } );
+        }
+    }
+    else if( lane == UNDEFINED_LAYER )
     {
         for( PCB_LAYER_ID layer : inner )
         {
@@ -607,12 +767,54 @@ FIELD_LAYERS FieldLayers( const BOARD* aBoard, const FIELD_SETTINGS& aSettings )
     out.m_layer[FIELD_LANE] = lane;
     out.m_layer[FIELD_HOP] = hop;
     out.m_layer[FIELD_GROUND] = ground;
+    out.m_power = power;
 
-    std::set<PCB_LAYER_ID> distinct( std::begin( out.m_layer ), std::end( out.m_layer ) );
+    auto name = [&]( PCB_LAYER_ID aLayer )
+                {
+                    return aLayer == UNDEFINED_LAYER ? wxString( _( "none" ) )
+                                                     : aBoard->GetLayerName( aLayer );
+                };
 
-    if( distinct.size() != 4 || distinct.count( UNDEFINED_LAYER ) )
-        out.m_problem = _( "the four roles (parts, ground plane, lanes, hops) need four different "
-                           "copper layers" );
+    if( out.m_powerStack )
+    {
+        // Parts and hops may share a layer; the rest each their own
+        std::set<PCB_LAYER_ID> distinct = { front, lane, ground, power };
+
+        if( distinct.size() != 4 || distinct.count( UNDEFINED_LAYER )
+            || ( hop != front && ( hop == lane || hop == ground || hop == power
+                                   || hop == UNDEFINED_LAYER ) ) )
+        {
+            out.m_problem = _( "the power-plane stack needs parts (and hops), lanes, the ground "
+                               "plane and the power plane on four different copper layers" );
+        }
+
+        out.m_stackWhy = wxString::Format( _( "Power plane on %s; lanes on %s, hops on %s, ground "
+                                              "plane %s" ),
+                                           name( power ), name( lane ), name( hop ),
+                                           name( ground ) );
+
+        if( out.m_stackByDefault )
+        {
+            out.m_stackWhy += wxString::Format( _( " (the default: the board has a %s zone on "
+                                                   "%s)" ),
+                                                powerPourNet, name( powerPour ) );
+        }
+    }
+    else
+    {
+        std::set<PCB_LAYER_ID> distinct( std::begin( out.m_layer ), std::end( out.m_layer ) );
+
+        if( distinct.size() != 4 || distinct.count( UNDEFINED_LAYER ) )
+            out.m_problem = _( "the four roles (parts, ground plane, lanes, hops) need four different "
+                               "copper layers" );
+
+        out.m_stackWhy = wxString::Format( _( "Lanes on %s, hops on %s, ground plane %s, rails "
+                                              "routed" ),
+                                           name( lane ), name( hop ), name( ground ) );
+
+        if( out.m_stackByDefault )
+            out.m_stackWhy += _( " (the default: no inner layer holds a zone of a power net)" );
+    }
 
     return out;
 }
@@ -1509,6 +1711,15 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
     for( int k = 0; k < FIELD_ROLES; k++ )
         sc.layer_names[k] = utf8( aBoard->GetLayerName( L[k] ) );
 
+    // The power-plane stack: the plane's layer, and its rail when named or already poured
+    if( aOut.m_layers.m_powerStack )
+    {
+        sc.power_layer = utf8( aBoard->GetLayerName( aOut.m_layers.m_power ) );
+        sc.power_net = utf8( aOut.m_layers.m_powerNet );
+    }
+
+    aOut.m_notes.push_back( aOut.m_layers.m_stackWhy );
+
     auto roleOf = [&]( PCB_LAYER_ID aLayer ) -> int
                   {
                       for( int k = 0; k < 3; k++ )
@@ -1574,8 +1785,8 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
             aOut.m_notes.push_back( aOut.m_ground.IsEmpty()
                     ? wxString::Format( _( "no ground pour on %s and no net GND: no ground "
                                            "vias" ), aBoard->GetLayerName( L[FIELD_GROUND] ) )
-                    : wxString::Format( _( "no ground pour on %s: add one for %s (its pads get "
-                                           "vias to the plane)" ),
+                    : wxString::Format( _( "no ground pour on %s: Route adds one for %s over "
+                                           "the board (its pads get vias to the plane)" ),
                                         aBoard->GetLayerName( L[FIELD_GROUND] ),
                                         aOut.m_ground ) );
         }
@@ -1636,6 +1847,15 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
             fp::PadIn q = padIn( pad, tht ? ( pad->IsOnLayer( L[FIELD_FRONT] ) ? L[FIELD_FRONT]
                                                                                : F_Cu )
                                           : L[FIELD_FRONT], foot );
+            // Its own clearance (else its footprint's), kept when larger than the rule (below)
+            std::optional<int> own = pad->GetLocalClearance();
+
+            if( !own )
+                own = foot->GetLocalClearance();
+
+            if( own && *own > 0 )
+                q.clearance = mm( *own );
+
             sc.pads.push_back( q );
 
             if( !q.net.empty() && q.net.rfind( "unconnected", 0 ) != 0 )
@@ -1670,6 +1890,10 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
 
     if( dflt && dflt->HasClearance() )
         clearance = std::max( clearance, dflt->GetClearance() );
+
+    // The power plane's rail: named or poured, else (as the planner takes it) the rail with the
+    // most pads; settled below once the rails are known
+    wxString power = aOut.m_layers.m_powerStack ? aOut.m_layers.m_powerNet : wxString();
 
     for( const wxString& name : firstSeen )
     {
@@ -1715,13 +1939,55 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
     std::sort( aOut.m_signals.begin(), aOut.m_signals.end(),
                []( const wxString& a, const wxString& b ) { return utf8( a ) < utf8( b ); } );
 
+    if( aOut.m_layers.m_powerStack )
+    {
+        wxString why = _( "named" );
+
+        if( power.IsEmpty() )
+        {
+            // The planner's choice: of the rails in their order, the first with the most pads
+            int best = 0;
+
+            for( const auto& [name, width] : rails )
+            {
+                if( padCount[name] > best )
+                {
+                    best = padCount[name];
+                    power = name;
+                }
+            }
+
+            why = _( "the rail with the most pads" );
+        }
+        else if( aOut.m_layers.m_powerNet != st.m_powerNet )
+        {
+            why = wxString::Format( _( "its zone is on %s" ),
+                                    aBoard->GetLayerName( aOut.m_layers.m_power ) );
+        }
+
+        if( power == aOut.m_ground )
+            power.clear();
+
+        aOut.m_power = power;
+        aOut.m_notes.push_back( power.IsEmpty()
+                ? wxString::Format( _( "no rail for the power plane on %s: name one (Plane net)" ),
+                                    aBoard->GetLayerName( aOut.m_layers.m_power ) )
+                : wxString::Format( _( "%s is the power plane's rail (%s): a via to %s from each "
+                                       "of its pads, no tracks" ),
+                                    power, why, aBoard->GetLayerName( aOut.m_layers.m_power ) ) );
+    }
+
+    // The plane's rail goes to the planner as it is (the planner plans it as the ground), but
+    // is not one of the connections counted: its pads are counted on its plane
     for( const wxString& name : aOut.m_signals )
     {
         fp::NetIn n;
         n.name = utf8( name );
         n.cls = fp::NetIn::SIGNAL;
         sc.nets.push_back( n );
-        aOut.m_signalOf += padCount[name] - 1;
+
+        if( name != aOut.m_power )
+            aOut.m_signalOf += padCount[name] - 1;
     }
 
     for( const auto& [name, width] : rails )
@@ -1731,9 +1997,16 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
         n.cls = fp::NetIn::RAIL;
         n.width = width;
         sc.nets.push_back( n );
+
+        if( name == aOut.m_power )
+            continue;
+
         aOut.m_rails.push_back( name );
         aOut.m_railOf += padCount[name] - 1;
     }
+
+    aOut.m_signals.erase( std::remove( aOut.m_signals.begin(), aOut.m_signals.end(), aOut.m_power ),
+                          aOut.m_signals.end() );
 
     if( !aOut.m_ground.IsEmpty() )
     {
@@ -1776,6 +2049,13 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
 
         if( bds.m_DRCEngine->QueryWorstConstraint( HOLE_CLEARANCE_CONSTRAINT, worst ) )
             r.hole_clearance = std::max( r.hole_clearance, mm( worst.GetValue().Min() ) );
+    }
+
+    // A pad's own clearance only when it asks more than the rule
+    for( fp::PadIn& q : sc.pads )
+    {
+        if( q.clearance <= r.clearance + 1e-9 )
+            q.clearance = 0;
     }
 
     // Rule areas that keep tracks or vias out
@@ -2236,6 +2516,64 @@ std::vector<BOARD_ITEM*> FieldMakeCopper( const fp::Plan& aPlan, const FIELD_SCE
 }
 
 
+std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard )
+{
+    std::vector<ZONE*> out;
+    const BOX2I        box = aBoard->GetBoardEdgesBoundingBox();
+
+    if( box.GetWidth() <= 0 || box.GetHeight() <= 0 )
+        return out;
+
+    for( const fp::PlaneOut& pl : aPlan.planes )
+    {
+        const wxString     netName = wxString::FromUTF8( pl.net );
+        const PCB_LAYER_ID layer = aBoard->GetLayerID( wxString::FromUTF8( pl.layer ) );
+        NETINFO_ITEM*      net = aBoard->FindNet( netName );
+
+        if( !net || layer == UNDEFINED_LAYER || !IsCopperLayer( layer ) )
+            continue;
+
+        bool poured = false;
+
+        for( const ZONE* zone : aBoard->Zones() )
+        {
+            poured |= !zone->GetIsRuleArea() && !zone->IsTeardropArea() && zone->IsOnLayer( layer )
+                      && zone->GetNetCode() == net->GetNetCode();
+        }
+
+        for( const ZONE* zone : out )
+            poured |= zone->IsOnLayer( layer ) && zone->GetNetCode() == net->GetNetCode();
+
+        if( poured )
+            continue;
+
+        // As the playground boards' ground zone: thermal pads, 0.2 mm min width, 0.3 mm
+        // thermal gap and spokes, islands removed, the board's box (the fill keeps the edge
+        // clearance)
+        ZONE* zone = new ZONE( const_cast<BOARD*>( aBoard ) );
+
+        zone->SetLayer( layer );
+        zone->SetNet( net );
+        zone->SetZoneName( netName + wxS( " plane" ) );
+        zone->SetLocalClearance( pcbIUScale.mmToIU( 0.2 ) );
+        zone->SetMinThickness( pcbIUScale.mmToIU( 0.2 ) );
+        zone->SetThermalReliefGap( pcbIUScale.mmToIU( 0.3 ) );
+        zone->SetThermalReliefSpokeWidth( pcbIUScale.mmToIU( 0.3 ) );
+        zone->SetPadConnection( ZONE_CONNECTION::THERMAL );
+        zone->SetIslandRemovalMode( ISLAND_REMOVAL_MODE::ALWAYS );
+        zone->AppendCorner( box.GetOrigin(), -1 );
+        zone->AppendCorner( VECTOR2I( box.GetRight(), box.GetTop() ), -1 );
+        zone->AppendCorner( box.GetEnd(), -1 );
+        zone->AppendCorner( VECTOR2I( box.GetLeft(), box.GetBottom() ), -1 );
+        zone->SetBorderDisplayStyle( ZONE_BORDER_DISPLAY_STYLE::DIAGONAL_EDGE,
+                                     pcbIUScale.mmToIU( 0.5 ), true );
+        out.push_back( zone );
+    }
+
+    return out;
+}
+
+
 // ---- Meters ----
 
 
@@ -2504,6 +2842,25 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
 
         m.m_problems.push_back( q );
     }
+
+    // The planes: the ground first, then the power plane
+    for( const fp::PlaneOut& pl : aPlan.planes )
+    {
+        FIELD_METERS::PLANE p;
+        p.m_net = wxString::FromUTF8( pl.net );
+        p.m_layer = wxString::FromUTF8( pl.layer );
+        p.m_pads = pl.pads;
+        p.m_unjoined = pl.unjoined;
+        p.m_power = !aScene.m_scene.power_layer.empty() && pl.layer == aScene.m_scene.power_layer
+                    && p.m_net != aScene.m_ground;
+        m.m_planes.push_back( p );
+    }
+
+    std::stable_sort( m.m_planes.begin(), m.m_planes.end(),
+                      []( const FIELD_METERS::PLANE& a, const FIELD_METERS::PLANE& b )
+                      {
+                          return !a.m_power && b.m_power;
+                      } );
 
     // The ground plane, the joins, the self-check
     m.m_planeCutPct = aPlan.plane.removed_pct;

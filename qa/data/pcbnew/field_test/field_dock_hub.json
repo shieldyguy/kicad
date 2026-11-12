@@ -1,0 +1,9 @@
+// kicad-cli pcb route-field fixture: a hub on Dock Mini's U1 (drive_dock_power.json's field);
+// with --stack power-plane, +5V gets In2.Cu as a plane.
+{
+ "version": 3,
+ "units": "mm",
+ "shapes": [
+  {"kind": "hub", "id": "hub", "points": [[20, 12]]}
+ ]
+}

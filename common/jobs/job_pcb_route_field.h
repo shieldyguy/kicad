@@ -43,6 +43,10 @@ public:
     bool     m_strict;           ///< Left-out nets or DRC errors make a nonzero exit.
     bool     m_noMoveParts;      ///< The planner leaves every part where it is (else the
                                  ///< field's own setting, on by default).
+    wxString m_stack;            ///< "lanes-in2" or "power-plane"; empty: the field's own
+                                 ///< setting (by default the board's: the power plane when an
+                                 ///< inner layer holds a zone of a net other than ground).
+    wxString m_powerNet;         ///< The power plane's rail; empty: the field's own setting.
 };
 
 #endif

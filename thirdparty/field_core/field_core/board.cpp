@@ -122,7 +122,7 @@ template <class F> static void shape_boxes(const Shape &s, double cs, F f) {
 }
 
 int Index::add(int L, const Shape &s, int net) {
-    Lay &y = l[L]; int i = (int)y.s.size();
+    Lay &y = l[map[L]]; int i = (int)y.s.size();
     y.s.push_back(s); y.net.push_back(net); y.alive.push_back(1);
     shape_boxes(s, cs, [&](const Box &b) {
         int ix0 = std::max(0, (int)std::floor((b.x0 - bb.x0) / cs)), ix1 = std::min(nx - 1, (int)std::floor((b.x1 - bb.x0) / cs));
@@ -136,8 +136,8 @@ int Index::add(int L, const Shape &s, int net) {
 }
 
 template <class F> void Index::each_near(int L, const Box &q, F f) const {
-    const Lay &y = l[L];
-    auto &st = stamp[L];
+    const Lay &y = l[map[L]];
+    auto &st = stamp[map[L]];
     if (st.size() < y.s.size()) st.resize(y.s.size() + 256, 0);
     if (++cur == 0) { for (auto &s2 : stamp) std::fill(s2.begin(), s2.end(), 0); cur = 1; }
     int ix0 = std::max(0, (int)std::floor((q.x0 - bb.x0) / cs)), ix1 = std::min(nx - 1, (int)std::floor((q.x1 - bb.x0) / cs));
@@ -154,8 +154,8 @@ template <class F> void Index::each_near(int L, const Box &q, F f) const {
 
 bool Index::ok(int L, const Shape &s, int net, double clr) const {
     // the cells along each piece (a long diagonal track would otherwise visit every cell of its box)
-    const Lay &y = l[L];
-    auto &st = stamp[L];
+    const Lay &y = l[map[L]];
+    auto &st = stamp[map[L]];
     if (st.size() < y.s.size()) st.resize(y.s.size() + 256, 0);
     if (++cur == 0) { for (auto &s2 : stamp) std::fill(s2.begin(), s2.end(), 0); cur = 1; }
     double m = clr + s.rad;
@@ -179,7 +179,7 @@ bool Index::ok(int L, const Shape &s, int net, double clr) const {
 }
 
 bool Index::ok_disk(int L, V c, double r, int net, double clr) const {
-    bool good = true; const Lay &y = l[L];
+    bool good = true; const Lay &y = l[map[L]];
     Box q; q.add(c); q = q.grown(r + clr);
     double gap = clr - 1e-9;
     each_near(L, q, [&](int i) {

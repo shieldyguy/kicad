@@ -139,6 +139,9 @@ private:
     wxScrolledWindow*         m_scroll = nullptr;
     wxRadioBox*               m_tool = nullptr;
     wxChoice*                 m_layer[4] = { nullptr, nullptr, nullptr, nullptr };
+    wxChoice*                 m_stack = nullptr;         ///< Default, lanes on In2, power plane.
+    wxTextCtrl*               m_powerNet = nullptr;      ///< The plane's rail (empty: default).
+    wxStaticText*             m_stackWhy = nullptr;      ///< The stack in use, and why.
     std::vector<PCB_LAYER_ID> m_layerIds;            ///< The choices' layers (after "default").
     std::vector<LENGTH>       m_lengths;
     wxTextCtrl*               m_markedNets = nullptr;

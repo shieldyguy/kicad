@@ -36,6 +36,7 @@
 
 class BOARD;
 class BOARD_ITEM;
+class ZONE;
 
 
 /// The four layer roles of a field, in the core's order (fp::Scene::layer_names).
@@ -57,15 +58,28 @@ struct FIELD_LAYERS
     wxString              m_problem;   ///< Why the board cannot hold a field; empty when it can.
     std::vector<wxString> m_notes;     ///< Defaults taken, in words.
 
+    /// The power-plane stack: hops share the front, lanes on the other outer layer, m_power a
+    /// plane for one rail.  Else (lanes on an inner layer) m_power is UNDEFINED_LAYER.
+    bool                  m_powerStack = false;
+    bool                  m_stackByDefault = true;   ///< Not named in the settings.
+    PCB_LAYER_ID          m_power = UNDEFINED_LAYER;
+    wxString              m_powerNet;   ///< Named, or the net of a zone already on m_power;
+                                        ///< empty: the planner takes the rail with most pads.
+    wxString              m_stackWhy;   ///< The stack in words, and why it was taken.
+
     bool Ok() const { return m_problem.IsEmpty(); }
 };
 
 
 /**
- * The layer roles on aBoard: the settings' names where given (and valid), else the defaults:
- * the front F.Cu, the ground plane the first inner layer holding a copper zone (else the first
- * inner layer set as a power plane, else In1.Cu), the lanes the next free inner signal layer,
- * the hops B.Cu.
+ * The layer roles on aBoard: the settings' names where given (and valid), else the defaults.
+ * The stack: the settings' (m_stack), else the power plane when an inner layer already holds a
+ * copper zone of a net other than ground (that layer and net), else lanes on an inner layer.
+ * Lanes on an inner layer: the front F.Cu, the ground plane the first inner layer holding a
+ * ground zone (else any zone, else the first inner layer set as a power plane, else In1.Cu),
+ * the lanes the next free inner signal layer, the hops B.Cu.  The power plane: the front and
+ * the hops F.Cu, the lanes B.Cu, the ground as before, the power plane the inner layer of the
+ * non-ground zone (else the first inner layer that is not the ground's).
  */
 FIELD_LAYERS FieldLayers( const BOARD* aBoard, const FIELD_SETTINGS& aSettings );
 
@@ -118,6 +132,8 @@ struct FIELD_SCENE
     fp::Scene             m_scene;
     FIELD_LAYERS          m_layers;
     wxString              m_ground;          ///< The ground net, or empty.
+    wxString              m_power;           ///< The power plane's net (the power stack), as
+                                             ///< the planner will take it; else empty.
     std::vector<wxString> m_signals;
     std::vector<wxString> m_rails;
     std::vector<wxString> m_marked;
@@ -134,8 +150,15 @@ struct FIELD_SCENE
     /// plane), as the planner skips them.
     std::vector<std::string> SkipNets() const
     {
-        return m_ground.IsEmpty() ? std::vector<std::string>()
-                                  : std::vector<std::string>{ std::string( m_ground.ToUTF8() ) };
+        std::vector<std::string> out;
+
+        for( const wxString& n : { m_ground, m_power } )
+        {
+            if( !n.IsEmpty() )
+                out.push_back( std::string( n.ToUTF8() ) );
+        }
+
+        return out;
     }
 };
 
@@ -174,6 +197,16 @@ std::vector<BOARD_ITEM*> FieldMakeCopper( const fp::Plan& aPlan, const FIELD_SCE
                                           BOARD* aBoard );
 
 
+/**
+ * The planes the plan counts on (fp::Plan::planes: the ground, and the power plane on the power
+ * stack) that aBoard has no copper zone for, on that layer for that net: a zone each over the
+ * board's outline (its Edge.Cuts box), as the playground boards' ground zone is made (pads
+ * joined solid, 0.5 mm edge hatch, the board's own clearances), unfilled, parented to aBoard but
+ * not added to it.  A plane already poured is used as it is.
+ */
+std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard );
+
+
 /// What the Field pane's meters say about a plan.
 struct FIELD_METERS
 {
@@ -198,6 +231,17 @@ struct FIELD_METERS
     int               m_tracks = 0;
     int               m_vias = 0;
     double            m_seconds = 0.0;
+    /// Every plane (fp::Plan::planes): the ground, and the power plane on the power stack.
+    struct PLANE
+    {
+        wxString m_net;
+        wxString m_layer;
+        int      m_pads = 0;       ///< Its pads ...
+        int      m_unjoined = 0;   ///< ... and how many reach it in no copper.
+        bool     m_power = false;  ///< The power plane (else the ground).
+    };
+
+    std::vector<PLANE> m_planes;
     double            m_planeCutPct = 0.0; ///< Share of the ground plane the antipads cut.
     double            m_planeSlotMm = 0.0; ///< The longest slot of merged antipads.
     BOX2I             m_planeSlot;         ///< Where it is.

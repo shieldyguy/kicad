@@ -10,6 +10,7 @@ never written by this command.
     kicad-cli pcb route-field BOARD.kicad_pcb [-f FIELD.json] [-o OUT.kicad_pcb]
         [--report REPORT.json] [--plan PLAN.json] [--scene SCENE.json]
         [--save-field] [--strict] [--overwrite-input] [--no-move-parts]
+        [--stack lanes-in2|power-plane] [--power-net NET]
 
 Example (from `kicad-b/build`):
 
@@ -32,12 +33,14 @@ Example (from `kicad-b/build`):
   (`fp::scene_json_text`), replayable outside KiCad.
 - `--no-move-parts`: leave every part where it is (the field's `move_parts` setting turned off
   for this run). Without it the field's own setting holds, on by default: see Moving parts.
+- `--stack`: the layer stack (see The stack); without it the field's own setting, by default the
+  board's. `--power-net NET`: the power plane's rail (the power-plane stack).
 - `--strict`: exit 5 when nets are left out, DRC finds errors, or KiCad finds the field's nets
-  (signal, rail, ground) unconnected. The board and report are still written.
+  (signal, rail, ground, the power plane's) unconnected. The board and report are still written.
 
 Exit codes: 0 planned and written (even with nets left out); 1 bad arguments or no field; 3 the
-board or field file does not read, the board does not fit (it needs F.Cu for parts, an inner
-ground plane, an inner lane layer, B.Cu for hops: the same layer discovery as the tool), or
+board or field file does not read, the board does not fit (it needs four copper layers: the
+same layer discovery as the tool), or
 nothing was routed (the planner's reason); 4 an output cannot be written or would overwrite the
 input; 5 `--strict` failed.
 
@@ -72,7 +75,8 @@ left out means the tool's default. `//` comments are allowed.
   planner's choice, as in FIELD_DRIVE.md.
 - `settings`: `pitch`, `track`, `clearance`, `via`, `drill` (0: from the rules), `min_radius`,
   `hub_radius`, `bend_radius`, `marked_nets`, `marked_classes`, `rail_widths` (`{"+5V": 0.5}`),
-  `rounds`, `move_parts` (true by default). `layers`: layer names; empty takes the default.
+  `rounds`, `move_parts` (true by default), `stack` (`lanes-in2`, `power-plane`, empty: the
+  default), `power_net`. `layers`: layer names; empty takes the default.
 - Fixtures, each the field of a FieldDrive job: `qa/data/pcbnew/field_test/field_*.json`
   (`field_keys_*` go with `keys-mini/*.kicad_pcb`, `field_dock.json` with
   `dock-mini/dock-mini.kicad_pcb`, the rest with `field_test.kicad_pcb`).
@@ -94,22 +98,50 @@ regenerate) never moves parts; only Route (the tool's, or this command) does. Ex
 fixture (`dock-mini/dock-mini.kicad_pcb` with `field_dock.json`) moves R1 0.5 mm down and routes
 48 of 48; with `--no-move-parts` MCU_SWCLK is left out.
 
+## The stack
+
+Two layer stacks, each on a 4-layer board:
+
+- `lanes-in2`: parts F.Cu, ground plane In1.Cu, lanes In2.Cu, hops B.Cu; every rail is routed as
+  tracks.
+- `power-plane`: parts and hops F.Cu (they share it), ground plane In1.Cu, a power plane In2.Cu,
+  lanes B.Cu. One rail gets the plane: `--power-net`, else the net of a zone already on In2, else
+  the rail with the most pads. Its pads get a via each to the plane, like the ground's; the other
+  rails are tracks. When the board has no zone for that net on that layer, one is added over the
+  board's Edge.Cuts box (thermal pads, 0.2 mm clearance and width, islands removed: as the
+  playground boards' ground zone) and refilled before DRC with the others; a zone already there is
+  used as it is. A ground plane that was never poured is added the same way.
+
+The default (no `--stack`, nothing saved with the field): `power-plane` when an inner layer
+already holds a copper zone of a net other than ground (that zone's layer and net), else
+`lanes-in2`. Layer names are the board's own (an Altium import's "Inner 2" works). Printed:
+
+    Route Field: signal 34 of 34, rail 4 of 4, ground pads 35 of 35, +5V plane (In2.Cu) pads 11 of 11; 0 left out; DRC 0 errors, 0 unconnected; 5.0 s
+    Route Field: Power plane on In2.Cu; lanes on B.Cu, hops on F.Cu, ground plane In1.Cu
+    Route Field: added a +5V zone on In2.Cu
+
+A pad (or footprint) whose own clearance is larger than the rule (a fiducial's 0.6 mm) is sent
+with it, on either stack.
+
 ## The report
 
 - `ok`, `board`, `output`, `copied`, `field_source` (file or board), `field_saved`,
   `fields_on_board`, `strict`, `strict_failures` (why `--strict` would fail; empty: it passes),
-  `move_parts` (whether the planner was let move parts).
+  `move_parts` (whether the planner was let move parts), `stack`, `planes` (as in the summary).
 - `moves`: the parts the plan moved, each `{ref, dx, dy, rotate, reason, words}` (mm, KiCad's
   axes, y down; `rotate` degrees about the footprint's origin, 0 for now; `reason` the engine's,
   `words` the line printed). Empty when nothing moved.
 - `summary`: `signal`, `rail`, `ground` (ground pads reaching the plane), `connections`, each
-  `{done, of}`; `left_out` (count), `moves` (count), `problems` (count), `drc_errors`, `drc_by_kind`,
-  `unconnected` (per class: signal, rail, ground, other), `kicad_signal_connected`,
+  `{done, of}`; `stack`; `planes` (each plane: `net`, `layer`, `kind` ground or power, pads
+  `done` of `of`); `zones_added` (`net`, `layer`); `left_out` (count), `moves` (count), `problems`
+  (count), `drc_errors`, `drc_by_kind`, `unconnected` (per class: signal, rail, ground, plane,
+  other), `kicad_signal_connected`,
   `kicad_rail_connected` (as KiCad counts them after the refill).
 - `timing_s`: `load`, `route`, `refill`, `drc`, `save`, `total`.
 - `route`: what the pane says, as FieldDrive's route step (FIELD_DRIVE.md): `layers`, `rules`,
   `ground`, `rails`, `connections` of `needed`, `signal_of`, `signal_missing`, `rail_of`,
-  `rail_missing`, `ground_pads`, `ground_unjoined`, `left_out` (each `net`, the engine's `reason`,
+  `rail_missing`, `ground_pads`, `ground_unjoined`, `stack`, `stack_words`, `power_net`, `planes`
+  (`net`, `layer`, `kind`, `pads`, `unjoined`, `joined`), `zones_added`, `left_out` (each `net`, the engine's `reason`,
   `missing` or `pad`, `at` and `box` in mm), `problems` (all of them: `kind`, `what`, `box`),
   `problem_kinds`, `bands`, `band_lines`, `plane` (`removed_pct`, `longest_slot_mm`, `layer`,
   `slot_box`), `joins`, `joins_rounded`, `self_check_unjoined`, `tracks`, `vias`, `items`,
