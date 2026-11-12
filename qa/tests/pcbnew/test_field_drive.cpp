@@ -1972,9 +1972,10 @@ BOOST_AUTO_TEST_CASE( Peel )
     BOOST_REQUIRE( again["ok"].get<bool>() );
     BOOST_CHECK_EQUAL( again["bands"][0]["peeled"].get<int>(), 0 );
 
-    // Without the peel P9's nets are not band nets (J4 does not have them) and the crowded
-    // hub leaves them out: the peel routes more
-    BOOST_CHECK_GT( routed["connections"].get<int>(), again["connections"].get<int>() );
+    // Without the peel P9's nets are not band nets (J4 does not have them); the crowded hub
+    // used to leave them out, and the engine's last stage now lands them: never fewer with
+    // the peel
+    BOOST_CHECK_GE( routed["connections"].get<int>(), again["connections"].get<int>() );
 }
 
 
