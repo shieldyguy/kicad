@@ -1743,8 +1743,10 @@ BOOST_AUTO_TEST_CASE( FieldOverlayFamilies )
     FIELD_DEF    def;
     FIELD_EDITOR ed( def );
 
-    ed.DropHub( VECTOR2I(), board->FindFootprintByReference( wxS( "U1" ) ) );
-    ed.DropHub( VECTOR2I(), board->FindFootprintByReference( wxS( "C1" ) ) );
+    ed.DropHub( board->FindFootprintByReference( wxS( "U1" ) )->GetPosition(),
+                board->FindFootprintByReference( wxS( "U1" ) ) );
+    ed.DropHub( board->FindFootprintByReference( wxS( "C1" ) )->GetPosition(),
+                board->FindFootprintByReference( wxS( "C1" ) ) );
     ed.PenClick( fromMm( 20, 15 ), nullptr );
     ed.PenClick( fromMm( 5, 15 ), nullptr );
     BOOST_REQUIRE( ed.PenFinish( board->FindFootprintByReference( wxS( "J1" ) ) ) );
@@ -2015,7 +2017,8 @@ BOOST_AUTO_TEST_CASE( SelfCheck )
 
     FIELD_DEF    def;
     FIELD_EDITOR ed( def );
-    ed.DropHub( VECTOR2I(), board->FindFootprintByReference( wxS( "U1" ) ) );
+    ed.DropHub( board->FindFootprintByReference( wxS( "U1" ) )->GetPosition(),
+                board->FindFootprintByReference( wxS( "U1" ) ) );
 
     auto scene = std::make_shared<FIELD_SCENE>();
     BOOST_REQUIRE( FieldBuildScene( board.get(), def, {}, *scene ) );
@@ -2232,7 +2235,7 @@ BOOST_AUTO_TEST_CASE( PeelGestures )
     FIELD_DEF    def;
     FIELD_EDITOR ed( def );
 
-    ed.DropHub( VECTOR2I(), u1 );
+    ed.DropHub( u1->GetPosition(), u1 );
     ed.PenClick( u1->GetPosition(), nullptr );
     ed.PenClick( fromMm( 5, 15 ), nullptr );
     BOOST_REQUIRE( ed.PenFinish( j1 ) );

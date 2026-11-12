@@ -585,8 +585,9 @@ int FIELD_EDITOR::DropHub( const VECTOR2I& aPos, const FOOTPRINT* aOn )
 
     if( aOn )
     {
-        hub.m_points.push_back( aOn->GetPosition() );
-        hub.m_snaps[0] = FieldMakeSnap( aOn, aOn->GetPosition() );
+        // Where it was put, not the part's origin: it follows the part from there
+        hub.m_points.push_back( aPos );
+        hub.m_snaps[0] = FieldMakeSnap( aOn, aPos );
     }
     else
     {
@@ -816,8 +817,8 @@ void FIELD_EDITOR::MovePoint( int aShape, int aIndex, const VECTOR2I& aPos, cons
     }
     else if( aDrop && aOn && end )
     {
-        // A hub snaps to the footprint's centre; a stroke's end where it was dropped
-        const VECTOR2I at = hub ? aOn->GetPosition() : aPos;
+        // A hub or a stroke's end stays where it was dropped, and follows the part from there
+        const VECTOR2I at = aPos;
 
         shape.m_points[aIndex] = at;
         shape.m_snaps[aIndex] = FieldMakeSnap( aOn, at );

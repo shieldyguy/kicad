@@ -79,7 +79,7 @@ void FIELD_PANEL::build()
                                  wxDefaultSize, tools, 2, wxRA_SPECIFY_COLS );
         m_tool->SetToolTip( _( "Hub (C): each click on a part or empty space drops another "
                                "hub.  Pen (I): each stroke is another one; click points, "
-                               "double-click or Enter ends it; an end on a part snaps to it.  "
+                               "double-click or Enter ends it; an end on a part follows that part.  "
                                "Start a stroke on a hub's handle to pull a tail out of it; a "
                                "tail that ends on a part becomes a band (J).  S: the selected "
                                "stroke's free ends round or open.  Click a shape to select "

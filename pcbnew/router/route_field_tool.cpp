@@ -464,7 +464,7 @@ void ROUTE_FIELD_TOOL::updatePanel()
         status = m_scene->m_why;
     else if( m_editor.Drawing() )
         status = _( "Click points; double-click or Enter ends the stroke (on a hub's handle it "
-                    "becomes its tail; on a part it snaps to it).  Esc ends it." );
+                    "becomes its tail; on a part it follows that part).  Esc ends it." );
     else if( !m_def.Planned() )
         status = ( m_tool == 0 ? _( "Click a part or empty space to drop a hub." )
                                : _( "Click points for a stroke (start on a hub's handle for a "
