@@ -1949,6 +1949,8 @@ struct Planner::Impl {
     std::vector<PinnedLane> pinned; std::vector<BandReport> bands; std::string pin_key;
     std::vector<HubDot> hub_dots;   // the hub's other pins: their places on the ring of dots
     bool warm = false; std::map<int, Field::Hint> last_hints;
+    bool have_board_egress = false; EgressReport board_egress_memo;   // the board's own egress: the same for every chart
+    bool have_last_egress = false; EgressReport last_egress;          // the last cold (or first warm) plan's egress
     bool opt_hub_escape = false, opt_centre_ring = false;
     bool opt_ring_inner = true;   // Options::hub_inner_to_part, kept here for make_grid   // warm start (dragging): the last plan's lanes and dots
     std::vector<std::unique_ptr<Chart>> pin_charts; std::map<int, std::unique_ptr<Grid>> pin_grids;
@@ -2215,9 +2217,15 @@ Plan Planner::plan() {
         I.prep_secs = now() - t0;
     }
     // egress, before any lane: every pad that needs a via matched to the grid's via sites
-    if (I.sc.opt.egress) {
-        out.egress = compute_egress(I.bd, I.sc, I.K, *I.grid);
-        out.egress_board = I.use_field || I.ch.kind != Chart::STRAIGHT ? board_egress(I.bd, I.sc, I.K) : out.egress;
+    bool warm_now = I.warm && !I.last_hints.empty();
+    if (I.sc.opt.egress && warm_now && !I.sc.opt.drag_egress && I.have_last_egress) {
+        out.egress = I.last_egress; out.egress_board = I.have_board_egress ? I.board_egress_memo : I.last_egress; out.egress_stale = true;   // (a drag's step: the plan before the drag's)
+    } else if (I.sc.opt.egress) {
+        out.egress = compute_egress(I.bd, I.sc, I.K, *I.grid); I.last_egress = out.egress; I.have_last_egress = true;
+        if (I.use_field || I.ch.kind != Chart::STRAIGHT) {
+            if (!I.have_board_egress) { I.board_egress_memo = board_egress(I.bd, I.sc, I.K); I.have_board_egress = true; }
+            out.egress_board = I.board_egress_memo;
+        } else out.egress_board = out.egress;
         // the problems from the board's own egress (what placing parts and choosing the via decide)
         for (auto &e : out.egress_board.tight) {
             Problem p; p.kind = e.sites == 0 ? "no egress" : "tight egress"; p.at = e.at; p.count = e.sites;
@@ -2356,7 +2364,7 @@ Plan Planner::plan() {
     double t_neg0 = now(); out.timing.push_back({"rescue", t_neg0 - t_res0});
     // negotiation, round the nets still failed (counted passes; deterministic)
     int mazed = 0; (void)mazed;
-    int negotiated = 0, tries_left = I.sc.opt.negotiate_tries;   // (a budget of group re-plans, by count)
+    int negotiated = 0, tries_left = warm ? I.sc.opt.drag_negotiate_tries : I.sc.opt.negotiate_tries;   // (a budget of group re-plans, by count; a drag's step its own)
     for (int pass = 0; I.sc.opt.negotiate > 0 && pass < 3 && !best->failed.empty(); ++pass) {
         bool any = false;
         std::vector<int> fails; for (auto &x : best->failed) fails.push_back(x.first);
@@ -2512,9 +2520,9 @@ Plan Planner::plan() {
     }
     double t_wide0 = now(); out.timing.push_back({"maze", t_wide0 - t_mz0});
     // a rail too wide for its lanes or hops: say so, and what width would fit (the rail planned alone on the board as
-    // it is, narrower and narrower; nothing kept)
+    // it is, narrower and narrower; nothing kept.  A cold plan's: a drag's step says nothing new here and it cost 0.5 s)
     for (auto &x : best->failed) {
-        int n = x.first; if (!I.bd.is_rail[n]) continue;
+        int n = x.first; if (!I.bd.is_rail[n] || warm) continue;
         double w0 = I.bd.rail_w[n]; std::string fit;
         for (double w : {w0 * 0.8, w0 * 0.6, w0 * 0.4, w0 * 0.3, w0 * 0.2, I.K.W * 2, I.K.W * 1.5, I.K.W}) {
             if (w >= w0 || w < I.K.W - 1e-9) continue;

@@ -75,6 +75,8 @@ struct Options {
     bool restart_vias = true;   // a restart also varies the price of a hop (via cost x 1.5, 0.67, 1.25, ...)
     int restarts = 0;           // nets still left out: plan again with the lane lattice moved (this many phases), keep the best
     int negotiate_tries = 12;   // at most this many group re-plans in all
+    int drag_negotiate_tries = 0; // a warm re-plan's (a drag step's) negotiation budget: 0, none (it cost 5-10x a step)
+    bool drag_egress = false;   // a warm re-plan (a drag's step) works out egress again; false: it repeats the plan before's (egress_stale)
     int negotiate = 4;          // a net left without a lane: it and the (up to) this many nets holding its room re-planned together
     bool escape_all = false;    // escape places for a dense part's signal pins too (else its rail and ground pins only)
     bool escape_soft = true;    // an escape place keeps other nets' vias off, not their lanes
@@ -155,6 +157,7 @@ struct Plan {
     int joins = 0, joins_rounded = 0;         // hop-to-lane and stub-to-dot joins at a via, and how many got a fillet
     EgressReport egress;                      // egress on the planner's grid (the field drawn), before planning
     EgressReport egress_board;                // egress on a plain straight grid: the board's own, whatever is drawn
+    bool egress_stale = false;                // a drag's step: egress is the plan before the drag's (Options::drag_egress)
     std::vector<std::string> wide;            // rails too wide for a lane or a hop where they failed: what width fits
     int ground_pads = 0, ground_unjoined = 0, ground_fronted = 0;   // ground pads; those reaching no plane; joined by a front track
     int copper_unjoined = 0;                  // joins the planner counted that the self-check did not find in the copper

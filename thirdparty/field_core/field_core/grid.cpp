@@ -828,6 +828,9 @@ bool FieldGrid::inv(double u, double v, V &p) const {
     if (!resolve(u, v)) return false;
     V Fo, n; int k;
     if (!(v >= vlow) || !hop_ray(u, Fo, n, k) || v + K / 4 + 2 * F < sh[k]->inner) return false;
+    // (with no blend the level is the distance: a level inside the inner zone has no lane past it, and the slow way
+    // below would build the lane to find so; it cost a field's drag step a third more)
+    if (K <= 0 && v < sh[k]->inner) return false;
     V P0 = Fo + n * v;
     bool below_inner = v < sh[k]->inner;   // (a blend zone's lane at this level may still lie past the inner zone)
     bool near_saddle = false;   // a lane there may be cut: within its circle the lane decides
