@@ -1,0 +1,43 @@
+// kicad-cli pcb route-field fixture: drive_band.json's field (a hub on U1, its tail to J1 with a band of S1..S8).
+{
+ "version": 3,
+ "units": "mm",
+ "shapes": [
+  {
+   "kind": "hub",
+   "id": "hub1",
+   "points": [
+    [
+     20,
+     15
+    ]
+   ]
+  },
+  {
+   "kind": "stroke",
+   "id": "stroke1",
+   "from": "hub1",
+   "points": [
+    [
+     20,
+     15
+    ],
+    [
+     5,
+     15
+    ]
+   ],
+   "fan": 4,
+   "band": [
+    "S1",
+    "S2",
+    "S3",
+    "S4",
+    "S5",
+    "S6",
+    "S7",
+    "S8"
+   ]
+  }
+ ]
+}

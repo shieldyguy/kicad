@@ -1,0 +1,97 @@
+# kicad-cli pcb route-field: Route Field with no window
+
+The same route as the tool's Route button (the scene, a cold plan, the self-check, the copper),
+then the zones refilled and KiCad's DRC on the result. Shared code: `pcbnew/generators/route_field_run.*`
+(FieldDrive uses it too, see FIELD_DRIVE.md). The live trace under `~/Library/Caches/kicad-braid` is
+never written by this command.
+
+## Command
+
+    kicad-cli pcb route-field BOARD.kicad_pcb [-f FIELD.json] [-o OUT.kicad_pcb]
+        [--report REPORT.json] [--plan PLAN.json] [--scene SCENE.json]
+        [--save-field] [--strict] [--overwrite-input]
+
+Example (from `kicad-b/build`):
+
+    kicad/KiCad.app/Contents/MacOS/kicad-cli pcb route-field \
+        ../qa/data/pcbnew/field_test/keys-mini/keys-mini.kicad_pcb \
+        -f ../qa/data/pcbnew/field_test/field_keys_mini.json \
+        -o /tmp/keys/routed.kicad_pcb --report /tmp/keys/report.json --save-field
+
+- `-f/--field`: the field description. Without it, the field saved in the board (the first
+  Route Field on it) is routed; with neither, exit 1.
+- `-o/--output`: the routed board. Default `BOARD-routed.kicad_pcb` beside the input. The input
+  is never written unless `-o` names it and `--overwrite-input` is given (else exit 4). The
+  input's `.kicad_pro` and `.kicad_dru` are copied beside the output when none are there yet.
+- `--save-field`: the output keeps the field (shapes, settings, copper as one group, as the tool
+  saves it), so the editor shows the shapes. Without it the copper goes in as plain tracks and
+  vias (a field the board held is replaced by them), except when the field came from the board
+  (no `-f`): then that field is updated in place.
+- `--report`: the JSON report (below). Written on failure too, with `ok: false` and `why`.
+- `--plan`: the field engine's plan JSON. `--scene`: the exact scene it planned
+  (`fp::scene_json_text`), replayable outside KiCad.
+- `--strict`: exit 5 when nets are left out, DRC finds errors, or KiCad finds the field's nets
+  (signal, rail, ground) unconnected. The board and report are still written.
+
+Exit codes: 0 planned and written (even with nets left out); 1 bad arguments or no field; 3 the
+board or field file does not read, the board does not fit (it needs F.Cu for parts, an inner
+ground plane, an inner lane layer, B.Cu for hops: the same layer discovery as the tool), or
+nothing was routed (the planner's reason); 4 an output cannot be written or would overwrite the
+input; 5 `--strict` failed.
+
+## The field file
+
+The JSON FIELD_DEF saves (version 3), with points in millimetres (absolute board coordinates,
+as the GUI shows them). `"units": "nm"` takes the board file's own form (the
+`kicad_route_field` property's text, points in nanometres). Every key but `shapes` is optional;
+left out means the tool's default. `//` comments are allowed.
+
+    {
+      "version": 3,
+      "units": "mm",
+      "blend": 0,
+      "layers": {"front": "", "ground": "", "lane": "", "hop": ""},
+      "settings": {"via": 0.6, "drill": 0.32},
+      "shapes": [
+        {"kind": "hub", "id": "hub1", "points": [[46, 70]], "inner": 5.2},
+        {"kind": "stroke", "id": "stroke1", "from": "hub1",
+         "points": [[46, 70], [114, 70], [114, 28], [199, 70]],
+         "bend": 20, "fan": 18,
+         "band": ["/BR4", "/SCAN0", "/MK4"],
+         "peels": [{"nets": ["/MK4"], "approach": 0.6}]}
+      ]
+    }
+
+- A hub: one point. A stroke: two or more. `"from": "hub1"` makes a stroke that hub's tail (its
+  first point is put on the hub). Only a tail has a band; `band` names its nets in order;
+  `peels` names band nets that leave it on the way.
+- Stroke keys: `round` (`[first, last]` or one bool), `bend`, `band_pitch`, `ring_pitch`,
+  `first_ring`, `peel`, `approach`, `fan`; any shape: `inner`. Lengths mm; -1 or 0 the
+  planner's choice, as in FIELD_DRIVE.md.
+- `settings`: `pitch`, `track`, `clearance`, `via`, `drill` (0: from the rules), `min_radius`,
+  `hub_radius`, `bend_radius`, `marked_nets`, `marked_classes`, `rail_widths` (`{"+5V": 0.5}`),
+  `rounds`. `layers`: layer names; empty takes the default.
+- Fixtures, each the field of a FieldDrive job: `qa/data/pcbnew/field_test/field_*.json`
+  (`field_keys_*` go with `keys-mini/*.kicad_pcb`, the rest with `field_test.kicad_pcb`).
+
+## The report
+
+- `ok`, `board`, `output`, `copied`, `field_source` (file or board), `field_saved`,
+  `fields_on_board`, `strict`, `strict_failures` (why `--strict` would fail; empty: it passes).
+- `summary`: `signal`, `rail`, `ground` (ground pads reaching the plane), `connections`, each
+  `{done, of}`; `left_out` (count), `problems` (count), `drc_errors`, `drc_by_kind`,
+  `unconnected` (per class: signal, rail, ground, other), `kicad_signal_connected`,
+  `kicad_rail_connected` (as KiCad counts them after the refill).
+- `timing_s`: `load`, `route`, `refill`, `drc`, `save`, `total`.
+- `route`: what the pane says, as FieldDrive's route step (FIELD_DRIVE.md): `layers`, `rules`,
+  `ground`, `rails`, `connections` of `needed`, `signal_of`, `signal_missing`, `rail_of`,
+  `rail_missing`, `ground_pads`, `ground_unjoined`, `left_out` (each `net`, the engine's `reason`,
+  `missing` or `pad`, `at` and `box` in mm), `problems` (all of them: `kind`, `what`, `box`),
+  `problem_kinds`, `bands`, `band_lines`, `plane` (`removed_pct`, `longest_slot_mm`, `layer`,
+  `slot_box`), `joins`, `joins_rounded`, `self_check_unjoined`, `tracks`, `vias`, `items`,
+  `plan_s`, `timing_s` (the engine's phases), `notes`.
+- `drc`: `errors`, `by_kind`, `warnings`, `violations` (the first 100: `kind`, `words`, `at`,
+  `field_copper`), `field_copper` (errors touching the field's copper), `unconnected` per class,
+  `unconnected_total`, `unconnected_nets`, `signal_connected` of `signal_of`, `rail_connected`
+  of `rail_of`, `refilled_zones`.
+- `field`: the field routed, in the field file's form (mm): run it again with `-f`.

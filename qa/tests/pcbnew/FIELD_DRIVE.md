@@ -11,6 +11,9 @@ to parts: a part moved leaves them where they are), `FieldBuildScene` for the bo
 planner sees it, the vendored core (`thirdparty/field_core`) for the plan, `FieldMakeCopper`
 for the copper, and `PCB_ROUTE_FIELD` for the field kept on the board.
 
+For one field routed from the command line (an agent's usual way), see `ROUTE_FIELD_CLI.md`:
+`kicad-cli pcb route-field`, on the same code (`pcbnew/generators/route_field_run.*`).
+
 ## Run
 
     cd kicad-b/build

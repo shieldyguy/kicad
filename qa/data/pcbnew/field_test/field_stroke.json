@@ -1,0 +1,25 @@
+// kicad-cli pcb route-field fixture: drive_stroke.json's field (a bent stroke from J1 to R2).
+{
+ "version": 3,
+ "units": "mm",
+ "shapes": [
+  {
+   "kind": "stroke",
+   "id": "stroke1",
+   "points": [
+    [
+     5,
+     15
+    ],
+    [
+     20,
+     23
+    ],
+    [
+     33,
+     12
+    ]
+   ]
+  }
+ ]
+}

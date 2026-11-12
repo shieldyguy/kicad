@@ -1,0 +1,88 @@
+// kicad-cli pcb route-field fixture for keys-mini/keys-mini-peel.kicad_pcb: drive_keys_peel.json's first field (the band with /MK8 and /BR8 peeled to P9).
+{
+ "version": 3,
+ "units": "mm",
+ "settings": {
+  "via": 0.6,
+  "drill": 0.32
+ },
+ "shapes": [
+  {
+   "kind": "hub",
+   "id": "hub1",
+   "points": [
+    [
+     46,
+     70
+    ]
+   ],
+   "inner": 5.2
+  },
+  {
+   "kind": "stroke",
+   "id": "stroke1",
+   "from": "hub1",
+   "points": [
+    [
+     46,
+     70
+    ],
+    [
+     114,
+     70
+    ],
+    [
+     114,
+     28
+    ],
+    [
+     154,
+     28
+    ],
+    [
+     154,
+     70
+    ],
+    [
+     199,
+     70
+    ]
+   ],
+   "bend": 20,
+   "band_pitch": 0.55,
+   "ring_pitch": 2.0,
+   "peel": 6.0,
+   "approach": 1.0,
+   "fan": 18,
+   "band": [
+    "/BR4",
+    "/SCAN0",
+    "/MK4",
+    "/SCAN1",
+    "/BR5",
+    "/SCAN2",
+    "/MK5",
+    "/SCAN3",
+    "/BR6",
+    "/SCAN4",
+    "/MK6",
+    "/SCAN5",
+    "/BR7",
+    "/SCAN6",
+    "/MK7",
+    "/SCAN7",
+    "/MK8",
+    "/BR8"
+   ],
+   "peels": [
+    {
+     "nets": [
+      "/MK8",
+      "/BR8"
+     ],
+     "approach": 0.6
+    }
+   ]
+  }
+ ]
+}

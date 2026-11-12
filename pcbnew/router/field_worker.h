@@ -88,12 +88,14 @@ public:
      * Plan on the calling thread.  aPlanner is kept and reused when the board is the same (its
      * key) and the shapes are of the same kind (a chart, a field): only the shapes are set
      * again (set_chart, set_field), the board's preparation is kept.  aWarm: the planner warm
-     * (fp::Planner::set_warm) for this plan; a cold plan forgets the warm start.
+     * (fp::Planner::set_warm) for this plan; a cold plan forgets the warm start.  aTrace: the
+     * plan is left in the live trace (false: never, as for kicad-cli).
      */
     static std::shared_ptr<FIELD_RESULT> PlanNow( std::shared_ptr<const FIELD_SCENE> aScene,
                                                   const FIELD_SHAPES& aShapes,
                                                   std::unique_ptr<fp::Planner>& aPlanner,
-                                                  std::string& aPlannerKey, bool aWarm = false );
+                                                  std::string& aPlannerKey, bool aWarm = false,
+                                                  bool aTrace = true );
 
 private:
     void run();

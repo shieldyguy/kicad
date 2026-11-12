@@ -46,6 +46,10 @@
 #include <zone.h>
 
 #include <generators/pcb_route_field.h>
+#include <generators/route_field_run.h>
+#include <jobs/job_pcb_route_field.h>
+#include <cli/exit_codes.h>
+#include <pcbnew_jobs_handler.h>
 #include <router/field_def.h>
 #include <router/field_scene.h>
 #include <router/field_settings.h>
@@ -729,244 +733,29 @@ private:
 
     json& route( json& r )
     {
-        const std::set<KIID> own = m_field ? m_field->CopperIds() : std::set<KIID>();
-        FIELD_DEF            def = m_def;
+        // The tool's Route (route_field_run.h): the scene, a cold plan, the self-check, the copper
+        FIELD_ROUTE_OPTIONS options;
+        options.m_planJson = true;
 
-        auto scene = std::make_shared<FIELD_SCENE>();
+        FIELD_ROUTED routed = FieldRoute( m_board.get(), m_def, m_field, m_planner, m_plannerKey,
+                                          options );
 
-        if( !FieldBuildScene( m_board.get(), def, own, *scene ) )
+        if( !routed.m_ok )
         {
             r["ok"] = false;
-            r["why"] = utf8( scene->m_why );
+            r["why"] = routed.m_why;
             return r;
         }
 
-        std::shared_ptr<FIELD_RESULT> result = FIELD_WORKER::PlanNow( scene, scene->m_shapes,
-                                                                      m_planner, m_plannerKey );
-
-        if( !result->Ok() )
-        {
-            r["ok"] = false;
-            r["why"] = "the planner stopped: " + result->m_error;
-            return r;
-        }
-
-        // The self-check before commit, as the tool's Route runs it
-        fp::Plan plan = result->m_plan;
-        r["self_check_unjoined"] = FieldSelfCheck( plan, *scene );
-        result->m_plan = plan;
-
-        const FIELD_METERS meters = FieldMeters( result->m_plan, *scene, m_board.get(),
-                                                 &result->m_shapes );
-
-        describe( r, *scene, *result, meters );
+        r.update( routed.m_report );
 
         // The plan as the core writes it, to compare with the core's own runs
         std::ofstream( m_outDir / ( "plan_" + std::to_string( ++m_routes ) + ".json" ) )
-                << js::dump( fp::plan_to_json( result->m_plan, scene->m_scene ), 1 ) << "\n";
+                << routed.m_planJson << "\n";
 
-        std::vector<BOARD_ITEM*> made = FieldMakeCopper( result->m_plan, *scene, m_board.get() );
-
-        if( !m_field )
-        {
-            m_field = new PCB_ROUTE_FIELD( m_board.get() );
-            m_field->SetName( wxS( "Field 1" ) );
-            m_board->Add( m_field, ADD_MODE::APPEND );
-        }
-
-        char digest[24];
-        snprintf( digest, sizeof digest, "%016llx", (unsigned long long) result->m_plan.digest );
-
-        m_def = def;
-        m_field->SetDef( def );
-        replaceCopper( m_field, made );
-        m_field->TakeBuilt( meters, digest, m_board.get() );
-
-        r["items"] = (int) made.size();
-        r["ok"] = true;
+        m_field = routed.m_field;
+        m_def = m_field->Def();
         return r;
-    }
-
-    void describe( json& r, const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
-                   const FIELD_METERS& m )
-    {
-        const fp::Rules& rules = aScene.m_scene.rules;
-
-        r["layers"] = { { "front", aScene.m_scene.layer_names[FIELD_FRONT] },
-                        { "lane", aScene.m_scene.layer_names[FIELD_LANE] },
-                        { "hop", aScene.m_scene.layer_names[FIELD_HOP] },
-                        { "ground", aScene.m_scene.layer_names[FIELD_GROUND] } };
-        r["rules"] = { { "track", rules.track }, { "clearance", rules.clearance },
-                       { "via", rules.via }, { "drill", rules.drill }, { "edge", rules.edge },
-                       { "hole_clearance", rules.hole_clearance },
-                       { "pitch", rules.track + rules.clearance } };
-        r["ground"] = utf8( aScene.m_ground );
-        r["signals"] = (int) aScene.m_signals.size();
-        r["rails"] = json::array();
-
-        for( size_t k = 0; k < aScene.m_rails.size(); k++ )
-            r["rails"].push_back( utf8( aScene.m_rails[k] ) );
-
-        r["marked"] = json::array();
-
-        for( const wxString& n : aScene.m_marked )
-            r["marked"].push_back( utf8( n ) );
-
-        r["notes"] = json::array();
-
-        for( const wxString& n : aScene.m_notes )
-            r["notes"].push_back( utf8( n ) );
-
-        r["chart"] = aResult.m_plan.chart_name;
-        r["connections"] = m.m_connections;
-        r["needed"] = m.m_needed;
-        r["signal_of"] = m.m_signalOf;
-        r["rail_of"] = m.m_railOf;
-        r["core_signal_of"] = aResult.m_plan.signal_conn_of;
-        r["room"] = { { "lanes_used", m.m_lanesUsed }, { "lanes_room", m.m_lanesRoom },
-                      { "hops_used", m.m_hopsUsed }, { "hops_room", m.m_hopsRoom } };
-        r["tracks"] = m.m_tracks;
-        r["vias"] = m.m_vias;
-        r["planner_reused"] = aResult.m_reused;
-        r["plan_s"] = aResult.m_seconds;
-        r["warm"] = aResult.m_warm;
-        r["plane"] = { { "removed_pct", m.m_planeCutPct }, { "longest_slot_mm", m.m_planeSlotMm },
-                       { "layer", utf8( m.m_planeLayer ) } };
-        r["joins"] = m.m_joins;
-        r["joins_rounded"] = m.m_joinsRounded;
-        r["copper_unjoined"] = m.m_copperUnjoined;
-
-        json timing = json::object();
-
-        for( const auto& [phase, secs] : aResult.m_plan.timing )
-            timing[phase] = secs;
-
-        r["timing_s"] = timing;
-
-        json left = json::array();
-
-        for( const FIELD_METERS::LEFT& l : m.m_leftOut )
-            left.push_back( { { "net", utf8( l.m_net ) }, { "reason", utf8( l.m_reason ) },
-                              { "missing", l.m_missing } } );
-
-        for( const FIELD_METERS::LEFT& l : m.m_stuckPads )
-            left.push_back( { { "net", utf8( l.m_net ) }, { "reason", utf8( l.m_reason ) },
-                              { "pad", utf8( l.m_ref + wxS( "." ) + l.m_pad ) } } );
-
-        r["left_out"] = left;
-
-        // A field's: its shapes, the problems, the bands
-        r["field"] = aResult.m_shapes.m_field;
-        r["shapes"] = aResult.m_shapes.m_field ? (int) aResult.m_shapes.m_spec.shapes.size() : 1;
-        r["blend"] = aResult.m_shapes.m_field ? aResult.m_shapes.m_spec.blend : 0.0;
-
-        json problems = json::array();
-        std::map<std::string, int> kinds;
-
-        for( const FIELD_METERS::PROBLEM& p : m.m_problems )
-        {
-            kinds[utf8( p.m_kind )] += std::max( 1, p.m_count );
-
-            if( problems.size() < 80 )
-            {
-                json q = { { "kind", utf8( p.m_kind ) }, { "what", utf8( p.m_what ) } };
-
-                // Where a click in the pane zooms to (mm), when it is somewhere
-                if( p.m_box.GetWidth() > 0 || p.m_box.GetHeight() > 0 )
-                    q["box"] = { mmPoint( p.m_box.GetOrigin() ), mmPoint( p.m_box.GetEnd() ) };
-
-                problems.push_back( q );
-            }
-        }
-
-        r["problems"] = problems;
-        r["problem_kinds"] = kinds;
-
-        json bands = json::array();
-
-        auto crossings = []( const fp::BandReport& b )
-                         {
-                             json a = json::array();
-
-                             for( const fp::BandCrossing& c : b.crossings )
-                                 a.push_back( { { "over", c.over }, { "under", c.under },
-                                                { "at", { c.at.x, c.at.y } } } );
-
-                             return a;
-                         };
-
-        auto swaps = []( const std::vector<fp::PinSwap>& v )
-                     {
-                         json a = json::array();
-
-                         for( const fp::PinSwap& w : v )
-                             a.push_back( { { "kind", w.kind }, { "ref", w.ref },
-                                            { "pins", { w.pin_a, w.pin_b } },
-                                            { "nets", { w.net_a, w.net_b } },
-                                            { "removes", w.removes }, { "after", w.after } } );
-
-                         return a;
-                     };
-
-        for( const fp::BandReport& b : aResult.m_plan.bands )
-        {
-            bands.push_back( { { "band", b.band }, { "from", b.from }, { "to", b.to },
-                               { "lanes", b.lanes }, { "pitch", b.pitch },
-                               { "peel_deg", { b.alpha_plus, b.alpha_minus } },
-                               { "arc_r", { b.r_min, b.r_max } },
-                               { "hub_order_crossings", b.hub_order_crossings },
-                               { "fan_order_crossings", b.fan_order_crossings },
-                               { "crossings", crossings( b ) },
-                               { "swaps", swaps( b.swaps ) },
-                               { "swap_plan", swaps( b.swap_plan ) },
-                               { "crossings_after_plan", b.crossings_after_plan },
-                               { "peeled", b.peeled },
-                               { "notes", b.notes } } );
-        }
-
-        r["bands"] = bands;
-        r["band_lines"] = json::array();
-
-        for( const wxString& line : m.m_bands )
-            r["band_lines"].push_back( utf8( line ) );
-
-        int signalLeft = 0;
-        int railLeft = 0;
-
-        for( const FIELD_METERS::LEFT& l : m.m_leftOut )
-        {
-            if( std::find( aScene.m_signals.begin(), aScene.m_signals.end(), l.m_net )
-                != aScene.m_signals.end() )
-            {
-                signalLeft += l.m_missing;
-            }
-            else if( std::find( aScene.m_rails.begin(), aScene.m_rails.end(), l.m_net )
-                     != aScene.m_rails.end() )
-            {
-                railLeft += l.m_missing;
-            }
-        }
-
-        r["signal_missing"] = signalLeft;
-        r["rail_missing"] = railLeft;
-    }
-
-    void replaceCopper( PCB_ROUTE_FIELD* aField, const std::vector<BOARD_ITEM*>& aNew )
-    {
-        for( BOARD_ITEM* old : aField->Copper() )
-        {
-            aField->RemoveItem( old );
-            m_board->Remove( old );
-            delete old;
-        }
-
-        for( BOARD_ITEM* item : aNew )
-        {
-            m_board->Add( item, ADD_MODE::APPEND );
-            aField->AddItem( item );
-        }
-
-        m_board->BuildConnectivity();
     }
 
     /// Plan aField again as the generator tool does; the outcome.
@@ -981,7 +770,7 @@ private:
 
         if( aField->Replan( m_board.get(), made, why ) )
         {
-            replaceCopper( aField, made );
+            FieldReplaceCopper( m_board.get(), aField, made );
             m_def = aField->Def();
             o["rebuilt"] = true;
         }
@@ -1025,121 +814,13 @@ private:
 
     void refill( json& r )
     {
-        int count = 0;
-
-        for( ZONE* zone : m_board->Zones() )
-            count += zone->GetIsRuleArea() ? 0 : 1;
-
-        KI_TEST::FillZones( m_board.get() );
-        m_board->BuildConnectivity();
-        r["refilled_zones"] = count;
+        r["refilled_zones"] = FieldRefillZones( m_board.get() );
     }
 
-    /// The class of a net as the field took it.
-    std::string classOf( const wxString& aNet )
-    {
-        FIELD_SCENE scene;
-
-        if( m_classes.empty() )
-        {
-            FieldBuildScene( m_board.get(), m_def, m_field ? m_field->CopperIds() : std::set<KIID>(),
-                             scene );
-
-            for( const wxString& n : scene.m_signals )
-                m_classes[n] = "signal";
-
-            for( const wxString& n : scene.m_rails )
-                m_classes[n] = "rail";
-
-            if( !scene.m_ground.IsEmpty() )
-                m_classes[scene.m_ground] = "ground";
-        }
-
-        auto it = m_classes.find( aNet );
-        return it == m_classes.end() ? "other" : it->second;
-    }
-
+    /// KiCad's DRC, unconnected items counted by the class of their net as the field took it.
     void drc( json& r )
     {
-        BOARD_DESIGN_SETTINGS&     bds = m_board->GetDesignSettings();
-        std::map<std::string, int> errors;
-        std::map<std::string, int> unconnected;
-        std::set<std::string>      unconnectedNets;
-        int                        warnings = 0;
-        json                       ours = json::array();
-        std::set<KIID>             own = m_field ? m_field->CopperIds() : std::set<KIID>();
-
-        m_classes.clear();
-
-        bds.m_DRCEngine->SetViolationHandler(
-                [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I& aPos, int aLayer,
-                     const std::function<void( PCB_MARKER* )>& aPathGenerator )
-                {
-                    const SEVERITY severity = bds.GetSeverity( aItem->GetErrorCode() );
-
-                    if( aItem->GetErrorCode() == DRCE_UNCONNECTED_ITEMS )
-                    {
-                        BOARD_ITEM* item = m_board->ResolveItem( aItem->GetMainItemID(), true );
-
-                        if( BOARD_CONNECTED_ITEM* c = dynamic_cast<BOARD_CONNECTED_ITEM*>( item ) )
-                        {
-                            unconnected[classOf( c->GetNetname() )]++;
-                            unconnectedNets.insert( utf8( c->GetNetname() ) );
-                        }
-                        else
-                        {
-                            unconnected["other"]++;
-                        }
-
-                        return;
-                    }
-
-                    if( severity == RPT_SEVERITY_WARNING )
-                        warnings++;
-
-                    if( severity != RPT_SEVERITY_ERROR )
-                        return;
-
-                    errors[utf8( aItem->GetSettingsKey() )]++;
-
-                    for( const KIID& id : { aItem->GetMainItemID(), aItem->GetAuxItemID() } )
-                    {
-                        if( own.count( id ) && ours.size() < 30 )
-                        {
-                            ours.push_back( { { "kind", utf8( aItem->GetSettingsKey() ) },
-                                              { "words", utf8( aItem->GetErrorMessage( false ) ) },
-                                              { "at", mmPoint( aPos ) } } );
-                            break;
-                        }
-                    }
-                } );
-
-        bds.m_DRCEngine->RunTests( EDA_UNITS::MM, true, false );
-        bds.m_DRCEngine->ClearViolationHandler();
-
-        int total = 0;
-
-        for( const auto& [k, n] : errors )
-            total += n;
-
-        r["errors"] = total;
-        r["by_kind"] = errors;
-        r["warnings"] = warnings;
-        r["unconnected"] = unconnected;
-        r["unconnected_nets"] = unconnectedNets;
-        r["field_copper"] = ours;
-
-        // Connections made, per class, as KiCad counts them (what is left unconnected)
-        if( m_field )
-        {
-            FIELD_SCENE scene;
-            FieldBuildScene( m_board.get(), m_def, m_field->CopperIds(), scene );
-
-            r["signal_connected"] = scene.m_signalOf - unconnected["signal"];
-            r["signal_of"] = scene.m_signalOf;
-            r["rail_connected"] = scene.m_railOf - unconnected["rail"];
-            r["rail_of"] = scene.m_railOf;
-        }
+        r.update( FieldDrcJson( m_board.get(), m_def, m_field ) );
     }
 
     // ---- Saving ----
@@ -1221,7 +902,6 @@ private:
     std::unique_ptr<fp::Planner> m_planner;
     std::string                  m_plannerKey;
     int                          m_routes = 0;
-    std::map<wxString, std::string> m_classes;
 };
 
 
@@ -2477,6 +2157,183 @@ BOOST_AUTO_TEST_CASE( MigratesOldSave )
     const std::string saved = field->ToJson();
     BOOST_CHECK( saved.find( "snaps" ) == std::string::npos );
     BOOST_CHECK( saved.find( R"("band":["S1",)" ) != std::string::npos );
+}
+
+
+/// A file's text.
+static std::string fileText( const fs::path& aPath )
+{
+    std::ifstream in( aPath, std::ios::binary );
+    return std::string( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+}
+
+
+static wxString wxPath( const fs::path& aPath )
+{
+    return wxString::FromUTF8( aPath.string() );
+}
+
+
+/**
+ * kicad-cli pcb route-field (PCBNEW_JOBS_HANDLER::JobRouteField) on the band case: the field
+ * file field_band.json is drive_band.json's field drawn with the tool's gestures, and the job's
+ * report counts what FieldDrive gets for it (connections per class, left out, bands, problems,
+ * DRC), DRC clean with KiCad's counts matching the plan's.  --save-field keeps the field in the
+ * output and without it the copper is plain; --strict makes the nets left out an exit code; the
+ * input is never written unless asked.
+ */
+BOOST_AUTO_TEST_CASE( CliRouteField )
+{
+    const fs::path out = tempOut( "cli" );
+    const fs::path board = dataDir() / "field_test.kicad_pcb";
+    const fs::path fieldFile = dataDir() / "field_band.json";
+
+    fs::create_directories( out );
+
+    // The field file reads as the field the drive draws
+    FIELD_DEF fromFile;
+    wxString  why;
+
+    BOOST_REQUIRE_MESSAGE( FieldDefFromFile( fileText( fieldFile ), fromFile, why ), utf8( why ) );
+
+    {
+        std::unique_ptr<BOARD> brd = KI_TEST::ReadBoardFromFileOrStream( board.string() );
+        BOOST_REQUIRE( brd );
+
+        const VECTOR2I u1 = brd->FindFootprintByReference( wxS( "U1" ) )->GetPosition();
+        FIELD_DEF      drawn;
+        FIELD_EDITOR   ed( drawn );
+
+        ed.DropHub( u1 );
+        ed.PenClick( u1 );
+        ed.PenClick( fromMm( 5, 15 ) );
+        BOOST_REQUIRE( ed.PenFinish() );
+        drawn.m_shapes[1].m_fan = 4;
+        BOOST_REQUIRE( ed.SetBand( 1, { wxS( "S1" ), wxS( "S2" ), wxS( "S3" ), wxS( "S4" ),
+                                        wxS( "S5" ), wxS( "S6" ), wxS( "S7" ), wxS( "S8" ) } ) );
+        BOOST_CHECK( drawn == fromFile );
+
+        // And back: the file form round trips
+        FIELD_DEF again;
+        BOOST_REQUIRE( FieldDefFromFile( FieldDefToFile( fromFile ).dump(), again, why ) );
+        BOOST_CHECK( again == fromFile );
+    }
+
+    // FieldDrive on the same field
+    FIELD_DRIVE drive;
+    BOOST_REQUIRE( drive.Run( dataDir() / "drive_band.json", out / "drive" ) );
+
+    const json routed = drive.Step( 2 );
+    const json drcDrive = drive.Step( 3 );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+
+    const std::string inputBefore = fileText( board );
+
+    auto run = [&]( const fs::path& aOut, bool aSaveField, bool aStrict, bool aOverwrite = false )
+               {
+                   PCBNEW_JOBS_HANDLER                  handler( nullptr );
+                   std::unique_ptr<JOB_PCB_ROUTE_FIELD> job = std::make_unique<JOB_PCB_ROUTE_FIELD>();
+
+                   job->m_filename = wxPath( board );
+                   job->m_fieldFile = wxPath( fieldFile );
+                   job->m_outputBoard = wxPath( aOut );
+                   job->m_reportPath = wxPath( out / ( aOut.stem().string() + ".json" ) );
+                   job->m_planPath = wxPath( out / "plan.json" );
+                   job->m_scenePath = wxPath( out / "scene.json" );
+                   job->m_saveField = aSaveField;
+                   job->m_strict = aStrict;
+                   job->m_overwriteInput = aOverwrite;
+                   return handler.JobRouteField( job.get() );
+               };
+
+    BOOST_REQUIRE_EQUAL( run( out / "saved.kicad_pcb", true, false ), CLI::EXIT_CODES::SUCCESS );
+
+    const json  report = loadJobText( out / "saved.json" );
+    const json& route = report["route"];
+    const json& drc = report["drc"];
+    const json& sum = report["summary"];
+
+    BOOST_CHECK( report["ok"].get<bool>() );
+    BOOST_CHECK_EQUAL( report["field_source"].get<std::string>(), "file" );
+
+    // The counts FieldDrive gets
+    for( const char* key : { "connections", "needed", "signal_of", "signal_missing", "rail_of",
+                             "rail_missing", "ground_pads", "ground_unjoined", "tracks", "vias" } )
+    {
+        BOOST_TEST_CONTEXT( key )
+        {
+            BOOST_CHECK_EQUAL( route[key].get<int>(), routed[key].get<int>() );
+        }
+    }
+
+    BOOST_CHECK_EQUAL( route["left_out"].size(), routed["left_out"].size() );
+    BOOST_CHECK( route["problem_kinds"] == routed["problem_kinds"] );
+    BOOST_REQUIRE_EQUAL( route["bands"].size(), 1 );
+    BOOST_CHECK_EQUAL( route["bands"][0]["lanes"].get<int>(), 8 );
+    BOOST_CHECK_EQUAL( route["bands"][0]["to"].get<std::string>(), "J1" );
+
+    BOOST_CHECK_EQUAL( sum["signal"]["done"].get<int>(),
+                       routed["signal_of"].get<int>() - routed["signal_missing"].get<int>() );
+    BOOST_CHECK_EQUAL( sum["signal"]["of"].get<int>(), routed["signal_of"].get<int>() );
+    BOOST_CHECK_EQUAL( sum["rail"]["done"].get<int>(),
+                       routed["rail_of"].get<int>() - routed["rail_missing"].get<int>() );
+    BOOST_CHECK_EQUAL( sum["left_out"].get<int>(), (int) routed["left_out"].size() );
+
+    // Every left-out net says why and where
+    for( const json& l : route["left_out"] )
+    {
+        BOOST_CHECK( !l["reason"].get<std::string>().empty() );
+        BOOST_CHECK( l.contains( "at" ) );
+    }
+
+    // DRC as the drive has it, and clean
+    checkOnBoard( route, drc );
+    BOOST_CHECK_EQUAL( drc["errors"].get<int>(), drcDrive["errors"].get<int>() );
+    BOOST_CHECK( drc["unconnected"] == drcDrive["unconnected"] );
+    BOOST_CHECK_EQUAL( drc["signal_connected"].get<int>(), drcDrive["signal_connected"].get<int>() );
+
+    // The plan and the scene, as asked
+    BOOST_CHECK( json::parse( fileText( out / "plan.json" ), nullptr, false ).is_object() );
+    BOOST_CHECK( json::parse( fileText( out / "scene.json" ), nullptr, false ).is_object() );
+
+    // --save-field: the field in the output, as the tool keeps it; read back, the same shapes
+    {
+        const std::string text = fileText( out / "saved.kicad_pcb" );
+        BOOST_CHECK( text.find( "(custom_property \"kicad_route_field\"" ) != std::string::npos );
+
+        std::unique_ptr<BOARD> back = KI_TEST::ReadBoardFromFileOrStream( ( out / "saved.kicad_pcb" ).string() );
+        PCB_ROUTE_FIELD*       field = nullptr;
+
+        for( PCB_GENERATOR* gen : back ? back->Generators() : std::deque<PCB_GENERATOR*>() )
+            field = field ? field : dynamic_cast<PCB_ROUTE_FIELD*>( gen );
+
+        BOOST_REQUIRE( field );
+        BOOST_CHECK( field->Def() == fromFile );
+        BOOST_CHECK_EQUAL( field->Connections(), route["connections"].get<int>() );
+    }
+
+    // Without it: plain copper, the same count of tracks and vias
+    BOOST_REQUIRE_EQUAL( run( out / "plain.kicad_pcb", false, false ), CLI::EXIT_CODES::SUCCESS );
+    BOOST_CHECK( fileText( out / "plain.kicad_pcb" ).find( "kicad_route_field" ) == std::string::npos );
+    BOOST_CHECK_EQUAL( loadJobText( out / "plain.json" )["route"]["items"].get<int>(),
+                       route["items"].get<int>() );
+
+    // --strict: nets left out are a nonzero exit (the board is still written)
+    const int strict = run( out / "strict.kicad_pcb", false, true );
+
+    if( route["left_out"].empty() && drc["errors"].get<int>() == 0 )
+        BOOST_CHECK_EQUAL( strict, CLI::EXIT_CODES::SUCCESS );
+    else
+        BOOST_CHECK_EQUAL( strict, CLI::EXIT_CODES::ERR_RC_VIOLATIONS );
+
+    BOOST_CHECK( fs::exists( out / "strict.kicad_pcb" ) );
+    BOOST_CHECK( !loadJobText( out / "strict.json" )["strict_failures"].empty()
+                 || strict == CLI::EXIT_CODES::SUCCESS );
+
+    // The input is never the output unless asked
+    BOOST_CHECK_EQUAL( run( board, false, false ), CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT );
+    BOOST_CHECK( fileText( board ) == inputBefore );
 }
 
 

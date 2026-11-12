@@ -1,0 +1,17 @@
+// kicad-cli pcb route-field fixture: drive_example.json's field (a hub on U1), points in mm.
+{
+ "version": 3,
+ "units": "mm",
+ "shapes": [
+  {
+   "kind": "hub",
+   "id": "hub1",
+   "points": [
+    [
+     20,
+     15
+    ]
+   ]
+  }
+ ]
+}

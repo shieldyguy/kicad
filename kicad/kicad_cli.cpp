@@ -83,6 +83,7 @@
 #include "cli/command_sch_export_netlist.h"
 #include "cli/command_sch_export_plot.h"
 #include "cli/command_pcb_upgrade.h"
+#include "cli/command_pcb_route_field.h"
 #include "cli/command_pcb_downgrade.h"
 #include "cli/command_pcb_import.h"
 #include "cli/command_sch_import.h"
@@ -155,6 +156,7 @@ static CLI::MERGETOOL_COMMAND            mergetoolCmd{};
 static CLI::GIT_MERGEDRIVER_COMMAND      gitMergeDriverCmd{};
 static CLI::PCB_RENDER_COMMAND           pcbRenderCmd{};
 static CLI::PCB_UPGRADE_COMMAND          pcbUpgradeCmd{};
+static CLI::PCB_ROUTE_FIELD_COMMAND      pcbRouteFieldCmd{};
 static CLI::PCB_DOWNGRADE_COMMAND        pcbDowngradeCmd{};
 static CLI::PCB_IMPORT_COMMAND           pcbImportCmd{};
 static CLI::SCH_IMPORT_COMMAND           schImportCmd{};
@@ -280,6 +282,9 @@ static std::vector<COMMAND_ENTRY> commandStack = {
             },
             {
                 &pcbRenderCmd
+            },
+            {
+                &pcbRouteFieldCmd
             },
             {
                 &exportPcbCmd,

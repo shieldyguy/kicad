@@ -78,6 +78,10 @@
 #include <jobs/job_pcb_import.h>
 #include <jobs/job_import_utils.h>
 #include <jobs/job_pcb_upgrade.h>
+#include <jobs/job_pcb_route_field.h>
+#include <generators/pcb_route_field.h>
+#include <generators/route_field_run.h>
+#include <router/field_worker.h>
 #include <jobs/job_pcb_downgrade.h>
 #include <downgrade/board_downgrade.h>
 #include <downgrade_scan.h>
@@ -147,7 +151,9 @@
 #include <api/api_pcb_utils.h>
 #include <api/board/board.pb.h>
 #include <google/protobuf/util/json_util.h>
+#include <chrono>
 #include <fstream>
+#include <sstream>
 #include <paths.h>
 #include <streamwrapper.h>
 
@@ -210,6 +216,11 @@ PCBNEW_JOBS_HANDLER::PCBNEW_JOBS_HANDLER( KIWAY* aKiway ) :
                   return dlg.ShowModal() == wxID_OK;
               } );
     Register( "upgrade", std::bind( &PCBNEW_JOBS_HANDLER::JobUpgrade, this, std::placeholders::_1 ),
+              []( JOB* job, wxWindow* aParent ) -> bool
+              {
+                  return true;
+              } );
+    Register( "route_field", std::bind( &PCBNEW_JOBS_HANDLER::JobRouteField, this, std::placeholders::_1 ),
               []( JOB* job, wxWindow* aParent ) -> bool
               {
                   return true;
@@ -3341,6 +3352,363 @@ int PCBNEW_JOBS_HANDLER::JobUpgrade( JOB* aJob )
         m_reporter->Report( msg, RPT_SEVERITY_ERROR );
         return CLI::EXIT_CODES::ERR_UNKNOWN;
     }
+
+    return CLI::EXIT_CODES::SUCCESS;
+}
+
+
+/**
+ * Route Field without its window: the field from a file (or the board's own) routed as the
+ * tool's Route does, the zones refilled, KiCad's DRC run, the board written, a JSON report.
+ * The plan never goes to the live trace.
+ */
+int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
+{
+    using json = nlohmann::json;
+    using clock = std::chrono::steady_clock;
+
+    JOB_PCB_ROUTE_FIELD* job = dynamic_cast<JOB_PCB_ROUTE_FIELD*>( aJob );
+
+    if( job == nullptr )
+        return CLI::EXIT_CODES::ERR_UNKNOWN;
+
+    const clock::time_point t0 = clock::now();
+    json                    timing = json::object();
+    clock::time_point       lap = t0;
+
+    auto took = [&]( const char* aPhase )
+                {
+                    const clock::time_point now = clock::now();
+                    timing[aPhase] = std::chrono::duration<double>( now - lap ).count();
+                    lap = now;
+                };
+
+    auto utf8 = []( const wxString& aText ) { return std::string( aText.ToUTF8() ); };
+
+    // A file written, its folder made first
+    auto write = [&]( const wxString& aPath, const std::string& aText ) -> bool
+                 {
+                     wxFileName fn( aPath );
+                     fn.MakeAbsolute();
+                     PATHS::EnsurePathExists( fn.GetPath() );
+
+                     std::ofstream out( utf8( fn.GetFullPath() ), std::ios::binary );
+                     out << aText;
+
+                     if( !aText.empty() && aText.back() != '\n' )
+                         out << "\n";
+
+                     return out.good();
+                 };
+
+    auto fail = [&]( const wxString& aWhy, int aCode )
+                {
+                    m_reporter->Report( wxS( "route-field: " ) + aWhy + wxS( "\n" ), RPT_SEVERITY_ERROR );
+
+                    // An agent reads the report even when nothing was routed
+                    if( !job->m_reportPath.IsEmpty() )
+                    {
+                        json r = { { "ok", false }, { "why", utf8( aWhy ) },
+                                   { "board", utf8( job->m_filename ) } };
+                        write( job->m_reportPath, r.dump( 1 ) );
+                    }
+
+                    return aCode;
+                };
+
+    wxFileName inFn( job->m_filename );
+    inFn.MakeAbsolute();
+
+    wxFileName outFn;
+
+    if( job->m_outputBoard.IsEmpty() )
+    {
+        outFn = inFn;
+        outFn.SetName( inFn.GetName() + wxS( "-routed" ) );
+    }
+    else
+    {
+        outFn = wxFileName( job->m_outputBoard );
+        outFn.MakeAbsolute();
+    }
+
+    if( outFn.SameAs( inFn ) && !job->m_overwriteInput )
+    {
+        return fail( _( "the output is the input board; give --overwrite-input to overwrite it" ),
+                     CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT );
+    }
+
+    BOARD* brd = getBoard( inFn.GetFullPath() );
+
+    if( !brd )
+        return fail( _( "the board did not load" ), CLI::EXIT_CODES::ERR_INVALID_INPUT_FILE );
+
+    // The rules (net classes, constraints, custom rules) as the tool and DRC have them
+    std::shared_ptr<DRC_ENGINE> drcEngine = brd->GetDesignSettings().m_DRCEngine;
+
+    if( !drcEngine )
+    {
+        drcEngine = std::make_shared<DRC_ENGINE>( brd, &brd->GetDesignSettings() );
+        brd->GetDesignSettings().m_DRCEngine = drcEngine;
+    }
+
+    if( !drcEngine->RulesValid() )
+    {
+        try
+        {
+            drcEngine->InitEngine( brd->GetDesignRulesPath() );
+        }
+        catch( const PARSE_ERROR& error )
+        {
+            return fail( _( "the custom design rules do not compile: " ) + error.What(),
+                         CLI::EXIT_CODES::ERR_INVALID_INPUT_FILE );
+        }
+    }
+
+    brd->BuildListOfNets();
+    brd->BuildConnectivity();
+
+    // The board's own field (the first, as the tool takes it)
+    PCB_ROUTE_FIELD* boardField = nullptr;
+    int              boardFields = 0;
+
+    for( PCB_GENERATOR* gen : brd->Generators() )
+    {
+        if( PCB_ROUTE_FIELD* f = dynamic_cast<PCB_ROUTE_FIELD*>( gen ) )
+        {
+            boardFields++;
+
+            if( !boardField )
+                boardField = f;
+        }
+    }
+
+    FIELD_DEF   def;
+    std::string source;
+
+    if( !job->m_fieldFile.IsEmpty() )
+    {
+        std::ifstream in( utf8( job->m_fieldFile ) );
+
+        if( !in )
+        {
+            return fail( _( "cannot read the field file " ) + job->m_fieldFile,
+                         CLI::EXIT_CODES::ERR_INVALID_INPUT_FILE );
+        }
+
+        std::stringstream text;
+        text << in.rdbuf();
+
+        wxString why;
+
+        if( !FieldDefFromFile( text.str(), def, why ) )
+        {
+            return fail( wxString::Format( _( "the field file %s: %s" ), job->m_fieldFile, why ),
+                         CLI::EXIT_CODES::ERR_INVALID_INPUT_FILE );
+        }
+
+        source = "file";
+    }
+    else if( boardField )
+    {
+        def = boardField->Def();
+        source = "board";
+    }
+    else
+    {
+        return fail( _( "no field file given (--field) and the board holds no Route Field" ),
+                     CLI::EXIT_CODES::ERR_ARGS );
+    }
+
+    // An old save's parts, converted once (as the tool does)
+    FieldMigrate( def, brd );
+
+    const FIELD_LAYERS layers = FieldLayers( brd, def.m_settings );
+
+    if( !layers.Ok() )
+    {
+        return fail( _( "the board does not fit Route Field (F.Cu for parts, an inner ground "
+                        "plane, an inner lane layer, B.Cu for hops): " ) + layers.m_problem,
+                     CLI::EXIT_CODES::ERR_INVALID_INPUT_FILE );
+    }
+
+    took( "load" );
+
+    // Route, as the tool's Route does (never into the live trace)
+    std::unique_ptr<fp::Planner> planner;
+    std::string                  plannerKey;
+    FIELD_ROUTE_OPTIONS          options;
+
+    options.m_trace = false;
+    options.m_planJson = !job->m_planPath.IsEmpty();
+    options.m_sceneJson = !job->m_scenePath.IsEmpty();
+    options.m_maxProblems = 0;
+
+    FIELD_ROUTED routed = FieldRoute( brd, def, boardField, planner, plannerKey, options );
+
+    if( !routed.m_ok )
+    {
+        return fail( _( "not routed: " ) + wxString::FromUTF8( routed.m_why ),
+                     CLI::EXIT_CODES::ERR_INVALID_INPUT_FILE );
+    }
+
+    took( "route" );
+
+    json&       route = routed.m_report;
+    const int   refilled = FieldRefillZones( brd );
+
+    took( "refill" );
+
+    json drc = FieldDrcJson( brd, routed.m_field->Def(), routed.m_field );
+    drc["refilled_zones"] = refilled;
+
+    took( "drc" );
+
+    // The field kept in the output (its shapes and copper as a group), or its copper left plain
+    const bool keepField = job->m_saveField || source == "board";
+
+    if( !keepField )
+    {
+        PCB_ROUTE_FIELD*        field = routed.m_field;
+        std::vector<EDA_ITEM*> members( field->GetItems().begin(), field->GetItems().end() );
+
+        for( EDA_ITEM* item : members )
+            field->RemoveItem( item );
+
+        brd->Remove( field );
+        delete field;
+        routed.m_field = nullptr;
+    }
+
+    // The board written, its project and rules beside it when it goes elsewhere
+    json copied = json::array();
+
+    try
+    {
+        IO_RELEASER<PCB_IO> pi( PCB_IO_MGR::FindPlugin( PCB_IO_MGR::KICAD_SEXP ) );
+
+        if( !PATHS::EnsurePathExists( outFn.GetPath() ) )
+        {
+            return fail( _( "cannot make the output folder " ) + outFn.GetPath(),
+                         CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT );
+        }
+
+        pi->SaveBoard( outFn.GetFullPath(), *brd );
+    }
+    catch( const IO_ERROR& ioe )
+    {
+        return fail( _( "the routed board was not saved: " ) + ioe.What(),
+                     CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT );
+    }
+
+    for( const std::string& ext : { FILEEXT::ProjectFileExtension, FILEEXT::DesignRulesFileExtension } )
+    {
+        wxFileName from( inFn );
+        wxFileName to( outFn );
+
+        from.SetExt( wxString::FromUTF8( ext ) );
+        to.SetExt( wxString::FromUTF8( ext ) );
+
+        if( from.FileExists() && !to.FileExists() && !from.SameAs( to ) )
+        {
+            if( wxCopyFile( from.GetFullPath(), to.GetFullPath() ) )
+                copied.push_back( utf8( to.GetFullPath() ) );
+        }
+    }
+
+    took( "save" );
+
+    // The other files asked for
+    if( !job->m_planPath.IsEmpty() && !write( job->m_planPath, routed.m_planJson ) )
+    {
+        return fail( _( "cannot write the plan to " ) + job->m_planPath,
+                     CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT );
+    }
+
+    if( !job->m_scenePath.IsEmpty() && !write( job->m_scenePath, routed.m_sceneJson ) )
+    {
+        return fail( _( "cannot write the scene to " ) + job->m_scenePath,
+                     CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT );
+    }
+
+    // The headline: connections per class, left out, DRC
+    const int signalOf = route.value( "signal_of", 0 );
+    const int railOf = route.value( "rail_of", 0 );
+    const int groundPads = route.value( "ground_pads", 0 );
+    const int leftOut = (int) route["left_out"].size();
+    const int drcErrors = drc.value( "errors", 0 );
+    const json unconnected = drc.value( "unconnected", json::object() );
+    const int fieldUnconnected = unconnected.value( "signal", 0 ) + unconnected.value( "rail", 0 )
+                                 + unconnected.value( "ground", 0 );
+
+    json summary = {
+        { "signal", { { "done", signalOf - route.value( "signal_missing", 0 ) },
+                      { "of", signalOf } } },
+        { "rail", { { "done", railOf - route.value( "rail_missing", 0 ) }, { "of", railOf } } },
+        { "ground", { { "done", groundPads - route.value( "ground_unjoined", 0 ) },
+                      { "of", groundPads } } },
+        { "connections", { { "done", route.value( "connections", 0 ) },
+                           { "of", route.value( "needed", 0 ) } } },
+        { "left_out", leftOut },
+        { "problems", (int) route["problems"].size() },
+        { "drc_errors", drcErrors },
+        { "drc_by_kind", drc.value( "by_kind", json::object() ) },
+        { "unconnected", unconnected },
+        { "kicad_signal_connected", drc.value( "signal_connected", 0 ) },
+        { "kicad_rail_connected", drc.value( "rail_connected", 0 ) }
+    };
+
+    json strictWhy = json::array();
+
+    if( leftOut > 0 )
+        strictWhy.push_back( std::to_string( leftOut ) + " left out" );
+
+    if( drcErrors > 0 )
+        strictWhy.push_back( std::to_string( drcErrors ) + " DRC errors" );
+
+    if( fieldUnconnected > 0 )
+        strictWhy.push_back( std::to_string( fieldUnconnected ) + " unconnected on the field's nets" );
+
+    timing["total"] = std::chrono::duration<double>( clock::now() - t0 ).count();
+
+    json report = { { "ok", true },
+                    { "board", utf8( inFn.GetFullPath() ) },
+                    { "output", utf8( outFn.GetFullPath() ) },
+                    { "copied", copied },
+                    { "field_source", source },
+                    { "field_saved", keepField },
+                    { "fields_on_board", boardFields },
+                    { "summary", summary },
+                    { "strict", job->m_strict },
+                    { "strict_failures", strictWhy },
+                    { "timing_s", timing },
+                    { "route", route },
+                    { "drc", drc },
+                    { "field", FieldDefToFile( def ) } };
+
+    if( !job->m_reportPath.IsEmpty() && !write( job->m_reportPath, report.dump( 1 ) ) )
+    {
+        m_reporter->Report( _( "route-field: cannot write the report to " ) + job->m_reportPath
+                                    + wxS( "\n" ),
+                            RPT_SEVERITY_ERROR );
+        return CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT;
+    }
+
+    m_reporter->Report(
+            wxString::Format( _( "Route Field: signal %d of %d, rail %d of %d, ground pads %d of "
+                                 "%d; %d left out; DRC %d errors, %d unconnected; %.1f s\n" ),
+                              summary["signal"]["done"].get<int>(), signalOf,
+                              summary["rail"]["done"].get<int>(), railOf,
+                              summary["ground"]["done"].get<int>(), groundPads, leftOut, drcErrors,
+                              drc.value( "unconnected_total", 0 ), timing["total"].get<double>() ),
+            RPT_SEVERITY_INFO );
+    m_reporter->Report( wxString::Format( _( "Saved the routed board to %s\n" ), outFn.GetFullPath() ),
+                        RPT_SEVERITY_ACTION );
+
+    job->AddOutput( outFn.GetFullPath() );
+
+    if( job->m_strict && !strictWhy.empty() )
+        return CLI::EXIT_CODES::ERR_RC_VIOLATIONS;
 
     return CLI::EXIT_CODES::SUCCESS;
 }

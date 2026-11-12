@@ -181,7 +181,8 @@ bool FIELD_WORKER::Busy() const
 std::shared_ptr<FIELD_RESULT> FIELD_WORKER::PlanNow( std::shared_ptr<const FIELD_SCENE> aScene,
                                                      const FIELD_SHAPES& aShapes,
                                                      std::unique_ptr<fp::Planner>& aPlanner,
-                                                     std::string& aPlannerKey, bool aWarm )
+                                                     std::string& aPlannerKey, bool aWarm,
+                                                     bool aTrace )
 {
     auto result = std::make_shared<FIELD_RESULT>();
     auto t0 = std::chrono::steady_clock::now();
@@ -227,7 +228,10 @@ std::shared_ptr<FIELD_RESULT> FIELD_WORKER::PlanNow( std::shared_ptr<const FIELD
 
     result->m_seconds = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 )
                                 .count();
-    traceFieldPlan( *result );
+
+    if( aTrace )
+        traceFieldPlan( *result );
+
     return result;
 }
 
