@@ -71,6 +71,7 @@ static const wxChar HoleWallThickness[] = wxT( "HoleWallPlatingThickness" );
 static const wxChar CoroutineStackSize[] = wxT( "CoroutineStackSize" );
 static const wxChar ShowRouterDebugGraphics[] = wxT( "ShowRouterDebugGraphics" );
 static const wxChar EnableRouterDump[] = wxT( "EnableRouterDump" );
+static const wxChar RouteShowAllOptions[] = wxT( "RouteShowAllOptions" );
 static const wxChar HyperZoom[] = wxT( "HyperZoom" );
 static const wxChar CompactFileSave[] = wxT( "CompactSave" );
 static const wxChar DrawArcAccuracy[] = wxT( "DrawArcAccuracy" );
@@ -243,6 +244,7 @@ ADVANCED_CFG::ADVANCED_CFG()
     m_CoroutineStackSize = AC_STACK::default_stack;
     m_ShowRouterDebugGraphics = false;
     m_EnableRouterDump = false;
+    m_RouteShowAllOptions = false;
     m_HyperZoom = false;
     m_DrawArcAccuracy = 10.0;
     m_DrawArcCenterMaxAngle = 50.0;
@@ -466,6 +468,9 @@ void ADVANCED_CFG::loadSettings( wxConfigBase& aCfg )
 
     m_entries.push_back( std::make_unique<PARAM_CFG_BOOL>( true, AC_KEYS::EnableRouterDump,
                 &m_EnableRouterDump, m_EnableRouterDump ) );
+
+    m_entries.push_back( std::make_unique<PARAM_CFG_BOOL>( true, AC_KEYS::RouteShowAllOptions,
+                &m_RouteShowAllOptions, m_RouteShowAllOptions ) );
 
     m_entries.push_back( std::make_unique<PARAM_CFG_BOOL>( true, AC_KEYS::HyperZoom,
                 &m_HyperZoom, m_HyperZoom ) );

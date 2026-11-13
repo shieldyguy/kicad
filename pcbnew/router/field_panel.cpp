@@ -19,6 +19,7 @@
 
 #include "field_panel.h"
 
+#include <advanced_config.h>
 #include <base_units.h>
 #include <board.h>
 #include <eda_draw_frame.h>
@@ -41,11 +42,114 @@
 #include "field_scene.h"
 
 
+const std::vector<FIELD_PANE_CONTROL>& FieldPaneControls()
+{
+    // In the order shown; false: the engine's tuning, kept in the field file and kicad-cli
+    static const std::vector<FIELD_PANE_CONTROL> controls = {
+        { "tool",            "draw",     true },
+        { "route",           "draw",     true },    // Route and Clear
+        { "blend",           "blend",    true },
+        { "round_ends",      "shape",    true },
+        { "inner",           "shape",    false },   // a hub's and a stroke's inner zone
+        { "bend",            "shape",    true },
+        { "band_pitch",      "shape",    true },
+        { "ring_pitch",      "shape",    false },
+        { "first_ring",      "shape",    false },
+        { "peel",            "shape",    false },
+        { "approach",        "shape",    false },
+        { "fan",             "shape",    false },
+        { "meters",          "meters",   true },    // the result, and the problems
+        { "stack",           "layers",   true },
+        { "power_net",       "layers",   true },
+        { "layer_front",     "layers",   false },
+        { "layer_ground",    "layers",   false },
+        { "layer_lane",      "layers",   false },
+        { "layer_hop",       "layers",   false },
+        { "pitch",           "spacing",  true },
+        { "track",           "spacing",  true },
+        { "clearance",       "spacing",  false },
+        { "via",             "spacing",  false },
+        { "drill",           "spacing",  false },
+        { "min_radius",      "spacing",  true },
+        { "hub_radius",      "spacing",  false },
+        { "bend_radius",     "spacing",  true },
+        { "marked_nets",     "nets",     true },
+        { "marked_classes",  "nets",     false },
+        { "rail_widths",     "nets",     false },
+        { "move_parts",      "parts",    true },
+        { "keep_back_clear", "parts",    false },
+        { "budget_s",        "planning", false } };
+
+    return controls;
+}
+
+
+bool FieldPaneShows( const std::string& aKey, bool aShowAll )
+{
+    if( aShowAll )
+        return true;
+
+    for( const FIELD_PANE_CONTROL& c : FieldPaneControls() )
+    {
+        if( aKey == c.m_key )
+            return c.m_shown;
+    }
+
+    return true;
+}
+
+
 FIELD_PANEL::FIELD_PANEL( wxWindow* aParent, EDA_DRAW_FRAME* aFrame ) :
         wxPanel( aParent ),
-        m_frame( aFrame )
+        m_frame( aFrame ),
+        m_showAll( ADVANCED_CFG::GetCfg().m_RouteShowAllOptions )
 {
     build();
+}
+
+
+bool FIELD_PANEL::shows( const std::string& aKey ) const
+{
+    return FieldPaneShows( aKey, m_showAll );
+}
+
+
+void FIELD_PANEL::keyed( const std::string& aKey, std::initializer_list<wxWindow*> aWindows )
+{
+    std::vector<wxWindow*>& windows = m_keyed[aKey];
+
+    for( wxWindow* w : aWindows )
+    {
+        if( w )
+            windows.push_back( w );
+    }
+}
+
+
+void FIELD_PANEL::hideUnshown()
+{
+    for( const auto& [key, windows] : m_keyed )
+    {
+        if( shows( key ) )
+            continue;
+
+        for( wxWindow* w : windows )
+            w->Hide();
+    }
+
+    // A heading with nothing shown under it goes too
+    for( const auto& [heading, window] : m_headings )
+    {
+        bool any = false;
+
+        for( const FIELD_PANE_CONTROL& c : FieldPaneControls() )
+        {
+            if( heading == c.m_heading && shows( c.m_key ) )
+                any = true;
+        }
+
+        window->Show( any );
+    }
 }
 
 
@@ -63,11 +167,12 @@ void FIELD_PANEL::build()
     wxBoxSizer* col = new wxBoxSizer( wxVERTICAL );
     const int   gap = FromDIP( 4 );
 
-    auto heading = [&]( const wxString& aText )
+    auto heading = [&]( const char* aId, const wxString& aText )
                    {
                        wxStaticText* t = new wxStaticText( m_scroll, wxID_ANY, aText );
                        t->SetFont( t->GetFont().Bold() );
                        col->Add( t, 0, wxLEFT | wxRIGHT | wxTOP, gap * 2 );
+                       m_headings[aId] = t;
                    };
 
     // Draw with: a hub or the pen; Route and Clear
@@ -107,6 +212,8 @@ void FIELD_PANEL::build()
         buttons->Add( route, 1, wxRIGHT, gap );
         buttons->Add( clear, 1 );
         col->Add( buttons, 0, wxEXPAND | wxLEFT | wxRIGHT, gap );
+        keyed( "tool", { m_tool } );
+        keyed( "route", { route, clear } );
 
         route->Bind( wxEVT_BUTTON,
                      [this]( wxCommandEvent& )
@@ -127,7 +234,7 @@ void FIELD_PANEL::build()
     }
 
     // The blend dial
-    heading( _( "Blend" ) );
+    heading( "blend", _( "Blend" ) );
     {
         wxBoxSizer* row = new wxBoxSizer( wxHORIZONTAL );
 
@@ -141,6 +248,7 @@ void FIELD_PANEL::build()
         row->Add( m_blend, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap );
         row->Add( m_blendValue, 0, wxALIGN_CENTER_VERTICAL );
         col->Add( row, 0, wxEXPAND | wxLEFT | wxRIGHT, gap * 2 );
+        keyed( "blend", { m_blend, m_blendValue } );
 
         auto send = [this]( bool aFinal )
                     {
@@ -170,7 +278,7 @@ void FIELD_PANEL::build()
     }
 
     // The selected shape
-    heading( _( "Shape" ) );
+    heading( "shape", _( "Shape" ) );
     {
         m_shapeLabel = new wxStaticText( m_scroll, wxID_ANY, _( "None selected: click one." ) );
         col->Add( m_shapeLabel, 0, wxEXPAND | wxLEFT | wxRIGHT, gap * 2 );
@@ -211,6 +319,7 @@ void FIELD_PANEL::build()
 
         struct ROW
         {
+            const char*           key;
             double FIELD_SHAPE::* member;
             double                autoValue;
             bool                  hub;
@@ -220,27 +329,27 @@ void FIELD_PANEL::build()
         };
 
         const ROW rows[] = {
-            { &FIELD_SHAPE::m_inner, -1.0, true, false, _( "Inner zone" ),
+            { "inner", &FIELD_SHAPE::m_inner, -1.0, true, false, _( "Inner zone" ),
               _( "Lanes nearer the hub than this are not used (empty: the planner's choice; a "
                  "hub with a band keeps clear of its part's pads)" ) },
-            { &FIELD_SHAPE::m_bend, -1.0, false, false, _( "Bend radius" ),
+            { "bend", &FIELD_SHAPE::m_bend, -1.0, false, false, _( "Bend radius" ),
               _( "This stroke's corners rounded at this radius (empty: the Spacing section's "
                  "bend radius)" ) },
-            { &FIELD_SHAPE::m_inner, -1.0, false, false, _( "Inner zone" ),
+            { "inner", &FIELD_SHAPE::m_inner, -1.0, false, false, _( "Inner zone" ),
               _( "Lanes nearer the stroke than this are not used (empty: the planner's choice; "
                  "a band's own corridor)" ) },
-            { &FIELD_SHAPE::m_bandPitch, 0.0, false, true, _( "Band pitch" ),
+            { "band_pitch", &FIELD_SHAPE::m_bandPitch, 0.0, false, true, _( "Band pitch" ),
               _( "The band's lanes centre to centre (empty: track plus clearance)" ) },
-            { &FIELD_SHAPE::m_ringPitch, 0.0, false, true, _( "Ring pitch" ),
+            { "ring_pitch", &FIELD_SHAPE::m_ringPitch, 0.0, false, true, _( "Ring pitch" ),
               _( "The gather's rings round the hub (empty: twice the band pitch)" ) },
-            { &FIELD_SHAPE::m_firstRing, -1.0, false, true, _( "First ring" ),
+            { "first_ring", &FIELD_SHAPE::m_firstRing, -1.0, false, true, _( "First ring" ),
               _( "The innermost ring round the hub (empty: the hub's inner zone)" ) },
-            { &FIELD_SHAPE::m_peel, -1.0, false, true, _( "Peel radius" ),
+            { "peel", &FIELD_SHAPE::m_peel, -1.0, false, true, _( "Peel radius" ),
               _( "The least radius where the rings peel off into the band (empty: the blend, "
                  "at least 1 mm)" ) },
-            { &FIELD_SHAPE::m_approach, -2.0, false, true, _( "Approach" ),
+            { "approach", &FIELD_SHAPE::m_approach, -2.0, false, true, _( "Approach" ),
               _( "The fan's straight into each pad" ) },
-            { &FIELD_SHAPE::m_fan, -1.0, false, true, _( "Fan length" ),
+            { "fan", &FIELD_SHAPE::m_fan, -1.0, false, true, _( "Fan length" ),
               _( "The band ends this far before its part's first row of pads, room for the fan "
                  "(empty: from how far the pads spread across the band)" ) } };
 
@@ -254,6 +363,7 @@ void FIELD_PANEL::build()
             len.m_auto = row.autoValue;
             len.m_hub = row.hub;
             len.m_band = row.band;
+            len.m_pane = shows( row.key );
             len.m_label = new wxStaticText( m_scroll, wxID_ANY, row.name );
             len.m_text = new wxTextCtrl( m_scroll, wxID_ANY, wxEmptyString, wxDefaultPosition,
                                          wxDefaultSize, wxTE_PROCESS_ENTER );
@@ -283,7 +393,7 @@ void FIELD_PANEL::build()
     }
 
     // The meters
-    heading( _( "Meters" ) );
+    heading( "meters", _( "Meters" ) );
     m_status = new wxStaticText( m_scroll, wxID_ANY, wxEmptyString );
     col->Add( m_status, 0, wxEXPAND | wxLEFT | wxRIGHT, gap * 2 );
     m_meters = new wxStaticText( m_scroll, wxID_ANY, wxEmptyString );
@@ -305,7 +415,7 @@ void FIELD_PANEL::build()
                   } );
 
     // Layer roles
-    heading( _( "Layers" ) );
+    heading( "layers", _( "Layers" ) );
 
     wxFlexGridSizer* grid = new wxFlexGridSizer( 2, gap, gap );
     grid->AddGrowableCol( 1 );
@@ -350,6 +460,8 @@ void FIELD_PANEL::build()
         m_powerNet->SetToolTip( netTip );
         grid->Add( netLabel, 0, wxALIGN_CENTER_VERTICAL );
         grid->Add( m_powerNet, 1, wxEXPAND );
+        keyed( "stack", { label, m_stack } );
+        keyed( "power_net", { netLabel, m_powerNet } );
         m_powerNet->Bind( wxEVT_TEXT_ENTER, [this]( wxCommandEvent& ) { changed(); } );
         m_powerNet->Bind( wxEVT_KILL_FOCUS,
                           [this]( wxFocusEvent& aEvent )
@@ -360,11 +472,15 @@ void FIELD_PANEL::build()
     }
 
     const wxString roles[4] = { _( "Parts" ), _( "Lanes" ), _( "Hops" ), _( "Ground plane" ) };
+    const char*    roleKeys[4] = { "layer_front", "layer_lane", "layer_hop", "layer_ground" };
 
     for( int k : { FIELD_FRONT, FIELD_GROUND, FIELD_LANE, FIELD_HOP } )
     {
-        grid->Add( new wxStaticText( m_scroll, wxID_ANY, roles[k] ), 0, wxALIGN_CENTER_VERTICAL );
+        wxStaticText* roleLabel = new wxStaticText( m_scroll, wxID_ANY, roles[k] );
+
+        grid->Add( roleLabel, 0, wxALIGN_CENTER_VERTICAL );
         m_layer[k] = new wxChoice( m_scroll, wxID_ANY );
+        keyed( roleKeys[k], { roleLabel, m_layer[k] } );
         grid->Add( m_layer[k], 1, wxEXPAND );
         m_layer[k]->Bind( wxEVT_CHOICE,
                           [this]( wxCommandEvent& )
@@ -380,33 +496,34 @@ void FIELD_PANEL::build()
     col->Add( m_stackWhy, 0, wxEXPAND | wxLEFT | wxRIGHT, gap * 2 );
 
     // Spacing
-    heading( _( "Spacing (0: from the rules)" ) );
+    heading( "spacing", _( "Spacing (0: from the rules)" ) );
 
     struct ROW
     {
+        const char*              key;
         double FIELD_SETTINGS::* member;
         wxString                 name;
         wxString                 tip;
     };
 
     const ROW rows[] = {
-        { &FIELD_SETTINGS::m_pitch, _( "Pitch" ), _( "Lanes and hops centre to centre; 0 is "
+        { "pitch", &FIELD_SETTINGS::m_pitch, _( "Pitch" ), _( "Lanes and hops centre to centre; 0 is "
                                                      "track width plus clearance" ) },
-        { &FIELD_SETTINGS::m_track, _( "Track" ), _( "Signal track width; 0 is the Default net "
+        { "track", &FIELD_SETTINGS::m_track, _( "Track" ), _( "Signal track width; 0 is the Default net "
                                                      "class's" ) },
-        { &FIELD_SETTINGS::m_clearance, _( "Clearance" ), _( "0 is the Default net class's; "
+        { "clearance", &FIELD_SETTINGS::m_clearance, _( "Clearance" ), _( "0 is the Default net class's; "
                                                              "a class with a larger clearance "
                                                              "keeps its own for its nets" ) },
-        { &FIELD_SETTINGS::m_via, _( "Via" ), _( "Via diameter; 0 is the Default net "
+        { "via", &FIELD_SETTINGS::m_via, _( "Via" ), _( "Via diameter; 0 is the Default net "
                                                  "class's" ) },
-        { &FIELD_SETTINGS::m_drill, _( "Drill" ), _( "Via drill; 0 is the Default net "
+        { "drill", &FIELD_SETTINGS::m_drill, _( "Drill" ), _( "Via drill; 0 is the Default net "
                                                      "class's" ) },
-        { &FIELD_SETTINGS::m_minRadius, _( "Least radius" ), _( "The least radius the copper "
+        { "min_radius", &FIELD_SETTINGS::m_minRadius, _( "Least radius" ), _( "The least radius the copper "
                                                                 "turns on" ) },
-        { &FIELD_SETTINGS::m_hubRadius, _( "Hub radius" ), _( "A hub's reference radius: "
+        { "hub_radius", &FIELD_SETTINGS::m_hubRadius, _( "Hub radius" ), _( "A hub's reference radius: "
                                                               "where its hops are a pitch "
                                                               "apart" ) },
-        { &FIELD_SETTINGS::m_bendRadius, _( "Bend radius" ), _( "A bent stroke: 0 runs smooth "
+        { "bend_radius", &FIELD_SETTINGS::m_bendRadius, _( "Bend radius" ), _( "A bent stroke: 0 runs smooth "
                                                                 "through its points; else its "
                                                                 "corners are rounded at this "
                                                                 "radius" ) } };
@@ -418,6 +535,7 @@ void FIELD_PANEL::build()
     {
         LENGTH len;
         len.m_member = row.member;
+        len.m_pane = shows( row.key );
 
         wxStaticText* label = new wxStaticText( m_scroll, wxID_ANY, row.name );
         len.m_text = new wxTextCtrl( m_scroll, wxID_ANY, wxEmptyString, wxDefaultPosition,
@@ -434,6 +552,7 @@ void FIELD_PANEL::build()
         lengths->Add( len.m_text, 1, wxEXPAND );
         lengths->Add( units, 0, wxALIGN_CENTER_VERTICAL );
         lengths->Add( len.m_hint, 0, wxALIGN_CENTER_VERTICAL );
+        keyed( row.key, { label, len.m_text, units, len.m_hint } );
 
         len.m_text->Bind( wxEVT_TEXT_ENTER, [this]( wxCommandEvent& ) { changed(); } );
         len.m_text->Bind( wxEVT_KILL_FOCUS,
@@ -449,12 +568,14 @@ void FIELD_PANEL::build()
     col->Add( lengths, 0, wxEXPAND | wxALL, gap * 2 );
 
     // Nets
-    heading( _( "Nets" ) );
+    heading( "nets", _( "Nets" ) );
 
-    auto textRow = [&]( const wxString& aLabel, const wxString& aTip, long aStyle )
+    auto textRow = [&]( const char* aKey, const wxString& aLabel, const wxString& aTip,
+                        long aStyle )
                    {
-                       col->Add( new wxStaticText( m_scroll, wxID_ANY, aLabel ), 0,
-                                 wxLEFT | wxRIGHT | wxTOP, gap * 2 );
+                       wxStaticText* label = new wxStaticText( m_scroll, wxID_ANY, aLabel );
+
+                       col->Add( label, 0, wxLEFT | wxRIGHT | wxTOP, gap * 2 );
                        wxTextCtrl* t = new wxTextCtrl( m_scroll, wxID_ANY, wxEmptyString,
                                                        wxDefaultPosition,
                                                        wxSize( -1, aStyle & wxTE_MULTILINE
@@ -463,6 +584,7 @@ void FIELD_PANEL::build()
                                                        aStyle );
                        t->SetToolTip( aTip );
                        col->Add( t, 0, wxEXPAND | wxLEFT | wxRIGHT, gap * 2 );
+                       keyed( aKey, { label, t } );
                        t->Bind( wxEVT_KILL_FOCUS,
                                 [this]( wxFocusEvent& aEvent )
                                 {
@@ -476,21 +598,21 @@ void FIELD_PANEL::build()
                        return t;
                    };
 
-    m_markedNets = textRow( _( "Marked nets (stay on the parts layer, routed first):" ),
+    m_markedNets = textRow( "marked_nets", _( "Marked nets (stay on the parts layer, routed first):" ),
                             _( "Net names, wildcards allowed (USB_*), separated by spaces or "
                                "commas" ),
                             wxTE_PROCESS_ENTER );
-    m_markedClasses = textRow( _( "Marked net classes:" ),
+    m_markedClasses = textRow( "marked_classes", _( "Marked net classes:" ),
                                _( "Net class names, separated by spaces or commas" ),
                                wxTE_PROCESS_ENTER );
-    m_rails = textRow( _( "Rail widths (one per line: NET width):" ),
+    m_rails = textRow( "rail_widths", _( "Rail widths (one per line: NET width):" ),
                        _( "A net here is a rail at this width, in the frame's units.  Nets "
                           "whose class is wider than Default are rails at their class's "
                           "width without being named here." ),
                        wxTE_MULTILINE );
 
     // Parts
-    heading( _( "Parts" ) );
+    heading( "parts", _( "Parts" ) );
 
     m_moveParts = new wxCheckBox( m_scroll, wxID_ANY, _( "Move parts" ) );
     m_moveParts->SetToolTip( _( "When a net would be left out, the planner may move a small "
@@ -499,6 +621,7 @@ void FIELD_PANEL::build()
                                 "one undo puts both back.  The pane lists each move and why." ) );
     m_moveParts->Bind( wxEVT_CHECKBOX, [this]( wxCommandEvent& ) { changed(); } );
     col->Add( m_moveParts, 0, wxLEFT | wxRIGHT | wxTOP, gap * 2 );
+    keyed( "move_parts", { m_moveParts } );
 
     m_keepBackClear = new wxCheckBox( m_scroll, wxID_ANY, _( "Keep back parts clear" ) );
     m_keepBackClear->SetToolTip( _( "Parts on the back: no other net's copper on the back layer "
@@ -506,14 +629,18 @@ void FIELD_PANEL::build()
                                     "board with many back parts; off by default." ) );
     m_keepBackClear->Bind( wxEVT_CHECKBOX, [this]( wxCommandEvent& ) { changed(); } );
     col->Add( m_keepBackClear, 0, wxLEFT | wxRIGHT | wxTOP, gap * 2 );
+    keyed( "keep_back_clear", { m_keepBackClear } );
 
     // Planning
-    heading( _( "Planning" ) );
+    heading( "planning", _( "Planning" ) );
 
-    m_budget = textRow( _( "Budget (seconds; 0: none):" ),
+    m_budget = textRow( "budget_s", _( "Budget (seconds; 0: none):" ),
                         _( "A full plan stops at this many seconds with the best plan so far; "
                            "the stages it did not run are listed.  60 by default." ),
                         wxTE_PROCESS_ENTER );
+
+    // What the pane does not show (RouteShowAllOptions shows it all)
+    hideUnshown();
 
     m_scroll->SetSizer( col );
     m_scroll->FitInside();
@@ -627,10 +754,10 @@ void FIELD_PANEL::ShowShape( const FIELD_SHAPE* aShape, const wxString& aDescrip
 
     for( SHAPE_LENGTH& len : m_shapeLengths )
     {
-        const bool show = aShape && ( aShape->IsHub() ? len.m_hub
-                                                      : !len.m_hub
-                                                                && ( !len.m_band
-                                                                     || aShape->IsBand() ) );
+        const bool show = aShape && len.m_pane
+                          && ( aShape->IsHub() ? len.m_hub
+                                               : !len.m_hub
+                                                         && ( !len.m_band || aShape->IsBand() ) );
 
         len.m_label->Show( show );
         len.m_text->Show( show );
@@ -795,11 +922,16 @@ void FIELD_PANEL::ShowSettings( const FIELD_SETTINGS& aSettings, const BOARD* aB
 
 FIELD_SETTINGS FIELD_PANEL::ReadSettings( const FIELD_SETTINGS& aBase ) const
 {
+    // What the pane does not show stays as aBase has it
     FIELD_SETTINGS st = aBase;
     wxString*      names[4] = { &st.m_front, &st.m_lane, &st.m_hop, &st.m_ground };
+    const char*    roleKeys[4] = { "layer_front", "layer_lane", "layer_hop", "layer_ground" };
 
     for( int k = 0; k < 4; k++ )
     {
+        if( !shows( roleKeys[k] ) )
+            continue;
+
         const int sel = m_layer[k]->GetSelection();
 
         *names[k] = sel <= 0 || sel > (int) m_layerIds.size() ? wxString()
@@ -807,21 +939,47 @@ FIELD_SETTINGS FIELD_PANEL::ReadSettings( const FIELD_SETTINGS& aBase ) const
     }
 
     for( const LENGTH& len : m_lengths )
-        st.*( len.m_member ) = std::max( 0.0, pcbIUScale.IUTomm( len.m_binder->GetDoubleValue() ) );
+    {
+        if( len.m_pane )
+        {
+            st.*( len.m_member ) = std::max( 0.0,
+                                             pcbIUScale.IUTomm( len.m_binder->GetDoubleValue() ) );
+        }
+    }
 
-    st.m_markedNets = m_markedNets->GetValue();
-    st.m_markedClasses = m_markedClasses->GetValue();
-    st.m_moveParts = m_moveParts->GetValue();
-    st.m_keepBackClear = m_keepBackClear->GetValue();
+    if( shows( "marked_nets" ) )
+        st.m_markedNets = m_markedNets->GetValue();
+
+    if( shows( "marked_classes" ) )
+        st.m_markedClasses = m_markedClasses->GetValue();
+
+    if( shows( "move_parts" ) )
+        st.m_moveParts = m_moveParts->GetValue();
+
+    if( shows( "keep_back_clear" ) )
+        st.m_keepBackClear = m_keepBackClear->GetValue();
 
     double budget = 0.0;
 
-    if( m_budget->GetValue().Trim().Trim( false ).ToCDouble( &budget ) && budget >= 0.0 )
+    if( shows( "budget_s" )
+        && m_budget->GetValue().Trim().Trim( false ).ToCDouble( &budget ) && budget >= 0.0 )
+    {
         st.m_budget = budget;
-    st.m_stack = m_stack->GetSelection() == 1   ? wxString( FIELD_STACK_LANES )
-                 : m_stack->GetSelection() == 2 ? wxString( FIELD_STACK_POWER )
-                                                : wxString();
-    st.m_powerNet = m_powerNet->GetValue().Trim().Trim( false );
+    }
+
+    if( shows( "stack" ) )
+    {
+        st.m_stack = m_stack->GetSelection() == 1   ? wxString( FIELD_STACK_LANES )
+                     : m_stack->GetSelection() == 2 ? wxString( FIELD_STACK_POWER )
+                                                    : wxString();
+    }
+
+    if( shows( "power_net" ) )
+        st.m_powerNet = m_powerNet->GetValue().Trim().Trim( false );
+
+    if( !shows( "rail_widths" ) )
+        return st;
+
     st.m_railWidths.clear();
 
     wxStringTokenizer lines( m_rails->GetValue(), wxS( "\n" ) );
@@ -896,9 +1054,8 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
     {
         text += wxString::Format( _( "Connections: %d of %d\n" ), aMeters->m_connections,
                                   aMeters->m_needed );
-        text += wxString::Format( _( "Lanes at the busiest cut: %d used, room for %d\n" ),
-                                  aMeters->m_lanesUsed, aMeters->m_lanesRoom );
-        text += wxString::Format( _( "Hops at the busiest cut: %d used, room for %d\n" ),
+        text += wxString::Format( _( "Busiest cut: lanes %d of %d, hops %d of %d\n" ),
+                                  aMeters->m_lanesUsed, aMeters->m_lanesRoom,
                                   aMeters->m_hopsUsed, aMeters->m_hopsRoom );
         text += wxString::Format( _( "%d tracks, %d vias; planned in %.2f s%s\n" ),
                                   aMeters->m_tracks, aMeters->m_vias, aMeters->m_seconds,
@@ -961,13 +1118,13 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
             text += wxString::Format( _( "Not run: %s\n" ), skipped );
         }
 
-        // Parts the plan moves (Route moves them with the copper; one undo puts them back)
+        // Parts the plan moves (Route moves them with the copper; one undo puts them back):
+        // each one is in the problems list, where a click zooms to it
         if( !aMeters->m_moves.empty() )
         {
-            text += _( "Parts Route moves (a cold plan's; one undo puts them back):\n" );
-
-            for( const FIELD_METERS::MOVED& mv : aMeters->m_moves )
-                text += wxS( "- " ) + mv.m_words + wxS( "\n" );
+            text += wxString::Format( _( "Parts Route moves: %d, in the list (one undo puts "
+                                         "them back)\n" ),
+                                      (int) aMeters->m_moves.size() );
         }
 
         text += wxString::Format( _( "Pads that cannot get out: %d" ),

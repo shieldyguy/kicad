@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <set>
+#include <string>
 
 #include <wx/button.h>
 #include <wx/checkbox.h>
@@ -37,6 +39,7 @@
 #include <wx/textentry.h>
 #include <wx/utils.h>
 
+#include <advanced_config.h>
 #include <base_units.h>
 #include <class_draw_panel_gal.h>
 #include <eda_draw_frame.h>
@@ -439,6 +442,20 @@ const std::vector<BRAID_PARAM>& BraidParams()
 }
 
 
+bool BraidParamShown( const BRAID_PARAM& aParam, bool aShowAll )
+{
+    // The engine's tuning: in the project file, not in front of the user
+    static const std::set<std::string> hidden = {
+        "via_diameter",      "via_drill",        "crossing_lead",   "commit_left_out",
+        "through_vias_only", "fan_min_radius",   "fan_pad_run",     "via_fan_rows",
+        "via_fan_margin",    "via_fan_shifts",   "via_fan_candidates", "escape_spots",
+        "via_in_pad",        "facing_rows",      "narrowing",       "destination_reach",
+        "row_alongside",     "row_pads",         "row_angle" };
+
+    return aShowAll || !hidden.count( aParam.m_key );
+}
+
+
 long long BraidLengthStep( EDA_UNITS aUnits, double aStepMm )
 {
     switch( aUnits )
@@ -612,19 +629,25 @@ void BRAID_PANEL::build()
     m_rows.resize( params.size() );
     m_shown.assign( params.size(), std::nan( "" ) );
 
+    const bool         showAll = ADVANCED_CFG::GetCfg().m_RouteShowAllOptions;
+    const BRAID_GROUP* begins = nullptr;
+
     for( int i = 0; i < (int) params.size(); i++ )
     {
         const BRAID_PARAM& param = params[i];
         ROW&               row = m_rows[i];
 
-        // A group begins (or the first parameter is in none): its heading, its own grid
-        const BRAID_GROUP* begins = nullptr;
-
+        // A group begins: its heading, its own grid, at its first parameter shown (a group
+        // with none shown has no heading)
         for( const BRAID_GROUP& group : braidGroups() )
         {
             if( std::string( group.m_firstKey ) == param.m_key )
                 begins = &group;
         }
+
+        // Hidden: no control (the row stays empty; the value is kept with the project)
+        if( !BraidParamShown( param, showAll ) )
+            continue;
 
         if( begins || !grid )
         {
@@ -652,6 +675,7 @@ void BRAID_PANEL::build()
             panel = pane->GetPane();
             grid = new wxFlexGridSizer( 5, FromDIP( 2 ), FromDIP( 6 ) );
             grid->AddGrowableCol( 1 );
+            begins = nullptr;
         }
 
         wxStaticText* name = new wxStaticText( panel, wxID_ANY, param.m_name );
@@ -1016,7 +1040,8 @@ void BRAID_PANEL::Sync( const PNS::BRAID_PLACER* aPlacer, const LAYER_LIST& aLay
                 w->Enable( enable );
         }
 
-        if( !aPlacer || !param.m_get )
+        // A row hidden from the panel has no controls
+        if( !aPlacer || !param.m_get || !row.m_value )
             continue;
 
         const double value = param.m_get( *aPlacer );

@@ -88,6 +88,9 @@ left out means the tool's default. `//` comments are allowed.
   `rounds`, `move_parts` (true by default), `budget_s` (60 by default; kicad-cli takes
   `--budget` instead), `keep_back_clear` (false by default), `stack` (`lanes-in2`, `power-plane`, empty: the
   default), `power_net`. `layers`: layer names; empty takes the default.
+- The pane shows only some of these (FIELD_DRIVE.md, What the pane shows); every key here is
+  read and saved whether the pane shows it or not. `RouteShowAllOptions=1` in the advanced
+  config shows them all.
 - Fixtures, each the field of a FieldDrive job: `qa/data/pcbnew/field_test/field_*.json`
   (`field_keys_*` go with `keys-mini/*.kicad_pcb`, `field_dock.json` with
   `dock-mini/dock-mini.kicad_pcb`, the rest with `field_test.kicad_pcb`).

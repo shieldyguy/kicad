@@ -2408,6 +2408,117 @@ BOOST_AUTO_TEST_CASE( BraidSettingsRoundTripThroughProject )
 }
 
 
+/**
+ * The braid panel shows what changes the look (BraidParamShown()): the parameters hidden from it
+ * are the engine's tuning, each still saved with the project under its own key, through a
+ * save and a load; RouteShowAllOptions (aShowAll) shows them all.
+ */
+BOOST_AUTO_TEST_CASE( PanelShowsTheLook )
+{
+    const std::vector<BRAID_PARAM>& params = BraidParams();
+    std::vector<std::string>        shown;
+    std::vector<std::string>        hidden;
+
+    for( const BRAID_PARAM& param : params )
+    {
+        BOOST_CHECK( BraidParamShown( param, true ) );
+        ( BraidParamShown( param, false ) ? shown : hidden ).push_back( param.m_key );
+    }
+
+    const std::vector<std::string> expectShown = {
+        "lane_gap",        "track_width",   "ramp_slope",   "bend_radius", "arcs",
+        "crossing_length", "other_layer",   "layer_change", "uniform_pitch",
+        "fan_style",       "fan_stagger",   "fan_handle",   "via_fan",     "peel_offs",
+        "peel_length" };
+
+    BOOST_CHECK_EQUAL_COLLECTIONS( shown.begin(), shown.end(), expectShown.begin(),
+                                   expectShown.end() );
+    BOOST_CHECK_EQUAL( hidden.size(), 19 );
+
+    // The hidden ones round-trip through the project file, as set
+    wxFileName dir( wxFileName::CreateTempFileName( wxT( "braid_hidden" ) ) );
+    wxRemoveFile( dir.GetFullPath() );
+    dir.AssignDir( dir.GetFullPath() );
+    BOOST_REQUIRE( wxFileName::Mkdir( dir.GetPath(), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) );
+
+    wxFileName pro( dir.GetPath(), wxT( "braid_hidden.kicad_pro" ) );
+
+    {
+        wxFFile file( pro.GetFullPath(), wxT( "w" ) );
+        BOOST_REQUIRE( file.IsOpened() );
+        file.Write( wxT( "{ \"meta\": { \"filename\": \"braid_hidden.kicad_pro\", "
+                         "\"version\": 1 } }\n" ) );
+    }
+
+    BRAID_SETTINGS set( nullptr );
+
+    set.m_viaDiameter = 0.55;
+    set.m_viaDrill = 0.28;
+    set.m_crossingLead = 0.7;
+    set.m_commitLeftOut = !set.m_commitLeftOut;
+    set.m_throughViasOnly = 1;
+    set.m_fanMinRadius = 0.9;
+    set.m_fanPadRun = 0.4;
+    set.m_viaFanRows = 3;
+    set.m_viaFanMargin = 0.05;
+    set.m_viaFanShifts = 5;
+    set.m_viaFanCandidates = 3;
+    set.m_escapeSpots = 4;
+    set.m_viaInPad = !set.m_viaInPad;
+    set.m_facingRows = !set.m_facingRows;
+    set.m_narrowing = 1;
+    set.m_destinationReach = 20.0;
+    set.m_rowAlongside = !set.m_rowAlongside;
+    set.m_rowPads = 5;
+    set.m_rowAngle = 20.0;
+
+    {
+        SETTINGS_MANAGER manager;
+        BOOST_REQUIRE( manager.LoadProject( pro.GetFullPath() ) );
+
+        BRAID_SETTINGS settings( &manager.Prj().GetProjectFile() );
+        BRAID_SETTINGS dflt( nullptr );
+
+        BOOST_CHECK( settings == dflt );
+
+        settings.m_viaDiameter = set.m_viaDiameter;
+        settings.m_viaDrill = set.m_viaDrill;
+        settings.m_crossingLead = set.m_crossingLead;
+        settings.m_commitLeftOut = set.m_commitLeftOut;
+        settings.m_throughViasOnly = set.m_throughViasOnly;
+        settings.m_fanMinRadius = set.m_fanMinRadius;
+        settings.m_fanPadRun = set.m_fanPadRun;
+        settings.m_viaFanRows = set.m_viaFanRows;
+        settings.m_viaFanMargin = set.m_viaFanMargin;
+        settings.m_viaFanShifts = set.m_viaFanShifts;
+        settings.m_viaFanCandidates = set.m_viaFanCandidates;
+        settings.m_escapeSpots = set.m_escapeSpots;
+        settings.m_viaInPad = set.m_viaInPad;
+        settings.m_facingRows = set.m_facingRows;
+        settings.m_narrowing = set.m_narrowing;
+        settings.m_destinationReach = set.m_destinationReach;
+        settings.m_rowAlongside = set.m_rowAlongside;
+        settings.m_rowPads = set.m_rowPads;
+        settings.m_rowAngle = set.m_rowAngle;
+
+        BOOST_REQUIRE( manager.SaveProject() );
+        BOOST_REQUIRE( manager.UnloadProject( &manager.Prj(), false ) );
+    }
+
+    {
+        SETTINGS_MANAGER manager;
+        BOOST_REQUIRE( manager.LoadProject( pro.GetFullPath() ) );
+
+        BRAID_SETTINGS settings( &manager.Prj().GetProjectFile() );
+
+        BOOST_CHECK( settings == set );
+        BOOST_REQUIRE( manager.UnloadProject( &manager.Prj(), false ) );
+    }
+
+    wxFileName::Rmdir( dir.GetPath(), wxPATH_RMDIR_RECURSIVE );
+}
+
+
 BOOST_AUTO_TEST_CASE( BandBEditHistory )
 {
     setUp();

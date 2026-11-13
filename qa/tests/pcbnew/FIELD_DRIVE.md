@@ -91,6 +91,22 @@ classes) and `.kicad_dru` (custom rules) are loaded from beside it.
 Every stack: a pad (or footprint) whose own clearance is larger than the rule (a fiducial's
 0.6 mm) sends it as the pad's `clearance`.
 
+### What the pane shows
+
+The Route Field pane shows what changes the look of the copper and the run: Draw (hub, pen),
+Route, Clear, Blend; for the selected shape its round ends, a stroke's `bend` and a band's
+`band_pitch`; the meters and the problems; Stack and Plane net (`stack`, `power_net`); Pitch,
+Track, Least radius and Bend radius (`pitch`, `track`, `min_radius`, `bend_radius`); Marked
+nets; Move parts. The rest is hidden from the pane, and works as before from the job, the field
+file and kicad-cli, saved with the field and kept with the project: the layer roles one by one
+(`layers`), `clearance`, `via`, `drill`, `hub_radius`, `marked_classes`, `rail_widths`,
+`keep_back_clear`, `budget_s` (and `rounds`, never in the pane), and a shape's `inner`,
+`ring_pitch`, `first_ring`, `peel`, `approach`, `fan`. A hidden setting keeps the value it has;
+the pane never resets it. `FieldPaneControls()` (field_panel.h) is the list; the test
+`FieldDrive/PaneShowsTheLook` holds it. To show every control, put `RouteShowAllOptions=1` in
+the advanced config file (`kicad_advanced` in KiCad's settings folder) and restart; the braid
+panel follows the same switch.
+
 ### Steps
 
 | step | does |
