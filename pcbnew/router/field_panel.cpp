@@ -357,6 +357,38 @@ void FIELD_PANEL::build()
                               changed();
                               aEvent.Skip();
                           } );
+
+        // The rails pinned either way in the planning phase (the power stack): a region of the
+        // power layer, or tracks
+        auto pinBox = [&]( wxTextCtrl*& aBox, const wxString& aLabel, const wxString& aHint,
+                           const wxString& aTip )
+                      {
+                          wxStaticText* lbl = new wxStaticText( m_scroll, wxID_ANY, aLabel );
+
+                          aBox = new wxTextCtrl( m_scroll, wxID_ANY, wxEmptyString,
+                                                 wxDefaultPosition, wxDefaultSize,
+                                                 wxTE_PROCESS_ENTER );
+                          aBox->SetHint( aHint );
+                          lbl->SetToolTip( aTip );
+                          aBox->SetToolTip( aTip );
+                          grid->Add( lbl, 0, wxALIGN_CENTER_VERTICAL );
+                          grid->Add( aBox, 1, wxEXPAND );
+                          aBox->Bind( wxEVT_TEXT_ENTER, [this]( wxCommandEvent& ) { changed(); } );
+                          aBox->Bind( wxEVT_KILL_FOCUS,
+                                      [this]( wxFocusEvent& aEvent )
+                                      {
+                                          changed();
+                                          aEvent.Skip();
+                                      } );
+                      };
+
+        pinBox( m_planeNets, _( "Region nets" ), _( "wide rails, 8+ pads" ),
+                _( "Rails given a region of the power layer of their own (power plane stack), "
+                   "space or comma separated.  Empty: the planner's rule (rails at least four "
+                   "lane pitches wide, and rails with 8 or more pads)." ) );
+        pinBox( m_trackNets, _( "Track nets" ), _( "none" ),
+                _( "Rails routed as tracks, never a region of the power layer (power plane "
+                   "stack), space or comma separated." ) );
     }
 
     const wxString roles[4] = { _( "Parts" ), _( "Lanes" ), _( "Hops" ), _( "Ground plane" ) };
@@ -712,6 +744,8 @@ void FIELD_PANEL::ShowSettings( const FIELD_SETTINGS& aSettings, const BOARD* aB
                            : aSettings.m_stack == FIELD_STACK_POWER ? 2
                                                                     : 0 );
     m_powerNet->ChangeValue( aSettings.m_powerNet );
+    m_planeNets->ChangeValue( aSettings.m_planeNets );
+    m_trackNets->ChangeValue( aSettings.m_trackNets );
 
     {
         const FIELD_LAYERS now = FieldLayers( aBoard, aSettings );
@@ -822,6 +856,8 @@ FIELD_SETTINGS FIELD_PANEL::ReadSettings( const FIELD_SETTINGS& aBase ) const
                  : m_stack->GetSelection() == 2 ? wxString( FIELD_STACK_POWER )
                                                 : wxString();
     st.m_powerNet = m_powerNet->GetValue().Trim().Trim( false );
+    st.m_planeNets = m_planeNets->GetValue().Trim().Trim( false );
+    st.m_trackNets = m_trackNets->GetValue().Trim().Trim( false );
     st.m_railWidths.clear();
 
     wxStringTokenizer lines( m_rails->GetValue(), wxS( "\n" ) );
@@ -911,10 +947,29 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
         // Each plane's pads that reach it (the ground, and the power plane on its stack)
         for( const FIELD_METERS::PLANE& pl : aMeters->m_planes )
         {
+            if( pl.m_region )
+            {
+                text += wxString::Format( _( "Region %s on %s: %d of %d pads joined, %.0f mm2 "
+                                             "in %d outlines\n" ),
+                                          pl.m_net, pl.m_layer, pl.m_pads - pl.m_unjoined,
+                                          pl.m_pads, pl.m_area, pl.m_pieces );
+
+                if( !pl.m_note.IsEmpty() )
+                    text += wxS( "    " ) + pl.m_note + wxS( "\n" );
+
+                continue;
+            }
+
             text += wxString::Format( _( "%s %s on %s: %d of %d pads joined\n" ),
                                       pl.m_power ? _( "Power plane" ) : _( "Ground" ), pl.m_net,
                                       pl.m_layer, pl.m_pads - pl.m_unjoined, pl.m_pads );
         }
+
+        for( const FIELD_METERS::TRACKED& t : aMeters->m_railsAsTracks )
+            text += wxString::Format( _( "%s routed as tracks: %s\n" ), t.m_net, t.m_why );
+
+        if( !aMeters->m_wideRails.IsEmpty() )
+            text += aMeters->m_wideRails + wxS( "\n" );
         text += wxString::Format( _( "Joins at vias: %d, %d rounded\n" ), aMeters->m_joins,
                                   aMeters->m_joinsRounded );
 

@@ -141,6 +141,8 @@ private:
     wxChoice*                 m_layer[4] = { nullptr, nullptr, nullptr, nullptr };
     wxChoice*                 m_stack = nullptr;         ///< Default, lanes on In2, power plane.
     wxTextCtrl*               m_powerNet = nullptr;      ///< The plane's rail (empty: default).
+    wxTextCtrl*               m_planeNets = nullptr;     ///< Rails pinned to a region.
+    wxTextCtrl*               m_trackNets = nullptr;     ///< Rails pinned to tracks.
     wxStaticText*             m_stackWhy = nullptr;      ///< The stack in use, and why.
     std::vector<PCB_LAYER_ID> m_layerIds;            ///< The choices' layers (after "default").
     std::vector<LENGTH>       m_lengths;

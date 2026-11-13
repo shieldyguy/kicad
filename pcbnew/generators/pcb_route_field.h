@@ -129,9 +129,16 @@ public:
     const FIELD_DEF& Def() const { return m_def; }
     void             SetDef( const FIELD_DEF& aDef ) { m_def = aDef; }
 
+    /// Its tracks, arcs and vias.
     std::vector<BOARD_ITEM*> Copper() const;
 
-    /// Its copper's UUIDs (the scene leaves them out: they are the field's own).
+    /// Its zones: the power layer's regions the plan gave (FieldRegionZones()).
+    std::vector<BOARD_ITEM*> Regions() const;
+
+    /// All it built: Copper() and Regions() (a new plan replaces them together).
+    std::vector<BOARD_ITEM*> Built() const;
+
+    /// Its copper's and regions' UUIDs (the scene leaves them out: they are the field's own).
     std::set<KIID> CopperIds() const;
 
     /**
@@ -155,7 +162,7 @@ public:
     bool TakeReplan( BOARD* aBoard, const FIELD_REPLAN& aPrep, const FIELD_RESULT& aResult,
                      std::vector<BOARD_ITEM*>& aNew, wxString& aWhy );
 
-    /// A digest of copper: every track's and via's net, layers and geometry, sorted.
+    /// A digest of copper: every track's, via's and zone's net, layers and geometry, sorted.
     static std::string CopperDigest( const std::vector<BOARD_ITEM*>& aItems );
 
     // ---- Changes on the board ----

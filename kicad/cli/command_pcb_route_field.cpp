@@ -34,6 +34,8 @@
 #define ARG_NO_MOVE_PARTS "--no-move-parts"
 #define ARG_STACK "--stack"
 #define ARG_POWER_NET "--power-net"
+#define ARG_PLANE_NETS "--plane-nets"
+#define ARG_TRACK_NETS "--track-nets"
 #define ARG_KEEP_BACK_CLEAR "--keep-back-clear"
 #define ARG_PROGRESS "--progress"
 #define ARG_BUDGET "--budget"
@@ -112,6 +114,21 @@ CLI::PCB_ROUTE_FIELD_COMMAND::PCB_ROUTE_FIELD_COMMAND() :
                                   "most pads" ) ) )
             .metavar( "NET" );
 
+    m_argParser.add_argument( ARG_PLANE_NETS )
+            .default_value( std::string() )
+            .help( UTF8STDSTR( _( "Rails given a region of the power layer (power-plane stack), "
+                                  "comma separated, whatever the planner's rule says.  Default: "
+                                  "the field's setting, else the rule: rails at least four lane "
+                                  "pitches wide and rails with 8 or more pads" ) ) )
+            .metavar( "NET,NET" );
+
+    m_argParser.add_argument( ARG_TRACK_NETS )
+            .default_value( std::string() )
+            .help( UTF8STDSTR( _( "Rails routed as tracks, never a region of the power layer "
+                                  "(power-plane stack), comma separated.  Default: the field's "
+                                  "setting" ) ) )
+            .metavar( "NET,NET" );
+
     m_argParser.add_argument( ARG_KEEP_BACK_CLEAR )
             .help( UTF8STDSTR( _( "Keep the courtyards of parts on the back clear of other "
                                   "nets' copper on the back layer and of vias (costly on a "
@@ -152,6 +169,8 @@ int CLI::PCB_ROUTE_FIELD_COMMAND::doPerform( KIWAY& aKiway )
     job->m_noMoveParts = m_argParser.get<bool>( ARG_NO_MOVE_PARTS );
     job->m_stack = From_UTF8( m_argParser.get<std::string>( ARG_STACK ).c_str() );
     job->m_powerNet = From_UTF8( m_argParser.get<std::string>( ARG_POWER_NET ).c_str() );
+    job->m_planeNets = From_UTF8( m_argParser.get<std::string>( ARG_PLANE_NETS ).c_str() );
+    job->m_trackNets = From_UTF8( m_argParser.get<std::string>( ARG_TRACK_NETS ).c_str() );
     job->m_keepBackClear = m_argParser.get<bool>( ARG_KEEP_BACK_CLEAR );
     job->m_progress = m_argParser.get<bool>( ARG_PROGRESS );
     job->m_budget = m_argParser.get<double>( ARG_BUDGET );

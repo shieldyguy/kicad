@@ -196,6 +196,10 @@ struct FIELD_SETTINGS
     wxString m_powerNet;           ///< The power plane's rail; empty: the net of the zone
                                    ///< already on the plane's layer, else the rail with the
                                    ///< most pads.
+    wxString m_planeNets;          ///< The power stack: rails pinned to a region of the power
+                                   ///< layer (names, space or comma separated); empty: the
+                                   ///< planner's rule (wide rails and rails with many pads).
+    wxString m_trackNets;          ///< Rails pinned to tracks (never a region), the same.
 
     bool operator==( const FIELD_SETTINGS& aOther ) const = default;
 };

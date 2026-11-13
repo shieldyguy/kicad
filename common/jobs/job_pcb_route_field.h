@@ -47,6 +47,9 @@ public:
                                  ///< setting (by default the board's: the power plane when an
                                  ///< inner layer holds a zone of a net other than ground).
     wxString m_powerNet;         ///< The power plane's rail; empty: the field's own setting.
+    wxString m_planeNets;        ///< Rails pinned to a region of the power layer (comma
+                                 ///< separated); empty: the field's own setting.
+    wxString m_trackNets;        ///< Rails pinned to tracks, the same.
     bool     m_keepBackClear;    ///< Parts on the back kept clear of other copper on the back
                                  ///< layer and of vias (else the field's own setting, off by
                                  ///< default).

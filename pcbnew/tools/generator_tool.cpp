@@ -595,14 +595,14 @@ void GENERATOR_TOOL::fieldReplanned( const KIID& aField )
     }
 
     // The same copper: nothing to change on the board but the numbers
-    if( PCB_ROUTE_FIELD::CopperDigest( made ) == PCB_ROUTE_FIELD::CopperDigest( field->Copper() ) )
+    if( PCB_ROUTE_FIELD::CopperDigest( made ) == PCB_ROUTE_FIELD::CopperDigest( field->Built() ) )
     {
         for( BOARD_ITEM* item : made )
             delete item;
     }
     else
     {
-        for( BOARD_ITEM* old : field->Copper() )
+        for( BOARD_ITEM* old : field->Built() )
         {
             field->RemoveItem( old );
             commit.Remove( old );

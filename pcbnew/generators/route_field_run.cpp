@@ -34,6 +34,7 @@
 #include <drc/drc_item.h>
 #include <footprint.h>
 #include <math/util.h>
+#include <pad.h>
 #include <zone.h>
 #include <zone_filler.h>
 
@@ -307,13 +308,40 @@ json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
 
     for( const FIELD_METERS::PLANE& pl : m.m_planes )
     {
-        planes.push_back( { { "net", utf8( pl.m_net ) }, { "layer", utf8( pl.m_layer ) },
-                            { "kind", pl.m_power ? "power" : "ground" },
-                            { "pads", pl.m_pads }, { "unjoined", pl.m_unjoined },
-                            { "joined", pl.m_pads - pl.m_unjoined } } );
+        json o = { { "net", utf8( pl.m_net ) }, { "layer", utf8( pl.m_layer ) },
+                   { "kind", pl.m_region ? "region" : pl.m_power ? "power" : "ground" },
+                   { "pads", pl.m_pads }, { "unjoined", pl.m_unjoined },
+                   { "joined", pl.m_pads - pl.m_unjoined } };
+
+        // A region of the power layer (the planning phase): its zones, width, area, priority
+        if( pl.m_region )
+        {
+            o["priority"] = pl.m_priority;
+            o["width"] = pl.m_width;
+            o["area_mm2"] = std::round( pl.m_area * 10 ) / 10;
+            o["outlines"] = pl.m_pieces;
+        }
+
+        if( !pl.m_note.IsEmpty() )
+            o["note"] = utf8( pl.m_note );
+
+        planes.push_back( o );
     }
 
     r["planes"] = planes;
+
+    // Rails the planning phase wanted on the power layer but routed as tracks; on the other
+    // stack, the wide rails that want a power layer
+    r["rails_as_tracks"] = json::array();
+
+    for( const FIELD_METERS::TRACKED& t : m.m_railsAsTracks )
+        r["rails_as_tracks"].push_back( { { "net", utf8( t.m_net ) }, { "why", utf8( t.m_why ) } } );
+
+    if( !m.m_wideRails.IsEmpty() )
+        r["wide_rails"] = utf8( m.m_wideRails );
+
+    r["plane_nets"] = aScene.m_scene.plane_nets;
+    r["track_nets"] = aScene.m_scene.track_nets;
     r["room"] = { { "lanes_used", m.m_lanesUsed }, { "lanes_room", m.m_lanesRoom },
                   { "hops_used", m.m_hopsUsed }, { "hops_room", m.m_hopsRoom } };
     r["tracks"] = m.m_tracks;
@@ -509,7 +537,7 @@ std::vector<FOOTPRINT*> FieldApplyMoves( BOARD* aBoard, const std::vector<fp::Mo
 void FieldReplaceCopper( BOARD* aBoard, PCB_ROUTE_FIELD* aField,
                          const std::vector<BOARD_ITEM*>& aNew )
 {
-    for( BOARD_ITEM* old : aField->Copper() )
+    for( BOARD_ITEM* old : aField->Built() )
     {
         aField->RemoveItem( old );
         aBoard->Remove( old );
@@ -578,6 +606,20 @@ FIELD_ROUTED FieldRoute( BOARD* aBoard, const FIELD_DEF& aDef, PCB_ROUTE_FIELD* 
     }
 
     std::vector<BOARD_ITEM*> made = FieldMakeCopper( result->m_plan, *scene, aBoard );
+
+    // The power layer's regions (the planning phase): the field's own zones, replacing a
+    // previous run's
+    json regions = json::array();
+
+    for( ZONE* zone : FieldRegionZones( result->m_plan, aBoard, own ) )
+    {
+        regions.push_back( { { "net", utf8( zone->GetNetname() ) },
+                             { "layer", utf8( aBoard->GetLayerName( zone->GetLayer() ) ) },
+                             { "priority", zone->GetAssignedPriority() } } );
+        made.push_back( zone );
+    }
+
+    out.m_report["region_zones"] = regions;
 
     // The planes the board has no zone for (the power plane, or a ground never poured): a zone
     // each over the board, the board's own (not the field's copper)
@@ -672,6 +714,38 @@ json FieldDrcJson( BOARD* aBoard, const FIELD_DEF& aDef, const PCB_ROUTE_FIELD* 
     if( !scene.m_power.IsEmpty() )
         classes[scene.m_power] = "plane";
 
+    // A rail given a region of the power layer reaches it as a plane does: its pads are not
+    // among the rails' connections
+    std::set<wxString> regionNets;
+
+    if( aField )
+    {
+        for( const BOARD_ITEM* zone : aField->Regions() )
+        {
+            const wxString net = static_cast<const ZONE*>( zone )->GetNetname();
+
+            if( classes.count( net ) && classes[net] == "rail" )
+                regionNets.insert( net );
+
+            classes[net] = "plane";
+        }
+    }
+
+    int regionConns = 0;
+
+    for( const wxString& net : regionNets )
+    {
+        int pads = 0;
+
+        for( const FOOTPRINT* foot : aBoard->Footprints() )
+        {
+            for( const PAD* pad : foot->Pads() )
+                pads += pad->GetNetname() == net ? 1 : 0;
+        }
+
+        regionConns += std::max( 0, pads - 1 );
+    }
+
     auto classOf = [&]( const wxString& aNet ) -> std::string
                    {
                        auto it = classes.find( aNet );
@@ -762,8 +836,8 @@ json FieldDrcJson( BOARD* aBoard, const FIELD_DEF& aDef, const PCB_ROUTE_FIELD* 
     {
         r["signal_connected"] = scene.m_signalOf - unconnected["signal"];
         r["signal_of"] = scene.m_signalOf;
-        r["rail_connected"] = scene.m_railOf - unconnected["rail"];
-        r["rail_of"] = scene.m_railOf;
+        r["rail_connected"] = scene.m_railOf - regionConns - unconnected["rail"];
+        r["rail_of"] = scene.m_railOf - regionConns;
     }
 
     return r;

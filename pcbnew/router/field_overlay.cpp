@@ -92,6 +92,25 @@ void FIELD_OVERLAY::ViewDraw( int aLayer, VIEW* aView ) const
         gal->DrawSegmentChain( t.m_pts, std::max( t.m_width, 1.0 * px ) );
     }
 
+    // The power layer's regions (the planning phase): their outlines, in the layer's colour
+    if( !m_regions.empty() )
+    {
+        gal->SetIsFill( false );
+        gal->SetIsStroke( true );
+        gal->SetLineWidth( 1.5 * px );
+        gal->SetStrokeColor( settings->GetLayerColor( m_powerLayer ).WithAlpha( alpha + 0.2 ) );
+
+        for( const std::vector<VECTOR2D>& loop : m_regions )
+        {
+            if( loop.size() < 3 )
+                continue;
+
+            std::vector<VECTOR2D> closed = loop;
+            closed.push_back( loop.front() );
+            gal->DrawPolyline( closed );
+        }
+    }
+
     // Dots: the vias where pads reach the field
     gal->SetIsFill( false );
     gal->SetIsStroke( true );

@@ -210,6 +210,18 @@ std::vector<BOARD_ITEM*> FieldMakeCopper( const fp::Plan& aPlan, const FIELD_SCE
 std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard );
 
 
+/**
+ * The power layer's regions (fp::Plan::planes with an outline: the power planning phase): a
+ * zone per outline on the plane's layer for its rail, at the plan's priority (and above every
+ * zone of the layer's background net that is not aOwn's), the board's minimum width and
+ * clearance, unfilled, parented to aBoard but not added to it.  They are the field's own (a
+ * Route Field run replaces them).  A rail already poured on that layer by a zone not aOwn's is
+ * used as it is.
+ */
+std::vector<ZONE*> FieldRegionZones( const fp::Plan& aPlan, const BOARD* aBoard,
+                                     const std::set<KIID>& aOwn = {} );
+
+
 /// What the Field pane's meters say about a plan.
 struct FIELD_METERS
 {
@@ -242,9 +254,29 @@ struct FIELD_METERS
         int      m_pads = 0;       ///< Its pads ...
         int      m_unjoined = 0;   ///< ... and how many reach it in no copper.
         bool     m_power = false;  ///< The power plane (else the ground).
+        bool     m_region = false; ///< A region of the power layer (the power planning phase),
+                                   ///< not the whole layer: one zone per outline, above the
+                                   ///< background (m_priority).
+        int      m_priority = 0;
+        double   m_width = 0.0;    ///< A region's least width (its rail's), mm.
+        double   m_area = 0.0;     ///< A region's area, mm^2 (its outlines).
+        int      m_pieces = 0;     ///< A region's outlines.
+        wxString m_note;           ///< The core's word on it (a region in pieces).
+        std::vector<std::vector<VECTOR2D>> m_outline;   ///< A region's outlines, IU.
     };
 
     std::vector<PLANE> m_planes;
+
+    /// A rail the planning phase wanted on the power layer but routed as tracks, and why.
+    struct TRACKED
+    {
+        wxString m_net;
+        wxString m_why;
+    };
+
+    std::vector<TRACKED> m_railsAsTracks;
+    wxString             m_wideRails;      ///< The other stack: the wide rails that want a
+                                           ///< power layer, in the core's words (else empty).
     double            m_planeCutPct = 0.0; ///< Share of the ground plane the antipads cut.
     double            m_planeSlotMm = 0.0; ///< The longest slot of merged antipads.
     BOX2I             m_planeSlot;         ///< Where it is.

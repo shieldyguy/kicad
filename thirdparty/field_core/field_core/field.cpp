@@ -198,7 +198,21 @@ struct Field {
     std::vector<int> joined_by_net;
     std::set<int> marked, tail_nets, front_auto; int back_L = -1;
     std::map<int, std::string> clr_blocked;
-    std::vector<std::vector<V>> back_bodies;   // back parts' courtyards kept clear (no via under them)   // nets whose pads sit closer than their class clearance to other nets' pads
+    std::vector<std::vector<V>> back_bodies;
+    // the power layer's regions (the planning phase): a plane rail's via must land in its own region, the background's
+    // outside every region (by a via and a clearance)
+    const std::vector<int> *reg_owner = nullptr; double reg_x0 = 0, reg_y0 = 0, reg_res = 0.25; int reg_nx = 0, reg_ny = 0;
+    std::set<int> reg_nets; int reg_bg = -1;
+    bool region_ok(V q, int net) const {
+        if (!reg_owner || (!reg_nets.count(net) && net != reg_bg)) return true;
+        int k = (int)std::ceil((K.VD / 2 + K.CLR) / reg_res);
+        long cx = (long)std::floor((q.x - reg_x0) / reg_res + 0.5), cy = (long)std::floor((q.y - reg_y0) / reg_res + 0.5);
+        for (int dy = -k; dy <= k; ++dy) for (int dx = -k; dx <= k; ++dx) { long x = cx + dx, y = cy + dy; if (x < 0 || y < 0 || x >= reg_nx || y >= reg_ny) continue;
+            int o = (*reg_owner)[(size_t)y * reg_nx + x];
+            if (net == reg_bg) { if (o >= 0) return false; }      // (the background: no region near)
+            else if (dx * dx + dy * dy <= (k - 1) * (k - 1) && o != net) return false; }   // (its own region all round it)
+        return true;
+    }   // back parts' courtyards kept clear (no via under them)   // nets whose pads sit closer than their class clearance to other nets' pads
     std::vector<double> corner_r;
     int joined = 0, done = 0, rounds = 0; std::string retried;
     int stage = 0;                       // 0 while preparing (front joins, marked nets), 1 while planning
@@ -225,12 +239,52 @@ struct Field {
         for (auto &t : mine) if (t.si >= 0) st.kill(t.L, t.si);
         tracks = keep; double neck_len = 0;
         for (auto &t : mine) for (auto &q : t.path.p) {
-            Path P; P.p.push_back(q);
-            double w = trk_ok(t.L, P, net, w_full) ? w_full : w_neck;
-            if (w < w_full) neck_len += q.length();
-            add_trk(t.L, P, net, w);
+            // in pieces of about 0.5 mm: each the rail's width where that fits, the neck's where not; runs of one width
+            // merged (a long straight is wide wherever it can be, not narrow all along for one tight spot)
+            int nseg = std::max(1, (int)std::ceil(q.length() / 0.5));
+            std::vector<Prim> pcs; for (int k = 0; k < nseg; ++k) pcs.push_back(q.arc ? Prim::arc_ang(q.c, q.r, q.a0 + q.sw * k / nseg, q.sw / nseg) : Prim::line(q.a + (q.b - q.a) * ((double)k / nseg), q.a + (q.b - q.a) * ((double)(k + 1) / nseg)));
+            if (q.arc) { pcs.front().a = q.a; pcs.back().b = q.b; }
+            std::vector<double> ws; for (auto &pc : pcs) { Path P1; P1.p.push_back(pc); ws.push_back(trk_ok(t.L, P1, net, w_full) ? w_full : w_neck); }
+            for (size_t k = 0; k < pcs.size(); ) { size_t e = k; Path P; while (e < pcs.size() && ws[e] == ws[k]) P.p.push_back(pcs[e++]);
+                if (!trk_ok(t.L, P, net, ws[k])) { Path P2 = P; for (size_t z = 0; z < P2.p.size(); ++z) { Path one; one.p.push_back(P2.p[z]); add_trk(t.L, one, net, w_neck); neck_len += P2.p[z].length(); } k = e; continue; }
+                if (ws[k] < w_full) neck_len += P.length();
+                add_trk(t.L, P, net, ws[k]); k = e; }
         }
         if (neck_len > 0) necks.push_back({net, w_full, w_neck, neck_len});
+    }
+    // the copper that joins nothing: a via whose tracks are all on one copper (a stub meeting a hop on the front, the
+    // power stack: no via there; it would punch both planes for nothing), a track piece with a free end (a dead stub);
+    // taken out until none is left.  Returns how many.
+    int prune_dangling() {
+        int removed = 0;
+        auto touches = [&](V q, int net, double w, int L, int skip_t) {
+            for (int pi : bd->byn[net]) { const Pad &p = pad(pi); bool on = p.tht || (p.back ? (back_L >= 0 && st.map[L] == st.map[back_L]) : st.map[L] == st.map[F]);
+                if (on && d_pt_shape(q, p.shape) <= w / 2 + 1e-6) return true; }
+            for (auto &v : vias) if (v.net == net && dist(v.p, q) <= K.VD / 2 + 1e-6) return true;
+            for (size_t i = 0; i < tracks.size(); ++i) { if ((int)i == skip_t) continue; auto &t = tracks[i]; if (t.net != net || st.map[t.L] != st.map[L]) continue;
+                for (auto &pr : t.path.p) if (d_pt_prim(q, pr) <= std::max(w, t.w) / 2 + 1e-6) return true; }
+            return false;
+        };
+        for (bool again = true; again; ) {
+            again = false;
+            std::vector<char> dead(tracks.size(), 0);
+            for (size_t i = 0; i < tracks.size(); ++i) { auto &t = tracks[i]; if (t.stage != 1 || t.path.p.empty() || !bd->is_signal[t.net] || t.path.length() > 1.0) continue;
+                V a = t.path.p.front().a, b = t.path.p.back().b;
+                bool ta = touches(a, t.net, t.w, t.L, (int)i), tb = touches(b, t.net, t.w, t.L, (int)i);
+                // a short dead-end stub: one end on copper, the other on nothing (none of its net within half a mm either)
+                if (ta != tb) { V fr = ta ? b : a; if (!touches(fr, t.net, t.w + 1.0, t.L, (int)i)) dead[i] = 1; } }
+            { std::vector<TrackRec> keep; for (size_t i = 0; i < tracks.size(); ++i) { if (dead[i]) { if (tracks[i].si >= 0) st.kill(tracks[i].L, tracks[i].si); ++removed; again = true; } else keep.push_back(tracks[i]); } tracks.swap(keep); }
+            if (again) continue;
+            for (size_t i = 0; i < vias.size() && front_ways; ++i) { auto &v = vias[i]; if (v.stage != 1 || v.kind == 2 || !bd->is_signal[v.net]) continue;
+                std::set<int> phys; for (auto &t : tracks) if (t.net == v.net) for (auto &pr : t.path.p) if (d_pt_prim(v.p, pr) <= K.VD / 2) { phys.insert(st.map[t.L]); break; }
+                for (int pi : bd->byn[v.net]) if (!pad(pi).tht && d_pt_shape(v.p, pad(pi).shape) <= K.VD / 2) phys.insert(pad(pi).back && back_L >= 0 ? st.map[back_L] : st.map[F]);
+                bool tht_here = false; for (int pi : bd->byn[v.net]) if (pad(pi).tht && d_pt_shape(v.p, pad(pi).shape) <= K.VD / 2) tht_here = true;
+                if (phys.size() != 1 || tht_here) continue;   // (on one copper only: a via there joins nothing more)
+                for (int L = 0; L < NLAYERS; ++L) if (v.si[L] >= 0) st.kill(L, v.si[L]);
+                auto &cell = vgrid[vcell(v.p)]; for (size_t k = 0; k < cell.size(); ++k) if (cell[k].second == v.net && dist(cell[k].first, v.p) < 1e-9) { cell.erase(cell.begin() + k); break; }
+                vias.erase(vias.begin() + i); ++removed; again = true; break; }
+        }
+        return removed;
     }
     std::vector<V> maze_plane_hits;  // a crossing search: the plane vias (ground or power) its way crosses
     // lift a plane via (and the stub to it) and later seat it again, elsewhere if it must (place_dot)
@@ -320,7 +374,7 @@ struct Field {
         // a pad with its own larger clearance (a fiducial): the room it keeps, as an obstacle round it
         for (size_t i = 0; i < b.pads.size() && i < sc.pads.size(); ++i) { const PadIn &q = sc.pads[i]; if (q.clearance <= K.CLR) continue;
             double r = std::max(q.w, q.h) / 2 + q.clearance - K.CLR; Shape d = Shape::disk(V(q.x, q.y), r);
-            if (q.tht) { for (int L = 0; L < NLAYERS; ++L) st.add(L, d, b.hole_net); } else st.add(F, d, b.hole_net); }
+            if (q.tht) { for (int L = 0; L < NLAYERS; ++L) st.add(L, d, b.hole_net); } else if (q.back) { int bl = -1; for (int L : {HOP, LANE}) if (sc.layer_names[L] == "B.Cu" || sc.layer_names[L] == "Bottom Layer") bl = L; if (bl >= 0) st.add(bl, d, b.hole_net); } else st.add(F, d, b.hole_net); }
         for (size_t i = 0; i < b.hole_at.size(); ++i)
             for (int L = 0; L < NLAYERS; ++L) st.add(L, Shape::disk(b.hole_at[i], b.hole_d[i] / 2 + K.HOLE_CLR), b.hole_net);
         // a part on the back: its body over the back layer, kept clear of other copper there and of every via
@@ -377,6 +431,7 @@ struct Field {
         if (!via_clear(q, net)) return false;
         if (!tgrid.empty()) for (int pi : tgrid[vcell(q)]) if (d_pt_shape(q, pad(pi).shape) < K.VD / 2 + K.CLR) return false;
         for (auto &bb : back_bodies) if (pt_in_poly(q, bb)) return false;
+        if (!region_ok(q, net)) return false;
         double r = K.VD / 2;
         if (!bd->region.holds_disk(q, r)) return false;
         for (int k = 0; k < nown; ++k) {
@@ -2117,7 +2172,11 @@ static Plan::PlaneReport plane_report(const Board &bd, const Plan &pl, const Con
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 struct Planner::Impl {
-    Scene sc; Board bd; Consts K; Chart ch; bool have_chart = false; ChartSpec chart_spec; std::string plane_net;
+    Scene sc, sc0; Board bd; Consts K; Chart ch; bool have_chart = false; ChartSpec chart_spec; std::string plane_net;   // sc0: the scene as given
+    std::vector<std::pair<std::string, double>> region_nets;   // rails with a region of the power layer (and their widths)
+    struct Regions { double x0 = 0, y0 = 0, res = 0.25; int nx = 0, ny = 0; std::vector<int> owner; std::map<int, std::vector<std::vector<V>>> loops; std::map<int, std::string> note; };
+    std::unique_ptr<Regions> regions;
+    std::vector<std::string> regions_tracks;   // rails the planning phase wanted on the plane but routed as tracks (no joined region at their width)
     std::function<void(const std::string &, int, int)> progress;
     std::vector<std::string> front_auto;   // wide rails sent to the front first (front_rails), not marked by the user
     std::unique_ptr<Field> base, base_reserve;
@@ -2224,13 +2283,30 @@ struct Planner::Impl {
     };
 };
 
+// the power layer's regions: each region rail's pads grown into disks and joined by corridors (nearest pads of its
+// clusters, a minimum spanning tree), at least its width; the rest of the layer is the background's.  Cells claimed in
+// width order (the widest first); a corridor that would cross another region stops there and is said.
+static void build_regions(Planner::Impl &I);
 Planner::Planner(const Scene &s) : m(new Impl) {
-    m->sc = s;
-    if (!s.power_layer.empty()) {   // the power plane's rail: planned as the ground is (a via to the plane from each pad)
+    m->sc = s; m->sc0 = s;
+    if (!s.power_layer.empty()) {
+        // the power planning phase, before any routing: which rails get the power layer.  The background: power_net (or
+        // the rail with the most pads); a region each for the wide rails (what front_rails would send to the front) and
+        // the rails with many pads; the scene may pin a rail either way.  Each is then planned as the ground is: a via
+        // to its region from each pad (cluster).
+        std::map<std::string, int> cnt; for (auto &p : s.pads) cnt[p.net] += 1;
         std::string pn = s.power_net;
-        if (pn.empty()) { std::map<std::string, int> cnt; for (auto &p : s.pads) cnt[p.net] += 1; int best = 0;
-            for (auto &n : s.nets) if (n.cls == NetIn::RAIL && cnt[n.name] > best) { best = cnt[n.name]; pn = n.name; } }
-        for (auto &n : m->sc.nets) if (n.name == pn) { n.cls = NetIn::GROUND; m->plane_net = pn; }
+        if (pn.empty()) { int best = 0; for (auto &n : s.nets) if (n.cls == NetIn::RAIL && cnt[n.name] > best) { best = cnt[n.name]; pn = n.name; } }
+        double wide = 4 * (s.rules.track + s.rules.clearance);
+        auto pinned_track = [&](const std::string &n) { return std::find(s.track_nets.begin(), s.track_nets.end(), n) != s.track_nets.end(); };
+        auto pinned_plane = [&](const std::string &n) { return std::find(s.plane_nets.begin(), s.plane_nets.end(), n) != s.plane_nets.end(); };
+        for (auto &n : m->sc.nets) {
+            if (n.cls != NetIn::RAIL) continue;
+            bool want = n.name == pn || pinned_plane(n.name) || ((n.width >= wide || cnt[n.name] >= s.opt.plane_min_pads) && !pinned_track(n.name));
+            if (!want) continue;
+            if (n.name == pn) m->plane_net = pn; else m->region_nets.push_back({n.name, std::max(n.width, s.rules.track)});
+            n.cls = NetIn::GROUND;
+        }
     }
     m->bd.build(m->sc);
     const Rules &r = s.rules;
@@ -2240,7 +2316,20 @@ Planner::Planner(const Scene &s) : m(new Impl) {
     // where one would take the room of several lanes
     double fr = s.opt.front_rails > 0 ? s.opt.front_rails : s.opt.front_rails < 0 ? 1e300 : 4 * (s.rules.track + s.rules.clearance);
     if (!s.field.empty() || true)
-        for (auto &n : s.nets) if (n.cls == NetIn::RAIL && n.width >= fr && std::find(m->sc.marked.begin(), m->sc.marked.end(), n.name) == m->sc.marked.end()) { m->sc.marked.push_back(n.name); m->front_auto.push_back(n.name); }
+        for (auto &n : m->sc.nets) if (n.cls == NetIn::RAIL && n.width >= fr && std::find(m->sc.marked.begin(), m->sc.marked.end(), n.name) == m->sc.marked.end()) { m->sc.marked.push_back(n.name); m->front_auto.push_back(n.name); }   // (a rail given a plane region is not one)
+    if (!m->region_nets.empty()) {
+        build_regions(*m);
+        // a region its pads cannot join at its width (in pieces): that rail routed as tracks instead, and said
+        std::vector<std::string> back;
+        for (auto &[net, note] : m->regions->note) back.push_back(m->bd.net_names[net]);
+        if (!back.empty()) {
+            for (auto &n : m->sc.nets) if (std::find(back.begin(), back.end(), n.name) != back.end()) n.cls = NetIn::RAIL;
+            std::vector<std::pair<std::string, double>> keep; for (auto &rn : m->region_nets) if (std::find(back.begin(), back.end(), rn.first) == back.end()) keep.push_back(rn);
+            m->region_nets = keep; m->regions_tracks = back;
+            m->bd.build(m->sc);
+            if (!m->region_nets.empty()) build_regions(*m); else m->regions.reset();
+        }
+    }
     m->opt_ring_inner = s.opt.hub_inner_to_part; m->opt_hub_escape = s.opt.hub_escape; m->opt_centre_ring = s.opt.centre_ring;
     if (!s.field.empty()) set_field(s.field); else set_chart(s.chart);
 }
@@ -2408,7 +2497,7 @@ Plan Planner::plan() {
     int all_c = 0; for (int n : I.bd.signal) all_c += std::max(0, (int)I.bd.byn[n].size() - 1);
     const int max_trials = std::min(I.sc.opt.move_trials, 600 / std::max(1, all_c));
     if (max_trials < 1) { out.skipped.push_back("part moves (each would re-plan the whole board)"); return out; }
-    Scene cur = I.sc; cur.opt.moves = false; if (!I.plane_net.empty()) cur.power_net = I.plane_net;
+    Scene cur = I.sc0; cur.opt.moves = false; if (!I.plane_net.empty()) cur.power_net = I.plane_net;   // (as given: each try plans its own power layer)
     std::vector<Move> done_moves; Plan best = out; int trials = 0;
     auto left = [](const Plan &p) { int n = 0; for (auto &l : p.left_out) n += std::max(1, l.missing); return n; };
     for (int step = 0; step < I.sc.opt.move_parts && left(best) > 0 && trials < max_trials; ++step) {
@@ -2533,6 +2622,11 @@ Plan Planner::plan_fixed() {
         // a fine-pitch part is boxed in by their stubs and hops if it waits until after them; G474 U3.2, C3.2)
         if (I.use_field && I.sc.opt.ground_first) I.base->reserve_ground();
         I.prep_secs = now() - t0;
+    }
+    if (I.regions) {   // the power layer's regions (the planning phase)
+        Field &b = *I.base; b.reg_owner = &I.regions->owner; b.reg_x0 = I.regions->x0; b.reg_y0 = I.regions->y0; b.reg_res = I.regions->res; b.reg_nx = I.regions->nx; b.reg_ny = I.regions->ny;
+        b.reg_nets.clear(); for (auto &[nm, w] : I.region_nets) { auto it = I.bd.net_id.find(nm); if (it != I.bd.net_id.end()) b.reg_nets.insert(it->second); }
+        auto it = I.bd.net_id.find(I.plane_net); b.reg_bg = it != I.bd.net_id.end() ? it->second : -1;
     }
     {   // the hubs' centres (this plan's: a drag moves them)
         I.base->hub_centres.clear();
@@ -2698,7 +2792,7 @@ Plan Planner::plan_fixed() {
     if (I.sc.opt.maze_last && !warm && !best->failed.empty()) {
         const double res = I.sc.opt.maze_res, grow = I.sc.opt.maze_grow; const long bud = I.sc.opt.maze_budget;
         int calls = std::max(I.sc.opt.maze_calls, 8 * (int)best->failed.size());   // (a budget by count, more on a board with more nets left)   // (the whole stage's budget of maze searches, by count)
-        auto mz = [&](Field &g, int n, double soft = 0, std::set<int> *cr = nullptr) { if (calls <= 0) return false; --calls; return g.maze_route(n, res, grow, bud, soft, cr); };
+        auto mz = [&](Field &g, int n, double soft = 0, std::set<int> *cr = nullptr) { if (calls <= 0 || over()) return false; --calls; return g.maze_route(n, res, grow, bud, soft, cr); };
         auto laid = [&](Field &g, int n) { int nt = (int)g.terms[n].size(); g.done += nt - 1; g.got_by[n] = nt - 1; };
         // a net routed by the maze on g (its own copper taken up first); with depth left, across other nets' copper
         // at a price, those nets then planned again (the planner, then this, one level down), the nets laid so far
@@ -2817,7 +2911,7 @@ Plan Planner::plan_fixed() {
                 std::set<int> grp(h.begin(), h.end()); grp.insert(fnet);
                 std::vector<int> order = {fnet}; for (int n : h) order.push_back(n);
                 // the group planned again, the nets that failed in the try before first (a few tries, counted)
-                for (int tri = 0; tri < 4 && !won && tries_left > 0; ++tri) {
+                for (int tri = 0; tri < 4 && !won && tries_left > 0 && !over(); ++tri) {
                     --tries_left;
                     std::unique_ptr<Field> f(new Field(*best));
                     if (I.sc.opt.negotiate_history && I.sc.opt.history > 0) f->hist = &history;
@@ -2981,6 +3075,7 @@ Plan Planner::plan_fixed() {
     double t3 = now();
     Field &f = *best;
     if (I.warm) I.last_hints = f.make_hints();
+    f.prune_dangling();   // (copper that joins nothing: no via on one layer, no dead stub)
     if (I.sc.opt.round_joins) { auto jr = f.round_joins(I.sc.opt.join_radius); out.joins = jr.first; out.joins_rounded = jr.second; }
     // the plan
     out.done = f.done; out.joined = f.joined; out.rounds = f.rounds; out.retried = f.retried; out.chart_name = I.use_field ? "field" : I.ch.name; out.signal_conn_of = I.bd.nconn;
@@ -3005,6 +3100,11 @@ Plan Planner::plan_fixed() {
         if (f.marked.count(n)) { np.marked = true; np.marked_ok = f.marked_ok.count(n) && f.marked_ok.at(n); }
     }
     for (auto &w : out.wide) { Problem p; p.kind = "rail too wide"; p.what = w; out.problems.push_back(p); }
+    if (I.sc.power_layer.empty()) {   // today's stack: the wide rails would rather be a power layer's regions
+        std::string w; double wide = 4 * I.K.PITCH; for (auto &n : I.sc.nets) if (n.cls == NetIn::RAIL && n.width >= wide) w += (w.empty() ? "" : ", ") + n.name;
+        if (!w.empty()) { Problem p; p.kind = "wide rails"; p.what = "these rails want a power layer (a region each, not copper across the front): " + w + "; a stack with layers.power plans them so"; out.problems.push_back(p); }
+    }
+    for (auto &nm : I.regions_tracks) { Problem p; p.kind = "power layer"; p.what = nm + ": wanted a region of the power layer, but its pads cannot be joined there at its width (another rail's region is in the way): routed as tracks"; out.problems.push_back(p); }
     for (auto &[n, w0, wn, len] : f.necks) {   // a rail landed only by necking down where its width did not fit
         NeckOut nk; nk.net = I.bd.net_names[n]; nk.width = w0; nk.neck = wn; nk.length = len; out.necks.push_back(nk);
         Problem p; p.kind = "neck"; char b[240]; snprintf(b, sizeof b, "%s (%.2f mm) necks to %.2f mm for %.1f mm where its width does not fit", nk.net.c_str(), w0, wn, len); p.what = b; out.problems.push_back(p);
@@ -3019,7 +3119,10 @@ Plan Planner::plan_fixed() {
         // not is counted, listed and marked, never silent
         for (auto &nn : I.sc.nets) if (nn.cls == NetIn::GROUND) { auto it = I.bd.net_id.find(nn.name); if (it == I.bd.net_id.end()) continue;
           int gnd = it->second; bool is_plane = nn.name == I.plane_net;
+          bool is_region = false; double rw = 0; for (auto &[rn, w] : I.region_nets) if (rn == nn.name) { is_region = true; rw = w; }
+          if (is_region) is_plane = true;
           PlaneOut po; po.net = nn.name; po.layer = is_plane ? I.sc.power_layer : I.sc.layer_names[3];
+          if (is_region && I.regions) { po.outline = I.regions->loops[gnd]; po.priority = 1; po.width = rw; auto nt = I.regions->note.find(gnd); if (nt != I.regions->note.end()) po.note = nt->second; }
             po.pads = (int)I.bd.byn[gnd].size();
             auto miss = ground_unreached(I.bd, out, I.K.VD, gnd);
             po.unjoined = (int)miss.size(); out.planes.push_back(po);
@@ -3143,4 +3246,69 @@ uint64_t plan_digest(const Plan &p) {
     return h;
 }
 
+
+static void build_regions(Planner::Impl &I) {
+    auto R = std::make_unique<Planner::Impl::Regions>(); Planner::Impl::Regions &G = *R;
+    const Board &bd = I.bd; G.res = 0.25; G.x0 = bd.box.x0; G.y0 = bd.box.y0;
+    G.nx = (int)((bd.box.x1 - bd.box.x0) / G.res) + 2; G.ny = (int)((bd.box.y1 - bd.box.y0) / G.res) + 2;
+    const size_t NC = (size_t)G.nx * G.ny; G.owner.assign(NC, -2);   // -2: the background's, -1: outside
+    auto xy = [&](size_t c) { return V(G.x0 + (double)(c % G.nx) * G.res, G.y0 + (double)(c / G.nx) * G.res); };
+    for (size_t c = 0; c < NC; ++c) if (!bd.region.point_free(xy(c), I.sc.rules.edge)) G.owner[c] = -1;
+    auto cell = [&](V q) -> long { long ix = (long)std::floor((q.x - G.x0) / G.res + 0.5), iy = (long)std::floor((q.y - G.y0) / G.res + 0.5); if (ix < 0 || iy < 0 || ix >= G.nx || iy >= G.ny) return -1; return iy * G.nx + ix; };
+    auto claim_disk = [&](V c0, double r, int net) { int k = (int)std::ceil(r / G.res) + 1; long c = cell(c0); if (c < 0) return;
+        int cx = (int)(c % G.nx), cy = (int)(c / G.nx);
+        for (int dy = -k; dy <= k; ++dy) for (int dx = -k; dx <= k; ++dx) { int x = cx + dx, y = cy + dy; if (x < 0 || y < 0 || x >= G.nx || y >= G.ny) continue;
+            size_t q = (size_t)y * G.nx + x; if (G.owner[q] != -2) continue; if (dist(xy(q), c0) <= r) G.owner[q] = net; } };
+    auto nets = I.region_nets; std::stable_sort(nets.begin(), nets.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    for (auto &[name, w] : nets) {
+        auto it = bd.net_id.find(name); if (it == bd.net_id.end()) continue; int net = it->second;
+        const auto &ps = bd.byn[net]; if (ps.empty()) continue;
+        double rr = std::max(0.8, w) + 0.3;
+        for (int pi : ps) claim_disk(bd.pads[pi].c(), rr, net);
+        // the pads joined: a minimum spanning tree over them, each edge a corridor of its width (cells already another
+        // region's are not taken: the corridor stops, and the region may stay in pieces, said below)
+        size_t n = ps.size(); std::vector<char> in(n, 0); std::vector<double> best(n, 1e300); std::vector<int> from(n, -1); best[0] = 0;
+        for (size_t it2 = 0; it2 < n; ++it2) {
+            size_t u = n; for (size_t k = 0; k < n; ++k) if (!in[k] && (u == n || best[k] < best[u])) u = k;
+            in[u] = 1;
+            if (from[u] >= 0) { V a = bd.pads[ps[from[u]]].c(), b = bd.pads[ps[u]].c(); double L = dist(a, b); int steps = std::max(1, (int)std::ceil(L / (G.res / 2)));
+                for (int k = 0; k <= steps; ++k) claim_disk(a + (b - a) * ((double)k / steps), w / 2 + 0.2, net); }
+            for (size_t k = 0; k < n; ++k) if (!in[k]) { double d = dist(bd.pads[ps[u]].c(), bd.pads[ps[k]].c()); if (d < best[k]) { best[k] = d; from[k] = (int)u; } }
+        }
+        // in pieces?  the pads in the largest piece; the rest said
+        std::vector<int> comp(NC, -1); int nc = 0; std::vector<int> stk;
+        for (size_t c = 0; c < NC; ++c) if (G.owner[c] == net && comp[c] < 0) { stk = {(int)c}; comp[c] = nc;
+            while (!stk.empty()) { int q = stk.back(); stk.pop_back(); int qx = q % G.nx, qy = q / G.nx;
+                const int DX[4] = {1, -1, 0, 0}, DY[4] = {0, 0, 1, -1};
+                for (int d = 0; d < 4; ++d) { int x = qx + DX[d], y = qy + DY[d]; if (x < 0 || y < 0 || x >= G.nx || y >= G.ny) continue; size_t c2 = (size_t)y * G.nx + x; if (G.owner[c2] == net && comp[c2] < 0) { comp[c2] = nc; stk.push_back((int)c2); } } }
+            ++nc; }
+        if (nc > 1) G.note[net] = "its region is in " + std::to_string(nc) + " pieces (a corridor at its width meets another rail's region): its pads reach the piece they are in";
+        // the outline: each piece's cell edges linked into loops (outer loops; a region's holes are the background's anyway)
+        std::map<std::pair<long, long>, std::vector<std::pair<long, long>>> nxt;   // grid corner -> next corner (counter-clockwise)
+        auto own = [&](int x, int y) { return x >= 0 && y >= 0 && x < G.nx && y < G.ny && G.owner[(size_t)y * G.nx + x] == net; };
+        for (int y = 0; y < G.ny; ++y) for (int x = 0; x < G.nx; ++x) if (own(x, y)) {
+            // corners of cell (x,y): (x,y)..(x+1,y+1) in corner units; an edge where the neighbour is not ours
+            if (!own(x, y - 1)) nxt[{x, y}].push_back({x + 1, y});
+            if (!own(x + 1, y)) nxt[{x + 1, y}].push_back({x + 1, y + 1});
+            if (!own(x, y + 1)) nxt[{x + 1, y + 1}].push_back({x, y + 1});
+            if (!own(x - 1, y)) nxt[{x, y + 1}].push_back({x, y});
+        }
+        std::vector<std::vector<V>> loops;
+        while (!nxt.empty()) {
+            auto st = nxt.begin()->first; std::vector<V> loop; auto cur = st;
+            for (int guard = 0; guard < 1000000; ++guard) {
+                auto f = nxt.find(cur); if (f == nxt.end() || f->second.empty()) break;
+                auto to = f->second.back(); f->second.pop_back(); if (f->second.empty()) nxt.erase(f);
+                loop.push_back(V(G.x0 + (cur.first - 0.5) * G.res, G.y0 + (cur.second - 0.5) * G.res));
+                cur = to; if (cur == st) break;
+            }
+            // straight runs to their ends
+            std::vector<V> simp; for (size_t k = 0; k < loop.size(); ++k) { V a = loop[(k + loop.size() - 1) % loop.size()], b = loop[k], c = loop[(k + 1) % loop.size()];
+                if (std::fabs(cross(b - a, c - b)) > 1e-12) simp.push_back(b); }
+            if (simp.size() >= 3) { double area = 0; for (size_t k = 0; k < simp.size(); ++k) area += cross(simp[k], simp[(k + 1) % simp.size()]); if (area > 0) loops.push_back(simp); }
+        }
+        G.loops[net] = loops;
+    }
+    I.regions = std::move(R);
+}
 }  // namespace fp

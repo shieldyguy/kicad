@@ -99,6 +99,7 @@ struct Options {
     bool negotiate_near = false; // negotiation rips the nets round the left-out net's pads first (else by copper in its box)
     bool keep_escapes = false;  // a net that failed in a round: its dots from a round where it routed kept free for it after
     bool negotiate_history = false; // negotiation's group re-plans price up the room each lost net needed
+    int plane_min_pads = 8;     // the power planning phase: a rail with this many pads (or one the front-rails rule calls wide) gets a region of the power layer
     bool keep_back_clear = false;// a part on the back: no other net's copper on the back layer, and no via, under its courtyard
     double budget_s = 0;        // a wall-clock budget for a cold plan (0: none); at the budget the best plan so far, its skipped stages listed
     int chart_rounds = 2;       // a chart's rounds (the maze lands what they leave; 0: the old rule)
@@ -151,6 +152,7 @@ struct Scene {
     // a power plane (layers.power, e.g. "In2.Cu"): its rail ("power_net"; absent: the rail with the most pads) is
     // planned as the ground is, a via from each pad (cluster) to the plane, not as tracks
     std::string power_layer, power_net;
+    std::vector<std::string> plane_nets, track_nets;   // pinned by the user: these rails on the power layer / as tracks
 };
 
 struct Track { int layer = F; Path path; double width = 0; };
@@ -179,7 +181,9 @@ struct EgressReport {
 };
 
 struct NeckOut { std::string net; double width = 0, neck = 0, length = 0; };
-struct PlaneOut { std::string net, layer; int pads = 0, unjoined = 0; };
+struct PlaneOut { std::string net, layer; int pads = 0, unjoined = 0;
+                  std::vector<std::vector<V>> outline;   // a region of the power layer (empty: the whole layer, the background)
+                  double width = 0; int priority = 0; std::string note; };
 struct Plan {
     std::vector<PlaneOut> planes;
     std::vector<NeckOut> necks;

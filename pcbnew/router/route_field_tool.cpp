@@ -502,6 +502,7 @@ void ROUTE_FIELD_TOOL::updateOverlay()
 
     // The plan come back: its copper, dots and problem pads
     o.m_copper.clear();
+    o.m_regions.clear();
     o.m_dots.clear();
     o.m_rings.clear();
     o.m_stale = m_worker && m_result && m_asked > m_result->m_id;
@@ -530,6 +531,22 @@ void ROUTE_FIELD_TOOL::updateOverlay()
             {
                 o.m_dots.push_back( VECTOR2I( pcbIUScale.mmToIU( v.at.x ),
                                               pcbIUScale.mmToIU( v.at.y ) ) );
+            }
+        }
+
+        if( sc.m_layers.m_power != UNDEFINED_LAYER )
+            o.m_powerLayer = sc.m_layers.m_power;
+
+        for( const fp::PlaneOut& pl : m_result->m_plan.planes )
+        {
+            for( const std::vector<fp::V>& loop : pl.outline )
+            {
+                std::vector<VECTOR2D> pts;
+
+                for( const fp::V& q : loop )
+                    pts.emplace_back( pcbIUScale.mmToIU( q.x ), pcbIUScale.mmToIU( q.y ) );
+
+                o.m_regions.push_back( std::move( pts ) );
             }
         }
     }
@@ -895,6 +912,15 @@ bool ROUTE_FIELD_TOOL::route()
                                                    &result->m_shapes );
     std::vector<BOARD_ITEM*> made = FieldMakeCopper( plan, *result->m_scene, board() );
     PCB_ROUTE_FIELD*         field = boardField();
+
+    // The power layer's regions: the field's own zones (a previous Route's replaced with its
+    // copper), in the same commit
+    const std::vector<ZONE*> regions = FieldRegionZones( plan, board(),
+                                                         field ? field->CopperIds()
+                                                               : std::set<KIID>() );
+
+    for( ZONE* zone : regions )
+        made.push_back( zone );
     BOARD_COMMIT             commit( this );
 
     // The old copper comes back into view before it goes (the commit takes it off the view)
@@ -904,7 +930,7 @@ bool ROUTE_FIELD_TOOL::route()
     {
         commit.Modify( field );
 
-        for( BOARD_ITEM* old : field->Copper() )
+        for( BOARD_ITEM* old : field->Built() )
         {
             field->RemoveItem( old );
             commit.Remove( old );
@@ -967,14 +993,36 @@ bool ROUTE_FIELD_TOOL::route()
 
     for( const FIELD_METERS::PLANE& pl : meters.m_planes )
     {
-        words += wxString::Format( _( "  %s plane %s: %d of %d pads." ), pl.m_net, pl.m_layer,
-                                   pl.m_pads - pl.m_unjoined, pl.m_pads );
+        if( pl.m_region )
+        {
+            words += wxString::Format( _( "  %s region of %s: %d of %d pads, %.0f mm2." ),
+                                       pl.m_net, pl.m_layer, pl.m_pads - pl.m_unjoined, pl.m_pads,
+                                       pl.m_area );
+        }
+        else
+        {
+            words += wxString::Format( _( "  %s plane %s: %d of %d pads." ), pl.m_net,
+                                       pl.m_layer, pl.m_pads - pl.m_unjoined, pl.m_pads );
+        }
     }
+
+    for( const FIELD_METERS::TRACKED& t : meters.m_railsAsTracks )
+        words += wxString::Format( _( "  %s routed as tracks: no joined region." ), t.m_net );
+
+    if( !meters.m_wideRails.IsEmpty() )
+        words += wxS( "  " ) + meters.m_wideRails + wxS( "." );
 
     for( const ZONE* zone : zones )
     {
         words += wxString::Format( _( "  Added a %s zone on %s (fill zones to see it)." ),
                                    zone->GetNetname(), board()->GetLayerName( zone->GetLayer() ) );
+    }
+
+    if( !regions.empty() )
+    {
+        words += wxString::Format( _( "  %d region zones on the power layer (fill zones to see "
+                                      "them)." ),
+                                   (int) regions.size() );
     }
 
     frame()->ShowInfoBarMsg( words, true );

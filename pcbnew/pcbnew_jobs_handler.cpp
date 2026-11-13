@@ -3541,6 +3541,12 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
     if( !job->m_powerNet.IsEmpty() )
         def.m_settings.m_powerNet = job->m_powerNet;
 
+    if( !job->m_planeNets.IsEmpty() )
+        def.m_settings.m_planeNets = job->m_planeNets;
+
+    if( !job->m_trackNets.IsEmpty() )
+        def.m_settings.m_trackNets = job->m_trackNets;
+
     // The budget is the command's (none unless given), not the field's editor setting; the field
     // keeps its own (restored after the route, in the board and the report)
     const double fieldBudget = def.m_settings.m_budget;
@@ -3706,14 +3712,25 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
         const int pads = pl.value( "pads", 0 );
         const int done = pads - pl.value( "unjoined", 0 );
 
-        planes.push_back( { { "net", pl.value( "net", std::string() ) },
-                            { "layer", pl.value( "layer", std::string() ) },
-                            { "kind", pl.value( "kind", std::string() ) },
-                            { "done", done }, { "of", pads } } );
+        json o = { { "net", pl.value( "net", std::string() ) },
+                   { "layer", pl.value( "layer", std::string() ) },
+                   { "kind", pl.value( "kind", std::string() ) },
+                   { "done", done }, { "of", pads } };
 
-        if( pl.value( "kind", std::string() ) == "power" )
+        for( const char* key : { "area_mm2", "width", "priority", "outlines", "note" } )
         {
-            planeWords += wxString::Format( _( ", %s plane (%s) pads %d of %d" ),
+            if( pl.contains( key ) )
+                o[key] = pl[key];
+        }
+
+        planes.push_back( o );
+
+        const std::string kind = pl.value( "kind", std::string() );
+
+        if( kind == "power" || kind == "region" )
+        {
+            planeWords += wxString::Format( kind == "power" ? _( ", %s plane (%s) pads %d of %d" )
+                                                            : _( ", %s region (%s) pads %d of %d" ),
                                             wxString::FromUTF8( pl.value( "net", std::string() ) ),
                                             wxString::FromUTF8( pl.value( "layer", std::string() ) ),
                                             done, pads );
@@ -3737,6 +3754,9 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
         { "stack", route.value( "stack", std::string() ) },
         { "planes", planes },
         { "zones_added", route.value( "zones_added", json::array() ) },
+        { "region_zones", (int) route.value( "region_zones", json::array() ).size() },
+        { "rails_as_tracks", route.value( "rails_as_tracks", json::array() ) },
+        { "wide_rails", route.value( "wide_rails", std::string() ) },
         { "problems", (int) route["problems"].size() },
         { "drc_errors", drcErrors },
         { "drc_by_kind", drc.value( "by_kind", json::object() ) },
@@ -3806,6 +3826,44 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
         m_reporter->Report( wxString::Format( _( "Route Field: added a %s zone on %s\n" ),
                                               wxString::FromUTF8( z.value( "net", std::string() ) ),
                                               wxString::FromUTF8( z.value( "layer", std::string() ) ) ),
+                            RPT_SEVERITY_INFO );
+    }
+
+    // The power layer's regions (the planning phase), the rails it routed as tracks, and on the
+    // other stack the wide rails that want a power layer
+    for( const json& pl : route.value( "planes", json::array() ) )
+    {
+        if( pl.value( "kind", std::string() ) != "region" )
+            continue;
+
+        wxString words = wxString::Format( _( "Route Field: region %s on %s: %d of %d pads, "
+                                              "%.0f mm2, %d outlines, width %.3g mm, priority "
+                                              "%d" ),
+                                           wxString::FromUTF8( pl.value( "net", std::string() ) ),
+                                           wxString::FromUTF8( pl.value( "layer", std::string() ) ),
+                                           pl.value( "joined", 0 ), pl.value( "pads", 0 ),
+                                           pl.value( "area_mm2", 0.0 ), pl.value( "outlines", 0 ),
+                                           pl.value( "width", 0.0 ), pl.value( "priority", 0 ) );
+
+        if( pl.contains( "note" ) )
+            words += wxS( " (" ) + wxString::FromUTF8( pl.value( "note", std::string() ) ) + wxS( ")" );
+
+        m_reporter->Report( words + wxS( "\n" ), RPT_SEVERITY_INFO );
+    }
+
+    for( const json& t : route.value( "rails_as_tracks", json::array() ) )
+    {
+        m_reporter->Report( wxString::Format( _( "Route Field: %s routed as tracks: %s\n" ),
+                                              wxString::FromUTF8( t.value( "net", std::string() ) ),
+                                              wxString::FromUTF8( t.value( "why", std::string() ) ) ),
+                            RPT_SEVERITY_INFO );
+    }
+
+    if( !route.value( "wide_rails", std::string() ).empty() )
+    {
+        m_reporter->Report( wxS( "Route Field: " )
+                                    + wxString::FromUTF8( route.value( "wide_rails", std::string() ) )
+                                    + wxS( "\n" ),
                             RPT_SEVERITY_INFO );
     }
 

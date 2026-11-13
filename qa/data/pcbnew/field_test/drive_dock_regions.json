@@ -1,0 +1,15 @@
+// Dock Mini on the power-plane stack with two rails pinned to regions of the power layer
+// (VBUS_C and Net-(D2-Pad2); +5V the background): a hub on U1, routed twice (the second Route
+// replaces the first's region zones), DRC with the zones refilled, a reload.
+{
+  "board": "dock-mini/dock-mini.kicad_pcb",
+  "out_board": "out.kicad_pcb",
+  "settings": {"stack": "power-plane", "plane_nets": "VBUS_C, Net-(D2-Pad2)"},
+  "steps": [
+    {"hub": "U1"},
+    {"route": true},
+    {"route": true},
+    {"drc": {"refill_zones": true}},
+    {"reload": true}
+  ]
+}

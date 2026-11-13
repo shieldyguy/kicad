@@ -11,6 +11,7 @@ never written by this command.
         [--report REPORT.json] [--plan PLAN.json] [--scene SCENE.json]
         [--save-field] [--strict] [--overwrite-input] [--no-move-parts]
         [--stack lanes-in2|power-plane] [--power-net NET]
+        [--plane-nets NET,NET] [--track-nets NET,NET]
         [--budget SECONDS] [--progress] [--keep-back-clear]
 
 Example (from `kicad-b/build`):
@@ -35,7 +36,10 @@ Example (from `kicad-b/build`):
 - `--no-move-parts`: leave every part where it is (the field's `move_parts` setting turned off
   for this run). Without it the field's own setting holds, on by default: see Moving parts.
 - `--stack`: the layer stack (see The stack); without it the field's own setting, by default the
-  board's. `--power-net NET`: the power plane's rail (the power-plane stack).
+  board's. `--power-net NET`: the power plane's rail, the background (the power-plane stack).
+  `--plane-nets A,B` / `--track-nets A,B`: rails pinned to a region of the power layer, or to
+  tracks, whatever the planning phase's rule says (see Power planning). Without them the field's
+  own settings (`plane_nets`, `track_nets`; empty by default).
 - `--budget SECONDS`: a wall-clock budget for the plan. At the budget the engine returns the
   best plan so far and names the stages it did not run (`skipped`: e.g. `rounds after 1`, `maze`,
   `negotiation`, `part moves`); that plan is routed as any other. Default 0: none. The field's own
@@ -131,6 +135,34 @@ already holds a copper zone of a net other than ground (that zone's layer and ne
     Route Field: Power plane on In2.Cu; lanes on B.Cu, hops on F.Cu, ground plane In1.Cu
     Route Field: added a +5V zone on In2.Cu
 
+### Power planning (core 7553165)
+
+On the power-plane stack the engine decides, before any routing, which rails get the power layer:
+the background (`--power-net`, else the net of a zone already there, else the rail with the most
+pads: KiCad sends none and the engine picks) and a region each for every rail at least four lane
+pitches wide and every rail with 8 or more pads; `--plane-nets` / `--track-nets` pin rails either
+way (only rails: a name that is not one is noted and left). A region is its pads grown into disks
+and joined by corridors at least the rail's width (a minimum spanning tree), claimed widest
+first; its rail's pads get a via each into it, as the ground's. A region its pads cannot join at
+its width (another region in the way) is not made: that rail is routed as tracks and said
+(`rails_as_tracks`, kind `power layer` in the problems).
+
+Each region becomes copper zones on the power layer, one per outline, for its net, at the plan's
+priority (1, and above any zone of the background's net there), the board's minimum clearance and
+width, pads joined solid (a region is too narrow round a through-hole pad for thermal spokes),
+islands removed. They are the field's own (members of the Route Field group, as its tracks
+are): a new Route replaces them, never piles them up; with `--save-field` they stay in the field.
+The background's zone is added over the board as before when none is there. A rail already
+poured on that layer by a zone of the person's is used as it is. Region rails are not among the
+rails' connections (`rail` of): their pads are counted on their plane, like the background's.
+Printed:
+
+    Route Field: region VBUS_C on In2.Cu: 4 of 4 pads, 61 mm2, 1 outlines, width 0.25 mm, priority 1
+    Route Field: VBUS routed as tracks: wanted a region of the power layer, but ...
+
+On `lanes-in2` the engine names the wide rails that would rather be a power layer's regions
+(`wide_rails`, printed as a line).
+
 A pad (or footprint) whose own clearance is larger than the rule (a fiducial's 0.6 mm) is sent
 with it, on either stack.
 
@@ -162,8 +194,10 @@ with it, on either stack.
   `words` the line printed). Empty when nothing moved.
 - `summary`: `signal`, `rail`, `ground` (ground pads reaching the plane), `connections`, each
   `{done, of}`; `stack`; `necks` (each `net`, `width`, `neck`, `length`, mm); `skipped` (the
-  stages not run); `rails` (each `net`, `width`); `budget_s` (0: none); `planes` (each plane: `net`, `layer`, `kind` ground or power, pads
-  `done` of `of`); `zones_added` (`net`, `layer`); `left_out` (count), `moves` (count), `problems`
+  stages not run); `rails` (each `net`, `width`); `budget_s` (0: none); `planes` (each plane: `net`, `layer`, `kind` ground, power or region,
+  pads `done` of `of`; a region's `area_mm2`, `width`, `priority`, `outlines`, `note`);
+  `zones_added` (`net`, `layer`); `region_zones` (count); `rails_as_tracks` (`net`, `why`);
+  `wide_rails` (the lanes-in2 stack's note; empty: none); `left_out` (count), `moves` (count), `problems`
   (count), `drc_errors`, `drc_by_kind`, `unconnected` (per class: signal, rail, ground, plane,
   other), `kicad_signal_connected`,
   `kicad_rail_connected` (as KiCad counts them after the refill).
@@ -175,7 +209,9 @@ with it, on either stack.
   `keep_back_clear`, `back_terminals` (surface pads on B.Cu routed there), `back_obstacles`,
   `connections` of `needed`, `signal_of`, `signal_missing`, `rail_of`,
   `rail_missing`, `ground_pads`, `ground_unjoined`, `stack`, `stack_words`, `power_net`, `planes`
-  (`net`, `layer`, `kind`, `pads`, `unjoined`, `joined`), `zones_added`, `left_out` (each `net`, the engine's `reason`,
+  (`net`, `layer`, `kind`, `pads`, `unjoined`, `joined`; a region's `priority`, `width`,
+  `area_mm2`, `outlines`, `note`), `zones_added`, `region_zones` (`net`, `layer`, `priority` of
+  each region zone made), `rails_as_tracks`, `wide_rails`, `plane_nets`, `track_nets`, `left_out` (each `net`, the engine's `reason`,
   `missing` or `pad`, `at` and `box` in mm), `problems` (all of them: `kind`, `what`, `box`),
   `problem_kinds`, `bands`, `band_lines`, `plane` (`removed_pct`, `longest_slot_mm`, `layer`,
   `slot_box`), `joins`, `joins_rounded`, `self_check_unjoined`, `tracks`, `vias`, `items`,

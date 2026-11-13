@@ -150,6 +150,14 @@ std::string sceneKey( const fp::Scene& aS )
     h.s( aS.power_layer );
     h.s( aS.power_net );
 
+    for( const std::vector<std::string>* pinned : { &aS.plane_nets, &aS.track_nets } )
+    {
+        h.i( (int) pinned->size() );
+
+        for( const std::string& n : *pinned )
+            h.s( n );
+    }
+
     const fp::Rules& r = aS.rules;
 
     for( double x : { r.track, r.clearance, r.via, r.drill, r.edge, r.hole_clearance } )
@@ -2047,6 +2055,34 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
     for( const wxString& name : aOut.m_marked )
         sc.marked.push_back( utf8( name ) );
 
+    // The power stack's rails pinned either way (the planner's planning phase: a region of the
+    // power layer, or tracks); only a rail can be either, a name that is none is said
+    if( aOut.m_layers.m_powerStack )
+    {
+        auto pin = [&]( const wxString& aText, std::vector<std::string>& aTo, const wxString& aWhat )
+                   {
+                       for( const wxString& name : words( aText ) )
+                       {
+                           const bool rail = std::any_of( rails.begin(), rails.end(),
+                                                          [&]( const auto& r )
+                                                          {
+                                                              return r.first == name;
+                                                          } );
+
+                           if( rail && name != aOut.m_power )
+                               aTo.push_back( utf8( name ) );
+                           else
+                               aOut.m_notes.push_back( wxString::Format( _( "%s (%s): not a rail "
+                                                                            "of the field's, left "
+                                                                            "as it is" ),
+                                                                         name, aWhat ) );
+                       }
+                   };
+
+        pin( st.m_planeNets, sc.plane_nets, _( "Plane nets" ) );
+        pin( st.m_trackNets, sc.track_nets, _( "Track nets" ) );
+    }
+
     // The rules
     fp::Rules& r = sc.rules;
 
@@ -2583,6 +2619,10 @@ std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard )
 
     for( const fp::PlaneOut& pl : aPlan.planes )
     {
+        // A region of the power layer is the field's own (FieldRegionZones)
+        if( !pl.outline.empty() )
+            continue;
+
         const wxString     netName = wxString::FromUTF8( pl.net );
         const PCB_LAYER_ID layer = aBoard->GetLayerID( wxString::FromUTF8( pl.layer ) );
         NETINFO_ITEM*      net = aBoard->FindNet( netName );
@@ -2625,6 +2665,90 @@ std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard )
         zone->SetBorderDisplayStyle( ZONE_BORDER_DISPLAY_STYLE::DIAGONAL_EDGE,
                                      pcbIUScale.mmToIU( 0.5 ), true );
         out.push_back( zone );
+    }
+
+    return out;
+}
+
+
+std::vector<ZONE*> FieldRegionZones( const fp::Plan& aPlan, const BOARD* aBoard,
+                                     const std::set<KIID>& aOwn )
+{
+    std::vector<ZONE*>           out;
+    const BOARD_DESIGN_SETTINGS& bds = aBoard->GetDesignSettings();
+
+    auto pour = []( const ZONE* aZone )
+                {
+                    return !aZone->GetIsRuleArea() && !aZone->IsTeardropArea();
+                };
+
+    for( const fp::PlaneOut& pl : aPlan.planes )
+    {
+        if( pl.outline.empty() )
+            continue;
+
+        const PCB_LAYER_ID layer = aBoard->GetLayerID( wxString::FromUTF8( pl.layer ) );
+        NETINFO_ITEM*      net = aBoard->FindNet( wxString::FromUTF8( pl.net ) );
+
+        if( !net || layer == UNDEFINED_LAYER || !IsCopperLayer( layer ) )
+            continue;
+
+        // The rail poured there already by the person: used as it is.  Above the layer's
+        // background (the plane without an outline on this layer), however it was set
+        bool     poured = false;
+        unsigned priority = (unsigned) std::max( 1, pl.priority );
+
+        for( const ZONE* zone : aBoard->Zones() )
+        {
+            if( !pour( zone ) || !zone->IsOnLayer( layer ) || aOwn.count( zone->m_Uuid ) )
+                continue;
+
+            if( zone->GetNetCode() == net->GetNetCode() )
+                poured = true;
+
+            for( const fp::PlaneOut& bg : aPlan.planes )
+            {
+                if( bg.outline.empty() && bg.layer == pl.layer
+                    && zone->GetNetname() == wxString::FromUTF8( bg.net ) )
+                {
+                    priority = std::max( priority, zone->GetAssignedPriority() + 1 );
+                }
+            }
+        }
+
+        if( poured )
+            continue;
+
+        for( const std::vector<fp::V>& loop : pl.outline )
+        {
+            if( loop.size() < 3 )
+                continue;
+
+            ZONE* zone = new ZONE( const_cast<BOARD*>( aBoard ) );
+
+            zone->SetLayer( layer );
+            zone->SetNet( net );
+            zone->SetZoneName( wxString::FromUTF8( pl.net ) + wxS( " region" ) );
+            zone->SetAssignedPriority( priority );
+
+            // The board's least clearance and width (each net's class asks more where it does)
+            zone->SetLocalClearance( std::max( bds.m_MinClearance, pcbIUScale.mmToIU( 0.1 ) ) );
+            zone->SetMinThickness( std::max( { bds.m_MinConn, bds.m_TrackMinWidth,
+                                               (int) pcbIUScale.mmToIU( 0.1 ) } ) );
+            zone->SetIslandRemovalMode( ISLAND_REMOVAL_MODE::ALWAYS );
+
+            // Pads joined solid: a region is narrow round its pads (their disks), too narrow for
+            // a through-hole pad's thermal spokes (DRC: starved thermal), as the core's own
+            // zones join them
+            zone->SetPadConnection( ZONE_CONNECTION::FULL );
+
+            for( const fp::V& q : loop )
+                zone->AppendCorner( iuV( q ), -1 );
+
+            zone->SetBorderDisplayStyle( ZONE_BORDER_DISPLAY_STYLE::DIAGONAL_EDGE,
+                                         pcbIUScale.mmToIU( 0.5 ), true );
+            out.push_back( zone );
+        }
     }
 
     return out;
@@ -2924,7 +3048,62 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
         p.m_unjoined = pl.unjoined;
         p.m_power = !aScene.m_scene.power_layer.empty() && pl.layer == aScene.m_scene.power_layer
                     && p.m_net != aScene.m_ground;
+        p.m_region = !pl.outline.empty();
+        p.m_priority = pl.priority;
+        p.m_width = pl.width;
+        p.m_note = wxString::FromUTF8( pl.note );
+        p.m_pieces = (int) pl.outline.size();
+
+        for( const std::vector<fp::V>& loop : pl.outline )
+        {
+            double a = 0.0;
+
+            for( size_t k = 0; k < loop.size(); k++ )
+                a += fp::cross( loop[k], loop[( k + 1 ) % loop.size()] );
+
+            p.m_area += std::fabs( a ) / 2;
+
+            std::vector<VECTOR2D> pts;
+
+            for( const fp::V& q : loop )
+                pts.emplace_back( pcbIUScale.mmToIU( q.x ), pcbIUScale.mmToIU( q.y ) );
+
+            p.m_outline.push_back( std::move( pts ) );
+        }
+
+        // A region's rail is planned as a plane (a via from each pad to its region), not among
+        // the rails' connections: its pads are counted on its plane
+        if( p.m_region
+            && std::find( aScene.m_rails.begin(), aScene.m_rails.end(), p.m_net )
+                       != aScene.m_rails.end() )
+        {
+            const int conns = std::max( 0, pl.pads - 1 );
+
+            m.m_railOf -= conns;
+            m.m_needed -= conns;
+        }
+
         m.m_planes.push_back( p );
+    }
+
+    // The planning phase's words: rails it wanted on the power layer but routed as tracks, and
+    // on the other stack the wide rails that want a power layer
+    for( const fp::Problem& p : aPlan.problems )
+    {
+        if( p.kind == "power layer" )
+        {
+            const std::string what = p.what;
+            const size_t      cut = what.find( ": " );
+
+            m.m_railsAsTracks.push_back( { wxString::FromUTF8( what.substr( 0, cut ) ),
+                                           wxString::FromUTF8( cut == std::string::npos
+                                                                       ? what
+                                                                       : what.substr( cut + 2 ) ) } );
+        }
+        else if( p.kind == "wide rails" )
+        {
+            m.m_wideRails = wxString::FromUTF8( p.what );
+        }
     }
 
     std::stable_sort( m.m_planes.begin(), m.m_planes.end(),

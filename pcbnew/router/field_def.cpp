@@ -454,7 +454,9 @@ std::string FIELD_DEF::ToJson() const
                       { "budget_s", st.m_budget },
                       { "keep_back_clear", st.m_keepBackClear },
                       { "stack", utf8( st.m_stack ) },
-                      { "power_net", utf8( st.m_powerNet ) } };
+                      { "power_net", utf8( st.m_powerNet ) },
+                      { "plane_nets", utf8( st.m_planeNets ) },
+                      { "track_nets", utf8( st.m_trackNets ) } };
 
     return j.dump();
 }
@@ -586,6 +588,8 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
                                      : dflt.m_keepBackClear;
         st.m_stack = str( s, "stack" );
         st.m_powerNet = str( s, "power_net" );
+        st.m_planeNets = str( s, "plane_nets" );
+        st.m_trackNets = str( s, "track_nets" );
 
         if( st.m_stack != FIELD_STACK_LANES && st.m_stack != FIELD_STACK_POWER )
             st.m_stack.clear();

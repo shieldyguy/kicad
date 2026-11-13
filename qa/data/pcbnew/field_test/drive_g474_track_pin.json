@@ -1,0 +1,11 @@
+// drive_g474_regions.json with VBUS pinned to tracks (track_nets): no region for it, routed as
+// the rail it is.
+{
+  "board": "g474/g474.kicad_pcb",
+  "out_board": "out.kicad_pcb",
+  "settings": {"stack": "power-plane", "rail_widths": {"VBUS": 2.0}, "track_nets": "VBUS"},
+  "steps": [
+    {"hub": "U1"},
+    {"route": true}
+  ]
+}

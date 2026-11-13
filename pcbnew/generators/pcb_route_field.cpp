@@ -36,6 +36,7 @@
 #include <tool/tool_manager.h>
 #include <tools/generator_tool.h>
 #include <trigo.h>
+#include <zone.h>
 #include <widgets/msgpanel.h>
 #include <wx/utils.h>
 
@@ -226,11 +227,36 @@ std::vector<BOARD_ITEM*> PCB_ROUTE_FIELD::Copper() const
 }
 
 
+std::vector<BOARD_ITEM*> PCB_ROUTE_FIELD::Regions() const
+{
+    std::vector<BOARD_ITEM*> items;
+
+    for( EDA_ITEM* item : m_items )
+    {
+        if( item->Type() == PCB_ZONE_T )
+            items.push_back( static_cast<BOARD_ITEM*>( item ) );
+    }
+
+    return items;
+}
+
+
+std::vector<BOARD_ITEM*> PCB_ROUTE_FIELD::Built() const
+{
+    std::vector<BOARD_ITEM*> items = Copper();
+
+    for( BOARD_ITEM* zone : Regions() )
+        items.push_back( zone );
+
+    return items;
+}
+
+
 std::set<KIID> PCB_ROUTE_FIELD::CopperIds() const
 {
     std::set<KIID> ids;
 
-    for( BOARD_ITEM* item : Copper() )
+    for( BOARD_ITEM* item : Built() )
         ids.insert( item->m_Uuid );
 
     return ids;
@@ -239,7 +265,34 @@ std::set<KIID> PCB_ROUTE_FIELD::CopperIds() const
 
 std::string PCB_ROUTE_FIELD::CopperDigest( const std::vector<BOARD_ITEM*>& aItems )
 {
-    return PCB_BRAID::CopperDigest( aItems );
+    std::string digest = PCB_BRAID::CopperDigest( aItems );
+
+    // The regions: net, layer, priority and outline, sorted
+    std::vector<std::string> zones;
+
+    for( const BOARD_ITEM* item : aItems )
+    {
+        if( item->Type() != PCB_ZONE_T )
+            continue;
+
+        const ZONE*        zone = static_cast<const ZONE*>( item );
+        std::ostringstream line;
+
+        line << "zone " << zone->GetNetname().ToStdString() << ' ' << zone->GetLayer() << ' '
+             << zone->GetAssignedPriority();
+
+        for( auto it = zone->CIterateWithHoles(); it; it++ )
+            line << ' ' << it->x << ',' << it->y;
+
+        zones.push_back( line.str() );
+    }
+
+    std::sort( zones.begin(), zones.end() );
+
+    for( const std::string& z : zones )
+        digest += '\n' + z;
+
+    return digest;
 }
 
 
@@ -307,6 +360,9 @@ bool PCB_ROUTE_FIELD::TakeReplan( BOARD* aBoard, const FIELD_REPLAN& aPrep,
     }
 
     aNew = FieldMakeCopper( plan, *aPrep.m_scene, aBoard );
+
+    for( ZONE* zone : FieldRegionZones( plan, aBoard, CopperIds() ) )
+        aNew.push_back( zone );
 
     char digest[24];
     snprintf( digest, sizeof digest, "%016llx", (unsigned long long) plan.digest );
@@ -527,7 +583,7 @@ bool PCB_ROUTE_FIELD::Update( GENERATOR_TOOL* aTool, BOARD* aBoard, BOARD_COMMIT
     }
 
     // The same copper: nothing to change on the board
-    if( CopperDigest( made ) == CopperDigest( Copper() ) )
+    if( CopperDigest( made ) == CopperDigest( Built() ) )
     {
         for( BOARD_ITEM* item : made )
             delete item;
@@ -550,7 +606,7 @@ void PCB_ROUTE_FIELD::EditFinish( GENERATOR_TOOL* aTool, BOARD* aBoard, BOARD_CO
 
     if( m_pendingValid && aCommit )
     {
-        for( BOARD_ITEM* old : Copper() )
+        for( BOARD_ITEM* old : Built() )
         {
             RemoveItem( old );
             aCommit->Remove( old );
