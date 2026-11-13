@@ -64,9 +64,15 @@ Example (from `kicad-b/build`):
   (`holes`). The background (no outline) may carry holes too (core 6fa69e4: its plugs, bars
   between two antipads closer than `plane_min_width`, and across a strip that narrow at its
   edge): holes of the whole-layer zone, counted in its plane's `holes`. A region's holes may
-  hold plugs as well. A zone's holes are merged and cut from its outline before it is made:
-  plugs may overlap (three antipads close together), and KiCad fills a zone whose holes overlap
-  wrongly (a clearance error against the next zone).
+  hold plugs as well. Core 42cb336 hands the holes out clean: overlapping plugs unioned, a plug
+  across a region's outline cut from it as a notch (so an outline loop may be notched and a
+  region may have more loops), `holes[k]` parallel to `outline[k]` and never overlapping. Each
+  outline loop is still one zone with its own holes. The plugin merges a zone's holes and cuts
+  them from its outline before it is made all the same (a safety net: KiCad fills a zone whose
+  holes overlap wrongly, a clearance error against the next zone).
+- The board's minimum connection width (Board Setup > Constraints, KiCad's DRC
+  `connection_width` check; 0.127 mm is common) goes to the engine as the scene option
+  `min_connection_width` (core 42cb336; 0: the board has none). It splits the necks (below).
 - `--budget SECONDS`: a wall-clock budget for the plan. At the budget the engine returns the
   best plan so far and names the stages it did not run (`skipped`: e.g. `rounds after 1`, `maze`,
   `negotiation`, `part moves`); that plan is routed as any other. Default 0: none. The field's own
@@ -78,7 +84,7 @@ Example (from `kicad-b/build`):
   back layer and of vias (costly; off by default, else the field's `keep_back_clear`).
 - `--strict`: exit 5 when nets are left out, DRC finds errors, KiCad finds the field's nets
   (signal, rail, ground, the power plane's) unconnected, a checked plane and KiCad's fill
-  disagree, or a plane of the power layer has a neck (below). The board and report are still
+  disagree, or a plane of the power layer has a neck (below; its thin places do not fail). The board and report are still
   written.
 
 Exit codes: 0 planned and written (even with nets left out); 1 bad arguments or no field; 3 the
@@ -206,13 +212,17 @@ net are counted and compared with the plan (`plane_match`: pieces - 1 equals KiC
 mismatch is a problem (kind `plane match`, printed `Route Field: problem: ...`), and a
 `--strict` failure; so is a plane in pieces (printed the same way).
 
-Necks (core 6fa69e4): the engine's self-check finds, on the antipads as circles, each place a
-plane of the power layer would be poured narrower than its least width (`plane_min_width`) but
-wider than 0.7 of it, between two antipads or an antipad and the zone's edge: KiCad's fill keeps
-that copper, and its DRC warns of it (connection width). Each is in the plane's `necks`
-(`{at: [x, y], width}`, mm), a problem (kind `plane neck`, printed `Route Field: problem: ...`)
-and a `--strict` failure (`NET plane: N necks under its least width`). The pane's result line
-for the plane says how many and the narrowest. With the plugs there should be none.
+Necks (core 6fa69e4) and thin places (core 42cb336): the engine's self-check finds, on the
+antipads as circles, each place a plane of the power layer would be poured narrower than its
+least width (`plane_min_width`) but wider than 0.7 of it, between two antipads or an antipad and
+the zone's edge: KiCad's fill keeps that copper. Its DRC warns of it (connection width) only
+under the board's minimum connection width (`min_connection_width`). Those under it are necks:
+the plane's `necks` (`{at: [x, y], width}`, mm), a problem (kind `plane neck`, printed `Route
+Field: problem: ...`) and a `--strict` failure (`NET plane: N necks under the board's minimum
+connection width`). Those from it up to the least width are thin: the plane's `thin` (same
+form), a note, not a problem and not a `--strict` failure. (A board with no minimum: every such
+place is a neck, as before.) The pane's result line for the plane says how many of each and the
+narrowest. With the plugs there should be no necks.
 
 On `lanes-in2` the engine names the wide rails that would rather be a power layer's regions
 (`wide_rails`, printed as a line).
@@ -251,7 +261,7 @@ with it, on either stack.
   stages not run); `rails` (each `net`, `width`); `budget_s` (0: none); `planes` (each plane: `net`, `layer`, `kind` ground, power or region,
   pads `done` of `of`; a region's `area_mm2`, `width`, `priority`, `outlines`, `note`; `holes`
   (a region's, or the background's plugs); a checked plane of the power layer's `pieces`,
-  `min_width`, `necks`, `kicad_unconnected`, `plane_match`);
+  `min_width`, `necks`, `thin`, `kicad_unconnected`, `plane_match`);
   `zones_added` (`net`, `layer`); `region_zones` (count); `rails_as_tracks` (`net`, `why`);
   `wide_rails` (the lanes-in2 stack's note; empty: none); `left_out` (count), `moves` (count), `problems`
   (count), `drc_errors`, `drc_by_kind`, `unconnected` (per class: signal, rail, ground, plane,
@@ -267,7 +277,7 @@ with it, on either stack.
   `connections` of `needed`, `signal_of`, `signal_missing`, `rail_of`,
   `rail_missing`, `ground_pads`, `ground_unjoined`, `stack`, `stack_words`, `power_net`, `planes`
   (`net`, `layer`, `kind`, `pads`, `unjoined`, `joined`; a region's `priority`, `width`,
-  `area_mm2`, `outlines`, `note`; `holes`; `necks` (`at`, `width`) when it has any; a checked
+  `area_mm2`, `outlines`, `note`; `holes`; `necks` and `thin` (`at`, `width`) when it has any; a checked
   plane's `pieces`, `min_width`, and after the DRC
   `kicad_unconnected`, `plane_match`), `zones_added`, `region_zones` (`net`, `layer`, `priority` of
   each region zone made), `rails_as_tracks`, `wide_rails`, `plane_nets`, `track_nets`, `left_out` (each `net`, the engine's `reason`,

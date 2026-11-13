@@ -74,6 +74,15 @@ nlohmann::json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aR
 
 
 /**
+ * What --strict finds wrong in the report's planes (FieldRouteJson's "planes", or the summary's):
+ * a plane with necks (under the board's minimum connection width: KiCad's DRC warns), one
+ * reason each.  Thin places (from that minimum up to the zone's least width) KiCad passes: they
+ * are a note, never a failure.
+ */
+std::vector<std::string> FieldStrictPlanes( const nlohmann::json& aPlanes );
+
+
+/**
  * A plan's moved parts (fp::Plan::moves) applied to aBoard: each footprint of that reference
  * moved by (dx, dy) mm and turned by rotate degrees about its origin.  With aCommit each is
  * modified in it (so one undo puts the parts back with the copper).  The footprints moved; a

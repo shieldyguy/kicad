@@ -3633,6 +3633,52 @@ BOOST_AUTO_TEST_CASE( PlaneGrowRoundTrip )
 
 
 /**
+ * The board's minimum connection width (core 42cb336: Options::min_connection_width, 0 unknown)
+ * reaches the scene from the board's design settings (KiCad's DRC connection_width check), changes
+ * the scene key and round-trips through the scene file.
+ */
+BOOST_AUTO_TEST_CASE( MinConnectionWidth )
+{
+    BOOST_CHECK_EQUAL( fp::Options().min_connection_width, 0.0 );
+
+    std::unique_ptr<BOARD> g474 = KI_TEST::ReadBoardFromFileOrStream(
+            ( dataDir() / "g474" / "g474.kicad_pcb" ).string() );
+    BOOST_REQUIRE( g474 );
+
+    FIELD_DEF def;
+    def.m_settings.m_stack = FIELD_STACK_POWER;
+
+    FIELD_SHAPE hub;
+    hub.m_id = wxS( "hub1" );
+    hub.m_points.push_back( g474->FindFootprintByReference( wxS( "U1" ) )->GetPosition() );
+    def.m_shapes.push_back( hub );
+
+    // As the board has it
+    FIELD_SCENE asIs;
+    BOOST_REQUIRE( FieldBuildScene( g474.get(), def, {}, asIs ) );
+    BOOST_CHECK_CLOSE( asIs.m_scene.opt.min_connection_width + 1,
+                       pcbIUScale.IUTomm( g474->GetDesignSettings().m_MinConn ) + 1, 1e-9 );
+
+    // 0.127 mm (5 mil), then none
+    g474->GetDesignSettings().m_MinConn = pcbIUScale.mmToIU( 0.127 );
+
+    FIELD_SCENE scene;
+    BOOST_REQUIRE( FieldBuildScene( g474.get(), def, {}, scene ) );
+    BOOST_CHECK_CLOSE( scene.m_scene.opt.min_connection_width, 0.127, 1e-6 );
+    BOOST_CHECK_CLOSE( fp::scene_from_json( fp::scene_to_json( scene.m_scene ) )
+                               .opt.min_connection_width,
+                       0.127, 1e-6 );
+
+    g474->GetDesignSettings().m_MinConn = 0;
+
+    FIELD_SCENE none;
+    BOOST_REQUIRE( FieldBuildScene( g474.get(), def, {}, none ) );
+    BOOST_CHECK_EQUAL( none.m_scene.opt.min_connection_width, 0.0 );
+    BOOST_CHECK( none.m_key != scene.m_key );
+}
+
+
+/**
  * A region's holes (core 6093742: PlaneOut::holes, one list per outline): each outline is a zone,
  * and its holes are holes of that zone's outline, so the background they hold is not poured
  * over.  A plane of two outlines with a hole only in the second: two zones, the first whole.
@@ -3695,6 +3741,104 @@ BOOST_AUTO_TEST_CASE( RegionZoneHoles )
 }
 
 
+/**
+ * A region's outlines as core 42cb336 hands them out: a plug across an outline is a notch in it
+ * (an outline loop not convex, and a region of more loops), and holes[k], parallel to outline[k],
+ * never overlap.  One zone per loop, with its own holes and only those; a notched loop's notch is
+ * not poured.  The plugin's own hole union stays as a safety net: two holes that overlap anyway
+ * (a plan from an older core) are still one hole of the zone.
+ */
+BOOST_AUTO_TEST_CASE( RegionZoneNotches )
+{
+    std::unique_ptr<BOARD> g474 = KI_TEST::ReadBoardFromFileOrStream(
+            ( dataDir() / "g474" / "g474.kicad_pcb" ).string() );
+    BOOST_REQUIRE( g474 );
+
+    const BOX2I  box = g474->GetBoardEdgesBoundingBox();
+    const double cx = pcbIUScale.IUTomm( box.GetCenter().x );
+    const double cy = pcbIUScale.IUTomm( box.GetCenter().y );
+
+    auto rect = [&]( double aX0, double aY0, double aX1, double aY1, bool aCcw )
+                {
+                    std::vector<fp::V> s = { fp::V( aX0, aY0 ), fp::V( aX1, aY0 ),
+                                             fp::V( aX1, aY1 ), fp::V( aX0, aY1 ) };
+
+                    if( !aCcw )
+                        std::reverse( s.begin(), s.end() );
+
+                    return s;
+                };
+
+    // Loop 0: a 6 x 6 square notched 1 x 2 from its top edge (a plug across it): 36 - 2 = 34 mm2.
+    // Loop 1: a 4 x 4 square with two holes apart.  Loop 2: a 3 x 3 square, no holes.
+    const double x0 = cx - 10, y0 = cy - 3;
+    std::vector<fp::V> notched = { fp::V( x0, y0 ), fp::V( x0 + 2.5, y0 ), fp::V( x0 + 2.5, y0 + 2 ),
+                                   fp::V( x0 + 3.5, y0 + 2 ), fp::V( x0 + 3.5, y0 ),
+                                   fp::V( x0 + 6, y0 ), fp::V( x0 + 6, y0 + 6 ),
+                                   fp::V( x0, y0 + 6 ) };
+
+    fp::Plan     plan;
+    fp::PlaneOut pl;
+    pl.net = "VBUS";
+    pl.layer = "In2.Cu";
+    pl.priority = 1;
+    pl.min_width = 0.2;
+    pl.outline = { notched, rect( cx, cy - 2, cx + 4, cy + 2, true ),
+                   rect( cx + 8, cy - 1.5, cx + 11, cy + 1.5, true ) };
+    pl.holes = { {},
+                 { rect( cx + 0.5, cy - 1.5, cx + 1.5, cy - 0.5, false ),
+                   rect( cx + 2.5, cy + 0.5, cx + 3.5, cy + 1.5, false ) },
+                 {} };
+    plan.planes.push_back( pl );
+
+    const double mm = pcbIUScale.mmToIU( 1.0 );
+    const double iu2 = mm * mm;
+    auto at = [&]( double aX, double aY )
+              {
+                  return VECTOR2I( pcbIUScale.mmToIU( aX ), pcbIUScale.mmToIU( aY ) );
+              };
+
+    std::vector<ZONE*> zones = FieldRegionZones( plan, g474.get() );
+    BOOST_REQUIRE_EQUAL( zones.size(), 3u );
+
+    // The notched loop: one outline, no holes, the notch not poured
+    BOOST_CHECK_EQUAL( zones[0]->Outline()->OutlineCount(), 1 );
+    BOOST_CHECK_EQUAL( zones[0]->Outline()->HoleCount( 0 ), 0 );
+    BOOST_CHECK_CLOSE( std::fabs( zones[0]->Outline()->Area() ) / iu2, 34.0, 0.01 );
+    BOOST_CHECK( !zones[0]->Outline()->Contains( at( x0 + 3, y0 + 1 ) ) );
+    BOOST_CHECK( zones[0]->Outline()->Contains( at( x0 + 3, y0 + 3 ) ) );
+
+    // The second: its two holes on it
+    BOOST_CHECK_EQUAL( zones[1]->Outline()->OutlineCount(), 1 );
+    BOOST_CHECK_EQUAL( zones[1]->Outline()->HoleCount( 0 ), 2 );
+    BOOST_CHECK_CLOSE( std::fabs( zones[1]->Outline()->Area() ) / iu2, 16.0 - 2.0, 0.01 );
+    BOOST_CHECK( !zones[1]->Outline()->Contains( at( cx + 1, cy - 1 ) ) );
+
+    // The third whole
+    BOOST_CHECK_EQUAL( zones[2]->Outline()->HoleCount( 0 ), 0 );
+    BOOST_CHECK_CLOSE( std::fabs( zones[2]->Outline()->Area() ) / iu2, 9.0, 0.01 );
+
+    for( ZONE* z : zones )
+    {
+        BOOST_CHECK_EQUAL( z->GetLayer(), g474->GetLayerID( wxS( "In2.Cu" ) ) );
+        delete z;
+    }
+
+    // The safety net: the second loop's holes overlapping (1 x 1 and 1 x 1 sharing 0.5 x 1):
+    // one hole of 1.5 mm2
+    plan.planes[0].holes[1] = { rect( cx + 0.5, cy - 0.5, cx + 1.5, cy + 0.5, false ),
+                                rect( cx + 1.0, cy - 0.5, cx + 2.0, cy + 0.5, false ) };
+    zones = FieldRegionZones( plan, g474.get() );
+    BOOST_REQUIRE_EQUAL( zones.size(), 3u );
+    BOOST_CHECK_EQUAL( zones[1]->Outline()->OutlineCount(), 1 );
+    BOOST_CHECK_EQUAL( zones[1]->Outline()->HoleCount( 0 ), 1 );
+    BOOST_CHECK_CLOSE( std::fabs( zones[1]->Outline()->Area() ) / iu2, 16.0 - 1.5, 0.01 );
+
+    for( ZONE* z : zones )
+        delete z;
+}
+
+
 static const json* planeOf( const json& aRouted, const std::string& aNet );
 
 
@@ -3703,6 +3847,7 @@ static const json* planeOf( const json& aRouted, const std::string& aNet );
  * between antipads closer than the least width): holes of the whole-layer zone, as braid-field's
  * emit_plan writes them.  Plugs that overlap (three antipads close together) are merged into one
  * hole: KiCad fills a zone with overlapping holes wrongly.
+ */
 BOOST_AUTO_TEST_CASE( BackgroundZoneHoles )
 {
     std::unique_ptr<BOARD> g474 = KI_TEST::ReadBoardFromFileOrStream(
@@ -3760,9 +3905,12 @@ BOOST_AUTO_TEST_CASE( BackgroundZoneHoles )
 
 
 /**
- * The self-check's necks (core 6fa69e4: PlaneOut::necks, each a "plane neck" problem) reach the
- * meters' planes and the route report's planes[].necks ({at, width}); the background's plugs its
- * planes[].holes.  A plane without necks has no "necks" key.
+ * The self-check's necks (core 6fa69e4: PlaneOut::necks, each a "plane neck" problem; core 42cb336:
+ * under the board's minimum connection width) and thin places (core 42cb336: PlaneOut::thin, from
+ * that minimum up to the zone's least width, which KiCad passes) reach the meters' planes and the
+ * route report's planes[].necks and planes[].thin ({at, width}); the background's plugs its
+ * planes[].holes.  A plane without them has no "necks" or "thin" key.  --strict fails on necks,
+ * not on thin places.
  */
 BOOST_AUTO_TEST_CASE( PlaneNecksReport )
 {
@@ -3790,7 +3938,8 @@ BOOST_AUTO_TEST_CASE( PlaneNecksReport )
     bg.pieces = 1;
     bg.min_width = 0.2;
     bg.holes = { { { fp::V( 10, 10 ), fp::V( 11, 10 ), fp::V( 11, 10.1 ), fp::V( 10, 10.1 ) } } };
-    bg.necks = { { fp::V( 12.5, 20.25 ), 0.17 }, { fp::V( 30, 5 ), 0.155 } };
+    bg.necks = { { fp::V( 12.5, 20.25 ), 0.11 }, { fp::V( 30, 5 ), 0.105 } };
+    bg.thin = { { fp::V( 7, 8 ), 0.169 }, { fp::V( 9, 4.5 ), 0.149 }, { fp::V( 2, 2 ), 0.16 } };
     res.m_plan.planes.push_back( bg );
 
     fp::PlaneOut region;
@@ -3827,7 +3976,10 @@ BOOST_AUTO_TEST_CASE( PlaneNecksReport )
 
     BOOST_REQUIRE( vbus );
     BOOST_REQUIRE_EQUAL( vbus->m_necks.size(), 2u );
-    BOOST_CHECK_CLOSE( vbus->m_necks[1].second, 0.155, 1e-9 );
+    BOOST_CHECK_CLOSE( vbus->m_necks[1].second, 0.105, 1e-9 );
+    BOOST_REQUIRE_EQUAL( vbus->m_thin.size(), 3u );
+    BOOST_CHECK_CLOSE( vbus->m_thin[1].second, 0.149, 1e-9 );
+    BOOST_CHECK_CLOSE( vbus->m_thin[1].first.y, 4.5, 1e-9 );
     BOOST_CHECK_EQUAL( vbus->m_holes, 1 );
     BOOST_CHECK_EQUAL( vbus->m_area, 0.0 );
 
@@ -3837,14 +3989,32 @@ BOOST_AUTO_TEST_CASE( PlaneNecksReport )
     BOOST_REQUIRE( jb );
     BOOST_REQUIRE( jb->contains( "necks" ) );
     BOOST_REQUIRE_EQUAL( ( *jb )["necks"].size(), 2u );
-    BOOST_CHECK_CLOSE( ( *jb )["necks"][0]["width"].get<double>(), 0.17, 1e-9 );
+    BOOST_CHECK_CLOSE( ( *jb )["necks"][0]["width"].get<double>(), 0.11, 1e-9 );
     BOOST_CHECK_CLOSE( ( *jb )["necks"][0]["at"][0].get<double>(), 12.5, 1e-9 );
     BOOST_CHECK_CLOSE( ( *jb )["necks"][0]["at"][1].get<double>(), 20.25, 1e-9 );
     BOOST_CHECK_EQUAL( ( *jb )["holes"].get<int>(), 1 );
+    BOOST_REQUIRE( jb->contains( "thin" ) );
+    BOOST_REQUIRE_EQUAL( ( *jb )["thin"].size(), 3u );
+    BOOST_CHECK_CLOSE( ( *jb )["thin"][0]["width"].get<double>(), 0.169, 1e-9 );
+    BOOST_CHECK_CLOSE( ( *jb )["thin"][0]["at"][0].get<double>(), 7.0, 1e-9 );
 
     const json* jr = planeOf( r, "+3V3" );
     BOOST_REQUIRE( jr );
     BOOST_CHECK( !jr->contains( "necks" ) );
+    BOOST_CHECK( !jr->contains( "thin" ) );
+
+    // --strict: the necks fail, one reason for VBUS; thin places alone do not
+    const std::vector<std::string> strict = FieldStrictPlanes( r["planes"] );
+    BOOST_REQUIRE_EQUAL( strict.size(), 1u );
+    BOOST_CHECK( strict[0].find( "VBUS" ) == 0 );
+    BOOST_CHECK( strict[0].find( "2 necks" ) != std::string::npos );
+
+    json thinOnly = r["planes"];
+
+    for( json& pl : thinOnly )
+        pl.erase( "necks" );
+
+    BOOST_CHECK( FieldStrictPlanes( thinOnly ).empty() );
 
     int neckProblems = 0;
 

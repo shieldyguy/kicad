@@ -17,8 +17,9 @@ namespace fp {
 
 // KiCad's least-width prune (deflate, inflate by half the zone's min_thickness) cuts a pinch between two antipads (or an
 // antipad and the zone's edge) narrower than about 0.85 of the least width clean through; one between that and the
-// least width it keeps, as a neck narrower than it was, and its DRC warns (connection width).  A gap is counted a neck
-// from PRUNE_CLEAN of the least width (a margin under 0.85) up to the least width
+// least width it keeps, as a neck narrower than it was; its DRC warns (connection width) only under the board's minimum
+// connection width (a board rule, not the zone's).  A gap is counted a neck from PRUNE_CLEAN of the least width (a
+// margin under 0.85) up to the least width
 constexpr double PRUNE_CLEAN = 0.7;
 
 struct PowerIn {
@@ -27,6 +28,7 @@ struct PowerIn {
     double via_d = 0.45, clr = 0.14, hole_clr = 0.15, edge = 0.5;
     double neck = 0.3;        // a region's least copper width (its corridors neck to this where their width does not fit)
     double min_width = 0.2;   // the zones' least width (KiCad's zone min_thickness): the self-check fills with it
+    double min_connection = 0;   // the board's minimum connection width (KiCad's DRC connection_width check); 0: unknown
     double grow = 3.0;        // how far (mm) a region grows past its corridors and vias into the free layer; < 0: fill
     double bg_min = 1.0;      // the background's own corridors (to every via of its), kept from the regions: this wide, or its rail's width
     double bridge = 0.4;      // the least copper width a plane joins by (its corridors where room is short): a margin over min_width
@@ -64,9 +66,22 @@ struct PowerRegion {
     int pads = 0, unjoined = 0, pieces = 0;   // pads; not in the largest joined group; joined groups (1: all joined)
     std::string note;
     std::vector<std::pair<V, double>> necks;   // the self-check's necks: copper thinner than the zone's least width
-                                               // joining two wider parts (where, how wide), as KiCad's DRC would warn
+                                               // joining two wider parts (where, how wide); thinner than the board's
+                                               // minimum connection width (PowerIn::min_connection) when that is known
+    std::vector<std::pair<V, double>> thin;    // necks from the board's minimum connection width up to the zone's
+                                               // least width: KiCad's DRC passes them (a note, not a problem)
 };
 struct PowerOut { std::vector<PowerRegion> planes; double secs = 0; };
+
+// clean zone geometry (KiCad fills a zone whose holes overlap wrongly).  loops_union: the union of loops, each
+// counter-clockwise (positive area by cross()) or turned so; loops that overlap or touch become one, the others are
+// returned as they were; outer loops only (what a ring of loops closes round is taken in).  clean_zone: a zone's
+// outline loops and their holes (parallel to them) made clean: the holes unioned, a hole crossing an outline cut from
+// it as a notch (an outline may come out in several pieces), a hole outside every outline dropped, a hole inside one
+// given to the smallest outline round it.  Returns false (and leaves the loops it could not resolve as they were) on a
+// degenerate case.
+std::vector<std::vector<V>> loops_union(const std::vector<std::vector<V>> &loops, bool *ok = nullptr);
+bool clean_zone(std::vector<std::vector<V>> &outline, std::vector<std::vector<std::vector<V>>> &holes);
 
 PowerPrep power_prepare(const Board &bd, const PowerIn &in);
 // regions first (in the prepared order), then the background (no outline)

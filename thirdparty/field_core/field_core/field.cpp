@@ -2324,7 +2324,7 @@ Planner::Planner(const Scene &s) : m(new Impl) {
         PowerIn &pi = m->power_in; pi.rails = m->region_nets; pi.bg = m->plane_net;
         for (auto &n : s.nets) if (n.name == m->plane_net) pi.bg_width = n.width;
         pi.via_d = r.via; pi.clr = r.clearance; pi.hole_clr = r.hole_clearance; pi.edge = r.edge;
-        pi.neck = s.opt.plane_neck; pi.min_width = s.opt.plane_min_width; pi.grow = s.opt.plane_grow;
+        pi.neck = s.opt.plane_neck; pi.min_width = s.opt.plane_min_width; pi.min_connection = s.opt.min_connection_width; pi.grow = s.opt.plane_grow;
         pi.bg_min = s.opt.plane_background_width; pi.bridge = s.opt.plane_bridge; pi.sliver = s.opt.plane_sliver; pi.close = s.opt.plane_close;
         pi.net_clr.assign(m->bd.net_names.size(), 0);
         for (auto &n : s.nets) if (n.clearance > r.clearance) { auto it = m->bd.net_id.find(n.name); if (it != m->bd.net_id.end()) pi.net_clr[it->second] = n.clearance; }
@@ -3142,8 +3142,11 @@ Plan Planner::plan_fixed() {
             po.unjoined = (int)miss.size();
             for (auto &R : pwo.planes) if (is_plane && R.net == nn.name) {
                 po.outline = R.outline; po.holes = R.holes; po.priority = R.priority; po.width = is_region ? rw : R.width; po.note = R.note; po.area = R.area;
-                po.unjoined = R.unjoined; po.pieces = R.pieces; po.min_width = I.power_in.min_width; po.necks = R.necks;
-                for (auto &[at, w] : R.necks) { Problem pr; pr.kind = "plane neck"; pr.at = at; char b[160]; snprintf(b, sizeof b, "%s's pour is %.2f mm wide here, under its least width (%.2f mm): KiCad's DRC warns (connection width)", nn.name.c_str(), w, I.power_in.min_width); pr.what = b; out.problems.push_back(pr); }
+                po.unjoined = R.unjoined; po.pieces = R.pieces; po.min_width = I.power_in.min_width; po.necks = R.necks; po.thin = R.thin;
+                for (auto &[at, w] : R.necks) { Problem pr; pr.kind = "plane neck"; pr.at = at; char b[240];
+                    if (I.power_in.min_connection > 0) snprintf(b, sizeof b, "%s's pour is %.3f mm wide here, under the board's minimum connection width (%.3f mm): KiCad's DRC warns (connection width)", nn.name.c_str(), w, I.power_in.min_connection);
+                    else snprintf(b, sizeof b, "%s's pour is %.3f mm wide here, under its least width (%.2f mm); KiCad's DRC warns if that is under the board's minimum connection width (min_connection_width not given)", nn.name.c_str(), w, I.power_in.min_width);
+                    pr.what = b; out.problems.push_back(pr); }
                 if (R.pieces > 1) { LeftOut lo; lo.net = nn.name; lo.missing = R.pieces - 1; lo.reason = (is_region ? "its region" : "the power plane") + std::string(" is in ") + std::to_string(R.pieces) + " pieces once the fill is cut round other nets' vias (self-check)" + (R.note.empty() ? "" : ": " + R.note); out.left_out.push_back(lo);
                     Problem pr; pr.kind = "power layer"; pr.what = nn.name + ": " + lo.reason; out.problems.push_back(pr); }
             }

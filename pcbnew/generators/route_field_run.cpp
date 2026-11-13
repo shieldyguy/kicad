@@ -220,6 +220,29 @@ json FieldDefToFile( const FIELD_DEF& aDef )
 // ---- What a plan is ----
 
 
+std::vector<std::string> FieldStrictPlanes( const nlohmann::json& aPlanes )
+{
+    std::vector<std::string> why;
+
+    if( !aPlanes.is_array() )
+        return why;
+
+    for( const nlohmann::json& pl : aPlanes )
+    {
+        const size_t necks = pl.value( "necks", nlohmann::json::array() ).size();
+
+        if( necks > 0 )
+        {
+            why.push_back( pl.value( "net", std::string() ) + " plane: " + std::to_string( necks )
+                           + ( necks == 1 ? " neck" : " necks" )
+                           + " under the board's minimum connection width" );
+        }
+    }
+
+    return why;
+}
+
+
 json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
                      const FIELD_METERS& m, int aMaxProblems )
 {
@@ -327,20 +350,28 @@ json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
             o["holes"] = pl.m_holes;   // the background's plugs
         }
 
-        // The self-check's necks in its pour (each a "plane neck" problem): where and how wide
+        // The self-check's necks in its pour (each a "plane neck" problem: under the board's
+        // minimum connection width) and its thin places (from that up to the zone's least width:
+        // KiCad passes them, a note): where and how wide
+        auto places = []( const std::vector<std::pair<VECTOR2D, double>>& aList ) -> json
+                      {
+                          json list = json::array();
+
+                          for( const auto& [at, w] : aList )
+                          {
+                              list.push_back( { { "at", { std::round( at.x * 1000 ) / 1000,
+                                                          std::round( at.y * 1000 ) / 1000 } },
+                                                { "width", std::round( w * 1000 ) / 1000 } } );
+                          }
+
+                          return list;
+                      };
+
         if( !pl.m_necks.empty() )
-        {
-            json necks = json::array();
+            o["necks"] = places( pl.m_necks );
 
-            for( const auto& [at, w] : pl.m_necks )
-            {
-                necks.push_back( { { "at", { std::round( at.x * 1000 ) / 1000,
-                                             std::round( at.y * 1000 ) / 1000 } },
-                                   { "width", std::round( w * 1000 ) / 1000 } } );
-            }
-
-            o["necks"] = necks;
-        }
+        if( !pl.m_thin.empty() )
+            o["thin"] = places( pl.m_thin );
 
         // The power layer's planes the core self-checked (filled as KiCad will): its pads' joined
         // groups (1: all joined) and the zones' least width it filled with

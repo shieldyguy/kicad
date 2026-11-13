@@ -258,7 +258,165 @@ double pair_clr(const PowerIn &in, int a, int b) {
 // a hole on the power layer: another net's via or through-hole pad, a non-plated hole (net -3)
 struct Hole { V c; double r; int net; int pad = -1; };   // (pad: a through-hole pad's index)
 
+// ---- polygon booleans on simple loops (union, outline less holes), by the arrangement of their edges: every edge
+// split where it meets another loop's, the pieces kept by which side of the other loops they lie on, and chained
+typedef std::vector<V> Loop;
+const double PEPS = 1e-9;   // mm: points this close are one; an edge this near another runs along it
+Box loop_box(const Loop &L) { Box b; for (V p : L) b.add(p); return b; }
+Loop ccw(Loop L) {   // consecutive repeats dropped, counter-clockwise
+    Loop o; for (V p : L) if (o.empty() || dist(o.back(), p) > PEPS) o.push_back(p);
+    while (o.size() > 1 && dist(o.front(), o.back()) <= PEPS) o.pop_back();
+    if (loop_area(o) < 0) std::reverse(o.begin(), o.end());
+    return o;
+}
+bool loops_meet(const Loop &A, const Box &ba, const Loop &B, const Box &bb) {   // their edges touch or cross
+    if (!ba.grown(PEPS).meets(bb)) return false;
+    for (size_t i = 0; i < A.size(); ++i) { V a = A[i], b = A[(i + 1) % A.size()]; Box e; e.add(a); e.add(b); if (!e.grown(PEPS).meets(bb)) continue;
+        for (size_t j = 0; j < B.size(); ++j) { V c = B[j], d = B[(j + 1) % B.size()];
+            if (std::max(c.x, d.x) < e.x0 - PEPS || std::min(c.x, d.x) > e.x1 + PEPS || std::max(c.y, d.y) < e.y0 - PEPS || std::min(c.y, d.y) > e.y1 + PEPS) continue;
+            if (d_seg_seg(a, b, c, d) <= PEPS) return true; } }
+    return false;
+}
+struct Piece { V a, b; int loop; };
+// every loop's edges split where another loop's edge meets them (crossing, touching or running along)
+std::vector<Piece> split_edges(const std::vector<Loop> &Ls) {
+    struct E { V a, b; int loop; Box bb; std::vector<double> t; };
+    std::vector<E> es;
+    for (size_t i = 0; i < Ls.size(); ++i) for (size_t k = 0; k < Ls[i].size(); ++k) { E e; e.a = Ls[i][k]; e.b = Ls[i][(k + 1) % Ls[i].size()]; e.loop = (int)i; e.bb.add(e.a); e.bb.add(e.b); e.bb = e.bb.grown(PEPS); es.push_back(e); }
+    std::vector<size_t> ord(es.size()); for (size_t k = 0; k < ord.size(); ++k) ord[k] = k;
+    std::sort(ord.begin(), ord.end(), [&](size_t p, size_t q) { return es[p].bb.x0 < es[q].bb.x0 || (es[p].bb.x0 == es[q].bb.x0 && p < q); });
+    auto on = [&](E &e, V p) { V r = e.b - e.a; double rr = dot(r, r); if (rr <= 0) return; double t = dot(p - e.a, r) / rr;
+        if (t > 0 && t < 1 && d_pt_seg(p, e.a, e.b) <= PEPS) e.t.push_back(t); };
+    for (size_t x = 0; x < ord.size(); ++x) { E &e = es[ord[x]];
+        for (size_t y = x + 1; y < ord.size(); ++y) { E &f = es[ord[y]]; if (f.bb.x0 > e.bb.x1) break;
+            if (f.loop == e.loop || !e.bb.meets(f.bb)) continue;
+            V r = e.b - e.a, s = f.b - f.a; double den = cross(r, s), lr = norm(r), ls = norm(s);
+            if (lr <= 0 || ls <= 0) continue;
+            if (std::fabs(den) > 1e-12 * lr * ls) {
+                double t = cross(f.a - e.a, s) / den, u = cross(f.a - e.a, r) / den;
+                if (t > -PEPS / lr && t < 1 + PEPS / lr && u > -PEPS / ls && u < 1 + PEPS / ls) {
+                    if (t > 0 && t < 1) e.t.push_back(t);
+                    if (u > 0 && u < 1) f.t.push_back(u);
+                }
+            }
+            on(e, f.a); on(e, f.b); on(f, e.a); on(f, e.b);   // (a vertex on the other edge, or edges along each other)
+        } }
+    std::vector<Piece> out;
+    for (auto &e : es) { std::sort(e.t.begin(), e.t.end()); V r = e.b - e.a;
+        V p = e.a; for (double t : e.t) { V q = e.a + r * t; if (dist(p, q) > PEPS && dist(q, e.b) > PEPS) { out.push_back({p, q, e.loop}); p = q; } }
+        if (dist(p, e.b) > PEPS) out.push_back({p, e.b, e.loop}); }
+    return out;
+}
+// where a point lies against a loop: 1 inside, 0 outside, 2 on an edge going the same way as dir, -2 the other way
+int side_of(const Loop &L, const Box &bb, V m, V dir) {
+    if (!bb.grown(PEPS).meets([&] { Box b; b.add(m); return b; }())) return 0;
+    for (size_t k = 0; k < L.size(); ++k) { V a = L[k], b = L[(k + 1) % L.size()]; if (d_pt_seg(m, a, b) <= PEPS) return dot(b - a, dir) > 0 ? 2 : -2; }
+    return in_loop(L, m) ? 1 : 0;
+}
+// the kept pieces chained into loops (at a vertex with more than one way on, the one turning furthest left: loops
+// that only touch stay apart); false when a chain does not close
+bool chain(const std::vector<Piece> &ps, std::vector<Loop> &loops) {
+    std::vector<V> vs; std::map<std::pair<long long, long long>, std::vector<int>> hash;
+    auto vid = [&](V p) { const double C = 1e-6; long long ix = (long long)std::floor(p.x / C), iy = (long long)std::floor(p.y / C);
+        for (long long dy = -1; dy <= 1; ++dy) for (long long dx = -1; dx <= 1; ++dx) { auto it = hash.find({ix + dx, iy + dy}); if (it == hash.end()) continue;
+            for (int k : it->second) if (dist(vs[k], p) <= 10 * PEPS) return k; }
+        vs.push_back(p); hash[{ix, iy}].push_back((int)vs.size() - 1); return (int)vs.size() - 1; };
+    std::vector<int> va(ps.size()), vb(ps.size()); std::vector<std::vector<int>> outs;
+    for (size_t k = 0; k < ps.size(); ++k) { va[k] = vid(ps[k].a); vb[k] = vid(ps[k].b); }
+    outs.assign(vs.size(), {}); for (size_t k = 0; k < ps.size(); ++k) if (va[k] != vb[k]) outs[va[k]].push_back((int)k);
+    std::vector<char> used(ps.size(), 0); bool ok = true;
+    for (size_t s0 = 0; s0 < ps.size(); ++s0) { if (used[s0] || va[s0] == vb[s0]) continue;
+        Loop L; int cur = (int)s0; bool closed = false;
+        for (size_t guard = 0; guard <= ps.size(); ++guard) {
+            used[cur] = 1; L.push_back(vs[va[cur]]); int v = vb[cur];
+            if (v == va[s0]) { closed = true; break; }
+            int best = -1; double ba = -1e9; V din = vs[vb[cur]] - vs[va[cur]];
+            for (int n : outs[v]) if (!used[n]) { V d = vs[vb[n]] - vs[va[n]]; double a = dm::atan2(cross(din, d), dot(din, d)); if (a > ba) { ba = a; best = n; } }
+            if (best < 0) break;
+            cur = best;
+        }
+        if (!closed) { ok = false; continue; }
+        // straight runs (an edge split where nothing was kept from the other loop) back to one edge
+        Loop o; for (size_t k = 0; k < L.size(); ++k) { V a = o.empty() ? L[(k + L.size() - 1) % L.size()] : o.back(), b = L[k], c = L[(k + 1) % L.size()];
+            if (d_pt_seg(b, a, c) <= PEPS && dot(b - a, c - b) > 0) continue; o.push_back(b); }
+        if (o.size() >= 3) loops.push_back(o);
+    }
+    return ok;
+}
+// one group of loops that meet: their union's outer loops
+bool union_group(const std::vector<Loop> &Ls, std::vector<Loop> &out) {
+    std::vector<Box> bb; for (auto &L : Ls) bb.push_back(loop_box(L));
+    std::vector<Piece> keep;
+    for (auto &p : split_edges(Ls)) { V m = (p.a + p.b) * 0.5, dir = p.b - p.a; bool k = true;
+        for (size_t j = 0; j < Ls.size() && k; ++j) { if ((int)j == p.loop) continue; int s = side_of(Ls[j], bb[j], m, dir);
+            if (s == 1 || s == -2 || (s == 2 && (int)j < p.loop)) k = false; }   // (along another the same way: one of them kept)
+        if (k) keep.push_back(p); }
+    std::vector<Loop> res; bool ok = chain(keep, res);
+    for (auto &L : res) if (loop_area(L) > 1e-9) out.push_back(L);
+    return ok;
+}
+// a loop less holes that cross it: its pieces' outer loops (and holes the cut left inside them, clockwise)
+bool cut_loop(const Loop &A, const std::vector<Loop> &Hs, std::vector<Loop> &out) {
+    std::vector<Loop> Ls; Ls.push_back(A); for (auto &H : Hs) Ls.push_back(H);
+    std::vector<Box> bb; for (auto &L : Ls) bb.push_back(loop_box(L));
+    std::vector<Piece> keep;
+    for (auto &p : split_edges(Ls)) { V m = (p.a + p.b) * 0.5, dir = p.b - p.a;
+        if (p.loop == 0) { bool k = true; for (size_t j = 1; j < Ls.size() && k; ++j) { int s = side_of(Ls[j], bb[j], m, dir); if (s == 1 || s == 2) k = false; } if (k) keep.push_back(p); }
+        else { int s = side_of(A, bb[0], m, dir); bool k = s == 1;
+            for (size_t j = 1; j < Ls.size() && k; ++j) if ((int)j != p.loop) { int s2 = side_of(Ls[j], bb[j], m, dir); if (s2 != 0) k = false; }
+            if (k) keep.push_back({p.b, p.a, p.loop}); } }
+    std::vector<Loop> res; bool ok = chain(keep, res);
+    for (auto &L : res) if (std::fabs(loop_area(L)) > 1e-9) out.push_back(L);
+    return ok;
+}
+
 }  // namespace
+
+std::vector<std::vector<V>> loops_union(const std::vector<std::vector<V>> &loops, bool *okp) {
+    std::vector<Loop> Ls; for (auto &L : loops) { Loop c = ccw(L); if (c.size() >= 3) Ls.push_back(c); }
+    const size_t n = Ls.size(); std::vector<Box> bb(n); for (size_t i = 0; i < n; ++i) bb[i] = loop_box(Ls[i]);
+    std::vector<int> par(n); for (size_t i = 0; i < n; ++i) par[i] = (int)i;
+    auto find = [&](int i) { while (par[i] != i) { par[i] = par[par[i]]; i = par[i]; } return i; };
+    for (size_t i = 0; i < n; ++i) for (size_t j = i + 1; j < n; ++j) {
+        if (!bb[i].grown(PEPS).meets(bb[j]) || find((int)i) == find((int)j)) continue;
+        if (loops_meet(Ls[i], bb[i], Ls[j], bb[j]) || in_loop(Ls[i], Ls[j][0]) || in_loop(Ls[j], Ls[i][0])) par[find((int)i)] = find((int)j);
+    }
+    std::vector<std::vector<V>> out; bool ok = true; std::vector<char> done(n, 0);
+    for (size_t i = 0; i < n; ++i) { if (done[i]) continue; int r = find((int)i);
+        std::vector<Loop> grp; for (size_t j = i; j < n; ++j) if (!done[j] && find((int)j) == r) { grp.push_back(Ls[j]); done[j] = 1; }
+        if (grp.size() == 1) { out.push_back(grp[0]); continue; }
+        std::vector<Loop> u; if (union_group(grp, u) && !u.empty()) { for (auto &L : u) out.push_back(L); }
+        else { ok = false; for (auto &L : grp) out.push_back(L); } }
+    if (okp) *okp = ok;
+    return out;
+}
+
+bool clean_zone(std::vector<std::vector<V>> &outline, std::vector<std::vector<std::vector<V>>> &holes) {
+    std::vector<Loop> all; for (auto &hs : holes) for (auto &H : hs) all.push_back(H);
+    bool ok = true;
+    std::vector<Loop> U = loops_union(all, &ok);
+    std::vector<Box> ub; for (auto &H : U) ub.push_back(loop_box(H));
+    std::vector<char> crossed(U.size(), 0);
+    std::vector<Loop> outs, inner;
+    for (auto &L0 : outline) { Loop L = ccw(L0); if (L.size() < 3) continue; Box lb = loop_box(L);
+        std::vector<Loop> cut; bool covered = false;
+        for (size_t k = 0; k < U.size(); ++k) {
+            if (loops_meet(L, lb, U[k], ub[k])) { cut.push_back(U[k]); crossed[k] = 1; }
+            else if (ub[k].meets(lb) && in_loop(U[k], L[0])) covered = true;   // (a hole over the whole outline)
+        }
+        if (cut.empty()) { if (!covered) outs.push_back(L); continue; }
+        std::vector<Loop> pc; if (!cut_loop(L, cut, pc)) { ok = false; outs.push_back(L); for (auto &H : cut) inner.push_back(H); continue; }
+        for (auto &P : pc) { if (loop_area(P) > 0) outs.push_back(P); else { Loop H = P; std::reverse(H.begin(), H.end()); inner.push_back(H); } }
+    }
+    for (size_t k = 0; k < U.size(); ++k) if (!crossed[k]) inner.push_back(U[k]);
+    std::vector<std::vector<Loop>> hs(outs.size());
+    std::vector<double> oa(outs.size()); for (size_t i = 0; i < outs.size(); ++i) oa[i] = loop_area(outs[i]);
+    for (auto &H : inner) { int best = -1; for (size_t i = 0; i < outs.size(); ++i) if (in_loop(outs[i], H[0]) && (best < 0 || oa[i] < oa[best])) best = (int)i;
+        if (best >= 0) hs[best].push_back(H); }
+    outline = outs; holes = hs;
+    return ok;
+}
+
 
 int PowerPrep::cell(V q) const { long ix = (long)std::floor((q.x - x0) / h + 0.5), iy = (long)std::floor((q.y - y0) / h + 0.5); if (ix < 0 || iy < 0 || ix >= nx || iy >= ny) return -1; return (int)(iy * nx + ix); }
 bool PowerPrep::via_ok(V q, int net) const {
@@ -788,6 +946,17 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
                     if (bg >= 0) bg_plugs.push_back(bar);   // (the background, the lowest zone, pours into a region's holes: plugged too)
                 } } }
     }
+    // ---- clean geometry: KiCad fills a zone whose holes overlap wrongly (three plugs at a via, two by two, made a
+    // clearance error at 0 mm), so each plane's holes are unioned, and a region's hole crossing its outline is a notch
+    // in the outline instead
+    for (int i = 0; i < K; ++i) {
+        bool any = false; for (auto &hs : regs[i].holes) if (!hs.empty()) any = true;
+        if (!any) continue;
+        if (!clean_zone(regs[i].loops, regs[i].holes) && dbg) fprintf(stderr, "power: %s's holes not all made clean\n", prep.rails[i].c_str());
+        regs[i].area = 0;
+        for (size_t k = 0; k < regs[i].loops.size(); ++k) { regs[i].area += std::fabs(loop_area(regs[i].loops[k])); for (auto &H : regs[i].holes[k]) regs[i].area -= std::fabs(loop_area(H)); }
+    }
+    if (!bg_plugs.empty()) bg_plugs = loops_union(bg_plugs);
 
     if (dbg) fprintf(stderr, "power t outlined %.2f s\n", now_s() - t0);
     // ---- the self-check: every plane as KiCad's fill will make it, and the pads each really joins
@@ -805,8 +974,8 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
     // necks: copper of a plane thinner than its least width between an antipad (another net's via or through-hole
     // pad, with the clearance) and another antipad, or between an antipad and the zone's own edge (its outline, the
     // board's edge clearance, a higher-priority zone's knock-out).  KiCad's prune leaves such a pinch (its corners
-    // chamfered) and its DRC warns (connection width).  Exact for vias (circles); Z: the plane's copper before the
-    // antipads are cut out
+    // chamfered); its DRC warns (connection width) when it is thinner than the board's minimum connection width.  Exact
+    // for vias (circles); Z: the plane's copper before the antipads are cut out
     auto find_necks = [&](int net, const std::vector<char> &Z, std::vector<std::pair<V, double>> &necks) {
         const double least = in.min_width;
         // (a through-hole pad is the design's: measured by its shape against a via; two pads, or a pad and the edge, not)
@@ -832,7 +1001,10 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
                     if (c >= 0 && Z[c]) necks.push_back({M, gap}); } } }
     };
     auto check = [&](int net, std::vector<char> &m, PowerRegion &R, std::vector<V> *lost = nullptr, const std::vector<char> *Z0 = nullptr) {
-        if (Z0) { std::vector<char> Z = *Z0; for (size_t c = 0; c < NF; ++c) if (blocked[c]) Z[c] = 0; find_necks(net, Z, R.necks); }
+        if (Z0) { std::vector<char> Z = *Z0; for (size_t c = 0; c < NF; ++c) if (blocked[c]) Z[c] = 0; std::vector<std::pair<V, double>> nk; find_necks(net, Z, nk);
+            // KiCad's DRC measures a neck against the board's minimum connection width, not the zone's least width: one
+            // at least that wide is a note (thin); unknown (0): every neck is reported
+            for (auto &x : nk) (in.min_connection > 0 && x.second >= in.min_connection ? R.thin : R.necks).push_back(x); }
         open_mask(m);
         bool cut = false; for (size_t c = 0; c < NF; ++c) if (blocked[c] && m[c]) { m[c] = 0; cut = true; }
         if (cut) open_mask(m);
@@ -883,7 +1055,8 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
                 V u = (at - H.c) * (1.0 / std::max(best, 1e-9)), n(-u.y, u.x); double w = 0.8 * r; V e = at + u * (2 * f.h);
                 std::vector<V> bar = {H.c - n * w, e - n * w, e + n * w, H.c + n * w}; if (loop_area(bar) < 0) std::reverse(bar.begin(), bar.end());
                 more.push_back(bar); }
-            if (!more.empty()) { scan_fill(f, more, true, [&](size_t c) { Zb[c] = 0; }); for (auto &b : more) bg_plugs.push_back(b); }
+            if (!more.empty()) { for (auto &b : more) bg_plugs.push_back(b); bg_plugs = loops_union(bg_plugs);
+                Zb = inF; scan_fill(f, bg_plugs, true, [&](size_t c) { Zb[c] = 0; }); }   // (even-odd: the holes apart, so each emptied)
         }
         std::vector<char> m(NF, 0); for (size_t c = 0; c < NF; ++c) m[c] = Zb[c] && !(hF[c] != -1 && hF[c] != bg);
         R.holes.assign(1, bg_plugs);

@@ -3763,7 +3763,7 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
                    { "done", done }, { "of", pads } };
 
         for( const char* key : { "area_mm2", "width", "priority", "outlines", "holes", "pieces",
-                                 "min_width", "necks", "kicad_unconnected", "plane_match",
+                                 "min_width", "necks", "thin", "kicad_unconnected", "plane_match",
                                  "note" } )
         {
             if( pl.contains( key ) )
@@ -3830,19 +3830,11 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
             strictWhy.push_back( pm.value( "net", std::string() ) + " plane: the plan and KiCad's fill disagree" );
     }
 
-    // A neck in a plane of the power layer (the self-check: copper under the zone's least width
-    // joining two wider parts, which KiCad's DRC warns of) fails as a mismatch does
-    for( const json& pl : planes )
-    {
-        const size_t necks = pl.value( "necks", json::array() ).size();
-
-        if( necks > 0 )
-        {
-            strictWhy.push_back( pl.value( "net", std::string() ) + " plane: "
-                                 + std::to_string( necks ) + ( necks == 1 ? " neck" : " necks" )
-                                 + " under its least width" );
-        }
-    }
+    // A neck in a plane of the power layer (the self-check: copper under the board's minimum
+    // connection width joining two wider parts, which KiCad's DRC warns of) fails as a mismatch
+    // does; a thin place (from that minimum up to the zone's least width) KiCad passes: a note
+    for( const std::string& why : FieldStrictPlanes( planes ) )
+        strictWhy.push_back( why );
 
     timing["total"] = std::chrono::duration<double>( clock::now() - t0 ).count();
 

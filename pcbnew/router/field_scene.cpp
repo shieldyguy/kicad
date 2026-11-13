@@ -242,7 +242,8 @@ std::string sceneKey( const fp::Scene& aS )
         h.d( x );
 
     for( double x : { o.plane_grow, o.plane_neck, o.plane_min_width, o.plane_background_width,
-                      o.plane_bridge, o.plane_sliver, o.plane_close, o.plane_antipad_gap } )
+                      o.plane_bridge, o.plane_sliver, o.plane_close, o.plane_antipad_gap,
+                      o.min_connection_width } )
         h.d( x );
 
     h.i( o.rounds );
@@ -2313,6 +2314,10 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
     sc.opt.plane_close = std::max( 0.0, st.m_planeClose );
     // via antipads kept out of KiCad's neck band by the router (0: off; the planner plugs)
     sc.opt.plane_antipad_gap = std::max( 0.0, st.m_planeAntipadGap );
+    // The board's minimum connection width (its DRC's connection_width check): a plane neck under
+    // it is a problem (KiCad warns), one from it up to the zones' least width is thin (a note)
+    sc.opt.min_connection_width =
+            std::max( 0.0, pcbIUScale.IUTomm( aBoard->GetDesignSettings().m_MinConn ) );
 
     aOut.m_key = sceneKey( sc );
 
@@ -3198,6 +3203,10 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
         // The self-check's necks in its pour (each a "plane neck" problem too)
         for( const auto& [at, w] : pl.necks )
             p.m_necks.emplace_back( VECTOR2D( at.x, at.y ), w );
+
+        // Its thin places (KiCad passes them: a note)
+        for( const auto& [at, w] : pl.thin )
+            p.m_thin.emplace_back( VECTOR2D( at.x, at.y ), w );
 
         // The core's own area (its outlines as traced) when it gives one
         if( pl.area > 0 )

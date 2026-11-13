@@ -110,6 +110,8 @@ struct Options {
     double plane_sliver = 1.0;  // background narrower than this beside a region, or cut off from its vias, is given to the region
     double plane_close = 4.0;   // a region's concave bays up to this radius (mm) are filled: compact pours; 0: off
     double plane_min_width = 0.2; // the power layer's zones' least width (KiCad zone min_thickness): the self-check fills with it     // the power planning phase: a rail with this many pads (or one the front-rails rule calls wide) gets a region of the power layer
+    double min_connection_width = 0; // the board's minimum connection width (KiCad's DRC connection_width rule): a plane neck under
+                                     // it is a problem (KiCad warns), one from it up to plane_min_width a note (thin); 0: unknown
     bool keep_back_clear = false;// a part on the back: no other net's copper on the back layer, and no via, under its courtyard
     double budget_s = 0;        // a wall-clock budget for a cold plan (0: none); at the budget the best plan so far, its skipped stages listed
     int chart_rounds = 2;       // a chart's rounds (the maze lands what they leave; 0: the old rule)
@@ -197,7 +199,8 @@ struct PlaneOut { std::string net, layer; int pads = 0, unjoined = 0;
                   double width = 0; int priority = 0; std::string note;
                   double area = 0, min_width = 0;   // a pour's area (mm2, its outline) and the zone's least width the self-check filled with
                   int pieces = 0;                   // joined groups of its pads once poured (1: all joined; 0: not checked)
-                  std::vector<std::pair<V, double>> necks; };   // the self-check's necks in its pour (where, how wide)
+                  std::vector<std::pair<V, double>> necks;   // the self-check's necks in its pour (where, how wide)
+                  std::vector<std::pair<V, double>> thin; };   // its necks KiCad's DRC passes (min_connection_width up to the least width)
 struct Plan {
     std::vector<PlaneOut> planes;
     std::vector<NeckOut> necks;

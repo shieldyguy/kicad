@@ -1147,25 +1147,48 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
                                                    aPlane.m_pieces, aPlane.m_pieces - 1 );
                       };
 
-        // Its necks (the self-check: copper under the zone's least width joining two wider
-        // parts, which KiCad's DRC warns of as connection width): how many, the narrowest
-        auto necks = []( const FIELD_METERS::PLANE& aPlane ) -> wxString
+        auto narrowest = []( const std::vector<std::pair<VECTOR2D, double>>& aList ) -> double
+                         {
+                             double least = aList[0].second;
+
+                             for( const auto& [at, w] : aList )
+                                 least = std::min( least, w );
+
+                             return least;
+                         };
+
+        // Its necks (the self-check: copper under the board's minimum connection width joining
+        // two wider parts, which KiCad's DRC warns of) and, beside them, its thin places (from
+        // that minimum up to the zone's least width: KiCad passes them, a note): how many, the
+        // narrowest
+        auto necks = [&]( const FIELD_METERS::PLANE& aPlane ) -> wxString
                      {
-                         if( aPlane.m_necks.empty() )
-                             return wxString();
+                         wxString words;
 
-                         double least = aPlane.m_necks[0].second;
-
-                         for( const auto& [at, w] : aPlane.m_necks )
-                             least = std::min( least, w );
-
-                         return wxString::Format( aPlane.m_necks.size() == 1
-                                                          ? _( ", %d NECK (%.2f mm, KiCad will "
+                         if( !aPlane.m_necks.empty() )
+                         {
+                             words += wxString::Format( aPlane.m_necks.size() == 1
+                                                          ? _( ", %d NECK (%.3f mm, KiCad will "
                                                                "warn: connection width)" )
-                                                          : _( ", %d NECKS (narrowest %.2f mm, "
+                                                          : _( ", %d NECKS (narrowest %.3f mm, "
                                                                "KiCad will warn: connection "
                                                                "width)" ),
-                                                  (int) aPlane.m_necks.size(), least );
+                                                        (int) aPlane.m_necks.size(),
+                                                        narrowest( aPlane.m_necks ) );
+                         }
+
+                         if( !aPlane.m_thin.empty() )
+                         {
+                             words += wxString::Format( aPlane.m_thin.size() == 1
+                                                          ? _( ", %d thin (%.3f mm, KiCad "
+                                                               "passes)" )
+                                                          : _( ", %d thin (narrowest %.3f mm, "
+                                                               "KiCad passes)" ),
+                                                        (int) aPlane.m_thin.size(),
+                                                        narrowest( aPlane.m_thin ) );
+                         }
+
+                         return words;
                      };
 
         for( const FIELD_METERS::PLANE& pl : aMeters->m_planes )
