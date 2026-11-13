@@ -1,0 +1,92 @@
+# The headless Linux build of this fork: kicad-cli (with its api-server and pcb route-field verbs),
+# the kifaces and libraries it loads, packed as a release `build-<sha12>` with a manifest.
+# ~/tools' bin/setup-kicad installs that release on a fresh Linux machine without compiling.
+name: linux-build
+
+on:
+  push:
+    branches:
+      - linux-build
+      # Uncomment one line to build a branch on every push (each push then makes a release):
+      # - braid
+      # - gs-patches
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: linux-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPRESS: "1"
+      CCACHE_MAXSIZE: 4G
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Room on the runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends $(grep -v '^#' .github/linux/build-deps.txt)
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-ubuntu24.04-x86_64-${{ github.sha }}
+          restore-keys: ccache-ubuntu24.04-x86_64-
+
+      - name: Build
+        id: build
+        run: |
+          ccache -z
+          start=$(date +%s)
+          BUILD=$RUNNER_TEMP/build STAGE=$RUNNER_TEMP/stage JOBS=$(nproc) .github/linux/build.sh
+          echo "seconds=$(( $(date +%s) - start ))" >> "$GITHUB_OUTPUT"
+          ccache -s
+
+      - name: Save ccache
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-ubuntu24.04-x86_64-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Package
+        run: |
+          OUT=$RUNNER_TEMP/out BUILD_SECONDS=${{ steps.build.outputs.seconds }} \
+            .github/linux/package.sh "$RUNNER_TEMP/stage/opt/kicad-gs" "${{ github.sha }}"
+          ls -la $RUNNER_TEMP/out
+
+      - name: Smoke test in a clean ubuntu:24.04 (no apt packages)
+        run: |
+          docker run --rm -v $RUNNER_TEMP/out:/pkg:ro -v $PWD:/src:ro ubuntu:24.04 \
+            bash -c '/src/.github/linux/smoke.sh /pkg/*.tar.gz /src/qa/data/pcbnew/field_test'
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=${{ github.sha }}
+          tag=build-${sha:0:12}
+          notes="Headless Linux build of ${GITHUB_REF_NAME} at ${sha} (Ubuntu 24.04, x86_64). Installed by ~/tools bin/setup-kicad; manifest.json lists the runtime apt packages."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" $RUNNER_TEMP/out/* --clobber
+          else
+            gh release create "$tag" $RUNNER_TEMP/out/* --target "$sha" --title "$tag ($GITHUB_REF_NAME)" --notes "$notes" --prerelease
+          fi
