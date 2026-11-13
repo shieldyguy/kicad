@@ -63,14 +63,14 @@ exec "$here/bin/kicad-cli" "$@"
 EOF
 chmod +x "$ROOT/kicad-cli"
 
-. /etc/os-release
+OS=$(. /etc/os-release && echo "$ID $VERSION_ID")    # in a subshell: os-release sets NAME too
 pkgs_json=$(sed 's/.*/"&"/' "$WORK/pkgs" | paste -sd, -)
 cat > "$ROOT/manifest.json" <<EOF
 {
   "sha": "$SHA",
   "tag": "build-${SHA:0:12}",
   "date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-  "os": "$ID $VERSION_ID",
+  "os": "$OS",
   "arch": "$ARCH",
   "glibc": "$(ldd --version | head -1 | awk '{print $NF}')",
   "build_seconds": ${BUILD_SECONDS:-null},
