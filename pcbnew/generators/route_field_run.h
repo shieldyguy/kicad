@@ -20,6 +20,7 @@
 #ifndef ROUTE_FIELD_RUN_H
 #define ROUTE_FIELD_RUN_H
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -93,6 +94,10 @@ struct FIELD_ROUTE_OPTIONS
     bool m_planJson = false;    ///< Keep the core's plan JSON (FIELD_ROUTED::m_planJson).
     bool m_sceneJson = false;   ///< Keep the exact scene (fp::scene_json_text).
     int  m_maxProblems = 80;    ///< 0: every problem.
+
+    /// Called from inside the plan at each stage: the stage, the connections landed so far and
+    /// of how many (fp::Planner::set_progress); empty: none.
+    std::function<void( const std::string&, int, int )> m_progress;
 };
 
 

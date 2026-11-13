@@ -1,4 +1,4 @@
-// drive_dock_move.json with Move parts off: nothing moves and MCU_SWCLK is left out.
+// drive_dock_move.json with Move parts off: nothing moves and MCU_USB_DM is left out.
 {
   "board": "dock-mini/dock-mini.kicad_pcb",
   "settings": {"move_parts": false},

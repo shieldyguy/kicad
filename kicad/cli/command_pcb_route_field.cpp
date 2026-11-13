@@ -34,6 +34,9 @@
 #define ARG_NO_MOVE_PARTS "--no-move-parts"
 #define ARG_STACK "--stack"
 #define ARG_POWER_NET "--power-net"
+#define ARG_KEEP_BACK_CLEAR "--keep-back-clear"
+#define ARG_PROGRESS "--progress"
+#define ARG_BUDGET "--budget"
 
 CLI::PCB_ROUTE_FIELD_COMMAND::PCB_ROUTE_FIELD_COMMAND() :
         COMMAND( "route-field" )
@@ -108,6 +111,28 @@ CLI::PCB_ROUTE_FIELD_COMMAND::PCB_ROUTE_FIELD_COMMAND() :
                                   "the zone already on the plane's layer, else the rail with the "
                                   "most pads" ) ) )
             .metavar( "NET" );
+
+    m_argParser.add_argument( ARG_KEEP_BACK_CLEAR )
+            .help( UTF8STDSTR( _( "Keep the courtyards of parts on the back clear of other "
+                                  "nets' copper on the back layer and of vias (costly on a "
+                                  "board with many back parts).  Default: the field's setting, "
+                                  "off" ) ) )
+            .flag();
+
+    m_argParser.add_argument( ARG_PROGRESS )
+            .help( UTF8STDSTR( _( "Print the planner's stages to stderr as they pass: "
+                                  "\"progress STAGE LANDED OF SECONDS\" (connections landed so "
+                                  "far, of all, seconds into the plan)" ) ) )
+            .flag();
+
+    m_argParser.add_argument( ARG_BUDGET )
+            .default_value( 0.0 )
+            .scan<'g', double>()
+            .help( UTF8STDSTR( _( "A wall-clock budget for the plan, seconds: at the budget the "
+                                  "best plan so far is routed and the stages not run are "
+                                  "reported (\"skipped\").  Default 0: none (the editor's "
+                                  "own budget setting is not used here)" ) ) )
+            .metavar( "SECONDS" );
 }
 
 
@@ -127,6 +152,15 @@ int CLI::PCB_ROUTE_FIELD_COMMAND::doPerform( KIWAY& aKiway )
     job->m_noMoveParts = m_argParser.get<bool>( ARG_NO_MOVE_PARTS );
     job->m_stack = From_UTF8( m_argParser.get<std::string>( ARG_STACK ).c_str() );
     job->m_powerNet = From_UTF8( m_argParser.get<std::string>( ARG_POWER_NET ).c_str() );
+    job->m_keepBackClear = m_argParser.get<bool>( ARG_KEEP_BACK_CLEAR );
+    job->m_progress = m_argParser.get<bool>( ARG_PROGRESS );
+    job->m_budget = m_argParser.get<double>( ARG_BUDGET );
+
+    if( job->m_budget < 0 )
+    {
+        wxFprintf( stderr, _( "--budget is 0 (none) or more seconds\n" ) );
+        return EXIT_CODES::ERR_ARGS;
+    }
 
     if( !job->m_stack.IsEmpty() && job->m_stack != wxS( "lanes-in2" )
         && job->m_stack != wxS( "power-plane" ) )

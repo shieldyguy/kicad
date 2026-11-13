@@ -112,6 +112,7 @@ FIELD_WORKER::~FIELD_WORKER()
         m_quit = true;
         m_pending.reset();
         m_done = nullptr;
+        m_progress = nullptr;
     }
 
     m_wake.notify_all();
@@ -126,6 +127,13 @@ void FIELD_WORKER::SetDone( DONE aDone )
 {
     std::lock_guard<std::mutex> lock( m_mutex );
     m_done = std::move( aDone );
+}
+
+
+void FIELD_WORKER::SetProgress( PROGRESS aProgress )
+{
+    std::lock_guard<std::mutex> lock( m_mutex );
+    m_progress = std::move( aProgress );
 }
 
 
@@ -182,7 +190,7 @@ std::shared_ptr<FIELD_RESULT> FIELD_WORKER::PlanNow( std::shared_ptr<const FIELD
                                                      const FIELD_SHAPES& aShapes,
                                                      std::unique_ptr<fp::Planner>& aPlanner,
                                                      std::string& aPlannerKey, bool aWarm,
-                                                     bool aTrace )
+                                                     bool aTrace, const PROGRESS& aProgress )
 {
     auto result = std::make_shared<FIELD_RESULT>();
     auto t0 = std::chrono::steady_clock::now();
@@ -217,7 +225,12 @@ std::shared_ptr<FIELD_RESULT> FIELD_WORKER::PlanNow( std::shared_ptr<const FIELD
 
         // Warm while dragging (the last plan's lanes and dots first, one round); cold forgets
         aPlanner->set_warm( aWarm );
+
+        // Progress for a cold plan only (a warm one is quick); the planner is kept between
+        // plans, so it is set (or cleared) each time
+        aPlanner->set_progress( !aWarm && aProgress ? aProgress : PROGRESS() );
         result->m_plan = aPlanner->plan();
+        aPlanner->set_progress( PROGRESS() );
 
         // Parts moved (a cold plan that left a net out without it): the plan is the moved
         // board's, so is the scene it is checked and made into copper against
@@ -259,8 +272,23 @@ void FIELD_WORKER::run()
             m_working = true;
         }
 
+        // Progress reaches the tool through this worker (cleared with it on quit)
+        PROGRESS progress = [this]( const std::string& aStage, int aLanded, int aOf )
+                            {
+                                PROGRESS p;
+
+                                {
+                                    std::lock_guard<std::mutex> lock( m_mutex );
+                                    p = m_progress;
+                                }
+
+                                if( p )
+                                    p( aStage, aLanded, aOf );
+                            };
+
         std::shared_ptr<FIELD_RESULT> result = PlanNow( req->m_scene, req->m_shapes, m_planner,
-                                                        m_plannerKey, req->m_warm );
+                                                        m_plannerKey, req->m_warm, true,
+                                                        progress );
         result->m_id = req->m_id;
 
         DONE done;

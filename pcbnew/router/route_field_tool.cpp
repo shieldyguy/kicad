@@ -373,6 +373,7 @@ void ROUTE_FIELD_TOOL::planned( std::shared_ptr<FIELD_RESULT> aResult )
         return;
 
     m_result = aResult;
+    m_progress.clear();
 
     if( aResult->Ok() )
     {
@@ -655,7 +656,7 @@ void ROUTE_FIELD_TOOL::updatePanel()
         status = wxString::Format( _( "The planner stopped: %s" ),
                                    wxString::FromUTF8( m_result->m_error ) );
     else if( m_worker && ( !m_result || m_asked > m_result->m_id ) )
-        status = _( "Planning..." );
+        status = m_progress.IsEmpty() ? _( "Planning..." ) : m_progress;
     else if( m_result && m_result->m_warm )
         status = _( "A quick plan while dragging; let go for the full plan." );
     else if( m_meters && !m_meters->m_moves.empty() )
@@ -1044,6 +1045,25 @@ int ROUTE_FIELD_TOOL::run( PCB_ROUTE_FIELD* aField )
                         {
                             if( alive.lock() )
                                 planned( aResult );
+                        } );
+            } );
+
+    // A cold plan's stages as they pass (the budget is the field's: Budget in the pane)
+    m_worker->SetProgress(
+            [this, alive, ef]( const std::string& aStage, int aLanded, int aOf )
+            {
+                const wxString words = wxString::Format( _( "Planning: %s, %d of %d connections "
+                                                            "so far..." ),
+                                                         wxString::FromUTF8( aStage ), aLanded,
+                                                         aOf );
+                ef->CallAfter(
+                        [this, alive, words]()
+                        {
+                            if( alive.lock() && m_running )
+                            {
+                                m_progress = words;
+                                updatePanel();
+                            }
                         } );
             } );
 

@@ -63,6 +63,7 @@ class FIELD_WORKER
 {
 public:
     using DONE = std::function<void( std::shared_ptr<FIELD_RESULT> )>;
+    using PROGRESS = std::function<void( const std::string& aStage, int aLanded, int aOf )>;
 
     FIELD_WORKER();
     ~FIELD_WORKER();
@@ -97,7 +98,14 @@ public:
                                                   const FIELD_SHAPES& aShapes,
                                                   std::unique_ptr<fp::Planner>& aPlanner,
                                                   std::string& aPlannerKey, bool aWarm = false,
-                                                  bool aTrace = true );
+                                                  bool aTrace = true,
+                                                  const PROGRESS& aProgress = PROGRESS() );
+
+    /**
+     * Each cold plan's progress (fp::Planner::set_progress): the stage, the connections landed
+     * so far and of how many.  Runs on the worker thread: the tool hands it to the UI thread.
+     */
+    void SetProgress( PROGRESS aProgress );
 
 private:
     void run();
@@ -123,6 +131,7 @@ private:
     std::unique_ptr<REQUEST>           m_pending;
     std::shared_ptr<FIELD_RESULT>      m_latest;
     DONE                               m_done;
+    PROGRESS                           m_progress;
 
     // Worker-thread only
     std::unique_ptr<fp::Planner>       m_planner;

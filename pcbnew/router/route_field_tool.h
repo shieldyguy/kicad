@@ -146,6 +146,8 @@ private:
     FIELD_SHAPES                       m_shapes;     ///< The shapes as planned now.
     std::unique_ptr<FIELD_WORKER>      m_worker;
     uint64_t                           m_asked = 0;  ///< The newest request's id.
+    wxString                           m_progress;   ///< The cold plan's stage and
+                                                     ///< connections so far, while planning.
     std::shared_ptr<FIELD_RESULT>      m_result;     ///< The newest plan come back.
     std::optional<FIELD_METERS>        m_meters;
     FIELD_FAMILIES                     m_families;

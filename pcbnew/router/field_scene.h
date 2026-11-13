@@ -138,7 +138,10 @@ struct FIELD_SCENE
     std::vector<wxString> m_rails;
     std::vector<wxString> m_marked;
     std::vector<wxString> m_notes;           ///< In words: what the person should know.
-    int                   m_backPads = 0;    ///< Surface pads not on the front: obstacles only.
+    int                   m_backPads = 0;    ///< Surface pads on neither the front nor a B.Cu
+                                             ///< field layer: obstacles only.
+    int                   m_backTerminals = 0;   ///< Surface pads on B.Cu (a field layer):
+                                                 ///< terminals there (fp::PadIn::back).
     int                   m_signalOf = 0;    ///< Connections the signal nets need.
     int                   m_railOf = 0;      ///< Connections the rails need.
     std::string           m_key;             ///< A digest of all but the shapes: equal keys
@@ -258,7 +261,7 @@ struct FIELD_METERS
     struct MOVED
     {
         wxString m_ref;
-        wxString m_words;      ///< "R1 moved 0.5 mm down: lands MCU_SWCLK"
+        wxString m_words;      ///< "R1 moved 0.5 mm down: lands MCU_USB_DM"
         BOX2I    m_from;       ///< Its courtyard (else its pads) where it was ...
         BOX2I    m_to;         ///< ... and where the plan has it.
     };
@@ -279,6 +282,21 @@ struct FIELD_METERS
 
     std::vector<PROBLEM> m_problems;
 
+    /// A rail laid narrower where its width did not fit (fp::Plan::necks): its net, its width,
+    /// the neck's width and the neck's length (mm).
+    struct NECK
+    {
+        wxString m_net;
+        double   m_width = 0.0;
+        double   m_neck = 0.0;
+        double   m_length = 0.0;
+    };
+
+    std::vector<NECK>     m_necks;
+    std::vector<wxString> m_skipped;   ///< Stages not run (the budget ran out, or too large a
+                                       ///< board for them): fp::Plan::skipped.
+    std::vector<std::pair<wxString, double>> m_rails;   ///< Each rail and its width (mm).
+
     /// Each band in a line: its lanes and nets, the peel, the radii, the crossings; then the
     /// pin swaps that would remove the crossings (words only: nothing is swapped).
     std::vector<wxString> m_bands;
@@ -291,7 +309,7 @@ struct FIELD_METERS
  */
 FIELD_SCENE FieldMovedScene( const FIELD_SCENE& aScene, const std::vector<fp::Move>& aMoves );
 
-/// A plan's move in words: "R1 moved 0.5 mm down: lands MCU_SWCLK".
+/// A plan's move in words: "R1 moved 0.5 mm down: lands MCU_USB_DM".
 wxString FieldMoveWords( const fp::Move& aMove );
 
 

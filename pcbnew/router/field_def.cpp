@@ -451,6 +451,8 @@ std::string FIELD_DEF::ToJson() const
                       { "rail_widths", rails },
                       { "rounds", st.m_rounds },
                       { "move_parts", st.m_moveParts },
+                      { "budget_s", st.m_budget },
+                      { "keep_back_clear", st.m_keepBackClear },
                       { "stack", utf8( st.m_stack ) },
                       { "power_net", utf8( st.m_powerNet ) } };
 
@@ -578,6 +580,10 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
         st.m_moveParts = s.contains( "move_parts" ) && s["move_parts"].is_boolean()
                                  ? s["move_parts"].get<bool>()
                                  : dflt.m_moveParts;
+        st.m_budget = std::max( 0.0, num( s, "budget_s", dflt.m_budget ) );
+        st.m_keepBackClear = s.contains( "keep_back_clear" ) && s["keep_back_clear"].is_boolean()
+                                     ? s["keep_back_clear"].get<bool>()
+                                     : dflt.m_keepBackClear;
         st.m_stack = str( s, "stack" );
         st.m_powerNet = str( s, "power_net" );
 

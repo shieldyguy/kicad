@@ -182,7 +182,7 @@ struct Field {
     std::set<int> no_fan, no_fan_pad; std::map<int, std::vector<V>> ring_dot; std::map<int, V> pin_hub;   // a band net's hub: its spokes   // band nets: no fan (they take a dot on the ring of dots)   // band nets: each on its own lane
     Index st;
     std::vector<ViaRec> vias;
-    std::vector<std::vector<std::pair<V, int>>> vgrid, rvias; Box vbb; int vnx = 0, vny = 0;
+    std::vector<std::vector<std::pair<V, int>>> vgrid, rvias; std::vector<std::vector<int>> tgrid; Box vbb; int vnx = 0, vny = 0;
     std::vector<TrackRec> tracks;
     std::map<int, std::vector<std::pair<int, int>>> resv;
     std::map<int, std::vector<FanCand>> fans;   // pad -> candidates
@@ -196,7 +196,9 @@ struct Field {
     std::vector<std::tuple<int, bool, double, double, double>> lanes;
     std::map<int, NetLog> netlog; std::map<int, int> trees; std::map<int, bool> marked_ok;
     std::vector<int> joined_by_net;
-    std::set<int> marked, tail_nets;
+    std::set<int> marked, tail_nets, front_auto; int back_L = -1;
+    std::map<int, std::string> clr_blocked;
+    std::vector<std::vector<V>> back_bodies;   // back parts' courtyards kept clear (no via under them)   // nets whose pads sit closer than their class clearance to other nets' pads
     std::vector<double> corner_r;
     int joined = 0, done = 0, rounds = 0; std::string retried;
     int stage = 0;                       // 0 while preparing (front joins, marked nets), 1 while planning
@@ -214,6 +216,22 @@ struct Field {
     }
     std::set<int> maze_keep;     // nets the maze may not cross (laid by it a level up)
     bool front_ways = false;     // hops or lanes on the front: each surface pad's way out kept until its net plans
+    std::vector<std::tuple<int, double, double, double>> necks;   // a rail necked down to land: net, its width, the neck's, neck length
+    // a rail the maze laid narrower: each piece widened back to the rail's width where it fits; the rest is the neck
+    void widen_back(int net, double w_full, double w_neck) {
+        std::vector<TrackRec> keep, mine;
+        for (auto &t : tracks) (t.net == net && t.stage == 1 && std::fabs(t.w - w_neck) < 1e-9 ? mine : keep).push_back(t);
+        if (mine.empty()) return;
+        for (auto &t : mine) if (t.si >= 0) st.kill(t.L, t.si);
+        tracks = keep; double neck_len = 0;
+        for (auto &t : mine) for (auto &q : t.path.p) {
+            Path P; P.p.push_back(q);
+            double w = trk_ok(t.L, P, net, w_full) ? w_full : w_neck;
+            if (w < w_full) neck_len += q.length();
+            add_trk(t.L, P, net, w);
+        }
+        if (neck_len > 0) necks.push_back({net, w_full, w_neck, neck_len});
+    }
     std::vector<V> maze_plane_hits;  // a crossing search: the plane vias (ground or power) its way crosses
     // lift a plane via (and the stub to it) and later seat it again, elsewhere if it must (place_dot)
     int lift_plane_via(V q) {
@@ -280,9 +298,22 @@ struct Field {
     void init(const Board &b, const Options &o, const Consts &k, const std::vector<std::string> &mk, const Scene &sc) {
         bd = &b; opt = &o; K = k; ch = nullptr; g = nullptr;
         st.init(b.box.grown(2.0), 1.0);
+        {   // per-net clearance: a net whose class asks more than the rule (both items of a pair keep the larger)
+            st.net_clr.clear(); st.max_clr = K.CLR; clr_blocked.clear();
+            for (auto &n : sc.nets) if (n.clearance > K.CLR + 1e-9) { auto it = b.net_id.find(n.name); if (it == b.net_id.end()) continue;
+                if (st.net_clr.empty()) st.net_clr.assign(b.net_names.size(), 0); st.net_clr[it->second] = n.clearance; st.max_clr = std::max(st.max_clr, n.clearance);
+                // a pad of it placed closer than that clearance to another net's pad: no copper can leave it so (the
+                // placement's, not the routing's: said, and not searched for)
+                for (int pi : b.byn[it->second]) for (auto &q : b.pads) if (q.net != it->second && q.net >= 0 && q.net != b.nc_net && dist(q.c(), b.pads[pi].c()) < n.clearance + std::max(q.w, q.h) + std::max(b.pads[pi].w, b.pads[pi].h)) {
+                    if (d_shape(b.pads[pi].shape, q.shape) < n.clearance - 1e-6 && !clr_blocked.count(it->second)) clr_blocked[it->second] = b.pads[pi].ref + "." + b.pads[pi].num + " is " + std::to_string(d_shape(b.pads[pi].shape, q.shape)).substr(0, 4) + " mm from " + q.ref + "." + q.num + " (" + b.net_names[q.net] + "), under its class's " + std::to_string(n.clearance).substr(0, 4) + " mm clearance: the placement, not the routing"; }
+            }
+        }
         for (int L : {LANE, HOP}) if (sc.layer_names[L] == sc.layer_names[0]) st.map[L] = F;   // lanes or hops on the front: one copper with the pads and stubs
+        // the back: the logical layer on B.Cu (the hop layer today, the lane layer on the power stack)
+        back_L = -1; for (int L : {HOP, LANE}) if (sc.layer_names[L] == "B.Cu" || sc.layer_names[L] == "Bottom Layer") back_L = L;
         for (auto &p : b.pads) {
             if (p.tht) for (int L = 0; L < NLAYERS; ++L) st.add(L, p.shape, p.net);
+            else if (p.back) { if (back_L >= 0) st.add(back_L, p.shape, p.net); }   // a surface pad on the back: there only
             else st.add(F, p.shape, p.net);
         }
         front_ways = st.map[HOP] == F || st.map[LANE] == F;
@@ -292,6 +323,13 @@ struct Field {
             if (q.tht) { for (int L = 0; L < NLAYERS; ++L) st.add(L, d, b.hole_net); } else st.add(F, d, b.hole_net); }
         for (size_t i = 0; i < b.hole_at.size(); ++i)
             for (int L = 0; L < NLAYERS; ++L) st.add(L, Shape::disk(b.hole_at[i], b.hole_d[i] / 2 + K.HOLE_CLR), b.hole_net);
+        // a part on the back: its body over the back layer, kept clear of other copper there and of every via
+        // (its own pads keep their copper: they are not under the shape's net check, and they reach every layer anyway)
+        if (back_L >= 0) for (auto &pp : sc.parts) {
+            bool keep = pp.keep_clear == 1 || (pp.keep_clear < 0 && pp.back && o.keep_back_clear);
+            if (!keep || pp.courtyard.size() < 3) continue;
+            st.add(back_L, Shape::polygon(pp.courtyard), b.hole_net); back_bodies.push_back(pp.courtyard);
+        }
         for (auto &ko : sc.keepouts) for (int L = 0; L < NLAYERS; ++L) if (ko.layers & (1 << L)) st.add(L, Shape::polygon(ko.poly), b.hole_net);
         for (auto &cu : sc.copper) {
             int net = cu.net.empty() ? b.nc_net : const_cast<Board &>(b).net_id.count(cu.net) ? b.net_id.at(cu.net) : b.nc_net;
@@ -301,6 +339,11 @@ struct Field {
         vbb = b.box.grown(3.0);
         vnx = (int)std::ceil((vbb.x1 - vbb.x0) / K.VV) + 1; vny = (int)std::ceil((vbb.y1 - vbb.y0) / K.VV) + 1;
         vgrid.assign((size_t)vnx * vny, {}); rvias.assign((size_t)vnx * vny, {});
+        // through-hole pads by via cell: no via is drilled into one (it reaches every layer already) or beside its hole
+        tgrid.assign((size_t)vnx * vny, {});
+        for (auto &p : b.pads) if (p.tht) { Box bb = p.shape.bb.grown(K.VD / 2 + K.CLR);
+            for (double y = bb.y0; y <= bb.y1 + K.VV; y += K.VV) for (double x = bb.x0; x <= bb.x1 + K.VV; x += K.VV) { int c = vcell(V(std::min(x, bb.x1), std::min(y, bb.y1)));
+                auto &cl = tgrid[c]; if (std::find(cl.begin(), cl.end(), p.idx) == cl.end()) cl.push_back(p.idx); } }
         has_fan_resv.assign(b.pads.size(), 0); fan_resv.assign(b.pads.size(), V());
         int N = (int)b.net_names.size();
         terms.assign(N, {}); has_terms.assign(N, 0); joined_by_net.assign(N, 0);
@@ -332,6 +375,8 @@ struct Field {
     }
     bool via_ok_n(V q, int net, const int *own, int nown) const {
         if (!via_clear(q, net)) return false;
+        if (!tgrid.empty()) for (int pi : tgrid[vcell(q)]) if (d_pt_shape(q, pad(pi).shape) < K.VD / 2 + K.CLR) return false;
+        for (auto &bb : back_bodies) if (pt_in_poly(q, bb)) return false;
         double r = K.VD / 2;
         if (!bd->region.holds_disk(q, r)) return false;
         for (int k = 0; k < nown; ++k) {
@@ -339,6 +384,7 @@ struct Field {
             const Pad &p = pad(pi); double dd = d_pt_shape(q, p.shape);
             if (p.tht) { if (dd < K.VD / 2 + 0.2) return false; }
             else if (dd < K.VD / 2 - 1e-6 && p.mind < 1.5) return false;
+            else if (dd > 1e-9 && dd < K.VD / 2 + K.W / 2) return false;   // (a via half over its pad's edge: a neck there; on it or clear of it)
         }
         for (int L = 0; L < NLAYERS; ++L) if (!st.ok_disk(L, q, r, net, K.CLR)) return false;
         return true;
@@ -346,8 +392,10 @@ struct Field {
     bool via_ok(V q, int net) const { return via_ok_n(q, net, nullptr, 0); }
     bool via_ok(V q, int net, int pad1) const { return via_ok_n(q, net, &pad1, 1); }
     bool via_ok(V q, int net, const std::vector<int> &own) const { return via_ok_n(q, net, own.data(), (int)own.size()); }
+    std::vector<V> hub_centres;   // a lane or hop may not turn at a hub's centre (two arcs meeting at a point: a neck)
     bool trk_ok(int L, const Path &pts, int net, double w = 0) const {
         if (pts.p.empty() || pts.length() < 1e-6) return true;
+        if (L != F && !hub_centres.empty()) for (size_t k = 0; k + 1 < pts.p.size(); ++k) for (V hc : hub_centres) if (dist(pts.p[k].b, hc) < 0.05) return false;
         Shape g = Shape::track(pts, (w > 0 ? w : wid(net)) / 2);
         return bd->region.holds(g) && st.ok(L, g, net, K.CLR);
     }
@@ -403,6 +451,7 @@ struct Field {
             std::stable_sort(pairs.begin(), pairs.end());
             for (auto &[d, i, j] : pairs) {
                 if (d > opt->front_join || find(i) == find(j)) continue;
+                if (pad(pads[i]).back || pad(pads[j]).back) continue;   // (a front join joins front pads only)
                 const Pad &a = pad(pads[i]), &b = pad(pads[j]); double w = std::min(stub_w(net, &a), stub_w(net, &b));
                 Path pts = Path::seg(a.c(), b.c()); bool have_straight = false; Path straight;
                 for (int k = 0; k < 2 && !have_straight; ++k) {
@@ -755,6 +804,12 @@ struct Field {
             if (sig) { has_terms[net] = 1; terms[net].clear(); term_order.push_back(net); }
             for (auto &c : cls) {
                 std::vector<int> tht; for (int pi : c) if (pad(pi).tht) tht.push_back(pi);
+                std::vector<int> bk; for (int pi : c) if (pad(pi).back) bk.push_back(pi);
+                if (tht.empty() && !bk.empty() && back_L >= 0) {   // surface pads on the back: reached on the back layer
+                    if (sig) { Term t; for (int pi : bk) { Access a; a.xy = pad(pi).c(); a.on = 1 << back_L; a.pad = pi; t.acc.push_back(a); } t.pads = c; terms[net].push_back(t); }
+                    else for (int pi : bk) nodot.push_back({net, pi});   // (a back ground pad: the maze finds its via on the back)
+                    continue;
+                }
                 if (sig && cls.size() < 2) continue;
                 if (!tht.empty()) {
                     if (sig) {
@@ -1092,6 +1147,7 @@ struct Field {
         for (const Access &a : t.use) {
             double u = a.a, v = a.b; const Dot *d = a.dot >= 0 ? &t.dots[a.dot] : nullptr;
             double c0 = d ? d->cost + K.VIA_COST : 0.0; std::vector<V> dv; if (d) dv.push_back(d->q);
+            auto apart = [&](V q) { return !d || dist(q, d->q) >= K.VD - 1e-9; };   // (a corner via a drill and the 0.25 mm hole-to-hole rule from its own dot)
             if (have && c0 + std::fabs(v - vt) >= best.cost) continue;
             if (std::fabs(v - vt) < 1e-6) {
                 if (a.on & (1 << TL)) { { best = Att(); best.cu = u; best.P = a.xy; best.vias = dv; best.cost = c0; best.dot = a.dot; have = true; } }
@@ -1115,7 +1171,7 @@ struct Field {
                         }
                         if (bt < 1e300 && (!have || c0 + bt + K.VIA_COST < best.cost)) {
                             Path sp = Path::seg(a.xy, X); std::vector<int> own = a.pad >= 0 ? std::vector<int>{a.pad} : tht;
-                            if (via_ok(X, net, own) && trk_ok(HL, sp, net, w)) {
+                            if (via_ok(X, net, own) && apart(X) && trk_ok(HL, sp, net, w)) {
                                 best = Att(); best.cu = xs; best.P = X; best.vias = dv; best.vias.push_back(X); best.corners = {X};
                                 best.trk.push_back({HL, sp, w}); best.cost = c0 + bt + K.VIA_COST; best.dot = a.dot; have = true;
                             }
@@ -1133,12 +1189,12 @@ struct Field {
                     bool hit = spoke_hit(a, hs->second, vt, X, uu, len);
                     if (dbg_net(net)) {
                         fprintf(stderr, "   spoke vt %.2f hit %d", vt, (int)hit);
-                        if (hit) { std::vector<int> own = a.pad >= 0 ? std::vector<int>{a.pad} : tht; Path sp = Path::seg(a.xy, X); fprintf(stderr, " at (%.2f,%.2f) len %.1f via %d trk %d", X.x, X.y, len, (int)via_ok(X, net, own), (int)trk_ok(HL, sp, net, w));
+                        if (hit) { std::vector<int> own = a.pad >= 0 ? std::vector<int>{a.pad} : tht; Path sp = Path::seg(a.xy, X); fprintf(stderr, " at (%.2f,%.2f) len %.1f via %d trk %d", X.x, X.y, len, (int)via_ok(X, net, own) && apart(X), (int)trk_ok(HL, sp, net, w));
                             std::set<std::string> by; Shape ts = Shape::track(sp, w / 2); for (size_t k = 0; k < st.l[st.map[HL]].s.size(); ++k) if (st.l[st.map[HL]].alive[k] && st.l[st.map[HL]].net[k] != net && d_shape(ts, st.l[st.map[HL]].s[k]) < K.CLR) by.insert(st.l[st.map[HL]].net[k] >= 0 && st.l[st.map[HL]].net[k] < (int)bd->net_names.size() ? bd->net_names[st.l[st.map[HL]].net[k]] : "?"); for (auto &b : by) fprintf(stderr, " [%s]", b.c_str()); }
                         fprintf(stderr, "\n"); }
                     if (hit && (!have || c0 + len + K.VIA_COST < best.cost)) {
                         Path sp = Path::seg(a.xy, X); std::vector<int> own = a.pad >= 0 ? std::vector<int>{a.pad} : tht;
-                        if (via_ok(X, net, own) && trk_ok(HL, sp, net, w)) {
+                        if (via_ok(X, net, own) && apart(X) && trk_ok(HL, sp, net, w)) {
                             best = Att(); best.cu = uu; best.P = X; best.vias = dv; best.vias.push_back(X); best.corners = {X};
                             best.trk.push_back({HL, sp, w}); best.cost = c0 + len + K.VIA_COST; best.dot = a.dot; have = true;
                         }
@@ -1153,7 +1209,7 @@ struct Field {
                 if (H == F && a.pad >= 0) {
                     const Pad &pp = pad(a.pad); hw = stub_w(net, &pp);
                     if (pp.elong >= 1.25) {
-                        if (!via_ok(P, net, own)) continue;
+                        if (!(via_ok(P, net, own) && apart(P))) continue;
                         double r; if (!leave_ok(pp, P, net, hw, hop, r)) continue;
                         best = Att(); best.cu = u; best.P = P; best.vias = dv; best.vias.push_back(P); best.corners = {P};
                         best.trk.push_back({H, hop, hw}); best.cost = c0 + hop.length() + K.VIA_COST; best.dot = a.dot; best.r = r; best.has_r = true; have = true;
@@ -1162,7 +1218,7 @@ struct Field {
                 }
                 JKey hk{&a, 100 + H * 2 + (vt > v ? 1 : 0), (int)(hw * 1e4), vw.sw ? 1 : 0};
                 if (hop_known_blocked(hk, std::fabs(vt - v)) || !hop_ok) { /* blocked nearer: no hop */ }
-                else if (via_ok(P, net, own)) {
+                else if (via_ok(P, net, own) && apart(P)) {
                     if (!trk_ok(H, hop, net, hw)) hop_blocked(hk, std::fabs(vt - v));
                     else {
                     best = Att(); best.cu = u; best.P = P; best.vias = dv; best.vias.push_back(P); best.corners = {P};
@@ -1183,10 +1239,10 @@ struct Field {
                     if (it != jmemo.end()) jok = it->second;
                     else {
                         jok = 0;
-                        if (via_ok(J, net, own2)) { Path jg; if (vw.jog(u, u2, v, jg)) { pin_start(jg, a.xy); jok = trk_ok(TL, jg, net, w) ? 1 : 0; } }
+                        if (via_ok(J, net, own2) && apart(J)) { Path jg; if (vw.jog(u, u2, v, jg)) { pin_start(jg, a.xy); jok = trk_ok(TL, jg, net, w) ? 1 : 0; } }
                         jmemo[key] = jok;
                     }
-                    if (!jok || !via_ok(P2, net)) continue;
+                    if (!jok || !via_ok(P2, net) || !apart(P2) || dist(J, P2) < K.VD - 1e-9) continue;
                     Path jog; if (!vw.jog(u, u2, v, jog)) continue; pin_start(jog, a.xy);
                     JKey ak{&a, 200 + k, (int)sg * 2 + (vt > v ? 1 : 0), vw.sw ? 1 : 0};
                     if (hop_known_blocked(ak, std::fabs(vt - v))) continue;
@@ -1366,14 +1422,16 @@ struct Field {
             for (size_t i = 0; i < Ls.s.size(); ++i) {
                 if (!Ls.alive[i] || Ls.net[i] == net) continue;
                 bool sf = soft > 0 && rip_s[L][i];
-                Box b = Ls.s[i].bb.grown(std::max(infl, vinf));
+                const double cx = st.pair_clr(K.CLR, net, Ls.net[i]) - K.CLR;   // (a net class's larger clearance)
+                const double infl_i = infl + cx, vinf_i = vinf + cx;
+                Box b = Ls.s[i].bb.grown(std::max(infl_i, vinf_i));
                 int ix0 = std::max(0, (int)std::ceil((b.x0 - x0) / res)), ix1 = std::min(nx - 1, (int)std::floor((b.x1 - x0) / res));
                 int iy0 = std::max(0, (int)std::ceil((b.y0 - y0) / res)), iy1 = std::min(ny - 1, (int)std::floor((b.y1 - y0) / res));
                 for (int iy = iy0; iy <= iy1; ++iy) for (int ix = ix0; ix <= ix1; ++ix) {
                     size_t c = (size_t)iy * nx + ix; if ((!ok[L][c] || (sf && ok[L][c] == 2)) && !vfree[c]) continue;
                     double dd = d_pt_shape(xy(c), Ls.s[i]);
-                    if (dd < vinf) vfree[c] = 0;
-                    if (ok[L][c] && !(sf && ok[L][c] == 2) && dd <= infl) ok[L][c] = sf ? 2 : 0;
+                    if (dd < vinf_i) vfree[c] = 0;
+                    if (ok[L][c] && !(sf && ok[L][c] == 2) && dd <= infl_i) ok[L][c] = sf ? 2 : 0;
                 }
             }
         }
@@ -1395,9 +1453,9 @@ struct Field {
                 for (double yy = b.y0; yy <= b.y1 + res; yy += res) for (double xx = b.x0; xx <= b.x1 + res; xx += res) {
                     long c = cell(V(xx, yy)); if (c < 0) continue;
                     if (d_pt_shape(xy((size_t)c), p.shape) > 1e-9) continue;
-                    for (int L = 0; L < NLAYERS; ++L) if (L == F || p.tht) { ok[L][(size_t)c] = 1; cs.push_back({L, (size_t)c}); }
+                    for (int L = 0; L < NLAYERS; ++L) if (p.tht || (p.back && back_L >= 0 ? st.map[L] == st.map[back_L] : st.map[L] == st.map[F])) { ok[L][(size_t)c] = 1; cs.push_back({L, (size_t)c}); }
                 }
-                long c = cell(p.c()); if (c >= 0) for (int L = 0; L < NLAYERS; ++L) if (L == F || p.tht) { ok[L][(size_t)c] = 1; cs.push_back({L, (size_t)c}); }
+                long c = cell(p.c()); if (c >= 0) for (int L = 0; L < NLAYERS; ++L) if (p.tht || (p.back && back_L >= 0 ? st.map[L] == st.map[back_L] : st.map[L] == st.map[F])) { ok[L][(size_t)c] = 1; cs.push_back({L, (size_t)c}); }
             }
             if (cs.empty()) return false;
             tcells.push_back(cs); tpads.push_back(t.pads);
@@ -1422,6 +1480,7 @@ struct Field {
         for (auto &[L, c] : tcells[0]) intree[L][c] = 1;
         std::vector<size_t> todo; for (size_t k = 1; k < tcells.size(); ++k) todo.push_back(k);
         struct Run { int L; std::vector<V> pts; };
+        std::vector<V> junctions;
         std::vector<Run> runs; std::vector<V> vias_at;
         std::vector<double> g((size_t)NLAYERS * NC); std::vector<int> prev((size_t)NLAYERS * NC);
         while (!todo.empty()) {
@@ -1466,7 +1525,7 @@ struct Field {
                     int s2 = (int)((size_t)L * NC + c2); double ng = gs + CST[d] * (halo[c2] ? 1.0 + opt->maze_halo_cost : 1.0) + (ok[L][c2] == 2 ? soft : 0.0);
                     if (ng < g[s2] - 1e-6) { g[s2] = ng; prev[s2] = s; hq.push({ng + h(c2), s2}); }
                 }
-                if (padof[L][c] < 0 || pad(padof[L][c]).tht) for (int L2 = 0; L2 < NLAYERS; ++L2) {   // a via here (not inside a pad)
+                if (padof[L][c] < 0) for (int L2 = 0; L2 < NLAYERS; ++L2) {   // a via here (not inside a pad: a through-hole pad's cells are on every layer already)
                     if (L2 == L || ok[L2][c] != 1 || ok[L][c] != 1) continue;
                     int s2 = (int)((size_t)L2 * NC + c); double ng = gs + vc;
                     if (ng < g[s2] - 1e-6 && via_at(c)) { g[s2] = ng; prev[s2] = s; hq.push({ng + h(c), s2}); }
@@ -1511,8 +1570,9 @@ struct Field {
                                 if (got) { bool have = false; for (V h : maze_plane_hits) if (dist(h, vq) < 1e-6) have = true; if (!have) maze_plane_hits.push_back(vq); }
                             } else crossed->insert(Ls.net[i]); } } }
             }
+            junctions.push_back(xy((size_t)path[0] % NC));   // (where it joins the tree: kept as a corner when the runs are pulled)
             // runs per layer
-            size_t i = 0;
+            size_t i = 0; const size_t r0 = runs.size();
             while (i < path.size()) {
                 int L = path[i] / (int)NC; Run r; r.L = L; size_t k = i;
                 while (k < path.size() && path[k] / (int)NC == L) { r.pts.push_back(xy((size_t)path[k] % NC)); ++k; }
@@ -1522,6 +1582,19 @@ struct Field {
                 if (padof[L][c0] >= 0 && (i == 0)) r.pts[0] = pad(padof[L][c0]).c();
                 if (padof[L][c1] >= 0 && k == path.size()) r.pts.back() = pad(padof[L][c1]).c();
                 runs.push_back(r); i = k;
+            }
+            // two vias closer than a via pitch (a short run between two layer changes): one via, the short run's
+            // layer dropped (the run after starts at the first via) -- vias are drilled holes, never that close
+            for (bool again = true; again; ) { again = false;
+                for (size_t k = runs.size() >= r0 + 3 ? runs.size() - 2 : 0; k >= r0 + 1 && k + 1 < runs.size(); --k) {
+                    Run &mid = runs[k]; if (mid.pts.size() < 1) continue;
+                    double len = 0; for (size_t q = 1; q < mid.pts.size(); ++q) len += dist(mid.pts[q - 1], mid.pts[q]);
+                    if (len >= K.VD) continue;
+                    V v1 = mid.pts.front(), v2 = mid.pts.back();
+                    Run &nx2 = runs[k + 1]; nx2.pts.insert(nx2.pts.begin(), v1);
+                    for (size_t q = 0; q < vias_at.size(); ++q) if (dist(vias_at[q], v2) < 1e-9) { vias_at.erase(vias_at.begin() + q); break; }
+                    runs.erase(runs.begin() + k); again = true; break;
+                }
             }
             for (int s : path) intree[s / (int)NC][(size_t)s % NC] = 1;
             for (auto &[L, c] : tcells[j]) intree[L][c] = 1;
@@ -1533,9 +1606,17 @@ struct Field {
         std::vector<std::pair<int, Path>> laid;
         for (auto &r : runs) {
             if (r.pts.size() < 2) continue;
-            Path P = pull(r.pts, net, w, r.L);
-            if (!trk_ok(r.L, P, net, w)) { if (getenv("FIELD_ROUNDS")) fprintf(stderr, "  maze: run on %d does not fit\n", r.L); return false; }
-            laid.push_back({r.L, P});
+            // a later term's way joins this run at a point of it: the run pulled in pieces that keep that point
+            std::vector<size_t> cut = {0};
+            for (size_t k = 1; k + 1 < r.pts.size(); ++k) for (V jq : junctions) if (dist(r.pts[k], jq) < 1e-9) { cut.push_back(k); break; }
+            cut.push_back(r.pts.size() - 1);
+            for (size_t c = 0; c + 1 < cut.size(); ++c) {
+                std::vector<V> seg(r.pts.begin() + cut[c], r.pts.begin() + cut[c + 1] + 1);
+                if (seg.size() < 2) continue;
+                Path P = pull(seg, net, w, r.L);
+                if (!trk_ok(r.L, P, net, w)) { if (getenv("FIELD_ROUNDS")) fprintf(stderr, "  maze: run on %d does not fit\n", r.L); return false; }
+                laid.push_back({r.L, P});
+            }
         }
         std::sort(vias_at.begin(), vias_at.end(), [](V a, V b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
         vias_at.erase(std::unique(vias_at.begin(), vias_at.end(), [](V a, V b) { return dist(a, b) < 1e-9; }), vias_at.end());
@@ -1548,7 +1629,8 @@ struct Field {
     // a ground pad with no place for its via: the nearest place one fits, found by a maze on the front from the
     // pad (out to `reach`), and a front track to it.  True when laid.
     bool maze_ground(int net, int pi, double res, double reach, long budget) {
-        const Pad &p = pad(pi); double w = stub_w(net, &p), infl = K.CLR + w / 2 + res * 0.3;
+        const Pad &p = pad(pi); const int GL = p.back && back_L >= 0 ? back_L : F;   // (a back pad: its via found on the back)
+        double w = stub_w(net, &p), infl = K.CLR + w / 2 + res * 0.3;
         Box wb = p.shape.bb.grown(reach), ob = bd->box;
         double x0 = std::max(wb.x0, ob.x0 + K.EDGE), y0 = std::max(wb.y0, ob.y0 + K.EDGE), x1 = std::min(wb.x1, ob.x1 - K.EDGE), y1 = std::min(wb.y1, ob.y1 - K.EDGE);
         if (x1 <= x0 || y1 <= y0) return false;
@@ -1556,13 +1638,14 @@ struct Field {
         auto xy = [&](size_t c) { return V(x0 + (double)(c % nx) * res, y0 + (double)(c / nx) * res); };
         std::vector<char> ok(NC, 0);
         for (size_t c = 0; c < NC; ++c) ok[c] = bd->region.point_free(xy(c), K.EDGE + w / 2) ? 1 : 0;
-        const auto &Ls = st.l[st.map[F]];
+        const auto &Ls = st.l[st.map[GL]];
         for (size_t i = 0; i < Ls.s.size(); ++i) {
             if (!Ls.alive[i] || Ls.net[i] == net) continue;
-            Box b = Ls.s[i].bb.grown(infl);
+            const double infl_i = infl + st.pair_clr(K.CLR, net, Ls.net[i]) - K.CLR;
+            Box b = Ls.s[i].bb.grown(infl_i);
             int ix0 = std::max(0, (int)std::ceil((b.x0 - x0) / res)), ix1 = std::min(nx - 1, (int)std::floor((b.x1 - x0) / res));
             int iy0 = std::max(0, (int)std::ceil((b.y0 - y0) / res)), iy1 = std::min(ny - 1, (int)std::floor((b.y1 - y0) / res));
-            for (int iy = iy0; iy <= iy1; ++iy) for (int ix = ix0; ix <= ix1; ++ix) { size_t c = (size_t)iy * nx + ix; if (ok[c] && d_pt_shape(xy(c), Ls.s[i]) <= infl) ok[c] = 0; }
+            for (int iy = iy0; iy <= iy1; ++iy) for (int ix = ix0; ix <= ix1; ++ix) { size_t c = (size_t)iy * nx + ix; if (ok[c] && d_pt_shape(xy(c), Ls.s[i]) <= infl_i) ok[c] = 0; }
         }
         std::vector<double> g(NC, 1e300); std::vector<long> prev(NC, -1);
         typedef std::pair<double, long> QE; std::priority_queue<QE, std::vector<QE>, std::greater<QE>> hq;
@@ -1585,9 +1668,9 @@ struct Field {
         std::reverse(pts.begin(), pts.end()); pts[0] = p.c();
         V vq = pts.back();
         if (pts.size() < 2) return false;
-        Path P = pull(pts, net, w, F);
-        if (!trk_ok(F, P, net, w)) return false;
-        add_trk(F, P, net, w); add_via(vq, net, 2);
+        Path P = pull(pts, net, w, GL);
+        if (!trk_ok(GL, P, net, w)) return false;
+        add_trk(GL, P, net, w); add_via(vq, net, 2);
         return true;
     }
 
@@ -1599,6 +1682,9 @@ struct Field {
         for (int net : mk) {
             bool ok = front_route(net); marked_ok[net] = ok;
             if (ok && bd->is_signal[net]) done += (int)bd->byn[net].size() - 1;   // (a marked rail's joins count too)
+            // a wide rail sent to the front first that found no front path: planned as any rail after (at its width,
+            // on the layers that work; the maze last), never left out for being wide
+            if (!ok && front_auto.count(net)) { marked.erase(net); marked_ok.erase(net); }
         }
         if (front_ways && opt->front_way > 0)   // hops or lanes share the front: each surface pad's way out (a stub's room
             for (auto &p : bd->pads) {           // along its axis) kept for its net until that net plans
@@ -1920,10 +2006,10 @@ static std::map<std::string, int> joins_by_copper(const Board &bd, const Plan &p
     for (auto &p : bd.pads) {
         if (p.net < 0 || p.net >= (int)bd.net_names.size() || bd.byn[p.net].empty()) continue;
         const std::string &nm = bd.net_names[p.net];
-        by[nm].push_back({p.tht ? 7 : 1, p.shape, p.shape.bb}); npads[nm] += 1;
+        by[nm].push_back({bd.pad_bits(p), p.shape, p.shape.bb}); npads[nm] += 1;
     }
     for (auto &n : pl.nets) {
-        for (auto &t : n.tracks) { if (t.layer < 0 || t.layer >= NLAYERS) continue; Shape s = Shape::track(t.path, t.width / 2); by[n.name].push_back({1 << t.layer, s, s.bb}); }
+        for (auto &t : n.tracks) { if (t.layer < 0 || t.layer >= NLAYERS) continue; Shape s = Shape::track(t.path, t.width / 2); by[n.name].push_back({bd.bit(t.layer), s, s.bb}); }
         for (auto &v : n.vias) { Shape s = Shape::disk(v.at, via_d / 2); by[n.name].push_back({7, s, s.bb}); }
     }
     std::map<std::string, int> out;
@@ -1949,9 +2035,9 @@ static std::vector<int> ground_unreached(const Board &bd, const Plan &pl, double
     const std::string &nm = bd.net_names[gnd];
     struct It { int lay; Shape s; Box bb; bool plane; int pad; };
     std::vector<It> items;
-    for (int pi : bd.byn[gnd]) { const Pad &p = bd.pads[pi]; items.push_back({p.tht ? 7 : 1, p.shape, p.shape.bb, p.tht, pi}); }
+    for (int pi : bd.byn[gnd]) { const Pad &p = bd.pads[pi]; items.push_back({bd.pad_bits(p), p.shape, p.shape.bb, p.tht, pi}); }
     for (auto &n : pl.nets) if (n.name == nm) {
-        for (auto &t : n.tracks) { if (t.layer < 0 || t.layer >= NLAYERS) continue; Shape sh = Shape::track(t.path, t.width / 2); items.push_back({1 << t.layer, sh, sh.bb, false, -1}); }
+        for (auto &t : n.tracks) { if (t.layer < 0 || t.layer >= NLAYERS) continue; Shape sh = Shape::track(t.path, t.width / 2); items.push_back({bd.bit(t.layer), sh, sh.bb, false, -1}); }
         for (auto &v : n.vias) { Shape sh = Shape::disk(v.at, via_d / 2); items.push_back({7, sh, sh.bb, true, -1}); }
     }
     int n = (int)items.size(); std::vector<int> par(n); for (int i = 0; i < n; ++i) par[i] = i;
@@ -2032,6 +2118,8 @@ static double now() { return std::chrono::duration<double>(std::chrono::steady_c
 
 struct Planner::Impl {
     Scene sc; Board bd; Consts K; Chart ch; bool have_chart = false; ChartSpec chart_spec; std::string plane_net;
+    std::function<void(const std::string &, int, int)> progress;
+    std::vector<std::string> front_auto;   // wide rails sent to the front first (front_rails), not marked by the user
     std::unique_ptr<Field> base, base_reserve;
     double prep_secs = 0;
     std::unique_ptr<Grid> grid;
@@ -2152,11 +2240,12 @@ Planner::Planner(const Scene &s) : m(new Impl) {
     // where one would take the room of several lanes
     double fr = s.opt.front_rails > 0 ? s.opt.front_rails : s.opt.front_rails < 0 ? 1e300 : 4 * (s.rules.track + s.rules.clearance);
     if (!s.field.empty() || true)
-        for (auto &n : s.nets) if (n.cls == NetIn::RAIL && n.width >= fr && std::find(m->sc.marked.begin(), m->sc.marked.end(), n.name) == m->sc.marked.end()) m->sc.marked.push_back(n.name);
+        for (auto &n : s.nets) if (n.cls == NetIn::RAIL && n.width >= fr && std::find(m->sc.marked.begin(), m->sc.marked.end(), n.name) == m->sc.marked.end()) { m->sc.marked.push_back(n.name); m->front_auto.push_back(n.name); }
     m->opt_ring_inner = s.opt.hub_inner_to_part; m->opt_hub_escape = s.opt.hub_escape; m->opt_centre_ring = s.opt.centre_ring;
     if (!s.field.empty()) set_field(s.field); else set_chart(s.chart);
 }
 Planner::~Planner() {}
+void Planner::set_progress(std::function<void(const std::string &stage, int landed, int of)> f) { m->progress = std::move(f); }
 void Planner::set_chart(const ChartSpec &spec) { m->chart_spec = spec; m->ch = make_chart(spec, m->bd.box); m->have_chart = true; m->use_field = false; m->make_grid(); }
 void Planner::set_placement(V at, double rot, double sc) {
     if (m->use_field) { m->f_at = at; m->f_rot = rot; m->f_scale = sc > 0 ? sc : 1; m->make_grid(); }
@@ -2295,6 +2384,9 @@ Plan Planner::plan() {
     Plan out = plan_fixed();
     Impl &I = *m;
     if (I.warm || !I.sc.opt.moves) return out;
+    if (!out.left_out.empty() && I.sc.opt.budget_s > 0) { double tot = 0; for (auto &[k, v] : out.timing) if (k == "total" || k == "plan") tot = std::max(tot, v);
+        if (tot > I.sc.opt.budget_s) { out.skipped.push_back("part moves"); return out; } }
+    if (!out.left_out.empty() && I.progress) { int all_conn = 0; for (int n : I.bd.signal) all_conn += std::max(0, (int)I.bd.byn[n].size() - 1); I.progress("part moves", out.done + out.joined, all_conn); }
     if (out.left_out.empty()) return out;   // (a net left out, or a plane's pad that reaches no via)
     double t0 = now();
     // the parts, their courtyards and whether they may move
@@ -2312,10 +2404,14 @@ Plan Planner::plan() {
         for (int i : ps) if (I.sc.pads[i].tht) return false;
         return true;
     };
+    // each try is a whole cold re-plan: fewer on a bigger board (a count: 2000 connections' worth of re-planning)
+    int all_c = 0; for (int n : I.bd.signal) all_c += std::max(0, (int)I.bd.byn[n].size() - 1);
+    const int max_trials = std::min(I.sc.opt.move_trials, 600 / std::max(1, all_c));
+    if (max_trials < 1) { out.skipped.push_back("part moves (each would re-plan the whole board)"); return out; }
     Scene cur = I.sc; cur.opt.moves = false; if (!I.plane_net.empty()) cur.power_net = I.plane_net;
     std::vector<Move> done_moves; Plan best = out; int trials = 0;
     auto left = [](const Plan &p) { int n = 0; for (auto &l : p.left_out) n += std::max(1, l.missing); return n; };
-    for (int step = 0; step < I.sc.opt.move_parts && left(best) > 0 && trials < I.sc.opt.move_trials; ++step) {
+    for (int step = 0; step < I.sc.opt.move_parts && left(best) > 0 && trials < max_trials; ++step) {
         std::set<std::string> lnets; for (auto &l : best.left_out) if (l.ref.empty()) lnets.insert(l.net);
         // candidate parts: movable ones with a pad near a left-out net's pads (or the plane pad left without a via),
         // nearest first
@@ -2359,7 +2455,7 @@ Plan Planner::plan() {
         { std::vector<Try> t2; for (size_t i : ord) t2.push_back(tries[i]); tries.swap(t2); }
         bool moved_one = false;
         for (auto &t : tries) {
-            if (trials >= I.sc.opt.move_trials) break;
+            if (trials >= max_trials) break;
             // legal: the moved courtyard inside the board, off every other courtyard, hole and keepout
             std::vector<V> cy = courtyard(cur, t.ref); for (auto &q : cy) q = q + t.dv;
             bool ok = true;
@@ -2415,6 +2511,7 @@ Plan Planner::plan_fixed() {
                 b.rvias[b.vcell(q)].push_back({q, net});
             }
         }
+        for (auto &nm : I.front_auto) { auto it = I.bd.net_id.find(nm); if (it != I.bd.net_id.end()) I.base->front_auto.insert(it->second); }
         I.base->prepare(I.sc.marked);
         if (I.sc.opt.ground_matched) {   // ground pads take their matched sites (a standard via and a stub) before the signals
             EgressReport er = compute_egress(I.bd, I.sc, I.K, *I.grid);
@@ -2436,6 +2533,11 @@ Plan Planner::plan_fixed() {
         // a fine-pitch part is boxed in by their stubs and hops if it waits until after them; G474 U3.2, C3.2)
         if (I.use_field && I.sc.opt.ground_first) I.base->reserve_ground();
         I.prep_secs = now() - t0;
+    }
+    {   // the hubs' centres (this plan's: a drag moves them)
+        I.base->hub_centres.clear();
+        if (I.use_field) { FieldSpec fs = place_field(I.field, I.f_at, I.f_rot, I.f_scale); for (auto &sh : fs.shapes) if (sh.type == "hub") I.base->hub_centres.push_back(sh.at); }
+        else if (I.ch.kind == Chart::HUB) I.base->hub_centres.push_back(I.ch.to_board(I.ch.hub));
     }
     // egress, before any lane: every pad that needs a via matched to the grid's via sites
     bool warm_now = I.warm && !I.last_hints.empty();
@@ -2503,6 +2605,10 @@ Plan Planner::plan_fixed() {
         f.plan_all();
     };
     std::unique_ptr<Field> best; std::vector<int> first;
+    // a wall-clock budget (a cold plan's): a stage that would start after it is skipped and named
+    auto over = [&]() { return I.sc.opt.budget_s > 0 && !(I.warm && !I.last_hints.empty()) && now() - t0 > I.sc.opt.budget_s; };
+    int all_conn = 0; for (int n : I.bd.signal) all_conn += std::max(0, (int)I.bd.byn[n].size() - 1);
+    auto say = [&](const char *stage) { if (I.progress) I.progress(stage, best ? best->done + best->joined : 0, all_conn); };
     int stale = 0;          // rounds since the best last improved
     std::unordered_map<long long, double> history;   // negotiated congestion: cell -> extra cost (grows each failing round)
     std::set<int> gfirst;   // a field: ground pads that found no via in some round (their vias kept first after)
@@ -2512,8 +2618,9 @@ Plan Planner::plan_fixed() {
     bool warm = I.warm && !I.last_hints.empty();
     bool incr = I.sc.opt.incremental > 0;
     std::vector<int> ifirst;   // incremental: every net that has failed, in the order it first failed
-    int nrounds = I.use_field && I.sc.opt.field_rounds > 0 ? I.sc.opt.field_rounds : I.sc.opt.rounds;
-    if (I.sc.opt.history > 0 && !I.use_field) nrounds = std::max(nrounds, I.sc.opt.history_rounds);   // (a chart's; rounds stop as soon as nothing fails)
+    // rounds: few, the maze lands what they leave (a chart's: chart_rounds; 0 keeps the old rule, opt.rounds raised to history_rounds)
+    int nrounds = I.use_field && I.sc.opt.field_rounds > 0 ? I.sc.opt.field_rounds : I.sc.opt.chart_rounds > 0 ? I.sc.opt.chart_rounds : I.sc.opt.rounds;
+    if (I.sc.opt.history > 0 && !I.use_field && I.sc.opt.chart_rounds <= 0) nrounds = std::max(nrounds, I.sc.opt.history_rounds);
     if (warm && I.sc.opt.drag_rounds > 0) nrounds = std::min(nrounds, I.sc.opt.drag_rounds);   // a re-plan while dragging
     // the room a failed net needed (its holders' copper near its pads), priced up for the plans after
     auto grow_hist = [&](Field &g, int fn) {
@@ -2548,7 +2655,7 @@ Plan Planner::plan_fixed() {
             if (warm) { f->hints = &I.last_hints; f->hint_bonus = I.sc.opt.steady; }
             else if (I.use_field && r > 0) { f->hints = &round_hints; f->hint_bonus = 0; }
             if (!history.empty()) f->hist = &history;
-            f->quick_rounds = r > 0 && I.sc.opt.quick_retries;
+            f->quick_rounds = (r > 0 && I.sc.opt.quick_retries) || I.sc.opt.quick_first;
             if (!warm) keep_escapes(*f, first);
             run(*f, first); f->rounds = r + 1;
             if (!warm) learn_escapes(*f);
@@ -2564,8 +2671,10 @@ Plan Planner::plan_fixed() {
         stale = better ? 0 : stale + 1;
         if (better) best = std::move(f);
         if (I.use_field && I.sc.opt.round_patience > 0 && stale >= I.sc.opt.round_patience) break;   // (rounds that gain nothing: stop, by count)
+        say("rounds");
         if (!fail && !(incr && !best->nodot.empty())) break;
         if (incr && best->failed.empty() && best->nodot.empty()) break;
+        if (over()) { out.skipped.push_back("rounds after " + std::to_string(r + 1)); break; }
         first = nf;
         if (I.sc.opt.history > 0 && !I.use_field && !best->failed.empty()) for (auto &x : best->failed) grow_hist(*best, x.first);   // (a chart's: on a field it costs more than it gains)
     }
@@ -2588,7 +2697,7 @@ Plan Planner::plan_fixed() {
     auto maze_stage = [&]() {
     if (I.sc.opt.maze_last && !warm && !best->failed.empty()) {
         const double res = I.sc.opt.maze_res, grow = I.sc.opt.maze_grow; const long bud = I.sc.opt.maze_budget;
-        int calls = I.sc.opt.maze_calls;   // (the whole stage's budget of maze searches, by count)
+        int calls = std::max(I.sc.opt.maze_calls, 8 * (int)best->failed.size());   // (a budget by count, more on a board with more nets left)   // (the whole stage's budget of maze searches, by count)
         auto mz = [&](Field &g, int n, double soft = 0, std::set<int> *cr = nullptr) { if (calls <= 0) return false; --calls; return g.maze_route(n, res, grow, bud, soft, cr); };
         auto laid = [&](Field &g, int n) { int nt = (int)g.terms[n].size(); g.done += nt - 1; g.got_by[n] = nt - 1; };
         // a net routed by the maze on g (its own copper taken up first); with depth left, across other nets' copper
@@ -2631,17 +2740,29 @@ Plan Planner::plan_fixed() {
         };
         std::vector<int> fails; for (auto &x : best->failed) fails.push_back(x.first);
         for (int fnet : fails) {
-            if ((best->pins.count(fnet) && !I.sc.opt.maze_bands) || best->marked.count(fnet) || (I.bd.is_rail[fnet] && !I.sc.opt.maze_rails)) continue;
+            if ((best->pins.count(fnet) && !I.sc.opt.maze_bands) || best->marked.count(fnet) || (I.bd.is_rail[fnet] && !I.sc.opt.maze_rails) || best->clr_blocked.count(fnet)) continue;
             bool still = false; for (auto &x : best->failed) if (x.first == fnet) still = true;
             if (!still) continue;
             std::unique_ptr<Field> g(new Field(*best));
             bool ok = route(g, fnet, I.sc.opt.maze_depth, {});
+            if (!ok && I.bd.is_rail[fnet] && I.sc.opt.neck_rails) {
+                // a rail with no way at its width: laid narrower by the maze, then widened back wherever it fits (the
+                // rest a neck, reported); never left out for being wide
+                double w0 = g->wid(fnet);
+                for (double fr : {0.7, 0.5, 0.35}) {
+                    double wn = std::max(I.K.W, w0 * fr); if (wn >= w0 - 1e-9) continue;
+                    std::unique_ptr<Field> h(new Field(*best)); h->width_override[fnet] = wn;
+                    bool okn = route(h, fnet, I.sc.opt.maze_depth, {}); h->width_override.erase(fnet);   // (crossing others too, as any net)
+                    if (!okn) { if (wn <= I.K.W + 1e-9) break; continue; }
+                    h->widen_back(fnet, w0, wn); g = std::move(h); ok = true; break;
+                }
+            }
             if (getenv("FIELD_ROUNDS")) fprintf(stderr, "maze %s: %s\n", I.bd.net_names[fnet].c_str(), ok ? "routed" : "no way");
             if (ok && g->done + g->joined > best->done + best->joined) { g->retried = "maze"; best = std::move(g); ++mazed; }
             if (getenv("FIELD_ROUNDS")) fprintf(stderr, "maze searches left %d\n", calls);
         }
         // a second pass for the nets still left out (their own budget of searches)
-        calls = I.sc.opt.maze_order_calls;
+        calls = std::max(I.sc.opt.maze_order_calls, 8 * (int)best->failed.size());
         std::vector<int> fails2; for (auto &x : best->failed) fails2.push_back(x.first);
         for (int fnet : fails2) {
             if (best->pins.count(fnet) || best->marked.count(fnet) || (I.bd.is_rail[fnet] && !I.sc.opt.maze_rails)) continue;
@@ -2676,15 +2797,18 @@ Plan Planner::plan_fixed() {
     }
     };
     double t_mf0 = now();
-    if (I.sc.opt.maze_first) maze_stage();   // the maze before negotiation: it lands most nets the lanes cannot, in a fraction of the time
+    if (I.sc.opt.maze_first && !best->failed.empty()) { if (over()) out.skipped.push_back("maze"); else { say("maze"); maze_stage(); say("maze"); } }   // the maze before negotiation: it lands most nets the lanes cannot, in a fraction of the time
     double t_mf1 = now();
-    int negotiated = 0, tries_left = warm ? I.sc.opt.drag_negotiate_tries : I.sc.opt.negotiate_tries;   // (a budget of group re-plans, by count; a drag's step its own)
-    for (int pass = 0; I.sc.opt.negotiate > 0 && pass < 3 && !best->failed.empty(); ++pass) {
+    // (fewer on a bigger board: each try re-plans a group, which costs more there; a count)
+    int negotiated = 0, tries_left = warm ? I.sc.opt.drag_negotiate_tries : std::max(std::min(2, I.sc.opt.negotiate_tries), std::min(I.sc.opt.negotiate_tries, I.sc.opt.negotiate_tries * 200 / std::max(1, I.bd.nconn)));   // (a budget of group re-plans, by count; a drag's step its own)
+    if (!best->failed.empty() && I.sc.opt.negotiate > 0 && over()) out.skipped.push_back("negotiation");
+    for (int pass = 0; I.sc.opt.negotiate > 0 && pass < 3 && !best->failed.empty() && !over(); ++pass) {
+        say("negotiation");
         bool any = false;
         std::vector<int> fails; for (auto &x : best->failed) fails.push_back(x.first);
         for (int fnet : fails) {
             bool still = false; for (auto &x : best->failed) if (x.first == fnet) still = true;
-            if (!still || best->pins.count(fnet)) continue;
+            if (!still || best->pins.count(fnet) || best->clr_blocked.count(fnet)) continue;
             bool won = false;
             for (int mode = 0; mode < (warm ? 1 : 2) && !won; ++mode)   // the holders by copper in its box, then (cold) those round its pads
             for (int k : {I.sc.opt.negotiate, 2 * I.sc.opt.negotiate}) {
@@ -2787,7 +2911,7 @@ Plan Planner::plan_fixed() {
     // a rail too wide for its lanes or hops: say so, and what width would fit (the rail planned alone on the board as
     // it is, narrower and narrower; nothing kept.  A cold plan's: a drag's step says nothing new here and it cost 0.5 s)
     for (auto &x : best->failed) {
-        int n = x.first; if (!I.bd.is_rail[n] || warm) continue;
+        int n = x.first; if (!I.bd.is_rail[n] || warm || !I.sc.opt.wide_search) continue;
         double w0 = I.bd.rail_w[n]; std::string fit;
         for (double w : {w0 * 0.8, w0 * 0.6, w0 * 0.4, w0 * 0.3, w0 * 0.2, I.K.W * 2, I.K.W * 1.5, I.K.W}) {
             if (w >= w0 || w < I.K.W - 1e-9) continue;
@@ -2804,7 +2928,39 @@ Plan Planner::plan_fixed() {
     if (negotiated) best->retried += (best->retried.empty() ? "" : "; ") + std::string("negotiated ") + std::to_string(negotiated);
     double t2 = now();
     out.timing.push_back({"plan", t2 - t1});
-    if (!best->nodot.empty() && !incr && !(I.use_field && I.sc.opt.ground_learned)) {   // a ground pad found no place for its via: plan again with every ground dot kept free first
+    if (I.sc.opt.maze_last && !best->nodot.empty() && I.sc.opt.ground_maze_first) {   // a ground pad with no via: the maze first (milliseconds), the re-plan only if that fails
+        std::vector<std::tuple<int, int>> still;
+        for (auto &[n, pi] : best->nodot) if (!best->maze_ground(n, pi, I.sc.opt.maze_res, I.sc.opt.maze_ground_reach, 400000)) still.push_back({n, pi});
+        best->nodot = still;
+        // still none: the signal copper crowding the pad taken up, the pad's via placed, those nets planned again
+        // (the planner, then the maze); kept when no join is lost
+        std::vector<std::tuple<int, int>> left2;
+        for (auto &[n, pi] : best->nodot) {
+            const Pad &pd = I.bd.pads[pi]; std::set<int> near;
+            double R = std::max(pd.w, pd.h) / 2 + 1.0;
+            for (auto &t : best->tracks) if (t.stage == 1 && I.bd.is_signal[t.net] && !best->pins.count(t.net) && !best->marked.count(t.net) && d_pt_prim(pd.c(), t.path.p.empty() ? Prim::line(pd.c(), pd.c()) : t.path.p[0]) < 1e9) {
+                for (auto &q : t.path.p) if (d_pt_prim(pd.c(), q) < R) { near.insert(t.net); break; } }
+            for (auto &v : best->vias) if (v.stage == 1 && I.bd.is_signal[v.net] && !best->pins.count(v.net) && dist(v.p, pd.c()) < R) near.insert(v.net);
+            bool fixed = false;
+            if (!near.empty() && near.size() <= 4) {
+                std::unique_ptr<Field> g(new Field(*best)); int before = g->done + g->joined;
+                g->rip(near, false);
+                std::vector<std::tuple<int, int>> nd2; for (auto &x : g->nodot) if (std::get<1>(x) != pi) nd2.push_back(x); g->nodot = nd2;
+                bool dotted = g->seat_plane_via(n, pd.c()) || g->maze_ground(n, pi, I.sc.opt.maze_res, I.sc.opt.maze_ground_reach, 400000);
+                if (dotted) {
+                    std::vector<int> order(near.begin(), near.end()); g->plan_list(order);
+                    std::vector<int> lost; for (auto &x : g->failed) if (near.count(x.first)) lost.push_back(x.first);
+                    for (int m : lost) { std::unique_ptr<Field> h(new Field(*g)); h->rip({m}, false);
+                        if (h->maze_route(m, I.sc.opt.maze_res, I.sc.opt.maze_grow, I.sc.opt.maze_budget)) { int t2 = (int)h->terms[m].size(); h->done += t2 - 1; h->got_by[m] = t2 - 1; g = std::move(h); } }
+                    if (g->done + g->joined >= before) { best = std::move(g); fixed = true; }
+                }
+            }
+            if (!fixed) left2.push_back({n, pi});
+        }
+        best->nodot = left2;
+    }
+    if (!best->nodot.empty() && over()) out.skipped.push_back("ground re-plan");
+    if (!best->nodot.empty() && !incr && !(I.use_field && I.sc.opt.ground_learned) && !over()) {   // a ground pad found no place for its via: plan again with every ground dot kept free first
         if (!I.base_reserve) { I.base_reserve.reset(new Field(*I.base)); I.base_reserve->reserve_ground(); }
         std::unique_ptr<Field> f(new Field(*I.base_reserve)); run(*f, best->first); f->rounds = best->rounds + 1; f->retried = "ground dots reserved";
         if (f->done + f->joined >= best->done + best->joined && f->nodot.size() < best->nodot.size()) best = std::move(f);
@@ -2816,6 +2972,7 @@ Plan Planner::plan_fixed() {
         if (f->done + f->joined >= best->done + best->joined && f->nodot.size() < best->nodot.size()) best = std::move(f);
         out.timing.push_back({"ground retry", now() - t2});
     }
+    if (!warm && !best->failed.empty() && !over()) { double tm = now(); say("maze"); maze_stage(); out.timing.push_back({"maze after", now() - tm}); }   // (the ground retry's plan: its nets left out mazed too)
     if (I.sc.opt.maze_last && !best->nodot.empty()) {   // a ground pad still with no via: the maze finds the nearest place one fits
         std::vector<std::tuple<int, int>> still;
         for (auto &[n, pi] : best->nodot) if (!best->maze_ground(n, pi, I.sc.opt.maze_res, I.sc.opt.maze_ground_reach, 400000)) still.push_back({n, pi});
@@ -2848,8 +3005,13 @@ Plan Planner::plan_fixed() {
         if (f.marked.count(n)) { np.marked = true; np.marked_ok = f.marked_ok.count(n) && f.marked_ok.at(n); }
     }
     for (auto &w : out.wide) { Problem p; p.kind = "rail too wide"; p.what = w; out.problems.push_back(p); }
+    for (auto &[n, w0, wn, len] : f.necks) {   // a rail landed only by necking down where its width did not fit
+        NeckOut nk; nk.net = I.bd.net_names[n]; nk.width = w0; nk.neck = wn; nk.length = len; out.necks.push_back(nk);
+        Problem p; p.kind = "neck"; char b[240]; snprintf(b, sizeof b, "%s (%.2f mm) necks to %.2f mm for %.1f mm where its width does not fit", nk.net.c_str(), w0, wn, len); p.what = b; out.problems.push_back(p);
+    }
     for (auto &[n, miss] : f.failed) {
         LeftOut lo; lo.net = I.bd.net_names[n]; lo.missing = miss; lo.reason = "no spine reaches every terminal";
+        { auto cb = f.clr_blocked.find(n); if (cb != f.clr_blocked.end()) lo.reason = cb->second; }
         for (auto &w : out.wide) if (w.rfind(lo.net + " (", 0) == 0) lo.reason = w;
         out.left_out.push_back(lo);
     }

@@ -160,6 +160,7 @@ std::string sceneKey( const fp::Scene& aS )
         h.s( n.name );
         h.i( n.cls );
         h.d( n.width );
+        h.d( n.clearance );
     }
 
     for( const fp::PadIn& p : aS.pads )
@@ -172,6 +173,7 @@ std::string sceneKey( const fp::Scene& aS )
             h.d( x );
 
         h.i( p.tht );
+        h.i( p.back );
         h.i( p.kind );
         h.v( p.a );
         h.v( p.b );
@@ -215,6 +217,8 @@ std::string sceneKey( const fp::Scene& aS )
         h.s( pt.ref );
         h.i( pt.fixed );
         h.d( pt.max_move );
+        h.i( pt.back );
+        h.i( pt.keep_clear );
 
         for( const fp::V& q : pt.courtyard )
             h.v( q );
@@ -223,6 +227,8 @@ std::string sceneKey( const fp::Scene& aS )
     const fp::Options& o = aS.opt;
 
     h.i( o.moves );
+    h.i( o.keep_back_clear );
+    h.d( o.budget_s );
 
     for( double x : { o.front_join, o.radius, o.fan_radius, o.fan_slope, o.tail_bias, o.via_cost } )
         h.d( x );
@@ -1818,7 +1824,14 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
 
             const bool tht = pad->GetAttribute() == PAD_ATTRIB::PTH;
 
-            if( !tht && !pad->IsOnLayer( L[FIELD_FRONT] ) )
+            // A surface pad on the back (B.Cu, the field's lane or hop layer): a terminal there
+            // (the core finds its back layer by the name B.Cu)
+            const bool back = !tht && pad->GetAttribute() != PAD_ATTRIB::NPTH
+                              && !pad->IsOnLayer( L[FIELD_FRONT] ) && pad->IsOnLayer( B_Cu )
+                              && ( L[FIELD_LANE] == B_Cu || L[FIELD_HOP] == B_Cu )
+                              && aBoard->GetLayerName( B_Cu ) == wxS( "B.Cu" );
+
+            if( !tht && !back && !pad->IsOnLayer( L[FIELD_FRONT] ) )
             {
                 for( int role : { FIELD_LANE, FIELD_HOP } )
                 {
@@ -1846,7 +1859,12 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
 
             fp::PadIn q = padIn( pad, tht ? ( pad->IsOnLayer( L[FIELD_FRONT] ) ? L[FIELD_FRONT]
                                                                                : F_Cu )
-                                          : L[FIELD_FRONT], foot );
+                                          : back ? B_Cu : L[FIELD_FRONT], foot );
+            q.back = back;
+
+            if( back )
+                aOut.m_backTerminals++;
+
             // Its own clearance (else its footprint's), kept when larger than the rule (below)
             std::optional<int> own = pad->GetLocalClearance();
 
@@ -1876,6 +1894,13 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
                                                   aBoard->GetLayerName( L[FIELD_FRONT] ) ) );
     }
 
+    if( aOut.m_backTerminals )
+    {
+        aOut.m_notes.push_back( wxString::Format( _( "%d surface pads on B.Cu are routed there "
+                                                     "(the back layer's copper reaches them)" ),
+                                                  aOut.m_backTerminals ) );
+    }
+
     // The nets: signals by name, rails as first met, ground
     const BOARD_DESIGN_SETTINGS& bds = aBoard->GetDesignSettings();
     std::shared_ptr<NETCLASS>    dflt = bds.m_NetSettings ? bds.m_NetSettings->GetDefaultNetclass()
@@ -1887,6 +1912,7 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
     const std::vector<wxString> classNames = words( st.m_markedClasses );
     std::vector<std::pair<wxString, double>> rails;
     int                                      clearance = std::max( bds.m_MinClearance, 0 );
+    std::map<wxString, double>               netClearance;   // mm, per net from its class
 
     if( dflt && dflt->HasClearance() )
         clearance = std::max( clearance, dflt->GetClearance() );
@@ -1903,8 +1929,10 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
         const NETINFO_ITEM* net = aBoard->FindNet( name );
         const NETCLASS*     nc = net ? net->GetNetClass() : nullptr;
 
-        if( nc && nc->HasClearance() )
-            clearance = std::max( clearance, nc->GetClearance() );
+        // Its class's clearance, its own (two nets keep the larger of theirs): only those wider
+        // than the rule are passed (settled below, once the rule is known)
+        if( nc && nc->HasClearance() && nc->GetClearance() > 0 )
+            netClearance[name] = mm( nc->GetClearance() );
 
         bool marked = false;
 
@@ -2051,9 +2079,32 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
             r.hole_clearance = std::max( r.hole_clearance, mm( worst.GetValue().Min() ) );
     }
 
-    // A pad's own clearance only when it asks more than the rule
+    // Each net's class clearance, when larger than the rule (the planner keeps the larger of two
+    // nets' clearances between their copper)
+    std::set<std::string> listed;
+
+    for( fp::NetIn& n : sc.nets )
+    {
+        auto it = netClearance.find( wxString::FromUTF8( n.name ) );
+
+        n.clearance = it != netClearance.end() && it->second > r.clearance + 1e-9 ? it->second
+                                                                                  : 0.0;
+        listed.insert( n.name );
+    }
+
+    // A pad's own clearance only when it asks more than the rule.  A pad whose net is not one
+    // the planner routes (a single pad) keeps its class's clearance as its own.
     for( fp::PadIn& q : sc.pads )
     {
+        if( !q.net.empty() && !listed.count( q.net ) )
+        {
+            const NETINFO_ITEM* net = aBoard->FindNet( wxString::FromUTF8( q.net ) );
+            const NETCLASS*     nc = net ? net->GetNetClass() : nullptr;
+
+            if( nc && nc->HasClearance() )
+                q.clearance = std::max( q.clearance, mm( nc->GetClearance() ) );
+        }
+
         if( q.clearance <= r.clearance + 1e-9 )
             q.clearance = 0;
     }
@@ -2195,6 +2246,10 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
         if( fixed )
             part.fixed = 1;
 
+        // A part on the back: its body is kept clear on the back layer when asked
+        // (Options::keep_back_clear)
+        part.back = foot->IsFlipped();
+
         sc.parts.push_back( part );
     }
 
@@ -2202,6 +2257,8 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
     sc.opt.radius = std::max( 0.05, st.m_minRadius );
     sc.opt.rounds = std::max( 1, st.m_rounds );
     sc.opt.moves = st.m_moveParts;
+    sc.opt.budget_s = std::max( 0.0, st.m_budget );
+    sc.opt.keep_back_clear = st.m_keepBackClear;
 
     aOut.m_key = sceneKey( sc );
 
@@ -2841,6 +2898,20 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
         }
 
         m.m_problems.push_back( q );
+    }
+
+    // Rails necked, stages skipped, the rails and their widths
+    for( const fp::NeckOut& nk : aPlan.necks )
+        m.m_necks.push_back( { wxString::FromUTF8( nk.net ), nk.width, nk.neck, nk.length } );
+
+    for( const std::string& s : aPlan.skipped )
+        m.m_skipped.push_back( wxString::FromUTF8( s ) );
+
+    for( const fp::NetIn& n : aScene.m_scene.nets )
+    {
+        if( n.cls == fp::NetIn::RAIL )
+            m.m_rails.emplace_back( wxString::FromUTF8( n.name ),
+                                    n.width > 0 ? n.width : aScene.m_scene.rules.track );
     }
 
     // The planes: the ground first, then the power plane

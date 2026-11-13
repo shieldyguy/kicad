@@ -394,8 +394,9 @@ void FIELD_PANEL::build()
                                                      "track width plus clearance" ) },
         { &FIELD_SETTINGS::m_track, _( "Track" ), _( "Signal track width; 0 is the Default net "
                                                      "class's" ) },
-        { &FIELD_SETTINGS::m_clearance, _( "Clearance" ), _( "0 is the largest clearance of "
-                                                             "the nets routed" ) },
+        { &FIELD_SETTINGS::m_clearance, _( "Clearance" ), _( "0 is the Default net class's; "
+                                                             "a class with a larger clearance "
+                                                             "keeps its own for its nets" ) },
         { &FIELD_SETTINGS::m_via, _( "Via" ), _( "Via diameter; 0 is the Default net "
                                                  "class's" ) },
         { &FIELD_SETTINGS::m_drill, _( "Drill" ), _( "Via drill; 0 is the Default net "
@@ -498,6 +499,21 @@ void FIELD_PANEL::build()
                                 "one undo puts both back.  The pane lists each move and why." ) );
     m_moveParts->Bind( wxEVT_CHECKBOX, [this]( wxCommandEvent& ) { changed(); } );
     col->Add( m_moveParts, 0, wxLEFT | wxRIGHT | wxTOP, gap * 2 );
+
+    m_keepBackClear = new wxCheckBox( m_scroll, wxID_ANY, _( "Keep back parts clear" ) );
+    m_keepBackClear->SetToolTip( _( "Parts on the back: no other net's copper on the back layer "
+                                    "under their courtyards, and no via there.  Costly on a "
+                                    "board with many back parts; off by default." ) );
+    m_keepBackClear->Bind( wxEVT_CHECKBOX, [this]( wxCommandEvent& ) { changed(); } );
+    col->Add( m_keepBackClear, 0, wxLEFT | wxRIGHT | wxTOP, gap * 2 );
+
+    // Planning
+    heading( _( "Planning" ) );
+
+    m_budget = textRow( _( "Budget (seconds; 0: none):" ),
+                        _( "A full plan stops at this many seconds with the best plan so far; "
+                           "the stages it did not run are listed.  60 by default." ),
+                        wxTE_PROCESS_ENTER );
 
     m_scroll->SetSizer( col );
     m_scroll->FitInside();
@@ -760,6 +776,8 @@ void FIELD_PANEL::ShowSettings( const FIELD_SETTINGS& aSettings, const BOARD* aB
     m_markedNets->ChangeValue( aSettings.m_markedNets );
     m_markedClasses->ChangeValue( aSettings.m_markedClasses );
     m_moveParts->SetValue( aSettings.m_moveParts );
+    m_keepBackClear->SetValue( aSettings.m_keepBackClear );
+    m_budget->ChangeValue( wxString::Format( wxS( "%g" ), aSettings.m_budget ) );
 
     wxString rails;
 
@@ -794,6 +812,12 @@ FIELD_SETTINGS FIELD_PANEL::ReadSettings( const FIELD_SETTINGS& aBase ) const
     st.m_markedNets = m_markedNets->GetValue();
     st.m_markedClasses = m_markedClasses->GetValue();
     st.m_moveParts = m_moveParts->GetValue();
+    st.m_keepBackClear = m_keepBackClear->GetValue();
+
+    double budget = 0.0;
+
+    if( m_budget->GetValue().Trim().Trim( false ).ToCDouble( &budget ) && budget >= 0.0 )
+        st.m_budget = budget;
     st.m_stack = m_stack->GetSelection() == 1   ? wxString( FIELD_STACK_LANES )
                  : m_stack->GetSelection() == 2 ? wxString( FIELD_STACK_POWER )
                                                 : wxString();
@@ -899,6 +923,42 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
             text += wxString::Format( _( "Self-check: %d planned connections not counted (their "
                                          "copper does not join)\n" ),
                                       aMeters->m_copperUnjoined );
+        }
+
+        // The rails at their widths, those laid narrower somewhere, the stages not run
+        if( !aMeters->m_rails.empty() )
+        {
+            wxString rails;
+
+            for( const auto& [net, width] : aMeters->m_rails )
+            {
+                rails += ( rails.IsEmpty() ? wxString() : wxString( wxS( ", " ) ) ) + net
+                         + wxS( " " )
+                         + m_frame->StringFromValue( pcbIUScale.mmToIU( width ), true );
+            }
+
+            text += wxString::Format( _( "Rails: %s\n" ), rails );
+        }
+
+        for( const FIELD_METERS::NECK& nk : aMeters->m_necks )
+        {
+            text += wxString::Format( _( "%s necks from %s to %s for %s\n" ), nk.m_net,
+                                      m_frame->StringFromValue( pcbIUScale.mmToIU( nk.m_width ),
+                                                                true ),
+                                      m_frame->StringFromValue( pcbIUScale.mmToIU( nk.m_neck ),
+                                                                true ),
+                                      m_frame->StringFromValue( pcbIUScale.mmToIU( nk.m_length ),
+                                                                true ) );
+        }
+
+        if( !aMeters->m_skipped.empty() )
+        {
+            wxString skipped;
+
+            for( const wxString& stage : aMeters->m_skipped )
+                skipped += ( skipped.IsEmpty() ? wxString() : wxString( wxS( "; " ) ) ) + stage;
+
+            text += wxString::Format( _( "Not run: %s\n" ), skipped );
         }
 
         // Parts the plan moves (Route moves them with the copper; one undo puts them back)

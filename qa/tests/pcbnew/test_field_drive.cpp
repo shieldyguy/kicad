@@ -59,7 +59,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <functional>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -71,6 +74,8 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 namespace
 {
@@ -262,6 +267,8 @@ private:
             else if( key == "marked_classes" ) st.m_markedClasses = wxString::FromUTF8( value.get<std::string>() );
             else if( key == "rounds" ) st.m_rounds = value.get<int>();
             else if( key == "move_parts" ) st.m_moveParts = value.get<bool>();
+            else if( key == "budget_s" ) st.m_budget = value.get<double>();
+            else if( key == "keep_back_clear" ) st.m_keepBackClear = value.get<bool>();
             else if( key == "stack" ) st.m_stack = wxString::FromUTF8( value.get<std::string>() );
             else if( key == "power_net" ) st.m_powerNet = wxString::FromUTF8( value.get<std::string>() );
             else if( key == "rail_widths" )
@@ -530,6 +537,18 @@ private:
                 return fail( "no footprint " + arg.at( 0 ).get<std::string>() );
 
             foot->Move( fromMm( arg.at( 1 ).get<double>(), arg.at( 2 ).get<double>() ) );
+            m_board->BuildConnectivity();
+            r["fields_checked"] = checkFields();
+        }
+        else if( key == "flip_footprint" )
+        {
+            // ["R2"]: to the other side, about its own position (left-right)
+            FOOTPRINT* foot = m_board->FindFootprintByReference( wxString::FromUTF8( arg.at( 0 ).get<std::string>() ) );
+
+            if( !foot )
+                return fail( "no footprint " + arg.at( 0 ).get<std::string>() );
+
+            foot->Flip( foot->GetPosition(), FLIP_DIRECTION::LEFT_RIGHT );
             m_board->BuildConnectivity();
             r["fields_checked"] = checkFields();
         }
@@ -2396,7 +2415,7 @@ static const VECTOR2D DOCK_R1( 16, 13.3001 );
 
 /**
  * The router may move a part (core 1be314e): on Dock Mini a hub on U1 and a stroke down its west
- * side leave MCU_SWCLK out with every part where it is; the planner moves R1 0.5 mm down and
+ * side leave MCU_USB_DM out with every part where it is; the planner moves R1 0.5 mm down and
  * lands it.  The report says so in words, R1 is there on the board, nothing is left out, and
  * KiCad's DRC (courtyard overlaps as errors, the zones refilled) finds nothing, with every
  * ground pad on the plane.  Routed again from the moved board nothing moves (no drift).
@@ -2422,7 +2441,7 @@ BOOST_AUTO_TEST_CASE( MovesAPart )
     BOOST_CHECK_SMALL( mv["dy"].get<double>() - 0.5, 1e-9 );
     BOOST_CHECK_SMALL( mv["dx"].get<double>(), 1e-9 );
     BOOST_CHECK_SMALL( mv["rotate"].get<double>(), 1e-9 );
-    BOOST_CHECK_EQUAL( mv["words"].get<std::string>(), "R1 moved 0.5 mm down: lands MCU_SWCLK" );
+    BOOST_CHECK_EQUAL( mv["words"].get<std::string>(), "R1 moved 0.5 mm down: lands MCU_USB_DM" );
 
     // Nothing left out, all of it on the board as KiCad counts it, DRC clean
     BOOST_CHECK( routed["left_out"].empty() );
@@ -2463,7 +2482,7 @@ BOOST_AUTO_TEST_CASE( MovesAPart )
 }
 
 
-/// The same with Move parts off: R1 stays, MCU_SWCLK is left out (and says why), DRC clean.
+/// The same with Move parts off: R1 stays, MCU_USB_DM is left out (and says why), DRC clean.
 BOOST_AUTO_TEST_CASE( MovePartsOff )
 {
     FIELD_DRIVE drive;
@@ -2475,7 +2494,7 @@ BOOST_AUTO_TEST_CASE( MovePartsOff )
     BOOST_REQUIRE( routed["ok"].get<bool>() );
     BOOST_CHECK( routed["moves"].empty() );
     BOOST_REQUIRE_EQUAL( routed["left_out"].size(), 1 );
-    BOOST_CHECK_EQUAL( routed["left_out"][0]["net"].get<std::string>(), "MCU_SWCLK" );
+    BOOST_CHECK_EQUAL( routed["left_out"][0]["net"].get<std::string>(), "MCU_USB_DM" );
     BOOST_CHECK_EQUAL( drc["errors"].get<int>(), 0 );
     BOOST_CHECK_EQUAL( drc["unconnected"].value( "ground", 0 ), 0 );
     BOOST_CHECK( !drive.Field()->Def().m_settings.m_moveParts );
@@ -2521,7 +2540,7 @@ BOOST_AUTO_TEST_CASE( CliMoveParts )
     BOOST_REQUIRE_EQUAL( moved["moves"].size(), 1 );
     BOOST_CHECK_EQUAL( moved["moves"][0]["ref"].get<std::string>(), "R1" );
     BOOST_CHECK_EQUAL( moved["moves"][0]["words"].get<std::string>(),
-                       "R1 moved 0.5 mm down: lands MCU_SWCLK" );
+                       "R1 moved 0.5 mm down: lands MCU_USB_DM" );
     BOOST_CHECK_EQUAL( moved["summary"]["moves"].get<int>(), 1 );
     BOOST_CHECK_EQUAL( moved["summary"]["left_out"].get<int>(), 0 );
     BOOST_CHECK_EQUAL( moved["summary"]["drc_errors"].get<int>(), 0 );
@@ -2784,6 +2803,400 @@ BOOST_AUTO_TEST_CASE( CliPowerPlane )
 
     // A stack that is not one
     BOOST_CHECK_EQUAL( run( "bad", "sideways", "" ), CLI::EXIT_CODES::ERR_ARGS );
+}
+
+
+/// The small board copied into aDir with its project, aEdit applied to the project's JSON; the
+/// board's path there.
+static fs::path fieldTestCopy( const fs::path& aDir, const std::function<void( json& )>& aEdit )
+{
+    fs::create_directories( aDir );
+    fs::copy_file( dataDir() / "field_test.kicad_pcb", aDir / "field_test.kicad_pcb",
+                   fs::copy_options::overwrite_existing );
+
+    json pro = json::parse( fileText( dataDir() / "field_test.kicad_pro" ) );
+    aEdit( pro );
+    std::ofstream( aDir / "field_test.kicad_pro" ) << pro.dump( 2 ) << "\n";
+    return aDir / "field_test.kicad_pcb";
+}
+
+
+/// A drive job written to aDir/aName and run there.
+static void runDrive( FIELD_DRIVE& aDrive, const fs::path& aDir, const char* aName,
+                      const json& aJob )
+{
+    fs::create_directories( aDir );
+    std::ofstream( aDir / aName ) << aJob.dump( 1 ) << "\n";
+    BOOST_REQUIRE( aDrive.Run( aDir / aName, aDir / "out" ) );
+}
+
+
+/**
+ * A net class with a clearance larger than the rule reaches the scene as that net's own
+ * clearance (the rule stays the Default class's: the class no longer widens every net), the
+ * report lists it, and the routed board keeps it: KiCad's DRC (which applies the class) finds no
+ * clearance error, and the net is not left out.
+ */
+BOOST_AUTO_TEST_CASE( NetClassClearance )
+{
+    const fs::path dir = tempOut( "net_clearance" );
+    const fs::path board = fieldTestCopy( dir,
+            []( json& aPro )
+            {
+                json wide = aPro["net_settings"]["classes"][0];
+                wide["name"] = "Wide";
+                wide["clearance"] = 0.5;
+                wide["priority"] = 0;
+                aPro["net_settings"]["classes"].push_back( wide );
+                aPro["net_settings"]["netclass_patterns"].push_back(
+                        { { "netclass", "Wide" }, { "pattern", "T2" } } );
+            } );
+
+    // The scene
+    {
+        SETTINGS_MANAGER mgr;
+        mgr.LoadProject( wxString::FromUTF8( ( dir / "field_test.kicad_pro" ).string() ) );
+
+        std::unique_ptr<BOARD> brd = KI_TEST::ReadBoardFromFileOrStream( board.string() );
+        BOOST_REQUIRE( brd );
+        brd->SetProject( &mgr.Prj() );
+        brd->BuildListOfNets();
+        brd->SynchronizeNetsAndNetClasses( false );
+
+        FIELD_DEF   def;
+        FIELD_SCENE scene;
+        FIELD_EDITOR ed( def );
+
+        ed.DropHub( brd->FindFootprintByReference( wxS( "U1" ) )->GetPosition() );
+        BOOST_REQUIRE( FieldBuildScene( brd.get(), def, {}, scene ) );
+
+        BOOST_CHECK_CLOSE( scene.m_scene.rules.clearance, 0.15, 1e-6 );
+
+        int seen = 0;
+
+        for( const fp::NetIn& n : scene.m_scene.nets )
+        {
+            if( n.name == "T2" )
+            {
+                BOOST_CHECK_CLOSE( n.clearance, 0.5, 1e-6 );
+                seen++;
+            }
+            else
+            {
+                BOOST_CHECK_EQUAL( n.clearance, 0.0 );
+            }
+        }
+
+        BOOST_CHECK_EQUAL( seen, 1 );
+
+        // In the scene's JSON, as the core reads it
+        const std::string text = fp::scene_json_text( scene.m_scene );
+        BOOST_CHECK( text.find( "\"clearance\": 0.5" ) != std::string::npos
+                     || text.find( "\"clearance\":0.5" ) != std::string::npos );
+    }
+
+    // Routed, with KiCad's DRC
+    FIELD_DRIVE drive;
+    runDrive( drive, dir, "drive.json",
+              { { "board", "field_test.kicad_pcb" },
+                { "steps", json::array( { { { "hub", "U1" } }, { { "route", true } },
+                             { { "drc", { { "refill_zones", true } } } } } ) } } );
+
+    const json routed = drive.Step( 1 );
+    const json drc = drive.Step( 2 );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+    BOOST_REQUIRE_EQUAL( routed["net_clearances"].size(), 1 );
+    BOOST_CHECK_EQUAL( routed["net_clearances"][0]["net"].get<std::string>(), "T2" );
+    BOOST_CHECK_CLOSE( routed["rules"]["clearance"].get<double>(), 0.15, 1e-6 );
+
+    for( const json& l : routed["left_out"] )
+        BOOST_CHECK_NE( l["net"].get<std::string>(), "T2" );
+
+    BOOST_CHECK_EQUAL( drc["errors"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( drc["by_kind"].value( "clearance", 0 ), 0 );
+}
+
+
+/**
+ * A surface pad on the back is a terminal there: R2 flipped to B.Cu, its T2 pad goes to the
+ * planner with side "B" (its part too), the report counts it, and the hub on U1 still lands T2
+ * (KiCad counts it connected), with no DRC error.
+ */
+BOOST_AUTO_TEST_CASE( BackPadTerminal )
+{
+    const fs::path dir = tempOut( "back_pad" );
+
+    // The scene
+    {
+        std::unique_ptr<BOARD> brd = KI_TEST::ReadBoardFromFileOrStream(
+                ( dataDir() / "field_test.kicad_pcb" ).string() );
+        BOOST_REQUIRE( brd );
+
+        FOOTPRINT* r2 = brd->FindFootprintByReference( wxS( "R2" ) );
+        BOOST_REQUIRE( r2 );
+        r2->Flip( r2->GetPosition(), FLIP_DIRECTION::LEFT_RIGHT );
+        brd->BuildConnectivity();
+
+        FIELD_DEF    def;
+        FIELD_SCENE  scene;
+        FIELD_EDITOR ed( def );
+
+        ed.DropHub( brd->FindFootprintByReference( wxS( "U1" ) )->GetPosition() );
+        BOOST_REQUIRE( FieldBuildScene( brd.get(), def, {}, scene ) );
+
+        int back = 0;
+
+        for( const fp::PadIn& p : scene.m_scene.pads )
+        {
+            if( p.ref == "R2" )
+            {
+                BOOST_CHECK( p.back );
+                back++;
+            }
+            else
+            {
+                BOOST_CHECK( !p.back );
+            }
+        }
+
+        BOOST_CHECK_EQUAL( back, 2 );
+        BOOST_CHECK_EQUAL( scene.m_backTerminals, 2 );
+        BOOST_CHECK_EQUAL( scene.m_backPads, 0 );
+
+        for( const fp::PartIn& pt : scene.m_scene.parts )
+            BOOST_CHECK_EQUAL( pt.back, pt.ref == "R2" );
+
+        const std::string text = fp::scene_json_text( scene.m_scene );
+        BOOST_CHECK( text.find( "\"side\"" ) != std::string::npos );
+
+        // The back pads are the core's terminals: T2 is still a signal to route
+        BOOST_CHECK( std::find( scene.m_signals.begin(), scene.m_signals.end(), wxS( "T2" ) )
+                     != scene.m_signals.end() );
+    }
+
+    FIELD_DRIVE drive;
+    runDrive( drive, dir, "drive.json",
+              { { "board", ( dataDir() / "field_test.kicad_pcb" ).string() },
+                { "steps", json::array( { { { "flip_footprint", json::array( { "R2" } ) } }, { { "hub", "U1" } },
+                             { { "route", true } },
+                             { { "drc", { { "refill_zones", true } } } } } ) } } );
+
+    const json routed = drive.Step( 2 );
+    const json drc = drive.Step( 3 );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+    BOOST_CHECK_EQUAL( routed["back_terminals"].get<int>(), 2 );
+
+    for( const json& l : routed["left_out"] )
+        BOOST_CHECK_NE( l["net"].get<std::string>(), "T2" );
+
+    BOOST_CHECK_EQUAL( drc["errors"].get<int>(), 0 );
+    BOOST_CHECK( drc["unconnected"].value( "signal", 0 ) == 0 );
+}
+
+
+/// kicad-cli pcb route-field on aBoard with aField: the report's JSON (aDir/aName.json), and
+/// what went to stderr while it ran.
+static json runCli( const fs::path& aBoard, const fs::path& aField, const fs::path& aDir,
+                    const std::string& aName, double aBudget, bool aProgress,
+                    std::string* aStderr = nullptr, int* aExit = nullptr )
+{
+    fs::create_directories( aDir );
+
+    PCBNEW_JOBS_HANDLER                  handler( nullptr );
+    std::unique_ptr<JOB_PCB_ROUTE_FIELD> job = std::make_unique<JOB_PCB_ROUTE_FIELD>();
+
+    job->m_filename = wxPath( aBoard );
+    job->m_fieldFile = wxPath( aField );
+    job->m_outputBoard = wxPath( aDir / ( aName + ".kicad_pcb" ) );
+    job->m_reportPath = wxPath( aDir / ( aName + ".json" ) );
+    job->m_budget = aBudget;
+    job->m_progress = aProgress;
+
+    // stderr into a file while the job runs
+    const fs::path errPath = aDir / ( aName + ".stderr" );
+    std::fflush( stderr );
+    const int saved = dup( fileno( stderr ) );
+    FILE*     err = std::fopen( errPath.string().c_str(), "w" );
+
+    dup2( fileno( err ), fileno( stderr ) );
+
+    const int code = handler.JobRouteField( job.get() );
+
+    std::fflush( stderr );
+    dup2( saved, fileno( stderr ) );
+    close( saved );
+    std::fclose( err );
+
+    if( aStderr )
+        *aStderr = fileText( errPath );
+
+    if( aExit )
+        *aExit = code;
+
+    return loadJobText( aDir / ( aName + ".json" ) );
+}
+
+
+/**
+ * --progress: the planner's stages go to stderr as they pass, each line "progress STAGE LANDED
+ * OF SECONDS", the landed never more than all and the seconds never going back; the report keeps
+ * them; without --progress nothing of it is printed.
+ */
+BOOST_AUTO_TEST_CASE( CliProgress )
+{
+    const fs::path dir = tempOut( "cli_progress" );
+    const fs::path board = dataDir() / "dock-mini" / "dock-mini.kicad_pcb";
+    std::string    err;
+    int            code = -1;
+
+    const json report = runCli( board, dataDir() / "field_dock_hub.json", dir, "on", 0, true,
+                                &err, &code );
+
+    BOOST_REQUIRE_EQUAL( code, CLI::EXIT_CODES::SUCCESS );
+
+    std::istringstream lines( err );
+    std::string        line;
+    int                n = 0;
+    double             last = 0;
+
+    while( std::getline( lines, line ) )
+    {
+        if( line.rfind( "progress ", 0 ) != 0 )
+            continue;
+
+        // The stage may hold spaces: the three numbers are the last three words
+        std::vector<std::string> w;
+        std::istringstream       words( line );
+
+        for( std::string x; words >> x; )
+            w.push_back( x );
+
+        BOOST_REQUIRE_GE( w.size(), 5 );
+
+        const int    landed = std::stoi( w[w.size() - 3] );
+        const int    of = std::stoi( w[w.size() - 2] );
+        const double secs = std::stod( w[w.size() - 1] );
+
+        BOOST_CHECK_GE( landed, 0 );
+        BOOST_CHECK_LE( landed, of );
+        BOOST_CHECK_GT( of, 0 );
+        BOOST_CHECK_GE( secs + 0.05, last );
+        last = secs;
+        n++;
+    }
+
+    BOOST_CHECK_GE( n, 1 );
+    BOOST_CHECK_EQUAL( (int) report["progress"].size(), n );
+
+    const json quiet = runCli( board, dataDir() / "field_dock_hub.json", dir, "off", 0, false,
+                               &err );
+
+    BOOST_CHECK( err.find( "progress " ) == std::string::npos );
+    BOOST_CHECK( quiet["progress"].empty() );
+}
+
+
+/// A hub on U1 of the small board with +3V3 a rail 2 mm wide: wider than U1's pins have room
+/// for, so the first round leaves it out and the maze lays it necked.
+static fs::path wideRailField( const fs::path& aDir )
+{
+    fs::create_directories( aDir );
+
+    const json f = { { "version", 3 },
+                     { "units", "mm" },
+                     { "settings", { { "rail_widths", { { "+3V3", 2.0 } } } } },
+                     { "shapes", json::array( { { { "kind", "hub" }, { "id", "hub1" },
+                                                  { "points", json::array( { json::array( { 20, 15 } ) } ) } } } ) } };
+
+    std::ofstream( aDir / "wide_rail.json" ) << f.dump( 1 ) << "\n";
+    return aDir / "wide_rail.json";
+}
+
+
+/**
+ * --budget: a budget too short for anything after the first round returns the best plan so
+ * far: the stages not run are named ("skipped", in the report and its summary), the plan lands
+ * less than the plan without a budget (the wide rail the maze would land is left out), and what
+ * it routed is on the board without a DRC error.  Without --budget nothing is skipped.
+ */
+BOOST_AUTO_TEST_CASE( CliBudget )
+{
+    const fs::path dir = tempOut( "cli_budget" );
+    const fs::path board = dataDir() / "field_test.kicad_pcb";
+    const fs::path field = wideRailField( dir );
+
+    const json full = runCli( board, field, dir, "full", 0, false );
+    const json part = runCli( board, field, dir, "part", 1e-4, false );
+
+    BOOST_REQUIRE( full["ok"].get<bool>() );
+    BOOST_REQUIRE( part["ok"].get<bool>() );
+
+    BOOST_CHECK( full["summary"]["skipped"].empty() );
+    BOOST_CHECK( !full["summary"]["necks"].empty() );
+    BOOST_CHECK_EQUAL( full["summary"]["necks"], full["route"]["necks"] );
+    BOOST_CHECK_EQUAL( full["summary"]["budget_s"].get<double>(), 0.0 );
+    BOOST_CHECK_CLOSE( part["summary"]["budget_s"].get<double>(), 1e-4, 1e-6 );
+    BOOST_CHECK( !part["summary"]["skipped"].empty() );
+    BOOST_CHECK_EQUAL( part["summary"]["skipped"], part["route"]["skipped"] );
+    BOOST_CHECK_LT( part["summary"]["connections"]["done"].get<int>(),
+                    full["summary"]["connections"]["done"].get<int>() );
+    BOOST_CHECK_EQUAL( full["summary"]["connections"]["done"].get<int>(),
+                       full["summary"]["connections"]["of"].get<int>() );
+    BOOST_CHECK_LT( part["summary"]["connections"]["done"].get<int>(),
+                    part["summary"]["connections"]["of"].get<int>() );
+    BOOST_CHECK_EQUAL( part["summary"]["drc_errors"].get<int>(), 0 );
+}
+
+
+/**
+ * A rail named wider than the board has room for at its pads lands narrower where it must: the
+ * plan's necks (its width, the neck's, the length) reach the report, its summary and the rails
+ * listed with their widths; nothing of it is left out.
+ */
+BOOST_AUTO_TEST_CASE( RailNecks )
+{
+    const fs::path dir = tempOut( "rail_necks" );
+
+    FIELD_DRIVE drive;
+    runDrive( drive, dir, "drive.json",
+              { { "board", ( dataDir() / "field_test.kicad_pcb" ).string() },
+                { "settings", { { "rail_widths", { { "+3V3", 2.0 } } } } },
+                { "steps", json::array( { { { "hub", "U1" } }, { { "route", true } },
+                             { { "drc", { { "refill_zones", true } } } } } ) } } );
+
+    const json routed = drive.Step( 1 );
+
+    BOOST_REQUIRE( routed["ok"].get<bool>() );
+
+    bool listed = false;
+
+    for( const json& rl : routed["rail_widths"] )
+    {
+        if( rl["net"].get<std::string>() == "+3V3" )
+        {
+            BOOST_CHECK_CLOSE( rl["width"].get<double>(), 2.0, 1e-6 );
+            listed = true;
+        }
+    }
+
+    BOOST_CHECK( listed );
+    BOOST_REQUIRE( !routed["necks"].empty() );
+
+    for( const json& nk : routed["necks"] )
+    {
+        BOOST_CHECK_EQUAL( nk["net"].get<std::string>(), "+3V3" );
+        BOOST_CHECK_CLOSE( nk["width"].get<double>(), 2.0, 1e-6 );
+        BOOST_CHECK_LT( nk["neck"].get<double>(), 2.0 );
+        BOOST_CHECK_GT( nk["neck"].get<double>(), 0.0 );
+        BOOST_CHECK_GT( nk["length"].get<double>(), 0.0 );
+    }
+
+    for( const json& l : routed["left_out"] )
+        BOOST_CHECK_NE( l["net"].get<std::string>(), "+3V3" );
+
+    BOOST_CHECK_EQUAL( drive.Step( 2 )["errors"].get<int>(), 0 );
 }
 
 

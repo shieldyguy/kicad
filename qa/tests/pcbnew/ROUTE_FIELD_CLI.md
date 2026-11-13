@@ -11,6 +11,7 @@ never written by this command.
         [--report REPORT.json] [--plan PLAN.json] [--scene SCENE.json]
         [--save-field] [--strict] [--overwrite-input] [--no-move-parts]
         [--stack lanes-in2|power-plane] [--power-net NET]
+        [--budget SECONDS] [--progress] [--keep-back-clear]
 
 Example (from `kicad-b/build`):
 
@@ -35,6 +36,15 @@ Example (from `kicad-b/build`):
   for this run). Without it the field's own setting holds, on by default: see Moving parts.
 - `--stack`: the layer stack (see The stack); without it the field's own setting, by default the
   board's. `--power-net NET`: the power plane's rail (the power-plane stack).
+- `--budget SECONDS`: a wall-clock budget for the plan. At the budget the engine returns the
+  best plan so far and names the stages it did not run (`skipped`: e.g. `rounds after 1`, `maze`,
+  `negotiation`, `part moves`); that plan is routed as any other. Default 0: none. The field's own
+  `budget_s` setting (the editor's Budget, 60 s by default) is not used here.
+- `--progress`: the engine's stages to stderr as they pass, one line each,
+  `progress STAGE LANDED OF SECONDS` (connections landed so far, of all, seconds into the plan;
+  STAGE may hold spaces: the numbers are the last three words). Kept in the report's `progress`.
+- `--keep-back-clear`: parts on the back keep their courtyards clear of other nets' copper on the
+  back layer and of vias (costly; off by default, else the field's `keep_back_clear`).
 - `--strict`: exit 5 when nets are left out, DRC finds errors, or KiCad finds the field's nets
   (signal, rail, ground, the power plane's) unconnected. The board and report are still written.
 
@@ -75,7 +85,8 @@ left out means the tool's default. `//` comments are allowed.
   planner's choice, as in FIELD_DRIVE.md.
 - `settings`: `pitch`, `track`, `clearance`, `via`, `drill` (0: from the rules), `min_radius`,
   `hub_radius`, `bend_radius`, `marked_nets`, `marked_classes`, `rail_widths` (`{"+5V": 0.5}`),
-  `rounds`, `move_parts` (true by default), `stack` (`lanes-in2`, `power-plane`, empty: the
+  `rounds`, `move_parts` (true by default), `budget_s` (60 by default; kicad-cli takes
+  `--budget` instead), `keep_back_clear` (false by default), `stack` (`lanes-in2`, `power-plane`, empty: the
   default), `power_net`. `layers`: layer names; empty takes the default.
 - Fixtures, each the field of a FieldDrive job: `qa/data/pcbnew/field_test/field_*.json`
   (`field_keys_*` go with `keys-mini/*.kicad_pcb`, `field_dock.json` with
@@ -90,13 +101,13 @@ left out. The plan's copper is then the moved board's, so the move is applied to
 in the output board with the copper. The scene sends every footprint's courtyard (the box of its
 side's CrtYd) so a move keeps clear of the other parts. Each move is printed:
 
-    Route Field: R1 moved 0.5 mm down: lands MCU_SWCLK
+    Route Field: R1 moved 0.5 mm down: lands MCU_USB_DM
 
 and listed in the report's `moves`. Routing the output again starts from the moved board: when
 it completes nothing moves (no drift). A replan made because the board changed (the field's
 regenerate) never moves parts; only Route (the tool's, or this command) does. Example: the Dock
 fixture (`dock-mini/dock-mini.kicad_pcb` with `field_dock.json`) moves R1 0.5 mm down and routes
-48 of 48; with `--no-move-parts` MCU_SWCLK is left out.
+48 of 48; with `--no-move-parts` MCU_USB_DM is left out.
 
 ## The stack
 
@@ -123,6 +134,24 @@ already holds a copper zone of a net other than ground (that zone's layer and ne
 A pad (or footprint) whose own clearance is larger than the rule (a fiducial's 0.6 mm) is sent
 with it, on either stack.
 
+## Clearance, rails, the back
+
+- The rule's clearance is the Default net class's (or the board minimum, or the field's
+  `clearance`). A net class with a larger clearance (mains: 3 mm) is that net's own: the scene
+  sends it per net (`clearance` on the net) and the engine keeps the larger of two nets'
+  clearances between their copper. The class no longer widens every net. A net the planner does
+  not route (one pad) keeps its class's clearance as its pads' own.
+- A rail: a net named in `rail_widths`, or whose class's track is wider than Default's, at that
+  width. A rail that does not fit at its width is laid narrower where it must and widened back
+  where it fits: each such stretch is a neck, printed
+
+      Route Field: +3V3 necks from 2 to 1.4 mm for 29.2 mm
+
+  and listed in `necks`. The rails and their widths are printed (`Route Field: rails ...`).
+- Surface pads on B.Cu are terminals there (side `B` in the scene) when B.Cu is one of the
+  field's layers (the hops on lanes-in2, the lanes on power-plane) and is named B.Cu; parts on the
+  back are sent with side `B`. Surface pads on other layers stay obstacles.
+
 ## The report
 
 - `ok`, `board`, `output`, `copied`, `field_source` (file or board), `field_saved`,
@@ -132,14 +161,19 @@ with it, on either stack.
   axes, y down; `rotate` degrees about the footprint's origin, 0 for now; `reason` the engine's,
   `words` the line printed). Empty when nothing moved.
 - `summary`: `signal`, `rail`, `ground` (ground pads reaching the plane), `connections`, each
-  `{done, of}`; `stack`; `planes` (each plane: `net`, `layer`, `kind` ground or power, pads
+  `{done, of}`; `stack`; `necks` (each `net`, `width`, `neck`, `length`, mm); `skipped` (the
+  stages not run); `rails` (each `net`, `width`); `budget_s` (0: none); `planes` (each plane: `net`, `layer`, `kind` ground or power, pads
   `done` of `of`); `zones_added` (`net`, `layer`); `left_out` (count), `moves` (count), `problems`
   (count), `drc_errors`, `drc_by_kind`, `unconnected` (per class: signal, rail, ground, plane,
   other), `kicad_signal_connected`,
   `kicad_rail_connected` (as KiCad counts them after the refill).
 - `timing_s`: `load`, `route`, `refill`, `drc`, `save`, `total`.
+- `progress`: with `--progress`, each line printed: `stage`, `landed`, `of`, `seconds`.
 - `route`: what the pane says, as FieldDrive's route step (FIELD_DRIVE.md): `layers`, `rules`,
-  `ground`, `rails`, `connections` of `needed`, `signal_of`, `signal_missing`, `rail_of`,
+  `ground`, `rails` (names), `rail_widths` (`net`, `width`), `net_clearances` (`net`,
+  `clearance`: the nets whose class's is larger than the rule), `necks`, `skipped`, `budget_s`,
+  `keep_back_clear`, `back_terminals` (surface pads on B.Cu routed there), `back_obstacles`,
+  `connections` of `needed`, `signal_of`, `signal_missing`, `rail_of`,
   `rail_missing`, `ground_pads`, `ground_unjoined`, `stack`, `stack_words`, `power_net`, `planes`
   (`net`, `layer`, `kind`, `pads`, `unjoined`, `joined`), `zones_added`, `left_out` (each `net`, the engine's `reason`,
   `missing` or `pad`, `at` and `box` in mm), `problems` (all of them: `kind`, `what`, `box`),

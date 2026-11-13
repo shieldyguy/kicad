@@ -2,6 +2,7 @@
 // the edges (scene_json.cpp, plan_json.cpp) and is documented in field/SCENE.md.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -23,6 +24,7 @@ struct NetIn {
     std::string name;
     enum Class { SIGNAL, RAIL, GROUND } cls = SIGNAL;
     double width = 0;   // rails: their width (0: the rule's track)
+    double clearance = 0;   // its class's clearance when larger than the rule (mains: 3 mm); 0: the rule's
 };
 
 struct PadIn {
@@ -32,13 +34,16 @@ struct PadIn {
     enum Kind { CIRCLE, OVAL, POLY } kind = POLY;
     V a, b; double r = 0;         // circle: a, r;  oval: a-b, r;  poly: corner radius r (0: sharp)
     std::vector<V> poly;          // poly: corners (a rotated rectangle for rect pads)
+    bool back = false;            // a surface pad on the back (B.Cu): on the back layer only
     double clearance = 0;         // the pad's (or its footprint's) own clearance, when larger than the rule (a fiducial)
 };
 
 struct Keepout { int layers = 7; std::vector<V> poly; };   // layers: bit per Layer
 // a part the planner may move (only when a net is left out without it): its courtyard (board coordinates; absent:
 // its pads' box grown 0.25 mm) and whether it is fixed (-1: by default, a part of 3 or fewer surface pads may move)
-struct PartIn { std::string ref; int fixed = -1; std::vector<V> courtyard; double max_move = -1; };
+struct PartIn { std::string ref; int fixed = -1; std::vector<V> courtyard; double max_move = -1;
+                bool back = false;      // the part sits on the back
+                int keep_clear = -1; }; // its courtyard kept clear of other copper on the back layer (and of vias): -1 default (Options::keep_back_clear for a back part)
 struct Move { std::string ref, reason; double dx = 0, dy = 0, rotate = 0; };
 struct CopperIn { int layers = 1; std::string net; Path path; double width = 0; bool via = false; V at; double size = 0; };
 
@@ -84,6 +89,8 @@ struct Options {
     bool maze_plane_vias = true; // a crossing search may lift a plane via (ground or power) and seat it again elsewhere
     bool maze_bands = true;     // a band's net left out: the maze may route it too (off its pinned lane)
     double maze_ground_reach = 3.0; // a ground (or plane) pad without a via: the maze looks this far for a place
+    bool ground_maze_first = true; // a ground pad without a via: the maze's search before the whole re-plan with ground dots reserved
+    bool neck_rails = true;     // a rail the maze cannot lay at its width: laid narrower, widened back where it fits (necks reported)
     bool maze_rails = true;     // the maze routes a rail left out too (at its width)
     int maze_calls = 40;        // the maze stage's searches, at most (a count)
     int maze_depth = 2;         // how many levels of nets crossed and planned again
@@ -92,6 +99,11 @@ struct Options {
     bool negotiate_near = false; // negotiation rips the nets round the left-out net's pads first (else by copper in its box)
     bool keep_escapes = false;  // a net that failed in a round: its dots from a round where it routed kept free for it after
     bool negotiate_history = false; // negotiation's group re-plans price up the room each lost net needed
+    bool keep_back_clear = false;// a part on the back: no other net's copper on the back layer, and no via, under its courtyard
+    double budget_s = 0;        // a wall-clock budget for a cold plan (0: none); at the budget the best plan so far, its skipped stages listed
+    int chart_rounds = 2;       // a chart's rounds (the maze lands what they leave; 0: the old rule)
+    bool wide_search = false;   // a rail left out: re-plan it narrower and narrower to say what width would fit (slow; untested as a hint)
+    bool quick_first = true;   // a chart's first round too uses the quick search
     bool quick_retries = true;  // a chart's rounds after the first use the quick search
     int history_rounds = 12;     // with history costs, up to this many rounds (they stop when nothing fails)
     double history = 1;         // mm of cost a failing round adds to each 0.5 mm cell its left-out nets' holders used (0: off)
@@ -166,9 +178,12 @@ struct EgressReport {
     std::vector<std::pair<int, V>> match;   // (pad index in the scene's pads, its site) for every matched pad
 };
 
+struct NeckOut { std::string net; double width = 0, neck = 0, length = 0; };
 struct PlaneOut { std::string net, layer; int pads = 0, unjoined = 0; };
 struct Plan {
-    std::vector<PlaneOut> planes;         // every plane: its net and layer, its pads and how many reach it in no copper
+    std::vector<PlaneOut> planes;
+    std::vector<NeckOut> necks;
+    std::vector<std::string> skipped;     // stages not run because Options::budget_s ran out           // rails landed by necking down where their width did not fit         // every plane: its net and layer, its pads and how many reach it in no copper
     std::vector<NetPlan> nets;
     std::vector<Move> moves;              // parts the planner moved to land nets left out without (apply them to the footprints)
     std::vector<LeftOut> left_out;
@@ -208,7 +223,10 @@ public:
     // unless another is better by more than Options::steady mm (a cold plan is unchanged; off by default)
     void set_warm(bool on);
     Plan plan();
-    Plan plan_fixed();            // the plan with every part where it is (plan() is this, then moves if a net is left out)
+    Plan plan_fixed();
+    // progress, for a caller that shows it: the stage, the connections landed so far and of how many (called from
+    // inside plan(); keep it cheap)
+    void set_progress(std::function<void(const std::string &stage, int landed, int of)> f);            // the plan with every part where it is (plan() is this, then moves if a net is left out)
     // the egress report alone (milliseconds: no lane is planned): every pad's via sites, the tight pads, the tight sets
     EgressReport egress();
     EgressReport egress_board();   // on a plain straight grid (independent of the shapes drawn)

@@ -247,6 +247,41 @@ json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
     for( size_t k = 0; k < aScene.m_rails.size(); k++ )
         r["rails"].push_back( utf8( aScene.m_rails[k] ) );
 
+    // Each rail with its width (the plane's rail on the power stack among them), and each net
+    // whose class keeps a clearance larger than the rule
+    r["rail_widths"] = json::array();
+
+    for( const auto& [net, width] : m.m_rails )
+        r["rail_widths"].push_back( { { "net", utf8( net ) }, { "width", width } } );
+
+    r["net_clearances"] = json::array();
+
+    for( const fp::NetIn& n : aScene.m_scene.nets )
+    {
+        if( n.clearance > 0 )
+            r["net_clearances"].push_back( { { "net", n.name }, { "clearance", n.clearance } } );
+    }
+
+    r["back_terminals"] = aScene.m_backTerminals;
+    r["back_obstacles"] = aScene.m_backPads;
+
+    // Rails laid narrower where their width did not fit, and the stages not run
+    r["necks"] = json::array();
+
+    for( const FIELD_METERS::NECK& nk : m.m_necks )
+    {
+        r["necks"].push_back( { { "net", utf8( nk.m_net ) }, { "width", nk.m_width },
+                                { "neck", nk.m_neck }, { "length", nk.m_length } } );
+    }
+
+    r["skipped"] = json::array();
+
+    for( const wxString& s : m.m_skipped )
+        r["skipped"].push_back( utf8( s ) );
+
+    r["budget_s"] = aScene.m_scene.opt.budget_s;
+    r["keep_back_clear"] = aScene.m_scene.opt.keep_back_clear;
+
     r["marked"] = json::array();
 
     for( const wxString& n : aScene.m_marked )
@@ -424,7 +459,7 @@ json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
         }
     }
 
-    // The parts the plan moved, each in words ("R1 moved 0.5 mm down: lands MCU_SWCLK")
+    // The parts the plan moved, each in words ("R1 moved 0.5 mm down: lands MCU_USB_DM")
     json moves = json::array();
 
     for( const fp::Move& mv : aResult.m_plan.moves )
@@ -509,7 +544,8 @@ FIELD_ROUTED FieldRoute( BOARD* aBoard, const FIELD_DEF& aDef, PCB_ROUTE_FIELD* 
 
     std::shared_ptr<FIELD_RESULT> result = FIELD_WORKER::PlanNow( scene, scene->m_shapes,
                                                                   aPlanner, aPlannerKey, false,
-                                                                  aOptions.m_trace );
+                                                                  aOptions.m_trace,
+                                                                  aOptions.m_progress );
 
     if( !result->Ok() )
     {

@@ -152,6 +152,7 @@
 #include <api/board/board.pb.h>
 #include <google/protobuf/util/json_util.h>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <paths.h>
@@ -3540,6 +3541,14 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
     if( !job->m_powerNet.IsEmpty() )
         def.m_settings.m_powerNet = job->m_powerNet;
 
+    // The budget is the command's (none unless given), not the field's editor setting; the field
+    // keeps its own (restored after the route, in the board and the report)
+    const double fieldBudget = def.m_settings.m_budget;
+    def.m_settings.m_budget = std::max( 0.0, job->m_budget );
+
+    if( job->m_keepBackClear )
+        def.m_settings.m_keepBackClear = true;
+
     const FIELD_LAYERS layers = FieldLayers( brd, def.m_settings );
 
     if( !layers.Ok() )
@@ -3562,6 +3571,26 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
     options.m_sceneJson = !job->m_scenePath.IsEmpty();
     options.m_maxProblems = 0;
 
+    // The planner's stages as they pass: to stderr at once, and kept for the report
+    json                    progress = json::array();
+    const clock::time_point planStart = clock::now();
+
+    if( job->m_progress )
+    {
+        options.m_progress =
+                [&]( const std::string& aStage, int aLanded, int aOf )
+                {
+                    const double secs =
+                            std::chrono::duration<double>( clock::now() - planStart ).count();
+
+                    std::fprintf( stderr, "progress %s %d %d %.1f\n", aStage.c_str(), aLanded, aOf,
+                                  secs );
+                    std::fflush( stderr );
+                    progress.push_back( { { "stage", aStage }, { "landed", aLanded },
+                                          { "of", aOf }, { "seconds", secs } } );
+                };
+    }
+
     FIELD_ROUTED routed = FieldRoute( brd, def, boardField, planner, plannerKey, options );
 
     if( !routed.m_ok )
@@ -3571,6 +3600,15 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
     }
 
     took( "route" );
+
+    def.m_settings.m_budget = fieldBudget;
+
+    if( routed.m_field )
+    {
+        FIELD_DEF kept = routed.m_field->Def();
+        kept.m_settings.m_budget = fieldBudget;
+        routed.m_field->SetDef( kept );
+    }
 
     json&       route = routed.m_report;
     const int   refilled = FieldRefillZones( brd );
@@ -3692,6 +3730,10 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
                            { "of", route.value( "needed", 0 ) } } },
         { "left_out", leftOut },
         { "moves", (int) route["moves"].size() },
+        { "necks", route.value( "necks", json::array() ) },
+        { "skipped", route.value( "skipped", json::array() ) },
+        { "rails", route.value( "rail_widths", json::array() ) },
+        { "budget_s", route.value( "budget_s", 0.0 ) },
         { "stack", route.value( "stack", std::string() ) },
         { "planes", planes },
         { "zones_added", route.value( "zones_added", json::array() ) },
@@ -3727,6 +3769,7 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
                     { "strict", job->m_strict },
                     { "strict_failures", strictWhy },
                     { "timing_s", timing },
+                    { "progress", progress },
                     { "moves", route["moves"] },
                     { "move_parts", def.m_settings.m_moveParts },
                     { "stack", route.value( "stack", std::string() ) },
@@ -3763,6 +3806,50 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
         m_reporter->Report( wxString::Format( _( "Route Field: added a %s zone on %s\n" ),
                                               wxString::FromUTF8( z.value( "net", std::string() ) ),
                                               wxString::FromUTF8( z.value( "layer", std::string() ) ) ),
+                            RPT_SEVERITY_INFO );
+    }
+
+    // The rails at their widths, those necked, the stages the plan did not run
+    if( !route.value( "rail_widths", json::array() ).empty() )
+    {
+        wxString rails;
+
+        for( const json& rl : route["rail_widths"] )
+        {
+            rails += wxString::Format( wxS( "%s%s %.3g mm" ), rails.IsEmpty() ? wxS( "" ) : wxS( ", " ),
+                                       wxString::FromUTF8( rl.value( "net", std::string() ) ),
+                                       rl.value( "width", 0.0 ) );
+        }
+
+        m_reporter->Report( wxS( "Route Field: rails " ) + rails + wxS( "\n" ), RPT_SEVERITY_INFO );
+    }
+
+    for( const json& nk : route.value( "necks", json::array() ) )
+    {
+        m_reporter->Report( wxString::Format( _( "Route Field: %s necks from %.3g to %.3g mm for "
+                                                 "%.1f mm\n" ),
+                                              wxString::FromUTF8( nk.value( "net", std::string() ) ),
+                                              nk.value( "width", 0.0 ), nk.value( "neck", 0.0 ),
+                                              nk.value( "length", 0.0 ) ),
+                            RPT_SEVERITY_INFO );
+    }
+
+    if( !route.value( "skipped", json::array() ).empty() )
+    {
+        wxString skipped;
+
+        for( const json& sk : route["skipped"] )
+        {
+            skipped += ( skipped.IsEmpty() ? wxString() : wxString( wxS( "; " ) ) )
+                       + wxString::FromUTF8( sk.get<std::string>() );
+        }
+
+        m_reporter->Report( wxString::Format( _( "Route Field: not run%s: %s\n" ),
+                                              job->m_budget > 0
+                                                      ? wxString::Format( _( " (budget %g s)" ),
+                                                                          job->m_budget )
+                                                      : wxString(),
+                                              skipped ),
                             RPT_SEVERITY_INFO );
     }
 

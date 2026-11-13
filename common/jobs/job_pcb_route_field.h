@@ -47,6 +47,13 @@ public:
                                  ///< setting (by default the board's: the power plane when an
                                  ///< inner layer holds a zone of a net other than ground).
     wxString m_powerNet;         ///< The power plane's rail; empty: the field's own setting.
+    bool     m_keepBackClear;    ///< Parts on the back kept clear of other copper on the back
+                                 ///< layer and of vias (else the field's own setting, off by
+                                 ///< default).
+    bool     m_progress;         ///< The planner's stages to stderr as they pass
+                                 ///< ("progress STAGE LANDED OF SECONDS").
+    double   m_budget;           ///< The cold plan's wall-clock budget, seconds (0: none; the
+                                 ///< field's own setting is not used here).
 };
 
 #endif

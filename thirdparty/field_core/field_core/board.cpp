@@ -100,6 +100,7 @@ void Index::init(const Box &b, double cell) {
     bb = b; cs = cell;
     nx = (int)std::ceil((bb.x1 - bb.x0) / cs) + 1; ny = (int)std::ceil((bb.y1 - bb.y0) / cs) + 1;
     for (auto &L : l) { L.s.clear(); L.net.clear(); L.alive.clear(); L.cells.assign((size_t)nx * ny, {}); }
+    for (auto &b : big) b.clear();
 }
 
 // the boxes along a shape: one per polygon, or per piece cut into lengths of about one cell
@@ -124,6 +125,7 @@ template <class F> static void shape_boxes(const Shape &s, double cs, F f) {
 int Index::add(int L, const Shape &s, int net) {
     Lay &y = l[map[L]]; int i = (int)y.s.size();
     y.s.push_back(s); y.net.push_back(net); y.alive.push_back(1);
+    if (!net_clr.empty() && net >= 0 && net < (int)net_clr.size() && net_clr[net] > 0) big[map[L]].push_back(i);
     shape_boxes(s, cs, [&](const Box &b) {
         int ix0 = std::max(0, (int)std::floor((b.x0 - bb.x0) / cs)), ix1 = std::min(nx - 1, (int)std::floor((b.x1 - bb.x0) / cs));
         int iy0 = std::max(0, (int)std::floor((b.y0 - bb.y0) / cs)), iy1 = std::min(ny - 1, (int)std::floor((b.y1 - bb.y0) / cs));
@@ -158,7 +160,8 @@ bool Index::ok(int L, const Shape &s, int net, double clr) const {
     auto &st = stamp[map[L]];
     if (st.size() < y.s.size()) st.resize(y.s.size() + 256, 0);
     if (++cur == 0) { for (auto &s2 : stamp) std::fill(s2.begin(), s2.end(), 0); cur = 1; }
-    double m = clr + s.rad;
+    const double own = pair_clr(clr, net, -1);   // (this net's own: its class's if larger)
+    double m = own + s.rad;
     auto visit = [&](const Box &q0) -> bool {
         Box q = q0.grown(m);
         int ix0 = std::max(0, (int)std::floor((q.x0 - bb.x0) / cs)), ix1 = std::min(nx - 1, (int)std::floor((q.x1 - bb.x0) / cs));
@@ -169,24 +172,31 @@ bool Index::ok(int L, const Shape &s, int net, double clr) const {
                     if (st[i] == cur) continue;
                     st[i] = cur;
                     if (!y.alive[i] || y.net[i] == net) continue;
-                    if (closer(s, y.s[i], clr - 1e-9)) return false;
+                    if (closer(s, y.s[i], pair_clr(clr, net, y.net[i]) - 1e-9)) return false;
                 }
         return true;
     };
     bool good = true;
     shape_boxes(s, cs, [&](const Box &q) { if (good && !visit(q.grown(-s.rad))) good = false; });
+    // the larger-clearance nets' shapes, each against its own clearance
+    if (good) for (int i : big[map[L]]) { if (!y.alive[i] || y.net[i] == net) continue;
+        double c = pair_clr(clr, net, y.net[i]); if (!s.bb.grown(c).meets(y.s[i].bb)) continue;
+        if (closer(s, y.s[i], c - 1e-9)) return false; }
     return good;
 }
 
 bool Index::ok_disk(int L, V c, double r, int net, double clr) const {
     bool good = true; const Lay &y = l[map[L]];
-    Box q; q.add(c); q = q.grown(r + clr);
-    double gap = clr - 1e-9;
+    Box q; q.add(c); q = q.grown(r + pair_clr(clr, net, -1));
+    for (int i : big[map[L]]) { if (!y.alive[i] || y.net[i] == net) continue; const Shape &s = y.s[i];
+        double lim = pair_clr(clr, net, y.net[i]) - 1e-9 + r + s.rad; Box qq; qq.add(c); if (!s.bb.meets(qq.grown(lim))) continue;
+        if (!s.poly.empty()) { if (pt_in_poly(c, s.poly)) return false; for (size_t k = 0; k < s.poly.size(); ++k) if (d_pt_seg(c, s.poly[k], s.poly[(k + 1) % s.poly.size()]) < lim) return false; continue; }
+        for (size_t k = 0; k < s.prims.size(); ++k) if (d_pt_prim(c, s.prims[k]) < lim) return false; }
     each_near(L, q, [&](int i) {
         if (y.net[i] == net) return true;
         const Shape &s = y.s[i];
         if (!s.bb.meets(q)) return true;
-        double lim = gap + r + s.rad;
+        double lim = pair_clr(clr, net, y.net[i]) - 1e-9 + r + s.rad;
         if (!s.poly.empty()) {
             if (pt_in_poly(c, s.poly)) { good = false; return false; }
             for (size_t k = 0; k < s.poly.size(); ++k)
@@ -235,11 +245,13 @@ void Board::build(const Scene &s) {
     nc_net = net_of("~nc"); hole_net = net_of("~hole");
     int N = (int)net_names.size();
     is_signal.assign(N, 0); is_rail.assign(N, 0); is_true_signal.assign(N, 0); rail_w.assign(N, s.rules.track);
+    for (int L = 0; L < NLAYERS; ++L) { phys[L] = L; for (int K2 = 0; K2 < L; ++K2) if (s.layer_names[K2] == s.layer_names[L]) { phys[L] = phys[K2]; break; } }
+    back_phys = 2; for (int L = 1; L < NLAYERS; ++L) if (s.layer_names[L] == "B.Cu" || s.layer_names[L] == "Bottom Layer") back_phys = phys[L];
     pads.clear();
     for (size_t i = 0; i < s.pads.size(); ++i) {
         const PadIn &q = s.pads[i]; Pad p;
         p.idx = (int)i; p.ref = q.ref; p.num = q.num; p.net = q.net.empty() ? nc_net : net_of(q.net);
-        p.x = q.x; p.y = q.y; p.fx = q.fx; p.fy = q.fy; p.w = q.w; p.h = q.h; p.mind = std::min(q.w, q.h); p.tht = q.tht;
+        p.x = q.x; p.y = q.y; p.fx = q.fx; p.fy = q.fy; p.w = q.w; p.h = q.h; p.mind = std::min(q.w, q.h); p.tht = q.tht; p.back = q.back && !q.tht;
         p.kind = q.kind; p.a = q.a; p.b = q.b; p.r = q.r; p.poly = q.poly;
         if (q.kind == PadIn::CIRCLE) p.shape = Shape::disk(q.a, q.r);
         else if (q.kind == PadIn::OVAL) p.shape = Shape::capsule(q.a, q.b, q.r);

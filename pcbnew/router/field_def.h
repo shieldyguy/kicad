@@ -165,7 +165,8 @@ struct FIELD_SETTINGS
 
     double   m_pitch = 0.0;        ///< Lane pitch, centre to centre; 0: track + clearance.
     double   m_track = 0.0;        ///< Signal track width; 0: the Default net class's.
-    double   m_clearance = 0.0;    ///< 0: the largest clearance of the nets routed.
+    double   m_clearance = 0.0;    ///< 0: the Default class's (a class with a larger
+                                   ///< clearance keeps its own, per net).
     double   m_via = 0.0;          ///< Via diameter; 0: the Default net class's.
     double   m_drill = 0.0;        ///< Via drill; 0: the Default net class's.
     double   m_minRadius = 0.5;    ///< The least radius copper turns on.
@@ -179,6 +180,12 @@ struct FIELD_SETTINGS
     int      m_rounds = 4;         ///< Planning rounds (nets that failed go first next round).
     bool     m_moveParts = true;   ///< A net left out: the planner may move a small part
                                    ///< (3 or fewer surface pads, not locked) 0.5 to 2 mm.
+    double   m_budget = 60.0;      ///< A cold plan's wall-clock budget, seconds: at the budget
+                                   ///< the best plan so far, the stages not run listed (0: none).
+                                   ///< kicad-cli takes its own (--budget; none by default).
+    bool     m_keepBackClear = false;   ///< Parts on the back: no other net's copper on the
+                                        ///< back layer, and no via, under their courtyards
+                                        ///< (costly; off by default).
 
     /// The layer stack (FIELD_STACK_*): empty is the board's default (the power plane when an
     /// inner layer already holds a zone of a net other than ground, else lanes on In2);

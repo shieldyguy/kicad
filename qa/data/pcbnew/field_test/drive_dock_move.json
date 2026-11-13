@@ -1,6 +1,5 @@
 // Dock Mini, a hub on U1 and a stroke down its west side (the core's dock_hubstroke_b_b0): with
-// every part where it is MCU_SWCLK is left out (U1's 0.4 mm west row and R1 leave a 1.2 mm
-// strip); the planner moves R1 0.5 mm down and lands it.  Routed twice: the second time starts
+// every part where it is MCU_USB_DM is left out (core 781e2f5; MCU_SWCLK before it); the planner moves R1 0.5 mm down and lands it.  Routed twice: the second time starts
 // from the moved board and moves nothing.
 {
   "board": "dock-mini/dock-mini.kicad_pcb",
