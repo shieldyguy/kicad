@@ -106,6 +106,9 @@ struct FIELD_SHAPE
 
     // Lengths, mm; -1 (or 0 where said) for the planner's choice
     double   m_inner = -1.0;    ///< Lanes nearer the shape than this are not used.
+    double   m_strength = 1.0;  ///< Its influence: a point belongs to the shape with the least
+                                ///< distance / strength (a weaker hub beside a stronger one owns
+                                ///< a well the stronger one's lanes wrap round).  Unitless.
     double   m_bandPitch = 0.0; ///< A band's lanes centre to centre; 0: track + clearance.
     double   m_ringPitch = 0.0; ///< The gather's rings round the hub; 0: twice the band pitch.
     double   m_firstRing = -1.0;///< The innermost ring; -1: the hub's inner zone.

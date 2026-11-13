@@ -19,6 +19,8 @@
 
 #include "field_panel.h"
 
+#include <algorithm>
+
 #include <base_units.h>
 #include <board.h>
 #include <eda_draw_frame.h>
@@ -277,6 +279,37 @@ void FIELD_PANEL::build()
                               } );
 
             m_shapeLengths.push_back( len );
+        }
+
+        // Its strength (hubs and strokes): a number, not a length
+        {
+            const wxString tip = _( "How strongly this shape holds the field: a point belongs to "
+                                    "the shape with the least distance divided by strength.  A "
+                                    "weaker hub (0.5, 0.25) beside a stronger one owns a well "
+                                    "the stronger one's lanes wrap round.  Empty: 1." );
+
+            m_strengthLabel = new wxStaticText( m_scroll, wxID_ANY, _( "Strength" ) );
+            m_strength = new wxTextCtrl( m_scroll, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                         wxDefaultSize, wxTE_PROCESS_ENTER );
+            m_strength->SetHint( wxS( "1" ) );
+            m_strengthLabel->SetToolTip( tip );
+            m_strength->SetToolTip( tip );
+            grid->Add( m_strengthLabel, 0, wxALIGN_CENTER_VERTICAL );
+            grid->Add( m_strength, 1, wxEXPAND );
+
+            auto sent = [this]()
+                        {
+                            if( !m_syncing && m_events.m_shapeChanged )
+                                m_events.m_shapeChanged();
+                        };
+
+            m_strength->Bind( wxEVT_TEXT_ENTER, [sent]( wxCommandEvent& ) { sent(); } );
+            m_strength->Bind( wxEVT_KILL_FOCUS,
+                              [sent]( wxFocusEvent& aEvent )
+                              {
+                                  sent();
+                                  aEvent.Skip();
+                              } );
         }
 
         col->Add( grid, 0, wxEXPAND | wxALL, gap * 2 );
@@ -679,6 +712,16 @@ void FIELD_PANEL::ShowShape( const FIELD_SHAPE* aShape, const wxString& aDescrip
                                                                      false ) );
     }
 
+    m_strengthLabel->Show( aShape != nullptr );
+    m_strength->Show( aShape != nullptr );
+
+    if( aShape )
+    {
+        m_strength->ChangeValue( aShape->m_strength == 1.0
+                                         ? wxString()
+                                         : wxString::FromCDouble( aShape->m_strength ) );
+    }
+
     m_scroll->FitInside();
     Layout();
     m_syncing = false;
@@ -716,6 +759,17 @@ void FIELD_PANEL::ReadShape( FIELD_SHAPE& aShape ) const
         aShape.*( len.m_member ) = std::max( 0.0,
                                              pcbIUScale.IUTomm( m_frame->ValueFromString( text ) ) );
     }
+
+    // The strength: empty or not a number is 1; kept between 0.05 and 10
+    double strength = 1.0;
+    wxString text = m_strength->GetValue().Trim().Trim( false );
+
+    text.Replace( wxS( "," ), wxS( "." ) );
+
+    if( text.IsEmpty() || !text.ToCDouble( &strength ) || !( strength > 0 ) )
+        strength = 1.0;
+
+    aShape.m_strength = std::clamp( strength, 0.05, 10.0 );
 }
 
 

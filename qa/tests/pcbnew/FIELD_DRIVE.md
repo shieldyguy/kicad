@@ -127,7 +127,10 @@ Shape settings (lengths mm; left out: the planner's choice): `round` (true, or
 (`[{"nets": [...], "approach": 0.6}]`), `bend` (corner radius), `inner` (lanes nearer than this
 unused), `band_pitch`, `ring_pitch`, `first_ring`, `peel` (the gather's least radius),
 `approach` (the fan's straight into a pad), `fan` (the band ends this far before its end
-part's first row of pads).
+part's first row of pads), `strength` (unitless, default 1, hubs and strokes; core e5150b6: a
+point belongs to the shape with the least distance / strength, so a weaker hub beside a stronger
+one owns a well the stronger one's lanes wrap round; the pane's Strength box, 0.05 to 10; written
+to the field only when not 1).
 
 Where a band's nets end is read from their pads, not stored: a net's pin at the hub is its pad
 nearest the hub; the band ends on the part, of those holding the riding nets' other pads and

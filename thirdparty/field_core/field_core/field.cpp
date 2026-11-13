@@ -335,9 +335,10 @@ struct Field {
             it = smemo.emplace(&a, std::move(sm)).first;
         }
         const auto &sm = it->second;
+        const double jump = 0.5 * g->rate_at(hub);   // (a weak shape's well climbs faster: its steps are larger)
         for (size_t k = 1; k < sm.size(); ++k) {
             double v0 = std::get<2>(sm[k - 1]) - vt, v1 = std::get<2>(sm[k]) - vt;
-            if ((v0 < 0) == (v1 < 0) || std::fabs(v1 - v0) > 0.5) continue;   // (a jump: a seam, not a crossing)
+            if ((v0 < 0) == (v1 < 0) || std::fabs(v1 - v0) > jump) continue;   // (a jump: a seam, not a crossing)
             double t = std::get<0>(sm[k - 1]) + 0.1 * (-v0) / (v1 - v0);
             V d = unit(a.xy - hub); double vv; g->fwd(a.xy + d * t, u, vv);
             if (!g->inv(u, vt, P)) return false;
@@ -1079,8 +1080,12 @@ struct Field {
             std::vector<double> bs; double bmin = 1e300, bmax = -1e300;
             for (Term *t : terms_) for (auto &a : t->use) { bs.push_back(a.b); bmin = std::min(bmin, a.b); bmax = std::max(bmax, a.b); }
             std::vector<double> cv; if (!pin_mode) for (double b : bs) cv.push_back(round4(b));
+            // (lanes tried 0.75 pitch apart on the board: in a weak shape's well, where every terminal of the net is, the
+            // level climbs faster and the step in level with it)
+            double lr = 1e300; if (!sw && !ch) for (Term *t : terms_) for (auto &a : t->use) lr = std::min(lr, g->rate_at(a.xy));
+            if (!(lr < 1e300) || lr < 1) lr = 1;
             if (pin_mode) cv.push_back(0.0);
-            else if (ch || !sw) for (double x : arange(bmin - 2.0 + phase, bmax + 2.0, K.PITCH * 0.75)) cv.push_back(x);
+            else if (ch || !sw) for (double x : arange(bmin - 2.0 * lr + phase * lr, bmax + 2.0 * lr, K.PITCH * 0.75 * lr)) cv.push_back(x);
             else {   // a field's hop coordinates run round every shape: only between hops that are near each other
                 std::vector<double> sb = bs; std::stable_sort(sb.begin(), sb.end());
                 size_t i0 = 0;

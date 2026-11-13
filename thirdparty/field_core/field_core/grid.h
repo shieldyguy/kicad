@@ -11,6 +11,10 @@
 //               offsets where one shape rules, one fillet arc of the least radius at each fold or corner seam,
 //               traced curves fitted with biarcs inside blend zones); hops are each shape's own normals, from
 //               the shape out to the seam.  col = component * 1e5 + arclength along that component.
+//               Strength: each shape's distance is scaled by r = (the strongest shape's strength) / (its own), so a
+//               weaker shape owns less (its region against a stronger hub is a disk, a well) and its level climbs r
+//               times faster: the strongest shapes' lanes keep the pitch, a well's lanes are 1/r of it apart in level
+//               (the planner's clearance checks keep its copper at the pitch).  At equal strengths nothing changes.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -44,6 +48,8 @@ public:
     virtual double lane_min() const { return -1e300; }
     // straight hops' start replaced by the access point (true for a field: the access may sit in a fillet zone)
     virtual bool hop_from_access() const { return false; }
+    // how fast the level climbs at q (a weak shape's well: faster; 1 elsewhere)
+    virtual double rate_at(V) const { return 1.0; }
     double periodic = 0;            // u period (a hub chart)
     const Chart *chart = nullptr;   // single-primitive grids: the chart
 };
@@ -83,6 +89,7 @@ struct ShapeSpec {
     std::vector<Prim> pieces;                          // or line/arc pieces (G1)
     bool round0 = false, round1 = false;               // ends: open (lanes run on straight) or round (they wrap)
     double inner = -1;               // lanes nearer the shape than this are not used (default hub 0.6, stroke 0.3)
+    double strength = 1;             // influence: a point belongs to the shape with the least distance / strength
     BandSpec band;                   // a stroke may carry a band (its corridor is then its inner zone)
 };
 
@@ -130,6 +137,7 @@ public:
     void unwrap(std::vector<double> &cols, double v) const override;
     double lane_min() const override { return vlow; }
     bool hop_from_access() const override { return true; }
+    double rate_at(V q) const override;
 
     // the contract beyond what the planner uses
     const LaneSet &lanes(double v) const;            // the lane at v (built once, kept)
@@ -142,6 +150,7 @@ public:
     const std::vector<Saddle> &saddles() const { return sad; }
     int nshapes() const { return (int)sh.size(); }
     double blend() const { return K; }
+    double rate(int k) const;                        // how fast the level climbs in shape k's region (strongest / its strength)
     size_t lanes_built() const { return cache.size(); }
     double build_secs() const { return build_t; }
     void shape_range(int k, double &u0, double &u1) const;

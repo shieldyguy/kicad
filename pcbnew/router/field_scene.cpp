@@ -1421,6 +1421,7 @@ bool FieldShapes( const FIELD_DEF& aDef, FIELD_SHAPES& aOut, wxString* aWhy, con
         fp::ShapeSpec s;
         s.id = utf8( shape->m_id );
         s.inner = shape->m_inner;
+        s.strength = shape->m_strength > 0 ? shape->m_strength : 1.0;
 
         if( shape->IsHub() )
         {

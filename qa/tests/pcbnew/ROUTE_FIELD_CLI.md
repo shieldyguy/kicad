@@ -85,8 +85,10 @@ left out means the tool's default. `//` comments are allowed.
   first point is put on the hub). Only a tail has a band; `band` names its nets in order;
   `peels` names band nets that leave it on the way.
 - Stroke keys: `round` (`[first, last]` or one bool), `bend`, `band_pitch`, `ring_pitch`,
-  `first_ring`, `peel`, `approach`, `fan`; any shape: `inner`. Lengths mm; -1 or 0 the
-  planner's choice, as in FIELD_DRIVE.md.
+  `first_ring`, `peel`, `approach`, `fan`; any shape: `inner`, `strength` (unitless, default 1:
+  a point belongs to the shape with the least distance / strength; a weaker hub owns a well the
+  stronger one's lanes wrap round). Lengths mm; -1 or 0 the planner's choice, as in
+  FIELD_DRIVE.md.
 - `settings`: `pitch`, `track`, `clearance`, `via`, `drill` (0: from the rules), `min_radius`,
   `hub_radius`, `bend_radius`, `marked_nets`, `marked_classes`, `rail_widths` (`{"+5V": 0.5}`),
   `rounds`, `move_parts` (true by default), `budget_s` (60 by default; kicad-cli takes

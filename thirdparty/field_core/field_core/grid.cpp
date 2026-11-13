@@ -112,6 +112,8 @@ struct FieldGrid::FShape {
     Chart ch;                     // stroke: its curve and candidate grid (identity placement)
     bool round0 = false, round1 = false;
     double inner = 0.3, E = 100, Rc = 5;
+    double s = 1, r = 1;          // strength, and the rate the level climbs at in its region (strongest s / s)
+    double innerL() const { return inner * r; }   // the inner zone's edge as a level
     double base = 0, P = 0; bool periodic = false;
     double s_lo = 0, s_hi = 0, Lp = 0, Ce = 0, Cs = 0;
     const Curve &cv() const { return ch.cv; }
@@ -165,8 +167,10 @@ struct El { int shape; int kind; V a, b; Prim q; };   // kind 0 point, 1 segment
 
 struct FieldGrid::Impl {
     std::vector<El> els;
+    std::vector<double> r;        // per shape: the rate (distances are scaled by it wherever they meet a level)
     // candidate elements per cell (lazy): those that can be within the blend of the nearest, with a lower bound on
-    // their distance anywhere in the cell, nearest first (a scan stops once the bound passes the nearest + blend)
+    // their distance anywhere in the cell, nearest first (a scan stops once the bound passes the nearest + blend);
+    // distances scaled by their shape's rate
     Box gb; double cell = 0.5; int nx = 0, ny = 0;
     mutable std::vector<std::vector<std::pair<double, int>>> cand; mutable std::vector<char> done;
     std::vector<std::pair<double, int>> all;
@@ -177,8 +181,8 @@ struct FieldGrid::Impl {
         if (!done[k]) {
             V c(gb.x0 + (ix + 0.5) * cell, gb.y0 + (iy + 0.5) * cell); double hd = cell * 0.70710678118654757 + 1e-9;
             std::vector<double> dd(els.size()); double mub = 1e300;
-            for (size_t i = 0; i < els.size(); ++i) { V g; dd[i] = el_dist(els[i], c, g); mub = std::min(mub, dd[i] + hd); }
-            for (size_t i = 0; i < els.size(); ++i) if (dd[i] - hd <= mub + slack + 1e-9) cand[k].push_back({dd[i] - hd, (int)i});
+            for (size_t i = 0; i < els.size(); ++i) { V g; dd[i] = el_dist(els[i], c, g); mub = std::min(mub, (dd[i] + hd) * r[els[i].shape]); }
+            for (size_t i = 0; i < els.size(); ++i) { double lb = (dd[i] - hd) * r[els[i].shape]; if (lb <= mub + slack + 1e-9) cand[k].push_back({lb, (int)i}); }
             std::sort(cand[k].begin(), cand[k].end());
             done[k] = 1;
         }
@@ -197,17 +201,17 @@ struct FieldGrid::Impl {
     }
 };
 
-// per shape: the distance and its gradient at q (shapes that cannot be within the blend: 1e300)
+// per shape: the distance at q, unscaled (shapes that cannot be within the blend: 1e300)
 void FieldGrid::dists(V q, double *d, int *) const {
     for (size_t k = 0; k < sh.size(); ++k) d[k] = 1e300;
-    double mn = 1e300;
+    double mn = 1e300;   // (scaled: the level's units)
     for (auto &[lb, i] : m->cands(q, K)) {
         if (lb > mn + K + 1e-9) break;
-        const El &e = m->els[i];
-        if (lb >= d[e.shape]) continue;
+        const El &e = m->els[i]; double r = m->r[e.shape];
+        if (lb >= d[e.shape] * r) continue;
         V g; double x = Impl::el_dist(e, q, g);
         if (x < d[e.shape]) d[e.shape] = x;
-        if (x < mn) mn = x;
+        if (x * r < mn) mn = x * r;
     }
 }
 
@@ -237,10 +241,14 @@ FieldGrid::FieldGrid(const FieldSpec &spec, const Box &board, double pitch_) : m
             f->P = 2 * f->Lp + f->Ce + f->Cs; f->periodic = f->round0 && f->round1;
         } else throw std::runtime_error("unknown shape type " + s.type);
         f->base = base; base += f->P + 10;
-        vlow = std::min(vlow, f->inner);
+        f->s = s.strength > 0 ? s.strength : 1;
         sh.push_back(std::move(f));
     }
     if (sh.empty()) throw std::runtime_error("a field needs a shape");
+    // strength: the strongest shape's level is its distance; a shape s times as strong climbs 1/s as fast (at most 20)
+    double smax = 0; for (auto &f : sh) smax = std::max(smax, f->s);
+    for (auto &f : sh) { f->s = std::max(f->s, smax / 20); f->r = f->s == smax ? 1.0 : smax / f->s; m->r.push_back(f->r); }
+    for (auto &f : sh) vlow = std::min(vlow, f->innerL());
     vlow = std::max(vlow, 0.05);
     // elements
     for (size_t k = 0; k < sh.size(); ++k) {
@@ -284,12 +292,20 @@ FieldGrid::FieldGrid(const FieldSpec &spec, const Box &board, double pitch_) : m
     };
     for (size_t a = 0; a < sh.size(); ++a) for (size_t b = a + 1; b < sh.size(); ++b) {
         V pa, pb; closest((int)a, (int)b, pa, pb);
-        double half = dist(pa, pb) / 2;
-        sad.push_back({(int)a, (int)b, (pa + pb) * 0.5, half - K / 4});
+        double ra = sh[a]->r, rb = sh[b]->r;
+        if (ra == rb) { double half = dist(pa, pb) / 2; sad.push_back({(int)a, (int)b, (pa + pb) * 0.5, half * ra - K / 4}); continue; }
+        // unequal strengths: the seam is where the scaled distances agree, nearer the weaker shape
+        double f = rb / (ra + rb);
+        sad.push_back({(int)a, (int)b, pa + (pb - pa) * f, dist(pa, pb) * f * ra - K / 4});
     }
 }
 FieldGrid::~FieldGrid() {}
 
+double FieldGrid::rate(int k) const { return sh[k]->r; }
+double FieldGrid::rate_at(V q) const {
+    bool any = false; for (double r : m->r) if (r != 1) any = true;
+    return any ? sh[owner(q)]->r : 1.0;
+}
 void FieldGrid::shape_range(int k, double &u0, double &u1) const { u0 = sh[k]->base; u1 = sh[k]->base + sh[k]->P; }
 
 int FieldGrid::shape_of_u(double u, double &ul) const {
@@ -306,16 +322,16 @@ int FieldGrid::shape_of_u(double u, double &ul) const {
     return -1;
 }
 
-// level and its gradient (smooth minimum over the shapes, nearest first)
+// level and its gradient (smooth minimum over the shapes' scaled distances, nearest first)
 static void eval_phi(const FieldGrid::Impl &M, int nsh, double K, V q, Eval &e) {
     for (int k = 0; k < nsh; ++k) e.d[k] = 1e300;
     double mn = 1e300;
     for (auto &[lb, i] : M.cands(q, K)) {
         if (lb > mn + K + 1e-9) break;
-        const El &el = M.els[i];
+        const El &el = M.els[i]; double r = M.r[el.shape];
         if (lb >= e.d[el.shape]) continue;   // (a lower bound past this shape's nearest so far: it cannot be nearer)
-        V g; double x = FieldGrid::Impl::el_dist(el, q, g);
-        if (x < e.d[el.shape]) { e.d[el.shape] = x; e.gs[el.shape] = g; }
+        V g; double x = FieldGrid::Impl::el_dist(el, q, g) * r;   // (scaled by the shape's rate, as its gradient)
+        if (x < e.d[el.shape]) { e.d[el.shape] = x; e.gs[el.shape] = g * r; }
         if (x < mn) mn = x;
     }
     int ord[16]; for (int k = 0; k < nsh; ++k) ord[k] = k;
@@ -347,7 +363,7 @@ double FieldGrid::hop_end(double u) const {
     V Fo, n; int k; if (!hop_ray(u, Fo, n, k)) return 0;
     // the ray stays in its shape's cell while that shape is the nearest and its foot is still Fo
     auto in = [&](double t) { V x = Fo + n * t; double d[16]; dists(x, d); double dk = d[k];
-        for (size_t j = 0; j < sh.size(); ++j) if ((int)j != k && d[j] < dk - 1e-9) return false;
+        for (size_t j = 0; j < sh.size(); ++j) if ((int)j != k && d[j] * sh[j]->r < dk * sh[k]->r - 1e-9) return false;
         return dk >= t - 1e-7; };
     double lo = 0, hi = 0.25;
     while (hi < 200 && in(hi)) { lo = hi; hi *= 1.6; }
@@ -359,10 +375,11 @@ double FieldGrid::hop_end(double u) const {
 // ---- generators: element offsets at level w, oriented with the level rising on the left
 namespace {
 struct Gen { Prim q; int el; int shape; int side; };
-void gens_at(const std::vector<El> &els, double w, std::vector<Gen> &out, const Box &bb) {
+// (ws: the offset distance per shape: a level over the shape's rate)
+void gens_at(const std::vector<El> &els, const std::vector<double> &ws, std::vector<Gen> &out, const Box &bb) {
     out.clear();
     for (size_t i = 0; i < els.size(); ++i) {
-        const El &e = els[i];
+        const El &e = els[i]; const double w = ws[e.shape];
         if (e.kind == 0) { out.push_back({Prim::arc_ang(e.a, w, 0, -dm::TWO_PI), (int)i, e.shape, 0}); continue; }
         if (e.kind == 1) {
             V d = unit(e.b - e.a), n = perp(d);
@@ -456,9 +473,12 @@ LaneSet *FieldGrid::build(double v) const {
     const auto &els = m->els; int nsh = (int)sh.size();
     std::vector<Gen> G, GK, GF;
     Box bb = box.grown(F + K + 1);
-    gens_at(els, v, G, bb);
-    if (K > 0) gens_at(els, v + K, GK, bb);
-    if (F > 0 && K == 0) gens_at(els, v + F, GF, bb);
+    std::vector<double> ws(nsh);
+    auto R = [&](int k) { return sh[k]->r; };
+    for (int k = 0; k < nsh; ++k) ws[k] = v / R(k);
+    gens_at(els, ws, G, bb);
+    if (K > 0) { for (int k = 0; k < nsh; ++k) ws[k] = (v + K) / R(k); gens_at(els, ws, GK, bb); }
+    if (F > 0 && K == 0) { for (int k = 0; k < nsh; ++k) ws[k] = v / R(k) + F; gens_at(els, ws, GF, bb); }
     const std::vector<Gen> &GX = K > 0 ? GK : G;   // other shapes' generators: at v + blend
     size_t ng = G.size();
     std::vector<std::vector<V>> splits(ng);
@@ -501,8 +521,8 @@ LaneSet *FieldGrid::build(double v) const {
                 if (std::fabs(cross(g1, g2)) < 1e-3 && dot(g1, g2) > 0) continue;   // tangent (a G1 joint): no corner
                 // a corner of the region within v + f: nothing nearer
                 double d[16]; dists(c, d);
-                double dm_ = 1e300; for (int k = 0; k < nsh; ++k) if (K == 0 || k == GF[i].shape) dm_ = std::min(dm_, d[k]);   // (at blend, a fold's own; its feet are checked against the blend zone below)
-                if (dm_ < v + F - 1e-6) continue;
+                bool near = false; for (int k = 0; k < nsh; ++k) if ((K == 0 || k == GF[i].shape) && d[k] < v / R(k) + F - 1e-6) near = true;   // (at blend, a fold's own; its feet are checked against the blend zone below)
+                if (near) continue;
                 auto key = std::make_pair((long long)std::llround(c.x * 1e6), (long long)std::llround(c.y * 1e6));
                 if (seen.count(key)) continue;
                 V f1 = c - g1 * F, f2 = c - g2 * F;
@@ -510,9 +530,9 @@ LaneSet *FieldGrid::build(double v) const {
                 bool ok = true;
                 for (int k = 0; k < nsh && ok; ++k) {
                     double need = (K > 0 && k != GF[i].shape) ? v + K : v;
-                    if (d1[k] < need - 1e-6 || d2[k] < need - 1e-6) ok = false;
+                    if (d1[k] * R(k) < need - 1e-6 || d2[k] * R(k) < need - 1e-6) ok = false;
                 }
-                if (!ok || v < sh[GF[i].shape]->inner || v < sh[GF[j].shape]->inner) continue;
+                if (!ok || v < sh[GF[i].shape]->innerL() || v < sh[GF[j].shape]->innerL()) continue;
                 seen.insert(key);
                 auto a = gi_of.find({GF[i].el, GF[i].side}), b = gi_of.find({GF[j].el, GF[j].side});
                 if (a != gi_of.end()) splits[a->second].push_back(f1);
@@ -529,14 +549,14 @@ LaneSet *FieldGrid::build(double v) const {
     // keep test for a point of generator i (level rising along g)
     auto keep_pt = [&](int gi, V p, V g) {
         int A = G[gi].shape;
-        if (v < sh[A]->inner || !in_box(p)) return false;
+        if (v < sh[A]->innerL() || !in_box(p)) return false;
         double d[16]; dists(p, d);
-        if (d[A] < v - EPS) return false;
-        for (int k = 0; k < nsh; ++k) if (k != A && d[k] < v + K - EPS) return false;
+        if (d[A] * R(A) < v - EPS) return false;
+        for (int k = 0; k < nsh; ++k) if (k != A && d[k] * R(k) < v + K - EPS) return false;
         if (F > 0 && K == 0) {
             V c = p + g * F; double dc[16]; dists(c, dc);
-            if (dc[A] < v + F - EPS) return false;
-            if (K == 0) for (int k = 0; k < nsh; ++k) if (dc[k] < v + F - EPS) return false;
+            if (dc[A] < v / R(A) + F - EPS) return false;
+            if (K == 0) for (int k = 0; k < nsh; ++k) if (dc[k] < v / R(k) + F - EPS) return false;
         }
         return true;
     };
@@ -593,8 +613,8 @@ LaneSet *FieldGrid::build(double v) const {
             // (in a blend zone the level is below either shape's distance: the inner zones are of the distances,
             // "lanes nearer a shape than this are not used", not of the level)
             double dBx = d[b.shapeB];
-            if (d[A] < v - 1e-6 || d[A] < sh[A]->inner - 1e-6 || dBx < sh[b.shapeB]->inner - 1e-6 || !in_box(b.x)) continue;
-            bool ok = true; for (int k = 0; k < nsh; ++k) if (k != A && d[k] < v + K - 1e-6) ok = false;
+            if (d[A] * R(A) < v - 1e-6 || d[A] < sh[A]->inner - 1e-6 || dBx < sh[b.shapeB]->inner - 1e-6 || !in_box(b.x)) continue;
+            bool ok = true; for (int k = 0; k < nsh; ++k) if (k != A && d[k] * R(k) < v + K - 1e-6) ok = false;
             if (!ok) continue;
             V t = G[b.gi].q.tangent(std::max(0.0, std::min(1.0, prim_param(G[b.gi].q, b.x))));
             V gB; double dB = 1e300; for (auto &ci : m->cands(b.x, K)) if (int i = ci.second; els[i].shape == b.shapeB) { V g; double x = Impl::el_dist(els[i], b.x, g); if (x < dB) { dB = x; gB = g; } }
@@ -827,12 +847,15 @@ bool FieldGrid::resolve(double &u, double &v) const {
 bool FieldGrid::inv(double u, double v, V &p) const {
     if (!resolve(u, v)) return false;
     V Fo, n; int k;
-    if (!(v >= vlow) || !hop_ray(u, Fo, n, k) || v + K / 4 + 2 * F < sh[k]->inner) return false;
+    if (!(v >= vlow) || !hop_ray(u, Fo, n, k)) return false;
+    // tv: how far along the hop level v lies where its shape alone rules (the level over the shape's rate)
+    const double rk = sh[k]->r, tv = v / rk;
+    if ((v + K / 4) / rk + 2 * F < sh[k]->inner) return false;
     // (with no blend the level is the distance: a level inside the inner zone has no lane past it, and the slow way
     // below would build the lane to find so; it cost a field's drag step a third more)
-    if (K <= 0 && v < sh[k]->inner) return false;
-    V P0 = Fo + n * v;
-    bool below_inner = v < sh[k]->inner;   // (a blend zone's lane at this level may still lie past the inner zone)
+    if (K <= 0 && tv < sh[k]->inner) return false;
+    V P0 = Fo + n * tv;
+    bool below_inner = tv < sh[k]->inner;   // (a blend zone's lane at this level may still lie past the inner zone)
     bool near_saddle = false;   // a lane there may be cut: within its circle the lane decides
     for (auto &s : sad) if (std::fabs(v - s.level) <= 3 * pitch + F + K && dist(P0, s.at) < 3 * pitch + 2 * F + K + pitch) near_saddle = true;
     // how far hop u runs clear: of its own shape's folds (a) and of the other shapes' seams or blend zones (b);
@@ -842,7 +865,7 @@ bool FieldGrid::inv(double u, double v, V &p) const {
         if (it == reach.end()) {
             int nsh = (int)sh.size();
             auto own_ok = [&](double t) { double d[16]; dists(Fo + n * t, d); return d[k] >= t - EPS; };
-            auto oth_ok = [&](double t) { double d[16]; dists(Fo + n * t, d); for (int j = 0; j < nsh; ++j) if (j != k && d[j] < t + K - EPS) return false; return true; };
+            auto oth_ok = [&](double t) { double d[16]; dists(Fo + n * t, d); for (int j = 0; j < nsh; ++j) if (j != k && d[j] * sh[j]->r < t * rk + K - EPS) return false; return true; };
             auto limit = [&](auto ok) {
                 double lo = 0, hi = 0.5;
                 while (hi < 400 && ok(hi)) { lo = hi; hi *= 2; }
@@ -857,11 +880,11 @@ bool FieldGrid::inv(double u, double v, V &p) const {
     };
     // past its own fold the hop is not in its shape's cell any more: no crossing there (the slow way below would
     // build the whole lane to find none)
-    if (v > reach_of().a + 1e-3) return false;
+    if (tv > reach_of().a + 1e-3) return false;
     if (!near_saddle && !below_inner && P0.x >= box.x0 && P0.x <= box.x1 && P0.y >= box.y0 && P0.y <= box.y1) {
         const Reach &r = reach_of(); double m = 1e-5;   // (the searches' resolution, kept on the safe side)
-        bool ok = v <= r.a - m && v <= r.b - m;
-        if (ok && F > 0) ok = v + F <= r.a - m && (K > 0 || v + F <= r.b - m);
+        bool ok = tv <= r.a - m && tv <= r.b - m;
+        if (ok && F > 0) ok = tv + F <= r.a - m && (K > 0 || tv + F <= r.b - m);
         if (ok) { p = P0; return true; }
     }
     // the slow way is kept
@@ -873,7 +896,7 @@ bool FieldGrid::inv(double u, double v, V &p) const {
     const LaneSet &L = lanes(v);
     if (L.comps.empty()) return false;
     if (!below_inner) { int ci; double s0; if (L.locate(P0, EPS * 10, ci, s0)) { H.ok = true; H.p = P0; H.col = ci * COLK + s0; H.has_col = true; p = P0; return true; } }
-    double tlo = std::max(0.0, v - 1e-6), thi = v + K / 4 + 2 * F + 1e-6;
+    double tlo = std::max(0.0, tv - 1e-6), thi = (v + K / 4) / rk + 2 * F + 1e-6;
     Prim ray = Prim::line(Fo + n * tlo, Fo + n * thi);
     double best = 1e300; V bp; int bci = -1; double bs = 0;
     std::vector<V> tmp;
@@ -885,7 +908,7 @@ bool FieldGrid::inv(double u, double v, V &p) const {
             for (V X : tmp) {
                 double t = dot(X - Fo, n); if (t >= best) continue;
                 double d[16]; dists(X, d); double dk = d[k]; bool in = dk >= dist(X, Fo) - 1e-7;
-                for (size_t j = 0; j < sh.size() && in; ++j) if ((int)j != k && d[j] < dk - 1e-9) in = false;
+                for (size_t j = 0; j < sh.size() && in; ++j) if ((int)j != k && d[j] * sh[j]->r < dk * rk - 1e-9) in = false;
                 if (!in) continue;
                 best = t; bp = X; bci = c2; bs = L.comps[c2].s0[p2] + std::max(0.0, std::min(1.0, prim_param(q, X))) * q.length();
             }
@@ -1056,6 +1079,7 @@ FieldSpec field_spec_from_json(const js::Value &j) {
         ChartSpec tmp = chart_spec_from_json(s); x.pieces = tmp.pieces;
         if (s.has("ends")) { x.round0 = s["ends"][0].str() == "round"; x.round1 = s["ends"][1].str() == "round"; }
         x.inner = s["inner"].num(-1);
+        x.strength = s["strength"].num(1);
         if (s.has("band")) {
             const js::Value &b = s["band"]; x.band.on = true;
             if (b["lanes"].k == js::Value::STR) x.band.fit = true; else x.band.lanes = (int)b["lanes"].num(0);

@@ -305,6 +305,7 @@ js::Value scene_to_json(const Scene &s) {
             if (!x.pieces.empty()) o.set("pieces", prims_json(x.pieces));
             js::Value e = js::Value::array(); e.push(x.round0 ? "round" : "open"); e.push(x.round1 ? "round" : "open"); o.set("ends", e);
             o.set("inner", x.inner);
+            if (x.strength != 1) o.set("strength", x.strength);
             if (x.band.on) {
                 js::Value b = js::Value::object();
                 if (x.band.fit) b.set("lanes", "fit"); else b.set("lanes", x.band.lanes);

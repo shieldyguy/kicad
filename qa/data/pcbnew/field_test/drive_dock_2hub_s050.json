@@ -1,0 +1,15 @@
+// Dock Mini, two hubs (U1's at [20, 12], U4's at [31, 13]), blend 4 (the core's dock_2hub):
+// the second hub at strength 0.5.  Routed, DRC with the zones refilled, reloaded.
+{
+  "board": "dock-mini/dock-mini.kicad_pcb",
+  "out_board": "out.kicad_pcb",
+  "steps": [
+    {"hub": [20, 12]},
+    {"hub": [31, 13]},
+    {"blend": 4},
+    {"shape": {"id": "hub2", "strength": 0.5}},
+    {"route": true},
+    {"drc": {"refill_zones": true}},
+    {"reload": true}
+  ]
+}

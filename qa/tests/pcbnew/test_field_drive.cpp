@@ -331,6 +331,7 @@ private:
             }
             else if( key == "bend" ) aShape.m_bend = value.get<double>();
             else if( key == "inner" ) aShape.m_inner = value.get<double>();
+            else if( key == "strength" ) aShape.m_strength = value.get<double>();
             else if( key == "band_pitch" ) aShape.m_bandPitch = value.get<double>();
             else if( key == "ring_pitch" ) aShape.m_ringPitch = value.get<double>();
             else if( key == "first_ring" ) aShape.m_firstRing = value.get<double>();
@@ -3475,6 +3476,98 @@ BOOST_AUTO_TEST_CASE( CliPowerRegions )
 
     BOOST_CHECK_EQUAL( lanes["summary"]["region_zones"].get<int>(), 0 );
     BOOST_CHECK( lanes["summary"]["wide_rails"].get<std::string>().empty() );
+}
+
+
+/**
+ * Per-shape strength (core e5150b6): a shape's strength round-trips through the field file (and
+ * the description the board keeps), is not written at 1, and reaches the scene's field spec.
+ */
+BOOST_AUTO_TEST_CASE( StrengthRoundTrip )
+{
+    FIELD_DEF def;
+    FIELD_SHAPE a;
+    FIELD_SHAPE b;
+
+    a.m_kind = FIELD_SHAPE::KIND::HUB;
+    a.m_points = { VECTOR2I( pcbIUScale.mmToIU( 20 ), pcbIUScale.mmToIU( 12 ) ) };
+    b = a;
+    b.m_points = { VECTOR2I( pcbIUScale.mmToIU( 31 ), pcbIUScale.mmToIU( 13 ) ) };
+    b.m_strength = 0.25;
+    def.m_shapes = { a, b };
+    def.Tidy();
+
+    const json file = FieldDefToFile( def );
+    FIELD_DEF  back;
+    wxString   why;
+
+    BOOST_REQUIRE_MESSAGE( FieldDefFromFile( file.dump(), back, why ), utf8( why ) );
+    BOOST_REQUIRE_EQUAL( back.m_shapes.size(), 2 );
+    BOOST_CHECK_EQUAL( back.m_shapes[0].m_strength, 1.0 );
+    BOOST_CHECK_CLOSE( back.m_shapes[1].m_strength, 0.25, 1e-9 );
+    BOOST_CHECK( file.dump().find( "strength" ) != std::string::npos );
+
+    FIELD_DEF again;
+    BOOST_REQUIRE( again.FromJson( def.ToJson() ) );
+    BOOST_CHECK( again == def );
+
+    // At 1 nothing is written
+    def.m_shapes[1].m_strength = 1.0;
+    BOOST_CHECK( FieldDefToFile( def ).dump().find( "strength" ) == std::string::npos );
+
+    // The scene's field: the shapes' strengths as set
+    def.m_shapes[1].m_strength = 0.5;
+
+    std::unique_ptr<BOARD> brd = KI_TEST::ReadBoardFromFileOrStream(
+            ( dataDir() / "dock-mini" / "dock-mini.kicad_pcb" ).string() );
+    BOOST_REQUIRE( brd );
+
+    FIELD_SCENE scene;
+    BOOST_REQUIRE( FieldBuildScene( brd.get(), def, {}, scene ) );
+    BOOST_REQUIRE( scene.m_shapes.m_field );
+    BOOST_REQUIRE_EQUAL( scene.m_shapes.m_spec.shapes.size(), 2 );
+    BOOST_CHECK_EQUAL( scene.m_shapes.m_spec.shapes[0].strength, 1.0 );
+    BOOST_CHECK_CLOSE( scene.m_shapes.m_spec.shapes[1].strength, 0.5, 1e-9 );
+}
+
+
+/**
+ * Two hubs on Dock Mini (the core's dock_2hub), the second at strength 1 and at 0.5: both route
+ * complete and DRC clean with the zones refilled, the reload keeps the strength, and the weaker
+ * hub's well gives a different plan.
+ */
+BOOST_AUTO_TEST_CASE( StrengthTwoHubs )
+{
+    std::map<std::string, std::string> plans;
+
+    for( const char* name : { "s100", "s050" } )
+    {
+        BOOST_TEST_CONTEXT( name )
+        {
+            FIELD_DRIVE drive;
+            BOOST_REQUIRE( drive.Run( dataDir() / ( std::string( "drive_dock_2hub_" ) + name + ".json" ),
+                                      tempOut( std::string( "dock_2hub_" ) + name ) ) );
+
+            const json routed = drive.Step( 4 );
+            const json drc = drive.Step( 5 );
+            const json reload = drive.Step( 6 );
+
+            BOOST_REQUIRE( routed["ok"].get<bool>() );
+            BOOST_CHECK( routed["field"].get<bool>() );
+            BOOST_CHECK( routed["left_out"].empty() );
+            BOOST_CHECK_EQUAL( routed["connections"].get<int>(), routed["needed"].get<int>() );
+            checkOnBoard( routed, drc );
+            BOOST_CHECK( drc["by_kind"].empty() );
+            BOOST_CHECK( reload["same_description"].get<bool>() );
+
+            const double strength = drive.Field()->Def().m_shapes.at( 1 ).m_strength;
+            BOOST_CHECK_CLOSE( strength, std::string( name ) == "s050" ? 0.5 : 1.0, 1e-9 );
+
+            plans[name] = PCB_ROUTE_FIELD::CopperDigest( drive.Field()->Copper() );
+        }
+    }
+
+    BOOST_CHECK( plans["s100"] != plans["s050"] );
 }
 
 

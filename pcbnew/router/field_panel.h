@@ -163,6 +163,8 @@ private:
     wxCheckBox*               m_roundEnd = nullptr;
     wxStaticText*             m_band = nullptr;     ///< The band's nets by name.
     std::vector<SHAPE_LENGTH> m_shapeLengths;
+    wxStaticText*             m_strengthLabel = nullptr;
+    wxTextCtrl*               m_strength = nullptr;   ///< The selected shape's strength.
     bool                      m_shapeShown = false;
     bool                      m_syncing = false;
 };

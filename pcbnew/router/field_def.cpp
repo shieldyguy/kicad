@@ -420,6 +420,9 @@ std::string FIELD_DEF::ToJson() const
         }
 
         s["inner"] = shape.m_inner;
+
+        if( shape.m_strength != 1.0 )
+            s["strength"] = shape.m_strength;
         shapes.push_back( s );
     }
 
@@ -524,6 +527,10 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
 
             shape.m_bend = num( s, "bend", dfltShape.m_bend );
             shape.m_inner = num( s, "inner", dfltShape.m_inner );
+            shape.m_strength = num( s, "strength", dfltShape.m_strength );
+
+            if( !( shape.m_strength > 0 ) )
+                shape.m_strength = dfltShape.m_strength;
             shape.m_bandPitch = num( s, "band_pitch", dfltShape.m_bandPitch );
             shape.m_ringPitch = num( s, "ring_pitch", dfltShape.m_ringPitch );
             shape.m_firstRing = num( s, "first_ring", dfltShape.m_firstRing );
