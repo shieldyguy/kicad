@@ -65,6 +65,9 @@ public:
                                  ///< region, mm (below 0: the field's own setting, 1.0).
     double   m_planeClose;       ///< A region's bays up to this radius are filled, mm (0: off;
                                  ///< below 0: the field's own setting, 4.0).
+    double   m_planeAntipadGap;  ///< The router keeps two vias' antipads (or a via's and a
+                                 ///< through-hole pad's) out of KiCad's neck band up to this
+                                 ///< gap, mm (0: off; below 0: the field's own setting, off).
     bool     m_keepBackClear;    ///< Parts on the back kept clear of other copper on the back
                                  ///< layer and of vias (else the field's own setting, off by
                                  ///< default).

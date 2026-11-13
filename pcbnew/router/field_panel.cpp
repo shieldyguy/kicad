@@ -491,7 +491,12 @@ void FIELD_PANEL::build()
                  "Default 1 mm." ) },
             { &FIELD_SETTINGS::m_planeClose, _( "Close bays" ),
               _( "A region's inward bays up to this radius are filled, so pours are compact, "
-                 "not snakes.  0: off.  Default 4 mm." ) } };
+                 "not snakes.  0: off.  Default 4 mm." ) },
+            { &FIELD_SETTINGS::m_planeAntipadGap, _( "Via antipad gap" ),
+              _( "The router keeps two vias' antipads (or a via's and a through-hole pad's) on "
+                 "the power layer at least this far apart, out of the band where KiCad's fill "
+                 "would leave a neck (0.22 mm does).  0: off; the planner plugs such a gap "
+                 "with a hole instead, and no net is lost to moved vias.  Default 0." ) } };
 
         for( const PLANE_ROW& row : planeRows )
         {
@@ -1142,14 +1147,36 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
                                                    aPlane.m_pieces, aPlane.m_pieces - 1 );
                       };
 
+        // Its necks (the self-check: copper under the zone's least width joining two wider
+        // parts, which KiCad's DRC warns of as connection width): how many, the narrowest
+        auto necks = []( const FIELD_METERS::PLANE& aPlane ) -> wxString
+                     {
+                         if( aPlane.m_necks.empty() )
+                             return wxString();
+
+                         double least = aPlane.m_necks[0].second;
+
+                         for( const auto& [at, w] : aPlane.m_necks )
+                             least = std::min( least, w );
+
+                         return wxString::Format( aPlane.m_necks.size() == 1
+                                                          ? _( ", %d NECK (%.2f mm, KiCad will "
+                                                               "warn: connection width)" )
+                                                          : _( ", %d NECKS (narrowest %.2f mm, "
+                                                               "KiCad will warn: connection "
+                                                               "width)" ),
+                                                  (int) aPlane.m_necks.size(), least );
+                     };
+
         for( const FIELD_METERS::PLANE& pl : aMeters->m_planes )
         {
             if( pl.m_region )
             {
                 text += wxString::Format( _( "Region %s on %s: %d of %d pads joined, %.0f mm2 "
-                                             "in %d outlines%s\n" ),
+                                             "in %d outlines%s%s\n" ),
                                           pl.m_net, pl.m_layer, pl.m_pads - pl.m_unjoined,
-                                          pl.m_pads, pl.m_area, pl.m_outlines, pieces( pl ) );
+                                          pl.m_pads, pl.m_area, pl.m_outlines, pieces( pl ),
+                                          necks( pl ) );
 
                 if( !pl.m_note.IsEmpty() )
                     text += wxS( "    " ) + pl.m_note + wxS( "\n" );
@@ -1157,10 +1184,10 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
                 continue;
             }
 
-            text += wxString::Format( _( "%s %s on %s: %d of %d pads joined%s\n" ),
+            text += wxString::Format( _( "%s %s on %s: %d of %d pads joined%s%s\n" ),
                                       pl.m_power ? _( "Power plane" ) : _( "Ground" ), pl.m_net,
                                       pl.m_layer, pl.m_pads - pl.m_unjoined, pl.m_pads,
-                                      pieces( pl ) );
+                                      pieces( pl ), necks( pl ) );
 
             if( pl.m_power && pl.m_pieces > 1 && !pl.m_note.IsEmpty() )
                 text += wxS( "    " ) + pl.m_note + wxS( "\n" );

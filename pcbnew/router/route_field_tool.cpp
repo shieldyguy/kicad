@@ -549,7 +549,7 @@ void ROUTE_FIELD_TOOL::updateOverlay()
                 o.m_regions.push_back( std::move( pts ) );
             }
 
-            // Their holes, drawn as outlines too
+            // Their holes, drawn as outlines too (the background's: its plugs)
             for( const std::vector<std::vector<fp::V>>& holes : pl.holes )
             {
                 for( const std::vector<fp::V>& loop : holes )

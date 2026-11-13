@@ -104,6 +104,9 @@ struct Options {
     double plane_neck = 0.3;    // a region's least width (its corridors neck to this where their width does not fit)
     double plane_background_width = 1.0; // the power layer's background keeps corridors this wide (or its rail's width) to every via of its, free of regions
     double plane_bridge = 0.4;  // the least copper width a plane joins by on the power layer (a margin over plane_min_width)
+    double plane_antipad_gap = 0;      // on a stack with a power layer, > 0: the router keeps two vias' antipads (or a via's
+                                       // and a through-hole pad's) out of KiCad's neck band, from 0.7 of plane_min_width up
+                                       // to this (0.22 does): off by default, it cost landed nets; the planner plugs instead
     double plane_sliver = 1.0;  // background narrower than this beside a region, or cut off from its vias, is given to the region
     double plane_close = 4.0;   // a region's concave bays up to this radius (mm) are filled: compact pours; 0: off
     double plane_min_width = 0.2; // the power layer's zones' least width (KiCad zone min_thickness): the self-check fills with it     // the power planning phase: a rail with this many pads (or one the front-rails rule calls wide) gets a region of the power layer
@@ -193,7 +196,8 @@ struct PlaneOut { std::string net, layer; int pads = 0, unjoined = 0;
                   std::vector<std::vector<std::vector<V>>> holes;   // each outline's holes, parallel to it (a zone's holes: not poured)
                   double width = 0; int priority = 0; std::string note;
                   double area = 0, min_width = 0;   // a pour's area (mm2, its outline) and the zone's least width the self-check filled with
-                  int pieces = 0; };                // joined groups of its pads once poured (1: all joined; 0: not checked)
+                  int pieces = 0;                   // joined groups of its pads once poured (1: all joined; 0: not checked)
+                  std::vector<std::pair<V, double>> necks; };   // the self-check's necks in its pour (where, how wide)
 struct Plan {
     std::vector<PlaneOut> planes;
     std::vector<NeckOut> necks;

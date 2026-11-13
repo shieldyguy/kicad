@@ -218,6 +218,10 @@ struct FIELD_SETTINGS
                                    ///< none of its vias reaches, goes to the region (mm).
     double   m_planeClose = 4.0;   ///< A region's concave bays up to this radius are filled:
                                    ///< compact pours (mm; 0: off).
+    double   m_planeAntipadGap = 0.0; ///< The router keeps two vias' antipads (or a via's and
+                                      ///< a through-hole pad's) out of KiCad's neck band, up to
+                                      ///< this gap (mm; 0: off, the planner plugs the gap with a
+                                      ///< hole instead; 0.22 turns it on).
 
     bool operator==( const FIELD_SETTINGS& aOther ) const = default;
 };

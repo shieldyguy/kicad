@@ -148,7 +148,8 @@ private:
     wxCheckBox*               m_planeFill = nullptr;     ///< ... or as far as it reaches.
     std::vector<LENGTH>       m_planeLengths;            ///< The other pour lengths: neck,
                                                          ///< min width, background paths,
-                                                         ///< bridge, sliver, bays closed.
+                                                         ///< bridge, sliver, bays closed,
+                                                         ///< via antipad gap.
     wxStaticText*             m_stackWhy = nullptr;      ///< The stack in use, and why.
     std::vector<PCB_LAYER_ID> m_layerIds;            ///< The choices' layers (after "default").
     std::vector<LENGTH>       m_lengths;

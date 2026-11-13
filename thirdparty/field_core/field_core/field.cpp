@@ -22,7 +22,7 @@ namespace fp {
 namespace {
 const double NONE = -1.0;   // "no radius" (the prototype's None)
 struct Consts {
-    double W, CLR, VD, EDGE, PITCH, VV, SH, VIA_COST, HOLE_CLR;
+    double W, CLR, VD, EDGE, PITCH, VV, SH, VIA_COST, HOLE_CLR; double APG = 0, APG_LO = 0;   // two antipads' gap: not in (APG_LO, APG) (APG 0: off)
 };
 }  // namespace
 
@@ -386,7 +386,7 @@ struct Field {
         vgrid.assign((size_t)vnx * vny, {}); rvias.assign((size_t)vnx * vny, {});
         // through-hole pads by via cell: no via is drilled into one (it reaches every layer already) or beside its hole
         tgrid.assign((size_t)vnx * vny, {});
-        for (auto &p : b.pads) if (p.tht) { Box bb = p.shape.bb.grown(K.VD / 2 + K.CLR);
+        for (auto &p : b.pads) if (p.tht) { Box bb = p.shape.bb.grown(K.VD / 2 + K.CLR + (K.APG > 0 ? K.CLR + K.APG : 0));
             for (double y = bb.y0; y <= bb.y1 + K.VV; y += K.VV) for (double x = bb.x0; x <= bb.x1 + K.VV; x += K.VV) { int c = vcell(V(std::min(x, bb.x1), std::min(y, bb.y1)));
                 auto &cl = tgrid[c]; if (std::find(cl.begin(), cl.end(), p.idx) == cl.end()) cl.push_back(p.idx); } }
         has_fan_resv.assign(b.pads.size(), 0); fan_resv.assign(b.pads.size(), V());
@@ -408,19 +408,26 @@ struct Field {
         int iy = std::min(vny - 1, std::max(0, (int)std::floor((q.y - vbb.y0) / K.VV)));
         return iy * vnx + ix;
     }
+    // two vias' antipads on a plane (each the via and the clearance): not a gap KiCad's least-width prune leaves as a
+    // neck (it cuts a gap under APG_LO clean through, and keeps one over the least width whole)
+    mutable bool band_soft = false;   // (the maze: a via in the band is dearer, not barred: a net landed comes first)
+    mutable bool band_hit = false;    // (the last check failed on the band)
+    bool apart_ok(double d2) const { if (K.APG <= 0 || band_soft) return true; double lo = K.VD + 2 * K.CLR + K.APG_LO, hi = K.VD + 2 * K.CLR + K.APG; if (d2 <= lo * lo || d2 >= hi * hi) return true; band_hit = true; return false; }
     bool via_clear(V q, int net) const {
         int c = vcell(q), cx = c % vnx, cy = c / vnx; double lim = K.VV * K.VV - 1e-9;
-        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+        const int R = K.APG > 0 ? (int)std::ceil((K.VD + 2 * K.CLR + K.APG) / K.VV) : 1;
+        for (int dy = -R; dy <= R; ++dy) for (int dx = -R; dx <= R; ++dx) {
             int x = cx + dx, y = cy + dy; if (x < 0 || y < 0 || x >= vnx || y >= vny) continue;
             size_t k = (size_t)y * vnx + x;
-            for (auto &v : vgrid[k]) if ((v.first.x - q.x) * (v.first.x - q.x) + (v.first.y - q.y) * (v.first.y - q.y) < lim) return false;
-            for (auto &v : rvias[k]) if (v.second != net && (v.first.x - q.x) * (v.first.x - q.x) + (v.first.y - q.y) * (v.first.y - q.y) < lim) return false;
+            for (auto &v : vgrid[k]) { double d2 = (v.first.x - q.x) * (v.first.x - q.x) + (v.first.y - q.y) * (v.first.y - q.y); if (d2 < lim || !apart_ok(d2)) return false; }
+            for (auto &v : rvias[k]) if (v.second != net) { double d2 = (v.first.x - q.x) * (v.first.x - q.x) + (v.first.y - q.y) * (v.first.y - q.y); if (d2 < lim || !apart_ok(d2)) return false; }
         }
         return true;
     }
     bool via_ok_n(V q, int net, const int *own, int nown) const {
         if (!via_clear(q, net)) return false;
-        if (!tgrid.empty()) for (int pi : tgrid[vcell(q)]) if (d_pt_shape(q, pad(pi).shape) < K.VD / 2 + K.CLR) return false;
+        if (!tgrid.empty()) for (int pi : tgrid[vcell(q)]) { double dd = d_pt_shape(q, pad(pi).shape); if (dd < K.VD / 2 + K.CLR) return false;
+            if (K.APG > 0 && dd > K.VD / 2 + 2 * K.CLR + K.APG_LO && dd < K.VD / 2 + 2 * K.CLR + K.APG) return false; }   // (its antipad and the pad's: merged or apart)
         for (auto &bb : back_bodies) if (pt_in_poly(q, bb)) return false;
         if (!region_ok(q, net)) return false;
         double r = K.VD / 2;
@@ -598,7 +605,7 @@ struct Field {
 
     struct FO { double dep; V q; Path pts; Shape via, trk; };
     bool compat(const FO &A, const FO &B) const {
-        if (dm::hypot(A.q.x - B.q.x, A.q.y - B.q.y) < K.VV) return false;
+        if (dm::hypot(A.q.x - B.q.x, A.q.y - B.q.y) < K.VV || !apart_ok((A.q.x - B.q.x) * (A.q.x - B.q.x) + (A.q.y - B.q.y) * (A.q.y - B.q.y))) return false;
         double g = K.CLR - 1e-9;
         return !closer(A.trk, B.via, g) && !closer(A.via, B.trk, g) && !closer(A.trk, B.trk, g);
     }
@@ -611,6 +618,7 @@ struct Field {
         std::vector<double> slides = {0.0};
         for (int k = 1; k <= 8; ++k) for (double s2 : {1.0, -1.0}) slides.push_back(k * s2 * 0.125);
         for (double sl : slides) for (double s : {K.SH, K.VV + 0.01}) for (double sg : {1.0, -1.0}) pats.push_back({sg, s, sl});
+        auto run_pats = [&]() {
         for (auto &[sg, s, sl] : pats) {
             std::vector<FanPath> paths; std::vector<int> order; double half, Ls;
             fan_paths(g, sg, s, sl, paths, order, half, Ls);
@@ -668,6 +676,10 @@ struct Field {
             bool better = !best.set || nf > best.fits || (nf == best.fits && (negd > best.negd + 1e-9 || (std::fabs(negd - best.negd) <= 1e-9 && sg > best.sg)));
             if (better) { best.set = true; best.fits = nf; best.negd = negd; best.sg = sg; best.got = got; best.fit = fit; best.s = s; best.sl = sl; }
         }
+        };
+        run_pats();
+        // a row the antipad band leaves short of dots: the band given up there (a dot set comes first; the self-check reports the neck)
+        if (K.APG > 0 && !band_soft && best.set && best.fits < (int)g.size()) { int f0 = best.fits; Best keep = best; best = Best(); band_soft = true; run_pats(); band_soft = false; if (best.fits <= f0) best = keep; }
         std::set<double> rowset;
         for (int i : best.fit) rowset.insert(round_to(dm::hypot(best.got[i].first.x - pad(g[i]).x, best.got[i].first.y - pad(g[i]).y), 0.1));
         FanGroup fg; fg.ref = pad(g[0]).ref;
@@ -832,6 +844,7 @@ struct Field {
     bool place_dot(const std::vector<int> &pads, int net, int kind) {
         auto c = dot_cands(pads, net, true);
         if (c.empty()) c = dot_cands(pads, net, true, 14, 60);
+        if (c.empty() && K.APG > 0 && !band_soft) { band_soft = true; c = dot_cands(pads, net, true, 14, 60); band_soft = false; }   // (a plane pad's via before the band)
         release(net);
         if (c.empty()) return false;
         if (c[0].path.length() > 1e-6) add_trk(F, c[0].path, net, c[0].w);
@@ -1124,7 +1137,7 @@ struct Field {
                 std::vector<Att> keep;
                 for (auto &o : att) {
                     bool ok = true;
-                    for (auto &k : keep) { for (V a : k.vias) { for (V b : o.vias) if (dm::hypot(a.x - b.x, a.y - b.y) < K.VV) { ok = false; break; } if (!ok) break; } if (!ok) break; }
+                    for (auto &k : keep) { for (V a : k.vias) { for (V b : o.vias) if (dm::hypot(a.x - b.x, a.y - b.y) < K.VV || !apart_ok((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y))) { ok = false; break; } if (!ok) break; } if (!ok) break; }
                     if (ok) keep.push_back(o);
                 }
                 att = std::move(keep);
@@ -1197,7 +1210,7 @@ struct Field {
         for (const Access &a : t.use) {
             double u = a.a, v = a.b; const Dot *d = a.dot >= 0 ? &t.dots[a.dot] : nullptr;
             double c0 = d ? d->cost + K.VIA_COST : 0.0; std::vector<V> dv; if (d) dv.push_back(d->q);
-            auto apart = [&](V q) { return !d || dist(q, d->q) >= K.VD - 1e-9; };   // (a corner via a drill and the 0.25 mm hole-to-hole rule from its own dot)
+            auto apart = [&](V q) { return !d || (dist(q, d->q) >= K.VD - 1e-9 && apart_ok(dist2(q, d->q))); };   // (a corner via a drill and the 0.25 mm hole-to-hole rule from its own dot)
             if (have && c0 + std::fabs(v - vt) >= best.cost) continue;
             if (std::fabs(v - vt) < 1e-6) {
                 if (a.on & (1 << TL)) { { best = Att(); best.cu = u; best.P = a.xy; best.vias = dv; best.cost = c0; best.dot = a.dot; have = true; } }
@@ -1292,7 +1305,7 @@ struct Field {
                         if (via_ok(J, net, own2) && apart(J)) { Path jg; if (vw.jog(u, u2, v, jg)) { pin_start(jg, a.xy); jok = trk_ok(TL, jg, net, w) ? 1 : 0; } }
                         jmemo[key] = jok;
                     }
-                    if (!jok || !via_ok(P2, net) || !apart(P2) || dist(J, P2) < K.VD - 1e-9) continue;
+                    if (!jok || !via_ok(P2, net) || !apart(P2) || dist(J, P2) < K.VD - 1e-9 || !apart_ok(dist2(J, P2))) continue;
                     Path jog; if (!vw.jog(u, u2, v, jog)) continue; pin_start(jog, a.xy);
                     JKey ak{&a, 200 + k, (int)sg * 2 + (vt > v ? 1 : 0), vw.sw ? 1 : 0};
                     if (hop_known_blocked(ak, std::fabs(vt - v))) continue;
@@ -1520,7 +1533,9 @@ struct Field {
             for (int iy = iy0; iy <= iy1; ++iy) for (int ix = ix0; ix <= ix1; ++ix) { size_t c = (size_t)iy * nx + ix; if (!halo[c] && d_pt_shape(xy(c), p.shape) <= hr) halo[c] = 1; }
         }
         std::vector<char> vok(NC, 0);   // 0 unknown, 1 a via fits, 2 not
-        auto via_at = [&](size_t c) { if (!vfree[c]) return false; if (!vok[c]) vok[c] = via_ok(xy(c), net, own) ? 1 : 2; return vok[c] == 1; };
+        auto via_at = [&](size_t c) { if (!vfree[c]) return false;
+            if (!vok[c]) { band_hit = false; vok[c] = via_ok(xy(c), net, own) ? 1 : 2; if (vok[c] == 2 && band_hit) { band_soft = true; if (via_ok(xy(c), net, own)) vok[c] = 3; band_soft = false; } }
+            return vok[c] == 1 || vok[c] == 3; };
         double vc = std::max(0.5, K.VIA_COST) / res;
         // the tree: term 0's cells; the others joined nearest first
         std::vector<std::vector<char>> intree(NLAYERS, std::vector<char>(NC, 0));
@@ -1578,7 +1593,7 @@ struct Field {
                 if (padof[L][c] < 0) for (int L2 = 0; L2 < NLAYERS; ++L2) {   // a via here (not inside a pad: a through-hole pad's cells are on every layer already)
                     if (L2 == L || ok[L2][c] != 1 || ok[L][c] != 1) continue;
                     int s2 = (int)((size_t)L2 * NC + c); double ng = gs + vc;
-                    if (ng < g[s2] - 1e-6 && via_at(c)) { g[s2] = ng; prev[s2] = s; hq.push({ng + h(c), s2}); }
+                    if (ng < g[s2] - 1e-6 && via_at(c)) { if (vok[c] == 3) { ng += 4 * vc; if (ng >= g[s2] - 1e-6) continue; } g[s2] = ng; prev[s2] = s; hq.push({ng + h(c), s2}); }
                 }
             }
             if (hit < 0 && getenv("FIELD_MAZE")) {   // what is round where the search stopped: the term-0 side's reach
@@ -1670,7 +1685,8 @@ struct Field {
         }
         std::sort(vias_at.begin(), vias_at.end(), [](V a, V b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
         vias_at.erase(std::unique(vias_at.begin(), vias_at.end(), [](V a, V b) { return dist(a, b) < 1e-9; }), vias_at.end());
-        for (V q : vias_at) if (!via_ok(q, net, own)) { if (getenv("FIELD_ROUNDS")) fprintf(stderr, "  maze: via does not fit\n"); return false; }
+        band_soft = true; bool fits = true; for (V q : vias_at) if (!via_ok(q, net, own)) fits = false; band_soft = false;
+        if (!fits) { if (getenv("FIELD_ROUNDS")) fprintf(stderr, "  maze: via does not fit\n"); return false; }
         for (auto &[L, P] : laid) add_trk(L, P, net, w);
         for (V q : vias_at) add_via(q, net, 1);
         return true;
@@ -1788,7 +1804,7 @@ struct Field {
         eg.base = eg_match({});
     }
     bool eg_allows(V q) const {
-        std::set<int> ban; for (size_t si = 0; si < eg.sites.size(); ++si) if (dist(eg.sites[si], q) < K.VV - 1e-9) ban.insert((int)si);
+        std::set<int> ban; for (size_t si = 0; si < eg.sites.size(); ++si) if (dist(eg.sites[si], q) < K.VV - 1e-9 || !apart_ok(dist2(eg.sites[si], q))) ban.insert((int)si);
         if (ban.empty()) return true;
         return eg_match(ban) >= eg.base;
     }
@@ -2301,7 +2317,7 @@ Planner::Planner(const Scene &s) : m(new Impl) {
     m->bd.build(m->sc);
     const Rules &r = s.rules;
     m->K.W = r.track; m->K.CLR = r.clearance; m->K.VD = r.via; m->K.EDGE = r.edge; m->K.PITCH = r.track + r.clearance;
-    m->K.VV = r.via + r.clearance; m->K.SH = r.via / 2 + r.clearance + r.track / 2 + 0.02; m->K.VIA_COST = s.opt.via_cost; m->K.HOLE_CLR = r.hole_clearance;
+    m->K.VV = r.via + r.clearance; m->K.APG = s.power_layer.empty() ? 0 : std::max(0.0, s.opt.plane_antipad_gap); m->K.APG_LO = std::min(m->K.APG, PRUNE_CLEAN * s.opt.plane_min_width); m->K.SH = r.via / 2 + r.clearance + r.track / 2 + 0.02; m->K.VIA_COST = s.opt.via_cost; m->K.HOLE_CLR = r.hole_clearance;
     if (!s.power_layer.empty()) {
         // the power layer's cores: the region rails' corridors negotiated together (and with the background); a rail
         // that cannot keep one goes to tracks, and says why
@@ -3126,7 +3142,8 @@ Plan Planner::plan_fixed() {
             po.unjoined = (int)miss.size();
             for (auto &R : pwo.planes) if (is_plane && R.net == nn.name) {
                 po.outline = R.outline; po.holes = R.holes; po.priority = R.priority; po.width = is_region ? rw : R.width; po.note = R.note; po.area = R.area;
-                po.unjoined = R.unjoined; po.pieces = R.pieces; po.min_width = I.power_in.min_width;
+                po.unjoined = R.unjoined; po.pieces = R.pieces; po.min_width = I.power_in.min_width; po.necks = R.necks;
+                for (auto &[at, w] : R.necks) { Problem pr; pr.kind = "plane neck"; pr.at = at; char b[160]; snprintf(b, sizeof b, "%s's pour is %.2f mm wide here, under its least width (%.2f mm): KiCad's DRC warns (connection width)", nn.name.c_str(), w, I.power_in.min_width); pr.what = b; out.problems.push_back(pr); }
                 if (R.pieces > 1) { LeftOut lo; lo.net = nn.name; lo.missing = R.pieces - 1; lo.reason = (is_region ? "its region" : "the power plane") + std::string(" is in ") + std::to_string(R.pieces) + " pieces once the fill is cut round other nets' vias (self-check)" + (R.note.empty() ? "" : ": " + R.note); out.left_out.push_back(lo);
                     Problem pr; pr.kind = "power layer"; pr.what = nn.name + ": " + lo.reason; out.problems.push_back(pr); }
             }

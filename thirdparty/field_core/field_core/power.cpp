@@ -256,7 +256,7 @@ double pair_clr(const PowerIn &in, int a, int b) {
 }
 
 // a hole on the power layer: another net's via or through-hole pad, a non-plated hole (net -3)
-struct Hole { V c; double r; int net; };
+struct Hole { V c; double r; int net; int pad = -1; };   // (pad: a through-hole pad's index)
 
 }  // namespace
 
@@ -438,7 +438,7 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
     // every hole of the layer: vias (by net), through-hole pads, non-plated holes
     std::vector<Hole> holes; std::map<int, std::vector<V>> vias_of;
     for (auto &n : pl.nets) { int net = nid(n.name); for (auto &v : n.vias) { holes.push_back({v.at, in.via_d / 2, net}); vias_of[net].push_back(v.at); } }
-    for (auto &p : bd.pads) if (p.tht) holes.push_back({p.c(), std::max(p.w, p.h) / 2, p.net == bd.nc_net ? -3 : p.net});
+    for (auto &p : bd.pads) if (p.tht) holes.push_back({p.c(), std::max(p.w, p.h) / 2, p.net == bd.nc_net ? -3 : p.net, (int)(&p - &bd.pads[0])});
     for (size_t i = 0; i < bd.hole_at.size(); ++i) holes.push_back({bd.hole_at[i], bd.hole_d[i] / 2 - in.clr + std::max(in.hole_clr, in.clr), -3});
 
     // ---- the regions on the planning grid
@@ -524,6 +524,28 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
             std::vector<char> w = w0; for (int k = 0; k < j; ++k) if (L[k].net >= 0) { auto d = edt_mm(L[k].fp, g); for (size_t c = 0; c < N; ++c) if (d[c] < gapmm) w[c] = 1; }
             lay(j, 0, &w); }
     }
+    // a region still cut (one of its vias or pads unreached): lay them in turn again with the cut ones first, round the
+    // background, and also with the background last round the regions; the way that leaves the fewest unreached is kept
+    { auto score = [&]() { int n = 0; for (int j = 0; j <= K; ++j) if (L[j].net >= 0) n += (int)unr[j].size(); return n; };
+      bool cut = false; for (int j = 0; j < K; ++j) if (L[j].net >= 0 && !unr[j].empty()) cut = true;
+      if (cut) {
+          std::vector<int> ord; for (int j = 0; j < K; ++j) if (L[j].net >= 0 && !unr[j].empty()) ord.push_back(j);
+          for (int j = 0; j < K; ++j) if (L[j].net >= 0 && unr[j].empty()) ord.push_back(j);
+          auto gap_of = [&](const std::vector<char> &fp, std::vector<char> &w) { auto d = edt_mm(fp, g); for (size_t c = 0; c < N; ++c) if (d[c] < gapmm) w[c] = 1; };
+          int best = score(); auto bestL = L; auto bestU = unr;
+          for (int way = 0; way < 2; ++way) {
+              L = bestL; unr = bestU;
+              if (way == 1 && (bg < 0 || L[K].terms.size() < 2)) continue;
+              if (way == 1) { std::fill(L[K].fp.begin(), L[K].fp.end(), 0); L[K].path.clear(); }
+              for (int j : ord) std::fill(L[j].fp.begin(), L[j].fp.end(), 0);
+              std::vector<char> w(N, 0); if (way == 0 && bg >= 0 && L[K].net >= 0) gap_of(L[K].fp, w);
+              for (int j : ord) { lay(j, 0, &w); gap_of(L[j].fp, w); }
+              if (way == 1) lay(K, 0, &w);
+              int sc = score(); if (dbg) fprintf(stderr, "power relaid (%s): %d unreached, was %d\n", way ? "background last" : "cut regions first", sc, best);
+              if (sc < best) { best = sc; bestL = L; bestU = unr; }
+          }
+          L = bestL; unr = bestU;
+      } }
     if (bg >= 0 && L[K].terms.size() > 1 && !unr[K].empty()) {   // a via the background reaches only thinner than a bridge
         LN &l = L[K]; double keep = l.least; l.least = in.min_width / 2 + g.h / 4;
         std::vector<char> wall(N, 0); for (int j = 0; j < K; ++j) if (L[j].net >= 0) { auto d = edt_mm(L[j].fp, g); for (size_t c = 0; c < N; ++c) if (d[c] < gapmm) wall[c] = 1; }
@@ -542,6 +564,17 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
         auto dO = edt_mm(oth, g);
         for (size_t c = 0; c < N; ++c) if (owner[c] < 0 && l.fp[c] && (l.tcell[c] || (dO[c] >= gapmm && !bgkeep[c]))) { owner[c] = i; isS[c] = 1; }
         if (!unr[i].empty()) note[i] = l.tn[unr[i][0]] + (unr[i].size() > 1 ? " and " + std::to_string(unr[i].size() - 1) + " more" : "") + ": no way to the rest of its region on the power layer round the other nets' vias and the background's corridors";
+    }
+    // (after every region's corridors are its own, so one region's reach cannot take another's corridor)
+    for (int i = 0; i < K; ++i) { LN &l = L[i]; if (l.net < 0) continue;
+        // a corridor passing a hole closer than a strip of the least width and the clearance leaves the plane on the
+        // other side a neck between them: it reaches the hole there instead, where that is free
+        { const double hug = in.clr + in.min_width + g.h; auto off = disk_offsets(gapc - 1e-6);
+          for (int c : l.path) { double e = l.eh[c]; if (e < l.hw || e >= l.hw + hug) continue;
+            paint_disk(g, g.at(c), e + g.h / 2, [&](size_t q) { if (owner[q] >= 0 || !inside[q] || bgprot[q] || bgkeep[q] || (l.hard[q] && !hole_for(q, l.net))) return;
+                int x = (int)(q % g.nx), y = (int)(q / g.nx);
+                for (auto &[dx, dy] : off) { int xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= g.nx || yy >= g.ny) continue; int o = owner[(size_t)yy * g.nx + xx]; if (o >= 0 && o != i) return; }
+                owner[q] = i; isS[q] = 1; }); } }
     }
     if (dbg) { int n = 0; for (char x : bgcop) n += x; fprintf(stderr, "power laid in %d rounds (%s%s); background corridors %.1f mm2, %zu unreached\n", lay_rounds, clean ? "apart" : "not apart", bgfirst ? ", background first" : "", n * g.h * g.h, unr[K].size()); }
     if (getenv("POWER_DBG")) { std::vector<int> n(K, 0); for (size_t c = 0; c < N; ++c) if (owner[c] >= 0) n[owner[c]]++; fprintf(stderr, "power laid:"); for (int i = 0; i < K; ++i) fprintf(stderr, " %s %.1fmm2", prep.rails[i].c_str(), n[i] * g.h * g.h); fprintf(stderr, "\n"); }
@@ -575,15 +608,20 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
             int x = c % g.nx, y = c / g.nx;
             for (int k = 0; k < 8; ++k) {
                 int xx = x + DX[k], yy = y + DY[k]; if (xx < 0 || yy < 0 || xx >= g.nx || yy >= g.ny) continue;
-                size_t n = (size_t)yy * g.nx + xx; if (owner[n] >= 0 || !inside[n] || bgprot[n] || bgkeep[n] || !ok(n, i)) continue;   // (over other nets' vias too: the fill cuts them out)
+                size_t n = (size_t)yy * g.nx + xx; if (owner[n] >= 0 || !inside[n] || (i < K && (bgprot[n] || bgkeep[n])) || !ok(n, i)) continue;   // (over other nets' vias too: the fill cuts them out)
                 int64_t nd = dc + W[k]; if (nd > lim || nd >= d[n]) continue;
                 d[n] = nd; want[n] = i; pq.push({nd, (int)n});
             }
         }
     };
+    if (dbg) fprintf(stderr, "power t laid %.2f s\n", now_s() - t0);
     for (int attempt = 0; ; ++attempt) {
     owner = owner0;
-    // ---- growth: every region at once into the free layer (nearest first), up to in.grow past its corridors
+    // ---- growth: every region at once into the free layer (nearest first), up to in.grow past its corridors.  In fill
+    // mode the background competes too (as region K, from its corridors and the rings round its vias): free copper goes
+    // to the nearest net, the background a real rail, not only its corridors
+    const bool bg_competes = in.grow < 0 && bg >= 0 && K > 0;
+    if (bg_competes) for (size_t c = 0; c < N; ++c) if (owner[c] < 0 && inside[c] && (bgcop[c] || bgprot[c])) owner[c] = K;
     if (K > 0) grow_into([](size_t, int) { return true; }, in.grow < 0 ? INT64_MAX / 4 : (int64_t)std::llround(in.grow / g.h * 10));
     // ---- compact: each region's concave bays (its closing by in.close) are its own where nothing else is
     if (K > 0 && in.close > 0) {
@@ -594,8 +632,9 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
             auto d1 = edt_mm(m, g); std::vector<char> nd(N); for (size_t c = 0; c < N; ++c) nd[c] = d1[c] > in.close;
             auto d2 = edt_mm(nd, g); cl[i].assign(N, 0); for (size_t c = 0; c < N; ++c) cl[i][c] = d2[c] > in.close + 1e-6;
         }
-        grow_into([&](size_t c, int i) { return !cl[i].empty() && cl[i][c]; }, INT64_MAX / 4);
+        grow_into([&](size_t c, int i) { return i < K && !cl[i].empty() && cl[i][c]; }, INT64_MAX / 4);
     }
+    if (bg_competes) for (size_t c = 0; c < N; ++c) if (owner[c] == K) owner[c] = -1;
     // ---- slivers and pockets: background narrower than in.sliver (or a bridge) beside a region, and background no via
     // of its reaches, go to the region beside them (so the background is either wide or not there: no necks, no
     // unfilled pockets)
@@ -615,10 +654,61 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
         auto dK = edt_mm(kept, g);
         grow_into([&](size_t c, int) { return dK[c] >= in.clr + g.h + tol; }, INT64_MAX / 4);
     }
+    // ---- antipads at a region's edge: a region's edge passing within a bridge of another net's antipad leaves copper
+    // thinner than a bridge between them, a neck KiCad warns about (connection width).  Round each such hole the region
+    // holds the whole ring (the antipad, a bridge and the clearance past it) or none of it: it takes the rest where that
+    // is free, else gives its part back (its corridors kept: they keep a bridge from every hole already)
+    // (a corridor is kept a bridge and a cell wide each side of its path: a part given back never leaves it thinner)
+    std::vector<char> spine(N, 0);
+    for (int i = 0; i < K; ++i) if (L[i].net >= 0) for (int c : L[i].path) paint_disk(g, g.at(c), bridge / 2 + g.h, [&](size_t q) { if (owner[q] == i) spine[q] = 1; });
+    auto settle1 = [&](bool take) {
+        if (K == 0) return false;
+        bool changed = false;
+        const std::vector<int> snap = owner; auto off = disk_offsets(gapc - 1e-6);
+        for (auto &H : holes) {
+            if (bg >= 0 && H.net == bg) continue;   // (the background's own: a ring of its copper round it, kept)
+            for (int i = 0; i < K; ++i) { if (rid[i] < 0 || H.net == rid[i]) continue;
+                const double rA = H.r + pair_clr(in, H.net, rid[i]), R = rA + bridge + pair_clr(in, rid[i], bg) + g.h;
+                int own = 0, non = 0; std::vector<int> ring, mine;
+                paint_disk(g, H.c, R, [&](size_t c) { if (!inside[c]) return; if (snap[c] == i) mine.push_back((int)c);
+                    if (dist(g.at(c), H.c) <= rA + g.h / 2) return; ring.push_back((int)c); if (snap[c] == i) ++own; else ++non; });
+                if (!own || !non) continue;
+                bool ok = take;
+                for (size_t k = 0; ok && k < ring.size(); ++k) { int c = ring[k]; if (owner[c] == i) continue;
+                    if (owner[c] >= 0 || bgprot[c] || bgkeep[c]) { ok = false; break; }
+                    int x = c % g.nx, y = c / g.nx;
+                    for (auto &[dx, dy] : off) { int xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= g.nx || yy >= g.ny) continue; int o = owner[(size_t)yy * g.nx + xx]; if (o >= 0 && o != i) { ok = false; break; } } }
+                bool cor = false; for (int c : ring) if (snap[c] == i && isS[c]) { cor = true; break; }
+                if (!take && cor) {   // its corridor passes the hole (it cannot give that back): the region holds the ring, if it may
+                    ok = true;
+                    for (size_t k = 0; ok && k < ring.size(); ++k) { int c = ring[k]; if (owner[c] == i) continue;
+                        if (owner[c] >= 0 || bgprot[c] || bgkeep[c]) { ok = false; break; }
+                        int x = c % g.nx, y = c / g.nx;
+                        for (auto &[dx, dy] : off) { int xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= g.nx || yy >= g.ny) continue; int o = owner[(size_t)yy * g.nx + xx]; if (o >= 0 && o != i) { ok = false; break; } } }
+                }
+                if (ok) { for (int c : ring) if (owner[c] != i) { owner[c] = i; changed = true; } continue; }
+                for (int c : mine) if (owner[c] == i && !isS[c] && !spine[c]) { owner[c] = -1; changed = true; }
+            }
+        }
+        return changed;
+    };
+    // (a part given back can leave a neighbouring hole's ring part held: again until none is)
+    auto settle = [&](bool take) { if (settle1(take)) for (int k = 0; k < 8 && settle1(false); ++k) {} };
+    // a region's grown cells cut off from its corridors are dropped
+    auto drop_cut = [&]() {
+        for (int i = 0; i < K; ++i) {
+            std::vector<char> m(N, 0); for (size_t c = 0; c < N; ++c) m[c] = owner[c] == i;
+            std::vector<int> lab; int nl = label4(m, g.nx, g.ny, lab); std::vector<char> keepl(nl, 0);
+            for (size_t c = 0; c < N; ++c) if (isS[c] && owner[c] == i && lab[c] >= 0) keepl[lab[c]] = 1;
+            for (size_t c = 0; c < N; ++c) if (owner[c] == i && !keepl[lab[c]]) owner[c] = -1;
+        }
+    };
+    const bool settle_on = in.settle;
+    if (settle_on) { settle(true); drop_cut(); }
     // ---- the background: one piece reaching all its vias and through-hole pads; regions shrunk where not
     std::string bg_note = bg_tree_note;
     auto census = [&](const char *when) { if (!dbg) return; std::vector<int> n(K, 0); for (size_t c = 0; c < N; ++c) if (owner[c] >= 0) n[owner[c]]++; fprintf(stderr, "power %s:", when); for (int i = 0; i < K; ++i) fprintf(stderr, " %s %.1fmm2", prep.rails[i].c_str(), n[i] * g.h * g.h); fprintf(stderr, "\n"); };
-    census("grown");
+    census("grown"); if (dbg) fprintf(stderr, "power t grown %.2f s (attempt %d)\n", now_s() - t0, attempt);
     if (bg >= 0 && K > 0 && !bgterm.empty()) {
         for (int iter = 0; iter < 4 * (int)bgterm.size() + 8; ++iter) {
             std::vector<char> reg(N, 0); for (size_t c = 0; c < N; ++c) reg[c] = owner[c] >= 0;
@@ -644,15 +734,10 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
             double rel = in.min_width / 2 + in.clr + 2 * g.h + tol;
             for (int c = hit; c >= 0; c = pr[c]) paint_disk(g, g.at(c), rel, [&](size_t q) { if (owner[q] >= 0 && !isS[q]) owner[q] = -1; });
         }
-        // a region's grown cells cut off from its corridors are dropped
-        for (int i = 0; i < K; ++i) {
-            std::vector<char> m(N, 0); for (size_t c = 0; c < N; ++c) m[c] = owner[c] == i;
-            std::vector<int> lab; int nl = label4(m, g.nx, g.ny, lab); std::vector<char> keepl(nl, 0);
-            for (size_t c = 0; c < N; ++c) if (isS[c] && owner[c] == i && lab[c] >= 0) keepl[lab[c]] = 1;
-            for (size_t c = 0; c < N; ++c) if (owner[c] == i && !keepl[lab[c]]) owner[c] = -1;
-        }
+        drop_cut();
     }
-    census("shrunk");
+    if (settle_on) { settle(false); drop_cut(); }
+    census("shrunk"); if (dbg) fprintf(stderr, "power t shrunk %.2f s\n", now_s() - t0);
     // ---- outlines: each region's cells, holes holding nothing of another plane filled, stair steps simplified
     struct Reg { std::vector<std::vector<V>> loops; std::vector<std::vector<std::vector<V>>> holes; double area = 0; int prio = 0; };
     std::vector<Reg> regs(K);
@@ -672,7 +757,39 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
     { std::vector<int> ord(K); for (int i = 0; i < K; ++i) ord[i] = i;
       std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return regs[a].area < regs[b].area; });   // the smaller over the larger
       for (int r = 0; r < K; ++r) regs[ord[r]].prio = K - r; }
+    // ---- plugs: two antipads (vias', or a via's and a through-hole pad's) of other nets than the plane's closer than its
+    // least width (but not merged) leave a pinch KiCad's prune keeps as a neck: the plane gets a hole there (a bar
+    // between their centres, inside both antipads at its ends), so no copper is poured in the gap
+    std::vector<std::vector<V>> bg_plugs;
+    if (in.plugs) {
+        const double least = in.min_width, lo = 0.0;
+        std::vector<int> hi; double rmax = 0;
+        for (size_t k = 0; k < holes.size(); ++k) if (holes[k].pad < 0 || bd.pads[holes[k].pad].tht) { hi.push_back((int)k); rmax = std::max(rmax, holes[k].r); }
+        const double cs = 2 * (rmax + in.clr) + least + 1.0; std::map<std::pair<long, long>, std::vector<int>> grid;
+        for (int k : hi) grid[{(long)std::floor(holes[k].c.x / cs), (long)std::floor(holes[k].c.y / cs)}].push_back(k);
+        auto inloops = [&](const Reg &r, V q) { for (size_t k = 0; k < r.loops.size(); ++k) if (in_loop(r.loops[k], q)) { bool h = false; for (auto &H : r.holes[k]) if (in_loop(H, q)) h = true; if (!h) return (int)k; } return -1; };
+        for (int a : hi) { const Hole &A = holes[a]; long gx = (long)std::floor(A.c.x / cs), gy = (long)std::floor(A.c.y / cs);
+            for (long dy = -1; dy <= 1; ++dy) for (long dx = -1; dx <= 1; ++dx) { auto it = grid.find({gx + dx, gy + dy}); if (it == grid.end()) continue;
+                for (int b : it->second) { if (b <= a) continue; const Hole &B = holes[b]; if (A.pad >= 0 && B.pad >= 0) continue;
+                    double D = dist(A.c, B.c); if (D < 1e-6) continue;
+                    // which plane is poured between them: a region whose outline holds the gap's middle, else the background
+                    const Hole &Vv = A.pad >= 0 ? B : A, &Pp = A.pad >= 0 ? A : B;
+                    V M0 = (A.c + B.c) * 0.5; int pl = -1, lk = -1;
+                    for (int i = 0; i < K && pl < 0; ++i) { int k = inloops(regs[i], M0); if (k >= 0) { pl = i; lk = k; } }
+                    int pnet = pl >= 0 ? rid[pl] : bg; if (pnet < 0 && pl < 0) continue;
+                    if (A.net == pnet || B.net == pnet) continue;
+                    double ca = pair_clr(in, A.net, pnet), cb = pair_clr(in, B.net, pnet);
+                    double gap = Pp.pad >= 0 ? d_pt_shape(Vv.c, bd.pads[Pp.pad].shape) - Vv.r - pair_clr(in, Vv.net, pnet) - pair_clr(in, Pp.net, pnet) : D - A.r - ca - B.r - cb;
+                    if (!(gap > lo && gap < least)) continue;
+                    V u = (B.c - A.c) * (1.0 / D), n(-u.y, u.x); double w = 0.8 * std::min(Vv.r + pair_clr(in, Vv.net, pnet), Pp.pad >= 0 ? 1e9 : Pp.r + pair_clr(in, Pp.net, pnet));
+                    std::vector<V> bar = {A.c - n * w, B.c - n * w, B.c + n * w, A.c + n * w};
+                    if (loop_area(bar) < 0) std::reverse(bar.begin(), bar.end());
+                    if (pl >= 0) regs[pl].holes[lk].push_back(bar);
+                    if (bg >= 0) bg_plugs.push_back(bar);   // (the background, the lowest zone, pours into a region's holes: plugged too)
+                } } }
+    }
 
+    if (dbg) fprintf(stderr, "power t outlined %.2f s\n", now_s() - t0);
     // ---- the self-check: every plane as KiCad's fill will make it, and the pads each really joins
     std::vector<char> blocked(NF, 0);   // higher-priority regions' fill grown by the clearance
     out.planes.clear();
@@ -685,7 +802,37 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
     // KiCad fills a zone, takes its least width (deflate, inflate), knocks out the higher-priority zones of other nets
     // (their fill grown by the clearance) and then takes its least width again (ZONE_FILLER's post-knockout prune: a
     // bridge the knock-out leaves thinner than the least width is gone): so the same here
-    auto check = [&](int net, std::vector<char> &m, PowerRegion &R, std::vector<V> *lost = nullptr) {
+    // necks: copper of a plane thinner than its least width between an antipad (another net's via or through-hole
+    // pad, with the clearance) and another antipad, or between an antipad and the zone's own edge (its outline, the
+    // board's edge clearance, a higher-priority zone's knock-out).  KiCad's prune leaves such a pinch (its corners
+    // chamfered) and its DRC warns (connection width).  Exact for vias (circles); Z: the plane's copper before the
+    // antipads are cut out
+    auto find_necks = [&](int net, const std::vector<char> &Z, std::vector<std::pair<V, double>> &necks) {
+        const double least = in.min_width;
+        // (a through-hole pad is the design's: measured by its shape against a via; two pads, or a pad and the edge, not)
+        struct HA { V c; double r, clr; int pad; };
+        std::vector<HA> hs; double rmax = 0;
+        for (auto &H : holes) { if (H.net == net && H.net >= 0) continue; long c = f.cell(H.c); if (c < 0 || !Z[c]) continue;
+            double cl = pair_clr(in, H.net, net); hs.push_back({H.c, H.r + cl, cl, H.pad}); rmax = std::max(rmax, H.r + cl); }
+        if (hs.empty()) return;
+        std::vector<char> nZ(NF); for (size_t c = 0; c < NF; ++c) nZ[c] = !Z[c];
+        auto dB = edt_mm(nZ, f);
+        // an antipad and the zone's edge
+        const double lo = PRUNE_CLEAN * least;
+        for (auto &h : hs) { if (h.pad >= 0) continue; double s = dB[f.cell(h.c)] - f.h / 2 - h.r; if (s > lo && s < least) necks.push_back({h.c, s}); }
+        // two antipads
+        const double cs = 2 * rmax + least; std::map<std::pair<long, long>, std::vector<int>> grid;
+        for (size_t k = 0; k < hs.size(); ++k) grid[{(long)std::floor(hs[k].c.x / cs), (long)std::floor(hs[k].c.y / cs)}].push_back((int)k);
+        for (size_t k = 0; k < hs.size(); ++k) { long gx = (long)std::floor(hs[k].c.x / cs), gy = (long)std::floor(hs[k].c.y / cs);
+            for (long dy = -1; dy <= 1; ++dy) for (long dx = -1; dx <= 1; ++dx) { auto it = grid.find({gx + dx, gy + dy}); if (it == grid.end()) continue;
+                for (int j : it->second) { if (j <= (int)k || (hs[k].pad >= 0 && hs[j].pad >= 0)) continue; double D = dist(hs[k].c, hs[j].c), gap = D - hs[k].r - hs[j].r;
+                    if (hs[k].pad >= 0 || hs[j].pad >= 0) { const HA &v = hs[k].pad >= 0 ? hs[j] : hs[k], &p = hs[k].pad >= 0 ? hs[k] : hs[j]; gap = d_pt_shape(v.c, bd.pads[p.pad].shape) - v.r - p.clr; }
+                    if (!(gap > lo && gap < least)) continue;
+                    V M = hs[k].c + (hs[j].c - hs[k].c) * ((hs[k].r + gap / 2) / D); long c = f.cell(M);
+                    if (c >= 0 && Z[c]) necks.push_back({M, gap}); } } }
+    };
+    auto check = [&](int net, std::vector<char> &m, PowerRegion &R, std::vector<V> *lost = nullptr, const std::vector<char> *Z0 = nullptr) {
+        if (Z0) { std::vector<char> Z = *Z0; for (size_t c = 0; c < NF; ++c) if (blocked[c]) Z[c] = 0; find_necks(net, Z, R.necks); }
         open_mask(m);
         bool cut = false; for (size_t c = 0; c < NF; ++c) if (blocked[c] && m[c]) { m[c] = 0; cut = true; }
         if (cut) open_mask(m);
@@ -713,23 +860,41 @@ PowerOut power_finish(const Board &bd, const PowerPrep &prep, const PowerIn &in,
         std::vector<char> m(NF, 0);
         { std::vector<std::vector<V>> all = regs[i].loops; for (auto &hs : regs[i].holes) for (auto &H : hs) all.push_back(H);
           scan_fill(f, all, true, [&](size_t c) { m[c] = 1; }); }   // (even-odd: the holes stay empty)
+        std::vector<char> Z(NF); for (size_t c = 0; c < NF; ++c) Z[c] = m[c] && inF[c];
         for (size_t c = 0; c < NF; ++c) if (m[c] && (!inF[c] || (hF[c] != -1 && hF[c] != rid[i]))) m[c] = 0;
-        check(rid[i], m, R);
+        check(rid[i], m, R, nullptr, &Z);
         if (R.pieces > 1 && R.note.empty()) R.note = "its pour is in " + std::to_string(R.pieces) + " pieces once every other net's via is cut out of it (self-check)";
     }
     for (int i = 0; i < K; ++i) out.planes.push_back(res[i]);
     std::vector<V> lost;
     if (bg >= 0) {
         PowerRegion R; R.net = in.bg; R.width = in.bg_width;
-        std::vector<char> m(NF, 0); for (size_t c = 0; c < NF; ++c) m[c] = inF[c] && !(hF[c] != -1 && hF[c] != bg);
-        check(bg, m, R, &lost);
+        std::vector<char> Zb = inF; if (!bg_plugs.empty()) scan_fill(f, bg_plugs, true, [&](size_t c) { Zb[c] = 0; });
+        // an antipad closer to the background's edge (the board's edge clearance, a region's knock-out) than its least
+        // width: a plug from the via across that strip
+        if (in.plugs) {
+            std::vector<char> nz(NF); for (size_t c = 0; c < NF; ++c) nz[c] = !(Zb[c] && !blocked[c]);
+            auto dB = edt_mm(nz, f); const double least = in.min_width; std::vector<std::vector<V>> more;
+            for (auto &H : holes) { if (H.pad >= 0 || H.net == bg) continue; long c0 = f.cell(H.c); if (c0 < 0 || nz[c0]) continue;
+                const double r = H.r + pair_clr(in, H.net, bg), sg = dB[c0] - f.h / 2 - r; if (!(sg > 1e-3 && sg < least)) continue;
+                // the edge's nearest cell
+                double best = 1e9; V at; paint_disk(f, H.c, dB[c0] + f.h, [&](size_t c) { if (nz[c]) { double d = dist(f.at(c), H.c); if (d < best) { best = d; at = f.at(c); } } });
+                if (best > 1e8) continue;
+                V u = (at - H.c) * (1.0 / std::max(best, 1e-9)), n(-u.y, u.x); double w = 0.8 * r; V e = at + u * (2 * f.h);
+                std::vector<V> bar = {H.c - n * w, e - n * w, e + n * w, H.c + n * w}; if (loop_area(bar) < 0) std::reverse(bar.begin(), bar.end());
+                more.push_back(bar); }
+            if (!more.empty()) { scan_fill(f, more, true, [&](size_t c) { Zb[c] = 0; }); for (auto &b : more) bg_plugs.push_back(b); }
+        }
+        std::vector<char> m(NF, 0); for (size_t c = 0; c < NF; ++c) m[c] = Zb[c] && !(hF[c] != -1 && hF[c] != bg);
+        R.holes.assign(1, bg_plugs);
+        check(bg, m, R, &lost, &Zb);
         R.note = bg_note; if (R.pieces > 1 && R.note.empty()) R.note = "the background is in " + std::to_string(R.pieces) + " pieces (self-check)";
         out.planes.push_back(R);
     }
     if (lost.empty() || K == 0 || attempt >= 2) break;
     for (V q : lost) paint_disk(g, q, bgprot_r + 0.5 * (attempt + 1), [&](size_t c) { bgprot[c] = 1; });
     }
-    out.secs = now_s() - t0;
+    out.secs = now_s() - t0; if (dbg) fprintf(stderr, "power t done %.2f s\n", out.secs);
     return out;
 }
 

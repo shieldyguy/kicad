@@ -15,6 +15,12 @@
 
 namespace fp {
 
+// KiCad's least-width prune (deflate, inflate by half the zone's min_thickness) cuts a pinch between two antipads (or an
+// antipad and the zone's edge) narrower than about 0.85 of the least width clean through; one between that and the
+// least width it keeps, as a neck narrower than it was, and its DRC warns (connection width).  A gap is counted a neck
+// from PRUNE_CLEAN of the least width (a margin under 0.85) up to the least width
+constexpr double PRUNE_CLEAN = 0.7;
+
 struct PowerIn {
     std::vector<std::pair<std::string, double>> rails;   // region rails and their widths, in priority order
     std::string bg; double bg_width = 0;                 // the background rail (the rest of the layer)
@@ -25,6 +31,8 @@ struct PowerIn {
     double bg_min = 1.0;      // the background's own corridors (to every via of its), kept from the regions: this wide, or its rail's width
     double bridge = 0.4;      // the least copper width a plane joins by (its corridors where room is short): a margin over min_width
     double sliver = 1.0;      // background narrower than this beside a region (and background none of its vias reaches) goes to the region
+    bool plugs = true;        // a hole in the plane between two antipads closer than its least width (no neck poured there)
+    bool settle = true;       // round another net's hole at a region's edge the region holds all of a bridge past its antipad or none
     double close = 4.0;       // a region's concave bays up to this radius are filled (compact pours, not snakes); 0: off
     double res = 0.2;         // the planning grid (mm)
     double check_res = 0.05;  // the self-check's grid (mm)
@@ -50,10 +58,13 @@ struct PowerPrep {
 
 struct PowerRegion {
     std::string net; std::vector<std::vector<V>> outline;   // outer loops, counter-clockwise (empty: the whole layer)
-    std::vector<std::vector<std::vector<V>>> holes;         // each outer loop's holes (parallel to outline): not poured
+    std::vector<std::vector<std::vector<V>>> holes;         // each outer loop's holes (parallel to outline): not poured;
+                                                            // the background (no outline): one list, its plugs
     int priority = 0; double area = 0, width = 0;
     int pads = 0, unjoined = 0, pieces = 0;   // pads; not in the largest joined group; joined groups (1: all joined)
     std::string note;
+    std::vector<std::pair<V, double>> necks;   // the self-check's necks: copper thinner than the zone's least width
+                                               // joining two wider parts (where, how wide), as KiCad's DRC would warn
 };
 struct PowerOut { std::vector<PowerRegion> planes; double secs = 0; };
 

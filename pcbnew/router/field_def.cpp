@@ -466,7 +466,8 @@ std::string FIELD_DEF::ToJson() const
                       { "plane_background_width", st.m_planeBackgroundWidth },
                       { "plane_bridge", st.m_planeBridge },
                       { "plane_sliver", st.m_planeSliver },
-                      { "plane_close", st.m_planeClose } };
+                      { "plane_close", st.m_planeClose },
+                      { "plane_antipad_gap", st.m_planeAntipadGap } };
 
     return j.dump();
 }
@@ -615,6 +616,7 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
         st.m_planeBridge = num( s, "plane_bridge", dflt.m_planeBridge );
         st.m_planeSliver = num( s, "plane_sliver", dflt.m_planeSliver );
         st.m_planeClose = num( s, "plane_close", dflt.m_planeClose );
+        st.m_planeAntipadGap = num( s, "plane_antipad_gap", dflt.m_planeAntipadGap );
 
         if( st.m_planeMinWidth <= 0 )
             st.m_planeMinWidth = dflt.m_planeMinWidth;
@@ -630,6 +632,9 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
 
         if( st.m_planeClose < 0 )
             st.m_planeClose = dflt.m_planeClose;
+
+        if( st.m_planeAntipadGap < 0 )
+            st.m_planeAntipadGap = dflt.m_planeAntipadGap;
 
         if( st.m_stack != FIELD_STACK_LANES && st.m_stack != FIELD_STACK_POWER )
             st.m_stack.clear();

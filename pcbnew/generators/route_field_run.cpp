@@ -322,6 +322,25 @@ json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
             o["outlines"] = pl.m_outlines;
             o["holes"] = pl.m_holes;
         }
+        else if( pl.m_holes > 0 )
+        {
+            o["holes"] = pl.m_holes;   // the background's plugs
+        }
+
+        // The self-check's necks in its pour (each a "plane neck" problem): where and how wide
+        if( !pl.m_necks.empty() )
+        {
+            json necks = json::array();
+
+            for( const auto& [at, w] : pl.m_necks )
+            {
+                necks.push_back( { { "at", { std::round( at.x * 1000 ) / 1000,
+                                             std::round( at.y * 1000 ) / 1000 } },
+                                   { "width", std::round( w * 1000 ) / 1000 } } );
+            }
+
+            o["necks"] = necks;
+        }
 
         // The power layer's planes the core self-checked (filled as KiCad will): its pads' joined
         // groups (1: all joined) and the zones' least width it filled with

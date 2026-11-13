@@ -3584,6 +3584,10 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
     if( job->m_planeClose >= 0 )
         def.m_settings.m_planeClose = job->m_planeClose;
 
+    // Via antipads kept out of KiCad's neck band by the router (0: off, the planner plugs)
+    if( job->m_planeAntipadGap >= 0 )
+        def.m_settings.m_planeAntipadGap = job->m_planeAntipadGap;
+
     // The budget is the command's (none unless given), not the field's editor setting; the field
     // keeps its own (restored after the route, in the board and the report)
     const double fieldBudget = def.m_settings.m_budget;
@@ -3758,8 +3762,9 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
                    { "kind", pl.value( "kind", std::string() ) },
                    { "done", done }, { "of", pads } };
 
-        for( const char* key : { "area_mm2", "width", "priority", "outlines", "pieces",
-                                 "min_width", "kicad_unconnected", "plane_match", "note" } )
+        for( const char* key : { "area_mm2", "width", "priority", "outlines", "holes", "pieces",
+                                 "min_width", "necks", "kicad_unconnected", "plane_match",
+                                 "note" } )
         {
             if( pl.contains( key ) )
                 o[key] = pl[key];
@@ -3823,6 +3828,20 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
     {
         if( !pm.value( "match", true ) )
             strictWhy.push_back( pm.value( "net", std::string() ) + " plane: the plan and KiCad's fill disagree" );
+    }
+
+    // A neck in a plane of the power layer (the self-check: copper under the zone's least width
+    // joining two wider parts, which KiCad's DRC warns of) fails as a mismatch does
+    for( const json& pl : planes )
+    {
+        const size_t necks = pl.value( "necks", json::array() ).size();
+
+        if( necks > 0 )
+        {
+            strictWhy.push_back( pl.value( "net", std::string() ) + " plane: "
+                                 + std::to_string( necks ) + ( necks == 1 ? " neck" : " necks" )
+                                 + " under its least width" );
+        }
     }
 
     timing["total"] = std::chrono::duration<double>( clock::now() - t0 ).count();
@@ -3935,7 +3954,7 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
         const std::string kind = p.value( "kind", std::string() );
         const std::string what = p.value( "what", std::string() );
 
-        if( kind == "plane match"
+        if( kind == "plane match" || kind == "plane neck"
             || ( kind == "power layer" && what.find( "routed as tracks" ) == std::string::npos ) )
         {
             m_reporter->Report( wxS( "Route Field: problem: " ) + wxString::FromUTF8( what )

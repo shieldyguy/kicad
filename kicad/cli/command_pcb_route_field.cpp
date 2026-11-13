@@ -43,6 +43,7 @@
 #define ARG_PLANE_BRIDGE "--plane-bridge"
 #define ARG_PLANE_SLIVER "--plane-sliver"
 #define ARG_PLANE_CLOSE "--plane-close"
+#define ARG_PLANE_ANTIPAD_GAP "--plane-antipad-gap"
 #define ARG_KEEP_BACK_CLEAR "--keep-back-clear"
 #define ARG_PROGRESS "--progress"
 #define ARG_BUDGET "--budget"
@@ -191,6 +192,16 @@ CLI::PCB_ROUTE_FIELD_COMMAND::PCB_ROUTE_FIELD_COMMAND() :
                                   "pours), mm; 0: off.  Default: the field's setting, 4" ) ) )
             .metavar( "MM" );
 
+    m_argParser.add_argument( ARG_PLANE_ANTIPAD_GAP )
+            .default_value( -1.0 )
+            .scan<'g', double>()
+            .help( UTF8STDSTR( _( "On the power-plane stack, the router keeps two vias' antipads "
+                                  "(or a via's and a through-hole pad's) out of the band where "
+                                  "KiCad's fill would leave a neck, up to this gap (0.22 does), "
+                                  "mm; 0: off (the planner plugs the gap with a hole instead).  "
+                                  "Default: the field's setting, 0" ) ) )
+            .metavar( "MM" );
+
     m_argParser.add_argument( ARG_KEEP_BACK_CLEAR )
             .help( UTF8STDSTR( _( "Keep the courtyards of parts on the back clear of other "
                                   "nets' copper on the back layer and of vias (costly on a "
@@ -240,6 +251,7 @@ int CLI::PCB_ROUTE_FIELD_COMMAND::doPerform( KIWAY& aKiway )
     job->m_planeBridge = m_argParser.get<double>( ARG_PLANE_BRIDGE );
     job->m_planeSliver = m_argParser.get<double>( ARG_PLANE_SLIVER );
     job->m_planeClose = m_argParser.get<double>( ARG_PLANE_CLOSE );
+    job->m_planeAntipadGap = m_argParser.get<double>( ARG_PLANE_ANTIPAD_GAP );
     job->m_keepBackClear = m_argParser.get<bool>( ARG_KEEP_BACK_CLEAR );
     job->m_progress = m_argParser.get<bool>( ARG_PROGRESS );
     job->m_budget = m_argParser.get<double>( ARG_BUDGET );
@@ -267,14 +279,14 @@ int CLI::PCB_ROUTE_FIELD_COMMAND::doPerform( KIWAY& aKiway )
         return EXIT_CODES::ERR_ARGS;
     }
 
-    // the four below default to -1 (the field's setting); a length given is 0 or more
+    // the five below default to -1 (the field's setting); a length given is 0 or more
     for( double v : { job->m_planeBackgroundWidth, job->m_planeBridge, job->m_planeSliver,
-                      job->m_planeClose } )
+                      job->m_planeClose, job->m_planeAntipadGap } )
     {
         if( v < 0 && v != -1.0 )
         {
-            wxFprintf( stderr, _( "--plane-background-width, --plane-bridge, --plane-sliver and "
-                                  "--plane-close are lengths in mm\n" ) );
+            wxFprintf( stderr, _( "--plane-background-width, --plane-bridge, --plane-sliver, "
+                                  "--plane-close and --plane-antipad-gap are lengths in mm\n" ) );
             return EXIT_CODES::ERR_ARGS;
         }
     }

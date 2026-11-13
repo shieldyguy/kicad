@@ -242,7 +242,7 @@ std::string sceneKey( const fp::Scene& aS )
         h.d( x );
 
     for( double x : { o.plane_grow, o.plane_neck, o.plane_min_width, o.plane_background_width,
-                      o.plane_bridge, o.plane_sliver, o.plane_close } )
+                      o.plane_bridge, o.plane_sliver, o.plane_close, o.plane_antipad_gap } )
         h.d( x );
 
     h.i( o.rounds );
@@ -2311,6 +2311,8 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
     sc.opt.plane_bridge = std::max( 0.05, st.m_planeBridge );
     sc.opt.plane_sliver = std::max( 0.0, st.m_planeSliver );
     sc.opt.plane_close = std::max( 0.0, st.m_planeClose );
+    // via antipads kept out of KiCad's neck band by the router (0: off; the planner plugs)
+    sc.opt.plane_antipad_gap = std::max( 0.0, st.m_planeAntipadGap );
 
     aOut.m_key = sceneKey( sc );
 
@@ -2651,6 +2653,46 @@ static void fieldPourAsChecked( ZONE* aZone, const fp::PlaneOut& aPlane, const B
 }
 
 
+/**
+ * A zone's outline: aOuter less the union of aHoles.  The core's holes may overlap one another
+ * (plugs between three antipads close together, a plug over a region's hole) or cross the
+ * outline; KiCad fills a zone whose holes overlap wrongly (copper where three overlap, a
+ * clearance error against the next zone), so the holes are merged and cut from the outline, as
+ * the core's self-check pours them.
+ */
+static void fieldZoneOutline( ZONE* aZone, const std::vector<VECTOR2I>& aOuter,
+                              const std::vector<std::vector<fp::V>>& aHoles )
+{
+    SHAPE_POLY_SET poly;
+    poly.NewOutline();
+
+    for( const VECTOR2I& p : aOuter )
+        poly.Append( p );
+
+    SHAPE_POLY_SET cut;
+
+    for( const std::vector<fp::V>& hole : aHoles )
+    {
+        if( hole.size() < 3 )
+            continue;
+
+        cut.NewOutline();
+
+        for( const fp::V& q : hole )
+            cut.Append( iuV( q ) );
+    }
+
+    if( cut.OutlineCount() > 0 )
+    {
+        cut.Simplify();
+        poly.Simplify();
+        poly.BooleanSubtract( cut );
+    }
+
+    *aZone->Outline() = poly;
+}
+
+
 std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard,
                                     double aClearance )
 {
@@ -2706,10 +2748,14 @@ std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard,
         if( pl.pieces > 0 )
             fieldPourAsChecked( zone, pl, aBoard, aClearance );
 
-        zone->AppendCorner( box.GetOrigin(), -1 );
-        zone->AppendCorner( VECTOR2I( box.GetRight(), box.GetTop() ), -1 );
-        zone->AppendCorner( box.GetEnd(), -1 );
-        zone->AppendCorner( VECTOR2I( box.GetLeft(), box.GetBottom() ), -1 );
+        // The board's box, less the background's plugs (the core's holes[0]: bars between
+        // antipads closer than the least width, and across a strip that narrow at its edge):
+        // holes of the whole-layer zone, so no neck is poured there
+        fieldZoneOutline( zone,
+                          { box.GetOrigin(), VECTOR2I( box.GetRight(), box.GetTop() ),
+                            box.GetEnd(), VECTOR2I( box.GetLeft(), box.GetBottom() ) },
+                          pl.holes.empty() ? std::vector<std::vector<fp::V>>() : pl.holes[0] );
+
         zone->SetBorderDisplayStyle( ZONE_BORDER_DISPLAY_STYLE::DIAGONAL_EDGE,
                                      pcbIUScale.mmToIU( 0.5 ), true );
         out.push_back( zone );
@@ -2791,25 +2837,17 @@ std::vector<ZONE*> FieldRegionZones( const fp::Plan& aPlan, const BOARD* aBoard,
             zone->SetAssignedPriority( priority );
             fieldPourAsChecked( zone, pl, aBoard, aClearance );
 
+            // Its holes (the core's holes[k], parallel to the outlines, plugs among them): not
+            // poured, so the background they hold stays the background's.  Merged and cut from
+            // the outline (one zone per outline; a plug across its edge may cut it in two).
+            std::vector<VECTOR2I> outer;
+
             for( const fp::V& q : loop )
-                zone->AppendCorner( iuV( q ), -1 );
+                outer.push_back( iuV( q ) );
 
-            // Its holes (the core's holes[k], parallel to the outlines): not poured, so the
-            // background they hold stays the background's.  One outline per zone: each hole is
-            // a new hole of outline 0.
-            if( k < pl.holes.size() )
-            {
-                for( const std::vector<fp::V>& hole : pl.holes[k] )
-                {
-                    if( hole.size() < 3 )
-                        continue;
-
-                    const int h = zone->Outline()->NewHole( 0 );
-
-                    for( const fp::V& q : hole )
-                        zone->AppendCorner( iuV( q ), h );
-                }
-            }
+            fieldZoneOutline( zone, outer,
+                              k < pl.holes.size() ? pl.holes[k]
+                                                  : std::vector<std::vector<fp::V>>() );
 
             zone->SetBorderDisplayStyle( ZONE_BORDER_DISPLAY_STYLE::DIAGONAL_EDGE,
                                          pcbIUScale.mmToIU( 0.5 ), true );
@@ -3139,7 +3177,8 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
             p.m_outline.push_back( std::move( pts ) );
         }
 
-        // Its holes (not poured): counted, and off the area
+        // Its holes (not poured): counted, and off a region's area (the background's plugs are
+        // counted only: it has no outline to measure)
         for( const std::vector<std::vector<fp::V>>& holes : pl.holes )
         {
             for( const std::vector<fp::V>& loop : holes )
@@ -3149,10 +3188,16 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
                 for( size_t k = 0; k < loop.size(); k++ )
                     a += fp::cross( loop[k], loop[( k + 1 ) % loop.size()] );
 
-                p.m_area -= std::fabs( a ) / 2;
+                if( p.m_region )
+                    p.m_area -= std::fabs( a ) / 2;
+
                 p.m_holes++;
             }
         }
+
+        // The self-check's necks in its pour (each a "plane neck" problem too)
+        for( const auto& [at, w] : pl.necks )
+            p.m_necks.emplace_back( VECTOR2D( at.x, at.y ), w );
 
         // The core's own area (its outlines as traced) when it gives one
         if( pl.area > 0 )

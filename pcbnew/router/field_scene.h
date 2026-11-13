@@ -265,7 +265,11 @@ struct FIELD_METERS
         double   m_width = 0.0;    ///< A region's least width (its rail's), mm.
         double   m_area = 0.0;     ///< A region's area, mm^2 (its outlines).
         int      m_outlines = 0;   ///< A region's outlines (one zone each).
-        int      m_holes = 0;      ///< Holes in a region's outlines (each a hole in its zone).
+        int      m_holes = 0;      ///< Holes in a region's outlines (each a hole in its zone),
+                                   ///< or the background's plugs (holes in the whole-layer zone).
+        /// The self-check's necks in its pour: copper narrower than the zone's least width
+        /// joining two wider parts (where, mm; how wide, mm), as KiCad's DRC warns.
+        std::vector<std::pair<VECTOR2D, double>> m_necks;
         int      m_pieces = 0;     ///< The power layer's planes: the joined groups of its pads
                                    ///< once poured as KiCad fills (the core's self-check; 1: all
                                    ///< joined, so KiCad's unconnected items on it are pieces - 1;
