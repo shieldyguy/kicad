@@ -3,6 +3,8 @@
 # lacks; PyPI's 0.8.0 predates its own schematic wrappers). Patches beside this file go on top.
 python_url     https://github.com/astral-sh/python-build-standalone/releases/download/20261013/cpython-3.12.15+20261013-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
 python_sha256  178d3d83b6e8e99285a65d3fce9c16b87952cc5efdb4d1a0e3ff3be18ff0fc9c
+python_url_macos_arm64     https://github.com/astral-sh/python-build-standalone/releases/download/20261013/cpython-3.12.15+20261013-aarch64-apple-darwin-install_only_stripped.tar.gz
+python_sha256_macos_arm64  9866e11cf2ae9caa1e671383786f248859a52dd8bfb702fb4c0dc2c65f1d36de
 wheels         protobuf==5.29.6,pynng==0.9.0,jsonschema==4.26.0,typing_extensions==4.16.0,zstandard==0.25.0
 gen_wheels     protobuf==5.29.6,grpcio-tools==1.71.0,protoletariat==3.3.9
 kipy_repo      https://gitlab.com/kicad/code/kicad-python.git

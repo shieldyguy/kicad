@@ -82,11 +82,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha=${{ github.sha }}
-          tag=build-${sha:0:12}
-          notes="Headless Linux build of ${GITHUB_REF_NAME} at ${sha} (Ubuntu 24.04, x86_64). Installed by ~/tools bin/setup-kicad; manifest.json lists the runtime apt packages."
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" $RUNNER_TEMP/out/* --clobber
-          else
-            gh release create "$tag" $RUNNER_TEMP/out/* --target "$sha" --title "$tag ($GITHUB_REF_NAME)" --notes "$notes" --prerelease
-          fi
+          # beside the Mac build of the same commit when there is one: manifest.json keeps Linux at the
+          # top level and lists both under "platforms"; SHA256SUMS carries both
+          plat=linux-$(uname -m)
+          cp $RUNNER_TEMP/out/manifest.json $RUNNER_TEMP/manifest-$plat.json
+          .github/release-merge.sh "${{ github.sha }}" "$plat" "$RUNNER_TEMP/manifest-$plat.json" \
+            "$RUNNER_TEMP/out/SHA256SUMS" $RUNNER_TEMP/out/*.tar.* \
+            -- "Builds of ${GITHUB_REF_NAME} at ${{ github.sha }} (Linux: Ubuntu 24.04 x86_64; manifest.json lists the runtime apt packages and every platform). ./install.sh installs the one for the machine."

@@ -1,0 +1,22 @@
+# Homebrew formulas that build this tree on macOS arm64 (the CI runner; ~/tools/docs/kicad-11-pin.md
+# on a laptop). nng is not here: Homebrew's is 2.0 and KiCad wants 1.x, which build.sh builds.
+cmake
+ninja
+ccache
+pkgconf
+boost
+cairo
+glew
+glm
+ngspice
+libngspice
+opencascade
+wxwidgets
+protobuf
+zstd
+libgit2
+unixodbc
+harfbuzz
+gettext
+glslang
+spirv-cross

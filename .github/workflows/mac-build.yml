@@ -1,0 +1,117 @@
+# The macOS arm64 build of this fork: the whole app (kicad, pcbnew, eeschema, the other editors,
+# kicad-cli with route-field and api-server) as "KiCad Braid.app", every library inside it, ad-hoc
+# signed, with kicad-python (kipy from this tree's protos) and env.sh beside it (.github/mac/).
+# It goes on the release `build-<sha12>` beside the Linux build of the same commit
+# (kicad-gs-macos-arm64-<sha12>.tar.xz, manifest-macos-arm64.json; manifest.json and SHA256SUMS list
+# both). ./install.sh on a Mac installs it.
+#
+# Cost: a macOS runner bills about 8x a Linux one per minute ($0.062 against $0.008 for the standard
+# runners; on a plan's included minutes macOS counts 10x). A warm build (ccache hit) is ~25 min
+# here, ~250 included minutes; a cold one ~90 min. Turning gs-patches on below makes every push to
+# it one such run.
+name: mac-build
+
+on:
+  push:
+    branches:
+      - mac-build
+      # Uncomment to build every push (each push then puts a Mac build on its release; see Cost above):
+      # - gs-patches
+    paths-ignore:
+      - install.sh
+      - CLAUDE.md
+      - .github/workflows/linux-*.yml
+      - .github/workflows/mac-prove.yml
+      - .github/linux/build.sh
+      - .github/linux/package.sh
+      - .github/linux/smoke.sh
+      - .github/linux/build-deps.txt
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mac-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 300
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPRESS: "1"
+      CCACHE_MAXSIZE: 3G
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: The runner
+        run: |
+          sw_vers; uname -m; sysctl -n hw.ncpu hw.memsize; xcodebuild -version | head -1; df -h / | tail -1
+
+      - name: Build dependencies (Homebrew)
+        run: |
+          t0=$(date +%s)
+          brew install --quiet $(grep -v '^#' .github/mac/brew-deps.txt) > /tmp/brew.log 2>&1 || { tail -40 /tmp/brew.log; exit 1; }
+          brew list --versions wxwidgets opencascade boost protobuf ngspice | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "brew: $(( $(date +%s) - t0 )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore ccache and nng
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .ccache
+            .nng
+          key: ccache-macos15-arm64-${{ github.sha }}
+          restore-keys: ccache-macos15-arm64-
+
+      - name: Build
+        id: build
+        run: |
+          ccache -z
+          start=$(date +%s)
+          BUILD=$RUNNER_TEMP/build STAGE=$RUNNER_TEMP/stage NNG_PREFIX=$GITHUB_WORKSPACE/.nng JOBS=$(sysctl -n hw.ncpu) .github/mac/build.sh
+          s=$(( $(date +%s) - start ))
+          echo "seconds=$s" >> "$GITHUB_OUTPUT"
+          echo "build: $s s" | tee -a "$GITHUB_STEP_SUMMARY"
+          ccache -s | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Save ccache and nng
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .ccache
+            .nng
+          key: ccache-macos15-arm64-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Package
+        run: |
+          OUT=$RUNNER_TEMP/out BUILD_SECONDS=${{ steps.build.outputs.seconds }} \
+            .github/mac/package.sh "$RUNNER_TEMP/stage/KiCad.app" "${{ github.sha }}"
+          ls -la $RUNNER_TEMP/out | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test with Homebrew moved away (nothing but the archive and the system)
+        run: |
+          sudo mv /opt/homebrew /opt/homebrew.off
+          trap 'sudo mv /opt/homebrew.off /opt/homebrew' EXIT
+          PATH=/usr/bin:/bin:/usr/sbin:/sbin .github/mac/smoke.sh $RUNNER_TEMP/out/*.tar.xz "$PWD" 2>&1 | tee /tmp/smoke.log
+          grep -q "check: all ok" /tmp/smoke.log
+          { echo '```'; cat /tmp/smoke.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          plat=macos-$(uname -m)
+          .github/release-merge.sh "${{ github.sha }}" "$plat" "$RUNNER_TEMP/out/manifest-$plat.json" \
+            "$RUNNER_TEMP/out/SHA256SUMS-$plat" $RUNNER_TEMP/out/*.tar.xz \
+            -- "Builds of ${GITHUB_REF_NAME} at ${{ github.sha }}. manifest.json lists every platform; ./install.sh installs the one for the machine."

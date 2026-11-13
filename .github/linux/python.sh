@@ -23,9 +23,12 @@ WORK=$(mktemp -d)
 trap 'rm -rf "${WORK:?}"' EXIT
 
 # 1. the interpreter
-url=$(val python_url); sum=$(val python_sha256)
+# (the lock's python_url / python_sha256 are Linux x86_64; *_macos_arm64 the Mac's)
+case "$(uname -s)-$(uname -m)" in Darwin-arm64) sfx=_macos_arm64 ;; *) sfx="" ;; esac
+url=$(val python_url$sfx); sum=$(val python_sha256$sfx)
 curl -fsSL --retry 3 -o "$WORK/python.tar.gz" "$url"
-echo "$sum  $WORK/python.tar.gz" | sha256sum -c --quiet -
+got=$( (sha256sum "$WORK/python.tar.gz" 2>/dev/null || shasum -a 256 "$WORK/python.tar.gz") | cut -d' ' -f1)
+[ "$got" = "$sum" ] || { echo "python.sh: checksum mismatch for $url" >&2; exit 1; }
 rm -rf "${ROOT:?}/python"
 tar -xzf "$WORK/python.tar.gz" -C "$ROOT"            # unpacks as python/
 PY=$ROOT/python/bin/python3
@@ -60,5 +63,5 @@ cp -r "$C/kipy" "$site/kipy"
 find "$site/kipy" -name __pycache__ -prune -exec rm -rf {} +
 "$PY" -m compileall -q "$site/kipy" > /dev/null || true
 "$PY" -c "import kipy, kipy.board, kipy.schematic; from kipy.kicad_api_version import KICAD_API_VERSION as v; print('kipy', getattr(kipy, '__version__', '?'), 'on', v[:12])"
-echo "pb2 modules: $(find "$site/kipy/proto" -name '*_pb2.py' | wc -l)"
+echo "pb2 modules: $(find "$site/kipy/proto" -name '*_pb2.py' | wc -l | tr -d ' ')"
 du -sh "$ROOT/python"
