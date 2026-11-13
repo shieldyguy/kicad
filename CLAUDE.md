@@ -17,8 +17,11 @@ publishes a Linux release (`build-<sha12>`, Ubuntu 24.04 x86_64, glibc 2.39+, no
 which release it would take, `--help` for the rest. It needs GitHub access to this private repo
 (`gh` logged in, `GH_TOKEN`, or a proxy that authenticates GitHub). It ends with a self-check.
 
-macOS: no release. The "KiCad Braid" app is built by `~/tools/docs/kicad-11-pin.md` (the tools
-repo); `./install.sh` there reports the build it finds.
+macOS (Apple Silicon): pushes to `mac-build` put a Mac build on the same release
+(`kicad-gs-macos-arm64-<sha12>.tar.xz`: the app **KiCad Braid.app** with every library inside it,
+ad-hoc signed, plus the same `kicad-cli` wrapper, `kicad-python` and `env.sh`). `./install.sh` on a
+Mac puts it in `~/Applications/kicad-gs/` (`--dest` elsewhere); `. ~/Applications/kicad-gs/env.sh`.
+It never replaces a KiCad Braid that is running: the new one goes beside it. Needs macOS 15+.
 
 ## What you get (DEST/kicad-gs)
 
@@ -44,4 +47,7 @@ repo); `./install.sh` there reports the build it finds.
 ## Working on the fork
 
 Upstream's contributor notes are in AGENTS.md. The Linux build and release: `.github/linux/`
-(`build.sh`, `package.sh`, `python.sh`, `check.sh`) and `.github/workflows/linux-build.yml`.
+(`build.sh`, `package.sh`, `python.sh`, `check.sh`) and `.github/workflows/linux-build.yml`. The Mac's:
+`.github/mac/` (`build.sh`, `package.sh`, `smoke.sh`, `brew-deps.txt`) and `mac-build.yml`; both
+end in `.github/release-merge.sh` (manifest.json lists every platform). Proofs on fresh machines:
+`linux-prove.yml`, `mac-prove.yml`.

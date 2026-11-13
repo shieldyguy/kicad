@@ -1,0 +1,127 @@
+# The Mac install, proven on a fresh macOS arm64 runner with Homebrew moved out of the way (no
+# Homebrew library, no gh: install.sh downloads by the REST API with the job's token): a clone of
+# this repo, its install.sh run twice (the second must do nothing), its self-check (check.sh: cli,
+# kicad-python, no pcbnew, kipy, a sheet, the API round trip, route-field), the env file in a fresh
+# shell, then the GUI: the PCB editor (pcbnew.app inside KiCad Braid.app) opened on a board in the
+# runner's own window session, asked through its API socket what board it holds, and screenshotted;
+# the project manager opened by `open` and screenshotted; and install.sh run while the editor is
+# up, which must put the new tree beside the running one. Wall times in the job summary; the
+# screenshots are the run's artifact.
+#
+#   gh workflow run mac-prove.yml -R shieldyguy/kicad --ref mac-build
+name: mac-prove
+
+on:
+  # The push only registers the workflow (a dispatch needs GitHub to know it); its job is skipped.
+  push:
+    branches: [mac-build]
+    paths: [.github/workflows/mac-prove.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prove:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: kicad
+
+      - name: Homebrew out of the way (nothing from it may be used)
+        run: |
+          sudo mv /opt/homebrew /opt/homebrew.off
+          echo "PATH=/usr/bin:/bin:/usr/sbin:/sbin" >> "$GITHUB_ENV"
+          echo "DEST=$RUNNER_TEMP/apps" >> "$GITHUB_ENV"
+          sw_vers | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: install.sh, first run (download, unpack, self-check)
+        run: |
+          cd "$GITHUB_WORKSPACE/kicad"
+          t0=$(perl -MTime::HiRes=time -e 'print time')
+          ./install.sh --no-source --dest "$DEST" 2>&1 | tee /tmp/install.log
+          t1=$(perl -MTime::HiRes=time -e 'print time')
+          grep -q "check: all ok" /tmp/install.log
+          awk -v a=$t0 -v b=$t1 'BEGIN{printf "install.sh first run (with self-check): %.1f s\n", b-a}' | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo '```'; grep -E "^install.sh:|^  (ok|FAIL) |^check:" /tmp/install.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          du -sh "$DEST/kicad-gs" "$DEST/kicad-gs/KiCad Braid.app" "$DEST/kicad-gs/python" | tee -a "$GITHUB_STEP_SUMMARY"
+          /usr/bin/python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print({k: m.get(k) for k in ("tag","platform","kicad_version","macos_min","python","kipy_commit","pcbnew_module")})' "$DEST/kicad-gs/manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: install.sh, second run (nothing to do)
+        run: |
+          cd "$GITHUB_WORKSPACE/kicad"
+          out=$(./install.sh --no-source --dest "$DEST")
+          echo "$out"
+          echo "$out" | grep -q "nothing to do"
+          echo "second run: $(echo "$out" | grep 'nothing to do')" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The environment file, in a fresh shell
+        run: |
+          zsh -c ". \"$DEST/kicad-gs/env.sh\" && command -v kicad-cli kicad-python && kicad-cli version && kicad-python -c 'import kipy; print(kipy.__file__)' && echo \"KICAD_CLI=\$KICAD_CLI KIPY_PYTHON=\$KIPY_PYTHON KICAD_APP=\$KICAD_APP\""
+
+      - name: The GUI, the PCB editor on a board, asked through its API; screenshots
+        run: |
+          APP="$DEST/kicad-gs/KiCad Braid.app"
+          P="$HOME/Library/Preferences/kicad/10.99"; mkdir -p "$P"
+          # a first-run machine: the API on, the setup wizard's questions answered, empty global tables
+          printf '{"api": {"enable_server": true}, "do_not_show_again": {"data_collection_prompt": true, "update_check_prompt": true}}\n' > "$P/kicad_common.json"
+          for t in sym fp design_block; do printf '(%s_lib_table\n  (version 7)\n)\n' "$t" > "$P/${t//_/-}-lib-table"; done
+          mkdir -p /tmp/board /tmp/shots && cp -r "$GITHUB_WORKSPACE/kicad/qa/data/pcbnew/field_test/keys-mini" /tmp/board/
+          "$APP/Contents/Applications/pcbnew.app/Contents/MacOS/pcbnew" /tmp/board/keys-mini/keys-mini.kicad_pcb > /tmp/pcbnew.log 2>&1 &
+          echo $! > /tmp/pcbnew.pid
+          t0=$(perl -MTime::HiRes=time -e 'print time')
+          for i in $(seq 1 90); do [ -S /tmp/kicad/api.sock ] && break; sleep 1; done
+          ls -la /tmp/kicad || true
+          sleep 5
+          screencapture -x /tmp/shots/pcbnew.png || echo "screencapture refused"
+          "$DEST/kicad-gs/kicad-python" - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import time
+          from kipy import KiCad
+          for i in range(30):
+              try:
+                  k = KiCad(socket_path="ipc:///tmp/kicad/api.sock", timeout_ms=10000)
+                  v = k.get_version()
+                  b = k.get_board()
+                  break
+              except Exception as e:
+                  err = e; time.sleep(2)
+          else:
+              raise SystemExit(f"the editor's API did not answer: {err}")
+          print(f"GUI pcbnew {v.full_version} answers on its API socket: board {b.name}, "
+                f"{len(b.get_footprints())} footprints, {len(b.get_nets())} nets")
+          EOF
+          t1=$(perl -MTime::HiRes=time -e 'print time')
+          awk -v a=$t0 -v b=$t1 'BEGIN{printf "pcbnew start to API answer: %.1f s\n", b-a}' | tee -a "$GITHUB_STEP_SUMMARY"
+          kill -0 "$(cat /tmp/pcbnew.pid)" && echo "pcbnew still running" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: install.sh while the editor runs from the tree (must go beside it)
+        run: |
+          cd "$GITHUB_WORKSPACE/kicad"
+          mv "$DEST/kicad-gs/manifest.json" "$DEST/kicad-gs/manifest.json.held"     # so it does not say "nothing to do"
+          ./install.sh --no-source --dest "$DEST" --quick 2>&1 | tee /tmp/beside.log
+          grep -q "not replacing it" /tmp/beside.log
+          ls -d "$DEST"/kicad-gs*
+          test -x "$DEST/kicad-gs/KiCad Braid.app/Contents/Applications/pcbnew.app/Contents/MacOS/pcbnew"
+          echo "while running: $(grep 'installing beside it' /tmp/beside.log)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: The project manager by `open`, a screenshot
+        run: |
+          kill "$(cat /tmp/pcbnew.pid)" || true; sleep 3
+          open -n "$DEST/kicad-gs/KiCad Braid.app"
+          sleep 25
+          screencapture -x /tmp/shots/kicad.png || echo "screencapture refused"
+          ps -axo pid,command | grep -F "KiCad Braid.app/Contents/MacOS/kicad" | grep -v grep | tee -a "$GITHUB_STEP_SUMMARY"
+          ps -axo command | grep -qF "KiCad Braid.app/Contents/MacOS/kicad"
+          tail -20 /tmp/pcbnew.log || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-prove-screenshots
+          path: /tmp/shots
+          if-no-files-found: ignore
