@@ -9,7 +9,7 @@ on:
       - linux-build
       # Uncomment one line to build a branch on every push (each push then makes a release):
       # - braid
-      # - gs-patches
+      - gs-patches
   workflow_dispatch:
 
 permissions:
