@@ -1,0 +1,9 @@
+# What python.sh puts into the release's python/: the interpreter, kipy's runtime wheels, and the
+# kicad-python commit whose wrappers match this tree's api/proto (newer ones want protos this pin
+# lacks; PyPI's 0.8.0 predates its own schematic wrappers). Patches beside this file go on top.
+python_url     https://github.com/astral-sh/python-build-standalone/releases/download/20261013/cpython-3.12.15+20261013-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
+python_sha256  178d3d83b6e8e99285a65d3fce9c16b87952cc5efdb4d1a0e3ff3be18ff0fc9c
+wheels         protobuf==5.29.6,pynng==0.9.0,jsonschema==4.26.0,typing_extensions==4.16.0,zstandard==0.25.0
+gen_wheels     protobuf==5.29.6,grpcio-tools==1.71.0,protoletariat==3.3.9
+kipy_repo      https://gitlab.com/kicad/code/kicad-python.git
+kipy_commit    56285a2a807dd0982b5c8760834b214e2175ac69

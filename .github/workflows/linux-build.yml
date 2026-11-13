@@ -1,5 +1,5 @@
 # The headless Linux build of this fork: kicad-cli (with its api-server and pcb route-field verbs),
-# the kifaces and libraries it loads, packed as a release `build-<sha12>` with a manifest.
+# the kifaces and libraries it loads, a self-contained Python with kipy (python.sh), packed as a release `build-<sha12>` with a manifest.
 # ~/tools' bin/setup-kicad installs that release on a fresh Linux machine without compiling.
 name: linux-build
 
@@ -73,10 +73,10 @@ jobs:
             .github/linux/package.sh "$RUNNER_TEMP/stage/opt/kicad-gs" "${{ github.sha }}"
           ls -la $RUNNER_TEMP/out
 
-      - name: Smoke test in a clean ubuntu:24.04 (no apt packages)
+      - name: Smoke test in a clean ubuntu:24.04 (no apt packages, no python3)
         run: |
           docker run --rm -v $RUNNER_TEMP/out:/pkg:ro -v $PWD:/src:ro ubuntu:24.04 \
-            bash -c '/src/.github/linux/smoke.sh /pkg/*.tar.gz /src/qa/data/pcbnew/field_test'
+            bash -c '/src/.github/linux/smoke.sh /pkg/*.tar.gz /src'
 
       - name: Release
         env:

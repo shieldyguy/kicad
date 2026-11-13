@@ -1,5 +1,9 @@
 # Instructions for Agents
 
+**Start with CLAUDE.md**: what this fork is (KiCad 10.99 with the Braid and Route Field routers),
+`./install.sh` to install it on Linux (never build it from source), the environment it sets, and
+that it has no `pcbnew` Python module (kipy is the way in). The notes below are upstream KiCad's.
+
 ## Code Comments
 Focus on comments for non-trivial code, function definitions if the arguments aren't self-explanatory, and class definitions and their members.
 

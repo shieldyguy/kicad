@@ -1,10 +1,14 @@
-# The cloud install, proven on a fresh machine: a bare ubuntu:24.04 with only curl, python3 and git
-# (what a cloud workspace has), ~/tools' setup-kicad and its pin passed in as inputs (base64; ~/tools
-# is a separate private repo), the install run twice (the second must do nothing), then one real
-# route-field job on a qa board. Wall times in the log and the job summary.
+# The standalone install, proven on a fresh machine: a bare ubuntu:24.04 with only curl, git and
+# python3 (what a cloud workspace has; no KiCad 10, no apt runtime packages), a clone of this repo,
+# its install.sh run twice (the second must do nothing), its self-check (check.sh: cli, kicad-python,
+# no pcbnew, kipy, a sheet on its project library, the API round trip, route-field), then, when
+# given, tools' kipy scripts on a real board and tools' setup-kicad (the thin wrapper) beside it.
+# Wall times in the log and the job summary.
 #
 #   gh workflow run linux-prove.yml -R shieldyguy/kicad --ref linux-build \
-#     -f script="$(base64 < ~/tools/bin/setup-kicad)" -f pin="$(base64 < ~/tools/kicad-build)"
+#     [-f kipy_scripts="$(tar -C ~/tools -czf - pcb/pcb/kicad_py/door.py pcb/pcb/kicad_py/islands.py \
+#                         pcb/pcb/kicad_py/refill.py lib/kicad_lock.py | base64)"] \
+#     [-f setup_kicad="$(base64 < ~/tools/bin/setup-kicad)" -f pin="$(base64 < ~/tools/kicad-build)"]
 name: linux-prove
 
 on:
@@ -14,15 +18,15 @@ on:
     paths: [.github/workflows/linux-prove.yml]
   workflow_dispatch:
     inputs:
-      script:
-        description: base64 of ~/tools/bin/setup-kicad
-        required: true
+      kipy_scripts:
+        description: base64 tar.gz of tools' pcb/pcb/kicad_py/{door,islands,refill}.py and lib/kicad_lock.py
+        default: ""
+      setup_kicad:
+        description: base64 of ~/tools/bin/setup-kicad (optional)
+        default: ""
       pin:
-        description: base64 of ~/tools/kicad-build
-        required: true
-      apt:
-        description: let setup-kicad install the apt runtime packages (yes/no)
-        default: "no"
+        description: base64 of ~/tools/kicad-build (with setup_kicad)
+        default: ""
 
 permissions:
   contents: read
@@ -33,6 +37,8 @@ jobs:
     runs-on: ubuntu-24.04
     container: ubuntu:24.04
     timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: The cloud machine's basics
         run: |
@@ -41,47 +47,64 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: qa/data/pcbnew/field_test
           path: kicad
 
-      - name: tools' script and pin
+      - name: install.sh, first run (download, unpack, self-check)
+        run: |
+          cd "$GITHUB_WORKSPACE/kicad"
+          git config --global --add safe.directory "$PWD"
+          t0=$(date +%s.%N)
+          ./install.sh --no-source --no-apt --dest /opt/kgs 2>&1 | tee /tmp/install.log
+          t1=$(date +%s.%N)
+          grep -q "check: all ok" /tmp/install.log
+          awk -v a=$t0 -v b=$t1 'BEGIN{printf "install.sh first run (with self-check): %.1f s\n", b-a}' | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo '```'; grep -E "^install.sh:|^  (ok|FAIL) |^check:" /tmp/install.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          du -sh /opt/kgs/kicad-gs /opt/kgs/kicad-gs/python /opt/kgs/kicad-gs/lib/deps | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -c 'import json; m=json.load(open("/opt/kgs/manifest.json")); print({k: m.get(k) for k in ("tag","kicad_version","python","kipy_commit","pcbnew_module")})' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: install.sh, second run (nothing to do)
+        run: |
+          cd "$GITHUB_WORKSPACE/kicad"
+          out=$(./install.sh --no-source --no-apt --dest /opt/kgs)
+          echo "$out"
+          echo "$out" | grep -q "nothing to do"
+          echo "second run: $(echo "$out" | grep 'nothing to do')" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The environment file, in a fresh shell
+        run: |
+          bash -c '. /opt/kgs/env.sh && command -v kicad-cli kicad-python && kicad-cli version && kicad-python -c "import kipy; print(kipy.__file__)" && echo "KICAD_CLI=$KICAD_CLI KIPY_PYTHON=$KIPY_PYTHON"'
+
+      - name: tools' kipy scripts on a real board (refill, islands)
+        if: inputs.kipy_scripts != ''
         env:
-          SCRIPT: ${{ inputs.script }}
+          SCRIPTS: ${{ inputs.kipy_scripts }}
+        run: |
+          mkdir -p /tmp/tools && echo "$SCRIPTS" | base64 -d | tar -xzf - -C /tmp/tools
+          . /opt/kgs/env.sh
+          Q=$GITHUB_WORKSPACE/kicad/qa/data/pcbnew/field_test
+          mkdir -p /tmp/tw && cp -r "$Q/dock-mini" /tmp/tw/
+          B=$(ls /tmp/tw/dock-mini/*.kicad_pcb | head -1)
+          cd /tmp/tools/pcb/pcb/kicad_py
+          for s in refill islands; do
+            t0=$(date +%s.%N)
+            if [ $s = refill ]; then kicad-python refill.py "$B" /tmp/tw/refilled.kicad_pcb; head -2 /tmp/tw/refilled.kicad_pcb | tail -1
+            else kicad-python islands.py "$B" /tmp/tw/islands.json; python3 -c 'import json; r=json.load(open("/tmp/tw/islands.json")); print({k: (len(v) if isinstance(v, (list, dict)) else v) for k, v in r.items()})'; fi
+            t1=$(date +%s.%N)
+            awk -v s=$s -v a=$t0 -v b=$t1 'BEGIN{printf "tools %s.py on dock-mini (kipy, fork api-server): %.1f s\n", s, b-a}' | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: tools' setup-kicad (the thin wrapper over install.sh)
+        if: inputs.setup_kicad != ''
+        env:
+          SCRIPT: ${{ inputs.setup_kicad }}
           PIN: ${{ inputs.pin }}
         run: |
           mkdir -p "$HOME/tools/bin" "$HOME/tools/vendor"
-          echo "$SCRIPT" | base64 -d > "$HOME/tools/bin/setup-kicad"
+          echo "$SCRIPT" | base64 -d > "$HOME/tools/bin/setup-kicad"; chmod +x "$HOME/tools/bin/setup-kicad"
           echo "$PIN" | base64 -d > "$HOME/tools/kicad-build"
-          chmod +x "$HOME/tools/bin/setup-kicad"
-          cat "$HOME/tools/kicad-build"
-
-      - name: setup-kicad, first run (download, unpack, prove)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          flag=--no-apt; [ "${{ inputs.apt }}" = yes ] && flag=
+          ln -s "$GITHUB_WORKSPACE/kicad" "$HOME/kicad"
           t0=$(date +%s.%N)
-          "$HOME/tools/bin/setup-kicad" $flag
+          "$HOME/tools/bin/setup-kicad" --no-apt --no-source
           t1=$(date +%s.%N)
-          awk -v a=$t0 -v b=$t1 'BEGIN{printf "setup-kicad first run: %.1f s\n", b-a}' | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: setup-kicad, second run (nothing to do)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          out=$("$HOME/tools/bin/setup-kicad" --no-apt)
-          echo "$out"
-          echo "$out" | grep -q "nothing to do"
-          echo "second run: $out" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: One real route-field job
-        run: |
-          K=$HOME/tools/vendor/kicad-install-linux/kicad-gs/kicad-cli
-          Q=$GITHUB_WORKSPACE/kicad/qa/data/pcbnew/field_test
-          mkdir -p /tmp/route
-          t0=$(date +%s.%N)
-          "$K" pcb route-field "$Q/keys-mini/keys-mini.kicad_pcb" -f "$Q/field_keys_mini.json" \
-            -o /tmp/route/routed.kicad_pcb --report /tmp/route/report.json --progress
-          t1=$(date +%s.%N)
-          awk -v a=$t0 -v b=$t1 'BEGIN{printf "route-field keys-mini: %.1f s\n", b-a}' | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -c 'import json; r=json.load(open("/tmp/route/report.json")); print({k: r[k] for k in list(r)[:12]})' | tee -a "$GITHUB_STEP_SUMMARY"
+          awk -v a=$t0 -v b=$t1 'BEGIN{printf "setup-kicad (wrapper): %.1f s\n", b-a}' | tee -a "$GITHUB_STEP_SUMMARY"
+          "$HOME/tools/vendor/kicad-install-linux/kicad-gs/kicad-cli" version
