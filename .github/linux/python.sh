@@ -30,6 +30,11 @@ rm -rf "${ROOT:?}/python"
 tar -xzf "$WORK/python.tar.gz" -C "$ROOT"            # unpacks as python/
 PY=$ROOT/python/bin/python3
 "$PY" -V
+# what a headless kipy never loads: the test suite, Tk and its GUI modules, IDLE
+lib=$ROOT/python/lib/python3.12
+rm -rf "${lib:?}/test" "$lib/idlelib" "$lib/tkinter" "$lib/turtledemo" "$lib/turtle.py" "$lib/lib2to3/tests"
+find "$ROOT/python/lib" -maxdepth 1 \( -name 'tcl8*' -o -name 'tk8*' -o -name 'itcl*' -o -name 'thread2*' -o -name 'libtcl*' -o -name 'libtk*' \) -exec rm -rf {} +
+rm -f "$lib"/lib-dynload/_tkinter*.so
 
 # 2. kipy's runtime wheels into it
 "$PY" -m pip install -q --no-cache-dir --disable-pip-version-check $(val wheels | tr ',' ' ')

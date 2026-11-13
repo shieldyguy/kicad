@@ -119,5 +119,5 @@ cp "$ROOT/manifest.json" "$OUT/manifest.json"
 tar -C "$WORK" -cf - kicad-gs | zstd -q -T0 -19 -o "$OUT/$NAME.tar.zst"
 tar -C "$WORK" -cf - kicad-gs | gzip -6 > "$OUT/$NAME.tar.gz"
 (cd "$OUT" && sha256sum "$NAME.tar.zst" "$NAME.tar.gz" > SHA256SUMS)
-du -sh "$ROOT" "$ROOT/lib/deps" "$OUT"/*
+du -sh "$ROOT" "$ROOT/bin" "$ROOT/lib" "$ROOT/lib/deps" "$ROOT/share" "$ROOT/python" "$OUT"/*
 rm -rf "${WORK:?}"

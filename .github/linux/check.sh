@@ -49,7 +49,7 @@ v = [x for s in r.get(\"sheets\", []) for x in s.get(\"violations\", [])]
 lib = [x for x in v if \"lib\" in x.get(\"type\", \"\")]
 print(f\"ERC: {len(v)} findings, {len(lib)} library ones\", *[x[\"type\"] for x in lib][:3])
 sys.exit(1 if lib else 0)'"
-check "sch netlist" sh -c "cd \"$OUT/sheet\" && \"$CLI\" sch export netlist -o n.net test_hier_no_connect.kicad_sch > /dev/null && echo \"netlist written, \$(grep -c '(net ' n.net) nets\""
+check "sch netlist" sh -c "cd \"$OUT/sheet\" && \"$CLI\" sch export netlist -o n.net test_hier_no_connect.kicad_sch > /dev/null && echo \"netlist written, \$(grep -c 'comp' n.net) comp lines, \$(wc -l < n.net) lines\""
 F=$Q/pcbnew/field_test
 cp -r "$F/keys-mini" "$OUT/board"
 check "api round trip" "$PY" - "$OUT/board/keys-mini.kicad_pcb" "$OUT/roundtrip.kicad_pcb" <<'EOF'
