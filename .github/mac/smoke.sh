@@ -9,6 +9,7 @@ set -euo pipefail
 ARCHIVE=$1
 SRC=$2
 DEST=$(mktemp -d)
+trap 'rm -rf "${DEST:?}"' EXIT
 now() { perl -MTime::HiRes=time -e 'printf "%.2f\n", time'; }
 
 t0=$(now)

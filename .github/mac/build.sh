@@ -10,7 +10,9 @@
 #
 # The flags are ~/tools/docs/kicad-11-pin.md's (the recipe that builds the laptop's app), with the
 # install, i18n, demos, QA and update check settled for a release. nng 1.10.2 is built here into
-# NNG_PREFIX with an absolute install name, so KiCad's install step finds it and bundles it.
+# NNG_PREFIX with an absolute install name, so KiCad's install step finds it and bundles it. The
+# release runs on macOS 15 and later (Homebrew's bottles for the runner set that floor).
+# A build folder under /tmp (a symlink to /private/tmp) fails KiCad's banned-functions check: use a real path.
 set -euo pipefail
 
 SRC=${SRC:-$(cd "$(dirname "$0")/../.." && pwd)}
@@ -21,16 +23,20 @@ NNG_PREFIX=${NNG_PREFIX:-$BUILD/nng-install}
 BREW=${BREW:-$(brew --prefix)}
 SDK=${SDK:-$(xcrun --sdk macosx --show-sdk-path)}
 
-# nng 1.x, built once (its prefix is cached by the workflow)
-if [ ! -f "$NNG_PREFIX/lib/libnng.dylib" ]; then
+# nng 1.x, built once (its prefix is cached by the workflow), for the same macOS floor as the rest
+TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}
+minos() { otool -l "$1" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}'; }
+if [ ! -f "$NNG_PREFIX/lib/libnng.dylib" ] || [ "$(minos "$NNG_PREFIX/lib/libnng.dylib")" != "$TARGET" ]; then
+  rm -rf "${NNG_PREFIX:?}"
   rm -rf "${BUILD:?}/nng-src"
   git clone -q --depth 1 --branch v1.10.2 https://github.com/nanomsg/nng.git "$BUILD/nng-src"
   cmake -G Ninja -S "$BUILD/nng-src" -B "$BUILD/nng-src/build" -DCMAKE_BUILD_TYPE=Release \
     -DNNG_TESTS=OFF -DNNG_TOOLS=OFF -DBUILD_SHARED_LIBS=ON \
-    -DCMAKE_INSTALL_PREFIX="$NNG_PREFIX" -DCMAKE_INSTALL_NAME_DIR="$NNG_PREFIX/lib" > /dev/null
+    -DCMAKE_INSTALL_PREFIX="$NNG_PREFIX" -DCMAKE_INSTALL_NAME_DIR="$NNG_PREFIX/lib" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$TARGET" > /dev/null
   ninja -C "$BUILD/nng-src/build" install > /dev/null
 fi
-otool -D "$NNG_PREFIX/lib/libnng.dylib" | tail -1
+echo "nng: $(otool -D "$NNG_PREFIX/lib/libnng.dylib" | tail -1), macOS $(minos "$NNG_PREFIX/lib/libnng.dylib")"
 
 mkdir -p "$BUILD"
 if [ ! -f "$BUILD/build.ninja" ]; then
