@@ -1,0 +1,48 @@
+diff --git a/kipy/board.py b/kipy/board.py
+index d3c9a08..1c2c6a7 100644
+--- a/kipy/board.py
++++ b/kipy/board.py
+@@ -76,7 +76,7 @@ from kipy.common_types import (
+     TitleBlockInfo,
+ )
+ from kipy.editor import EditorCommandsHandler
+-from kipy.geometry import Box2, PolygonWithHoles, Vector2
++from kipy.geometry import Angle, Box2, PolygonWithHoles, Vector2
+ from kipy.project import NetClass, Project
+ from kipy.proto.board import board_commands_pb2, board_jobs_pb2, board_pb2, board_types_pb2
+ from kipy.proto.board.board_commands_pb2 import (  # noqa
+@@ -1785,6 +1785,34 @@ class Board(EditorCommandsHandler["BoardItem"], VariantsCommandHandler):
+ 
+         self._kicad.send(cmd, Empty)
+ 
++    def drag_footprint(
++        self,
++        footprint: FootprintInstance | KIID,
++        position: Vector2,
++        orientation: Angle | None = None,
++        shove: bool = True,
++        allow_cut: bool = False,
++    ) -> board_commands_pb2.DragFootprintResponse:
++        """Drags a footprint so its anchor lands on `position` with KiCad's router, as the
++        router's drag (D) does under the mouse, in one call.  Its tracks follow it; with
++        `shove`, other nets' tracks are pushed aside by its pads and by the tracks that follow
++        them.  With `allow_cut`, when nothing else clears the way, the footprint's own tracks
++        are taken up and only its pads shove; `cut` in the response counts them and their nets
++        are open until laid again.  On success (status DFS_OK) the drag is one undo step and
++        the response lists the tracks and vias removed, added and changed; otherwise nothing
++        changes and `message` says why (DFS_COLLISION).  The router turns nothing: an
++        `orientation` other than the footprint's own is refused (DFS_ROTATION).  Not available
++        in headless mode.  Needs the Gentle Suggestions patch 0002 on the KiCad 11 pin."""
++        cmd = board_commands_pb2.DragFootprint()
++        cmd.board.CopyFrom(self._doc)
++        cmd.footprint.CopyFrom(footprint if isinstance(footprint, KIID) else footprint.id)
++        cmd.position.CopyFrom(position.proto)
++        if orientation is not None:
++            cmd.orientation.CopyFrom(orientation.proto)
++        cmd.shove = shove
++        cmd.allow_cut = allow_cut
++        return self._kicad.send(cmd, board_commands_pb2.DragFootprintResponse)
++
+     def refill_zones(
+         self,
+         zones: KIID | Iterable[KIID] | None = None,
