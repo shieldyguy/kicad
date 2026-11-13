@@ -26,6 +26,8 @@ JOB_PCB_ROUTE_FIELD::JOB_PCB_ROUTE_FIELD() :
         m_strict( false ),
         m_noMoveParts( false ),
         m_keepBackClear( false ),
+        m_planeNeck( 0.0 ),
+        m_planeMinWidth( 0.0 ),
         m_progress( false ),
         m_budget( 0.0 )
 {

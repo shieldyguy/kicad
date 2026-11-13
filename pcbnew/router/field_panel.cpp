@@ -422,6 +422,46 @@ void FIELD_PANEL::build()
         pinBox( m_trackNets, _( "Track nets" ), _( "none" ),
                 _( "Rails routed as tracks, never a region of the power layer (power plane "
                    "stack), space or comma separated." ) );
+
+        // How far each region grows past its corridors and vias into the free power layer (a
+        // length in the frame's units), or Fill: as far as it reaches
+        const wxString growTip = _( "How far each region of the power layer grows past its "
+                                    "corridors and vias into the free layer (power plane stack); "
+                                    "regions grow together, a clearance apart.  Fill: each grows "
+                                    "as far as it reaches.  Default 3 mm." );
+        wxStaticText* growLabel = new wxStaticText( m_scroll, wxID_ANY, _( "Region growth" ) );
+        wxBoxSizer*   growRow = new wxBoxSizer( wxHORIZONTAL );
+        wxStaticText* growUnits = new wxStaticText( m_scroll, wxID_ANY, wxEmptyString );
+
+        m_planeGrow = new wxTextCtrl( m_scroll, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                      wxDefaultSize, wxTE_PROCESS_ENTER );
+        m_planeGrowBinder = std::make_unique<UNIT_BINDER>( m_frame, growLabel, m_planeGrow,
+                                                           growUnits, true, false );
+        m_planeFill = new wxCheckBox( m_scroll, wxID_ANY, _( "Fill" ) );
+
+        for( wxWindow* w : std::initializer_list<wxWindow*>{ growLabel, m_planeGrow, m_planeFill } )
+            w->SetToolTip( growTip );
+
+        growRow->Add( m_planeGrow, 1, wxEXPAND );
+        growRow->Add( growUnits, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, gap );
+        growRow->Add( m_planeFill, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, gap * 2 );
+        grid->Add( growLabel, 0, wxALIGN_CENTER_VERTICAL );
+        grid->Add( growRow, 1, wxEXPAND );
+
+        m_planeGrow->Bind( wxEVT_TEXT_ENTER, [this]( wxCommandEvent& ) { changed(); } );
+        m_planeGrow->Bind( wxEVT_KILL_FOCUS,
+                           [this]( wxFocusEvent& aEvent )
+                           {
+                               changed();
+                               aEvent.Skip();
+                           } );
+        m_planeFill->Bind( wxEVT_CHECKBOX,
+                           [this]( wxCommandEvent& )
+                           {
+                               m_planeGrow->Enable( !m_planeFill->GetValue() );
+                               changed();
+                               giveBackFocus();
+                           } );
     }
 
     const wxString roles[4] = { _( "Parts" ), _( "Lanes" ), _( "Hops" ), _( "Ground plane" ) };
@@ -801,6 +841,16 @@ void FIELD_PANEL::ShowSettings( const FIELD_SETTINGS& aSettings, const BOARD* aB
     m_planeNets->ChangeValue( aSettings.m_planeNets );
     m_trackNets->ChangeValue( aSettings.m_trackNets );
 
+    // A region's growth: below 0 is Fill (the box keeps the default length, greyed)
+    {
+        const bool fill = aSettings.m_planeGrow < 0;
+
+        m_planeFill->SetValue( fill );
+        m_planeGrow->Enable( !fill );
+        m_planeGrowBinder->SetValue(
+                pcbIUScale.mmToIU( fill ? FIELD_SETTINGS().m_planeGrow : aSettings.m_planeGrow ) );
+    }
+
     {
         const FIELD_LAYERS now = FieldLayers( aBoard, aSettings );
         FIELD_SETTINGS     byDefault;
@@ -912,6 +962,14 @@ FIELD_SETTINGS FIELD_PANEL::ReadSettings( const FIELD_SETTINGS& aBase ) const
     st.m_powerNet = m_powerNet->GetValue().Trim().Trim( false );
     st.m_planeNets = m_planeNets->GetValue().Trim().Trim( false );
     st.m_trackNets = m_trackNets->GetValue().Trim().Trim( false );
+
+    // Fill, or a negative length, is "as far as it reaches"
+    {
+        const double grow = pcbIUScale.IUTomm( m_planeGrowBinder->GetDoubleValue() );
+
+        st.m_planeGrow = m_planeFill->GetValue() || grow < 0 ? -1.0 : grow;
+    }
+
     st.m_railWidths.clear();
 
     wxStringTokenizer lines( m_rails->GetValue(), wxS( "\n" ) );
@@ -999,14 +1057,29 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
                                   aMeters->m_planeSlotMm );
 
         // Each plane's pads that reach it (the ground, and the power plane on its stack)
+        // A plane of the power layer the planner's self-check filled as KiCad will: in one
+        // piece, or (a problem) in several
+        auto pieces = []( const FIELD_METERS::PLANE& aPlane ) -> wxString
+                      {
+                          if( aPlane.m_pieces <= 0 )
+                              return wxString();
+
+                          if( aPlane.m_pieces == 1 )
+                              return _( ", one piece" );
+
+                          return wxString::Format( _( ", IN %d PIECES (KiCad will find %d "
+                                                      "unconnected)" ),
+                                                   aPlane.m_pieces, aPlane.m_pieces - 1 );
+                      };
+
         for( const FIELD_METERS::PLANE& pl : aMeters->m_planes )
         {
             if( pl.m_region )
             {
                 text += wxString::Format( _( "Region %s on %s: %d of %d pads joined, %.0f mm2 "
-                                             "in %d outlines\n" ),
+                                             "in %d outlines%s\n" ),
                                           pl.m_net, pl.m_layer, pl.m_pads - pl.m_unjoined,
-                                          pl.m_pads, pl.m_area, pl.m_pieces );
+                                          pl.m_pads, pl.m_area, pl.m_outlines, pieces( pl ) );
 
                 if( !pl.m_note.IsEmpty() )
                     text += wxS( "    " ) + pl.m_note + wxS( "\n" );
@@ -1014,9 +1087,13 @@ void FIELD_PANEL::ShowMeters( const FIELD_METERS* aMeters, const FIELD_SCENE* aS
                 continue;
             }
 
-            text += wxString::Format( _( "%s %s on %s: %d of %d pads joined\n" ),
+            text += wxString::Format( _( "%s %s on %s: %d of %d pads joined%s\n" ),
                                       pl.m_power ? _( "Power plane" ) : _( "Ground" ), pl.m_net,
-                                      pl.m_layer, pl.m_pads - pl.m_unjoined, pl.m_pads );
+                                      pl.m_layer, pl.m_pads - pl.m_unjoined, pl.m_pads,
+                                      pieces( pl ) );
+
+            if( pl.m_power && pl.m_pieces > 1 && !pl.m_note.IsEmpty() )
+                text += wxS( "    " ) + pl.m_note + wxS( "\n" );
         }
 
         for( const FIELD_METERS::TRACKED& t : aMeters->m_railsAsTracks )

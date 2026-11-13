@@ -361,7 +361,8 @@ bool PCB_ROUTE_FIELD::TakeReplan( BOARD* aBoard, const FIELD_REPLAN& aPrep,
 
     aNew = FieldMakeCopper( plan, *aPrep.m_scene, aBoard );
 
-    for( ZONE* zone : FieldRegionZones( plan, aBoard, CopperIds() ) )
+    for( ZONE* zone : FieldRegionZones( plan, aBoard, CopperIds(),
+                                            aPrep.m_scene->m_scene.rules.clearance ) )
         aNew.push_back( zone );
 
     char digest[24];

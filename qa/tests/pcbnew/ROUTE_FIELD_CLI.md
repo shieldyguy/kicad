@@ -12,6 +12,7 @@ never written by this command.
         [--save-field] [--strict] [--overwrite-input] [--no-move-parts]
         [--stack lanes-in2|power-plane] [--power-net NET]
         [--plane-nets NET,NET] [--track-nets NET,NET]
+        [--plane-grow MM|fill] [--plane-neck MM] [--plane-min-width MM]
         [--budget SECONDS] [--progress] [--keep-back-clear]
 
 Example (from `kicad-b/build`):
@@ -40,6 +41,11 @@ Example (from `kicad-b/build`):
   `--plane-nets A,B` / `--track-nets A,B`: rails pinned to a region of the power layer, or to
   tracks, whatever the planning phase's rule says (see Power planning). Without them the field's
   own settings (`plane_nets`, `track_nets`; empty by default).
+  `--plane-grow MM` (or `fill`, or a negative number: as far as it reaches): how far each region
+  grows past its corridors and vias into the free layer; `--plane-neck MM`: a region's least
+  width where it necks; `--plane-min-width MM`: the power layer's zones' least width (their min
+  thickness; the engine's self-check fills with it). Without them the field's own settings
+  (`plane_grow` 3, `plane_neck` 0.3, `plane_min_width` 0.2; the pane shows Region growth only).
 - `--budget SECONDS`: a wall-clock budget for the plan. At the budget the engine returns the
   best plan so far and names the stages it did not run (`skipped`: e.g. `rounds after 1`, `maze`,
   `negotiation`, `part moves`); that plan is routed as any other. Default 0: none. The field's own
@@ -149,18 +155,33 @@ first; its rail's pads get a via each into it, as the ground's. A region its pad
 its width (another region in the way) is not made: that rail is routed as tracks and said
 (`rails_as_tracks`, kind `power layer` in the problems).
 
+Pours (core e8fd116): the region rails' corridors are planned together (with the background, so
+none cuts another off), other nets' vias kept off them; after routing each region grows into the
+free layer up to `--plane-grow` (3 mm; `fill`: as far as it reaches), a clearance from its
+neighbours, its outline traced smooth. Then the engine fills every plane of the layer as KiCad
+will (outline, edge clearance, other nets' vias and holes, higher zones, the least width) and
+counts the groups its pads fall in: `pieces` (1: all joined; KiCad will find pieces - 1
+unconnected items on the net). A plane in pieces is a problem (kind `power layer`) and left out.
+
 Each region becomes copper zones on the power layer, one per outline, for its net, at the plan's
-priority (1, and above any zone of the background's net there), the board's minimum clearance and
-width, pads joined solid (a region is too narrow round a through-hole pad for thermal spokes),
-islands removed. They are the field's own (members of the Route Field group, as its tracks
+priority (distinct, 1..n, the smaller region higher; shifted above any zone of the background's
+net there that is the person's), made as the engine checked it: min thickness `plane_min_width`,
+the scene's clearance, pads joined solid (vias of its net join a solid fill), islands removed.
+The background zone Route adds on the power layer is made the same way. They are the field's own (members of the Route Field group, as its tracks
 are): a new Route replaces them, never piles them up; with `--save-field` they stay in the field.
 The background's zone is added over the board as before when none is there. A rail already
 poured on that layer by a zone of the person's is used as it is. Region rails are not among the
 rails' connections (`rail` of): their pads are counted on their plane, like the background's.
 Printed:
 
-    Route Field: region VBUS_C on In2.Cu: 4 of 4 pads, 61 mm2, 1 outlines, width 0.25 mm, priority 1
+    Route Field: region VBUS_C on In2.Cu: 4 of 4 pads, 61 mm2, 1 outlines, width 0.25 mm, priority 1, 1 piece, KiCad 0 unconnected (matches)
+    Route Field: background +5V on In2.Cu: 11 of 11 pads, 1 piece, KiCad 0 unconnected (matches)
     Route Field: VBUS routed as tracks: wanted a region of the power layer, but ...
+
+The cross-check: after the zones are filled, KiCad's unconnected items on each checked plane's
+net are counted and compared with the plan (`plane_match`: pieces - 1 equals KiCad's count). A
+mismatch is a problem (kind `plane match`, printed `Route Field: problem: ...`), and a
+`--strict` failure; so is a plane in pieces (printed the same way).
 
 On `lanes-in2` the engine names the wide rails that would rather be a power layer's regions
 (`wide_rails`, printed as a line).
@@ -197,12 +218,14 @@ with it, on either stack.
 - `summary`: `signal`, `rail`, `ground` (ground pads reaching the plane), `connections`, each
   `{done, of}`; `stack`; `necks` (each `net`, `width`, `neck`, `length`, mm); `skipped` (the
   stages not run); `rails` (each `net`, `width`); `budget_s` (0: none); `planes` (each plane: `net`, `layer`, `kind` ground, power or region,
-  pads `done` of `of`; a region's `area_mm2`, `width`, `priority`, `outlines`, `note`);
+  pads `done` of `of`; a region's `area_mm2`, `width`, `priority`, `outlines`, `note`; a
+  checked plane of the power layer's `pieces`, `min_width`, `kicad_unconnected`, `plane_match`);
   `zones_added` (`net`, `layer`); `region_zones` (count); `rails_as_tracks` (`net`, `why`);
   `wide_rails` (the lanes-in2 stack's note; empty: none); `left_out` (count), `moves` (count), `problems`
   (count), `drc_errors`, `drc_by_kind`, `unconnected` (per class: signal, rail, ground, plane,
   other), `kicad_signal_connected`,
-  `kicad_rail_connected` (as KiCad counts them after the refill).
+  `kicad_rail_connected` (as KiCad counts them after the refill), `plane_match` (each checked
+  plane: `net`, `pieces`, `kicad_unconnected`, `match`).
 - `timing_s`: `load`, `route`, `refill`, `drc`, `save`, `total`.
 - `progress`: with `--progress`, each line printed: `stage`, `landed`, `of`, `seconds`.
 - `route`: what the pane says, as FieldDrive's route step (FIELD_DRIVE.md): `layers`, `rules`,
@@ -212,14 +235,15 @@ with it, on either stack.
   `connections` of `needed`, `signal_of`, `signal_missing`, `rail_of`,
   `rail_missing`, `ground_pads`, `ground_unjoined`, `stack`, `stack_words`, `power_net`, `planes`
   (`net`, `layer`, `kind`, `pads`, `unjoined`, `joined`; a region's `priority`, `width`,
-  `area_mm2`, `outlines`, `note`), `zones_added`, `region_zones` (`net`, `layer`, `priority` of
+  `area_mm2`, `outlines`, `note`; a checked plane's `pieces`, `min_width`, and after the DRC
+  `kicad_unconnected`, `plane_match`), `zones_added`, `region_zones` (`net`, `layer`, `priority` of
   each region zone made), `rails_as_tracks`, `wide_rails`, `plane_nets`, `track_nets`, `left_out` (each `net`, the engine's `reason`,
   `missing` or `pad`, `at` and `box` in mm), `problems` (all of them: `kind`, `what`, `box`),
   `problem_kinds`, `bands`, `band_lines`, `plane` (`removed_pct`, `longest_slot_mm`, `layer`,
   `slot_box`), `joins`, `joins_rounded`, `self_check_unjoined`, `tracks`, `vias`, `items`,
-  `plan_s`, `timing_s` (the engine's phases, `moves` among them), `notes`, `moves` (as above).
+  `plan_s`, `timing_s` (the engine's phases, `moves` and `power` among them), `notes`, `moves` (as above).
 - `drc`: `errors`, `by_kind`, `warnings`, `violations` (the first 100: `kind`, `words`, `at`,
   `field_copper`), `field_copper` (errors touching the field's copper), `unconnected` per class,
-  `unconnected_total`, `unconnected_nets`, `signal_connected` of `signal_of`, `rail_connected`
+  `unconnected_total`, `unconnected_nets`, `unconnected_by_net`, `signal_connected` of `signal_of`, `rail_connected`
   of `rail_of`, `refilled_zones`.
 - `field`: the field routed, in the field file's form (mm): run it again with `-f`.

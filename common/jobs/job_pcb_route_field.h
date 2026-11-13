@@ -50,6 +50,13 @@ public:
     wxString m_planeNets;        ///< Rails pinned to a region of the power layer (comma
                                  ///< separated); empty: the field's own setting.
     wxString m_trackNets;        ///< Rails pinned to tracks, the same.
+    wxString m_planeGrow;        ///< How far (mm) a region of the power layer grows into the
+                                 ///< free layer, or "fill" (a negative number is the same);
+                                 ///< empty: the field's own setting (3 mm by default).
+    double   m_planeNeck;        ///< A region's least width where it necks, mm (0: the
+                                 ///< field's own setting, 0.3 by default).
+    double   m_planeMinWidth;    ///< The power layer's zones' least width, mm (0: the field's
+                                 ///< own setting, 0.2 by default).
     bool     m_keepBackClear;    ///< Parts on the back kept clear of other copper on the back
                                  ///< layer and of vias (else the field's own setting, off by
                                  ///< default).

@@ -459,7 +459,10 @@ std::string FIELD_DEF::ToJson() const
                       { "stack", utf8( st.m_stack ) },
                       { "power_net", utf8( st.m_powerNet ) },
                       { "plane_nets", utf8( st.m_planeNets ) },
-                      { "track_nets", utf8( st.m_trackNets ) } };
+                      { "track_nets", utf8( st.m_trackNets ) },
+                      { "plane_grow", st.m_planeGrow },
+                      { "plane_neck", st.m_planeNeck },
+                      { "plane_min_width", st.m_planeMinWidth } };
 
     return j.dump();
 }
@@ -597,6 +600,15 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
         st.m_powerNet = str( s, "power_net" );
         st.m_planeNets = str( s, "plane_nets" );
         st.m_trackNets = str( s, "track_nets" );
+        st.m_planeGrow = num( s, "plane_grow", dflt.m_planeGrow );
+        st.m_planeNeck = num( s, "plane_neck", dflt.m_planeNeck );
+        st.m_planeMinWidth = num( s, "plane_min_width", dflt.m_planeMinWidth );
+
+        if( st.m_planeNeck <= 0 )
+            st.m_planeNeck = dflt.m_planeNeck;
+
+        if( st.m_planeMinWidth <= 0 )
+            st.m_planeMinWidth = dflt.m_planeMinWidth;
 
         if( st.m_stack != FIELD_STACK_LANES && st.m_stack != FIELD_STACK_POWER )
             st.m_stack.clear();

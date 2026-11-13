@@ -36,6 +36,9 @@
 #define ARG_POWER_NET "--power-net"
 #define ARG_PLANE_NETS "--plane-nets"
 #define ARG_TRACK_NETS "--track-nets"
+#define ARG_PLANE_GROW "--plane-grow"
+#define ARG_PLANE_NECK "--plane-neck"
+#define ARG_PLANE_MIN_WIDTH "--plane-min-width"
 #define ARG_KEEP_BACK_CLEAR "--keep-back-clear"
 #define ARG_PROGRESS "--progress"
 #define ARG_BUDGET "--budget"
@@ -129,6 +132,30 @@ CLI::PCB_ROUTE_FIELD_COMMAND::PCB_ROUTE_FIELD_COMMAND() :
                                   "setting" ) ) )
             .metavar( "NET,NET" );
 
+    m_argParser.add_argument( ARG_PLANE_GROW )
+            .default_value( std::string() )
+            .help( UTF8STDSTR( _( "How far (mm) each region of the power layer grows past its "
+                                  "corridors and vias into the free layer (power-plane stack), or "
+                                  "\"fill\": as far as it reaches (a negative number is the "
+                                  "same).  Default: the field's setting, 3" ) ) )
+            .metavar( "MM|fill" );
+
+    m_argParser.add_argument( ARG_PLANE_NECK )
+            .default_value( 0.0 )
+            .scan<'g', double>()
+            .help( UTF8STDSTR( _( "A region's least width where its corridors neck past "
+                                  "through-hole pads and holes, mm.  Default: the field's "
+                                  "setting, 0.3" ) ) )
+            .metavar( "MM" );
+
+    m_argParser.add_argument( ARG_PLANE_MIN_WIDTH )
+            .default_value( 0.0 )
+            .scan<'g', double>()
+            .help( UTF8STDSTR( _( "The power layer's zones' least width (their minimum "
+                                  "thickness), mm; the planner's self-check fills with it.  "
+                                  "Default: the field's setting, 0.2" ) ) )
+            .metavar( "MM" );
+
     m_argParser.add_argument( ARG_KEEP_BACK_CLEAR )
             .help( UTF8STDSTR( _( "Keep the courtyards of parts on the back clear of other "
                                   "nets' copper on the back layer and of vias (costly on a "
@@ -171,6 +198,9 @@ int CLI::PCB_ROUTE_FIELD_COMMAND::doPerform( KIWAY& aKiway )
     job->m_powerNet = From_UTF8( m_argParser.get<std::string>( ARG_POWER_NET ).c_str() );
     job->m_planeNets = From_UTF8( m_argParser.get<std::string>( ARG_PLANE_NETS ).c_str() );
     job->m_trackNets = From_UTF8( m_argParser.get<std::string>( ARG_TRACK_NETS ).c_str() );
+    job->m_planeGrow = From_UTF8( m_argParser.get<std::string>( ARG_PLANE_GROW ).c_str() );
+    job->m_planeNeck = m_argParser.get<double>( ARG_PLANE_NECK );
+    job->m_planeMinWidth = m_argParser.get<double>( ARG_PLANE_MIN_WIDTH );
     job->m_keepBackClear = m_argParser.get<bool>( ARG_KEEP_BACK_CLEAR );
     job->m_progress = m_argParser.get<bool>( ARG_PROGRESS );
     job->m_budget = m_argParser.get<double>( ARG_BUDGET );
@@ -178,6 +208,23 @@ int CLI::PCB_ROUTE_FIELD_COMMAND::doPerform( KIWAY& aKiway )
     if( job->m_budget < 0 )
     {
         wxFprintf( stderr, _( "--budget is 0 (none) or more seconds\n" ) );
+        return EXIT_CODES::ERR_ARGS;
+    }
+
+    {
+        double grow = 0;
+
+        if( !job->m_planeGrow.IsEmpty() && job->m_planeGrow != wxS( "fill" )
+            && !job->m_planeGrow.ToCDouble( &grow ) )
+        {
+            wxFprintf( stderr, _( "--plane-grow is a length in mm or \"fill\"\n" ) );
+            return EXIT_CODES::ERR_ARGS;
+        }
+    }
+
+    if( job->m_planeNeck < 0 || job->m_planeMinWidth < 0 )
+    {
+        wxFprintf( stderr, _( "--plane-neck and --plane-min-width are lengths in mm\n" ) );
         return EXIT_CODES::ERR_ARGS;
     }
 

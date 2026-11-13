@@ -273,6 +273,9 @@ private:
             else if( key == "power_net" ) st.m_powerNet = wxString::FromUTF8( value.get<std::string>() );
             else if( key == "plane_nets" ) st.m_planeNets = wxString::FromUTF8( value.get<std::string>() );
             else if( key == "track_nets" ) st.m_trackNets = wxString::FromUTF8( value.get<std::string>() );
+            else if( key == "plane_grow" ) st.m_planeGrow = value.get<double>();
+            else if( key == "plane_neck" ) st.m_planeNeck = value.get<double>();
+            else if( key == "plane_min_width" ) st.m_planeMinWidth = value.get<double>();
             else if( key == "rail_widths" )
             {
                 st.m_railWidths.clear();
@@ -2728,16 +2731,21 @@ BOOST_AUTO_TEST_CASE( PowerPlaneByDefault )
 
     BOOST_CHECK( fiveVolt );
 
-    // KiCad: no error, signals and the ground as planned.  Not all of +5V: the core counts its 11
-    // pads on the region, but its corridors (0.5 + 0.4 mm) are crossed by signal vias and the
-    // fill leaves it in pieces (the core keeps only plane rails' vias out of the regions): those
-    // pieces are KiCad's unconnected items, all on the plane class
+    // KiCad: no error, signals and the ground as planned, and since the pours (core e8fd116:
+    // other nets' vias kept off the corridors, the zones filled as the core checked them) +5V's
+    // region and the VBUS_C background are each one piece: nothing unconnected
     BOOST_CHECK_EQUAL( drc["errors"].get<int>(), 0 );
     BOOST_CHECK_EQUAL( drc["signal_connected"].get<int>(),
                        routed["signal_of"].get<int>() - routed["signal_missing"].get<int>() );
     BOOST_CHECK_EQUAL( drc["unconnected"].value( "ground", 0 ), 0 );
-    BOOST_CHECK_EQUAL( drc["unconnected"].value( "plane", 0 ), drc["unconnected_total"].get<int>() );
-    BOOST_TEST_MESSAGE( "dock +5V region: KiCad unconnected " << drc["unconnected_total"].get<int>() );
+    BOOST_CHECK_EQUAL( drc["unconnected"].value( "plane", 0 ), 0 );
+    BOOST_CHECK_EQUAL( drc["unconnected_total"].get<int>(), 0 );
+
+    for( const json& pl : routed["planes"] )
+    {
+        if( pl["layer"].get<std::string>() == "In2.Cu" )
+            BOOST_CHECK_EQUAL( pl.value( "pieces", 0 ), 1 );
+    }
 }
 
 
@@ -3286,22 +3294,22 @@ BOOST_AUTO_TEST_CASE( PowerRegionsDock )
         }
     }
 
-    // Net-(D2-Pad2)'s two pads both reach their region.  VBUS_C's region is its pads' disks and
-    // the corridors between them: by J2 (USB-C, fine pitch) the core finds no place inside it for
-    // one pad's via (core 7553165), and says so: that pad is left out, the only one
+    // Both regions reach all their pads, each one piece once poured: since the pours (core
+    // e8fd116) VBUS_C is 4 of 4 (core 7553165 found no place for one pad's via by J2), nothing
+    // left out
     int unjoined = 0;
 
     BOOST_CHECK_EQUAL( regions["Net-(D2-Pad2)"]["unjoined"].get<int>(), 0 );
-    BOOST_CHECK_LE( regions["VBUS_C"]["unjoined"].get<int>(), 1 );
+    BOOST_CHECK_EQUAL( regions["VBUS_C"]["unjoined"].get<int>(), 0 );
+    BOOST_CHECK_EQUAL( regions["VBUS_C"]["pads"].get<int>(), 4 );
 
     for( const auto& [net, pl] : regions )
-        unjoined += pl["unjoined"].get<int>();
-
-    for( const json& l : routed["left_out"] )
     {
-        BOOST_CHECK_EQUAL( l["net"].get<std::string>(), "VBUS_C" );
-        BOOST_CHECK( l["reason"].get<std::string>().find( "via" ) != std::string::npos );
+        unjoined += pl["unjoined"].get<int>();
+        BOOST_CHECK_EQUAL( pl["pieces"].get<int>(), 1 );
     }
+
+    BOOST_CHECK( routed["left_out"].empty() );
 
     // A region rail is not a rail connection (its pads are counted on its plane): no rail is
     // left to route, every signal landed, the same counts both runs
@@ -3328,6 +3336,32 @@ BOOST_AUTO_TEST_CASE( PowerRegionsDock )
     }
 
     BOOST_CHECK_EQUAL( in2.count( "+5V#0" ), 1 );
+
+    // The regions' priorities are distinct (core e8fd116: the smaller region higher), all above
+    // the background's, and each region's zones carry its own
+    std::set<int> priorities;
+
+    for( const auto& [net, pl] : regions )
+    {
+        const int priority = pl["priority"].get<int>();
+
+        BOOST_CHECK_GE( priority, 1 );
+        BOOST_CHECK_GE( in2.count( net + "#" + std::to_string( priority ) ), 1 );
+        priorities.insert( priority );
+    }
+
+    BOOST_CHECK_EQUAL( priorities.size(), regions.size() );
+
+    if( regions.size() == 2 )
+    {
+        const bool vbusSmaller = regions["VBUS_C"]["area_mm2"].get<double>()
+                                 < regions["Net-(D2-Pad2)"]["area_mm2"].get<double>();
+
+        BOOST_CHECK_EQUAL( regions["VBUS_C"]["priority"].get<int>()
+                                   > regions["Net-(D2-Pad2)"]["priority"].get<int>(),
+                           vbusSmaller );
+    }
+
     BOOST_CHECK_EQUAL( regionZones, (int) routed["region_zones"].size() );
     BOOST_CHECK_EQUAL( first["region_zones"].size(), routed["region_zones"].size() );
     BOOST_CHECK_EQUAL( (int) drive.Field()->Regions().size(), regionZones );
@@ -3382,11 +3416,15 @@ BOOST_AUTO_TEST_CASE( PowerRegionPins )
     BOOST_CHECK_GE( drive.Field()->Regions().size(), 1 );
     BOOST_CHECK_EQUAL( drc["errors"].get<int>(), 0 );
 
-    // Not asserted: the core counts VBUS's 5 pads on its region, but its corridors (the rail's
-    // width and 0.4 mm) are crossed by other nets' vias, and KiCad's fill finds the region in
-    // pieces (core 7553165 keeps only plane rails' vias out of the regions)
-    BOOST_TEST_MESSAGE( "g474 VBUS region: KiCad unconnected on planes "
-                        << drc["unconnected"].value( "plane", 0 ) );
+    // Since the pours (core e8fd116) VBUS's region is one piece once KiCad fills it, as the core's
+    // self-check says: nothing unconnected on the planes
+    BOOST_CHECK_EQUAL( drc["unconnected"].value( "plane", 0 ), 0 );
+
+    for( const json& pl : routed["planes"] )
+    {
+        if( pl["layer"].get<std::string>() == "In2.Cu" )
+            BOOST_CHECK_EQUAL( pl.value( "pieces", 0 ), 1 );
+    }
 
     FIELD_DRIVE pinned;
     BOOST_REQUIRE( pinned.Run( dataDir() / "drive_g474_track_pin.json", tempOut( "g474_track_pin" ) ) );
@@ -3476,6 +3514,289 @@ BOOST_AUTO_TEST_CASE( CliPowerRegions )
 
     BOOST_CHECK_EQUAL( lanes["summary"]["region_zones"].get<int>(), 0 );
     BOOST_CHECK( lanes["summary"]["wide_rails"].get<std::string>().empty() );
+}
+
+
+/**
+ * The power layer's pour settings (core e8fd116): plane_grow (3 mm; below 0 fills), plane_neck
+ * (0.3) and plane_min_width (0.2) are the core's defaults, round-trip through the field's
+ * description (fill as -1) and reach the scene's options.
+ */
+BOOST_AUTO_TEST_CASE( PlaneGrowRoundTrip )
+{
+    const FIELD_SETTINGS dflt;
+
+    BOOST_CHECK_CLOSE( dflt.m_planeGrow, fp::Options().plane_grow, 1e-9 );
+    BOOST_CHECK_CLOSE( dflt.m_planeNeck, fp::Options().plane_neck, 1e-9 );
+    BOOST_CHECK_CLOSE( dflt.m_planeMinWidth, fp::Options().plane_min_width, 1e-9 );
+
+    for( double grow : { -1.0, 0.0, 1.25, 3.0, 6.0 } )
+    {
+        BOOST_TEST_CONTEXT( grow )
+        {
+            FIELD_DEF def;
+            def.m_settings.m_planeGrow = grow;
+            def.m_settings.m_planeNeck = 0.25;
+            def.m_settings.m_planeMinWidth = 0.15;
+
+            FIELD_DEF back;
+            BOOST_REQUIRE( back.FromJson( def.ToJson() ) );
+            BOOST_CHECK( back.m_settings == def.m_settings );
+            BOOST_CHECK_CLOSE( back.m_settings.m_planeGrow + 10, grow + 10, 1e-9 );
+        }
+    }
+
+    // An old save without them: the defaults
+    FIELD_DEF old;
+    BOOST_REQUIRE( old.FromJson( R"({"version":3,"shapes":[],"settings":{"rounds":4}})" ) );
+    BOOST_CHECK_CLOSE( old.m_settings.m_planeGrow, 3.0, 1e-9 );
+    BOOST_CHECK_CLOSE( old.m_settings.m_planeNeck, 0.3, 1e-9 );
+    BOOST_CHECK_CLOSE( old.m_settings.m_planeMinWidth, 0.2, 1e-9 );
+
+    // The scene the planner gets
+    std::unique_ptr<BOARD> g474 = KI_TEST::ReadBoardFromFileOrStream(
+            ( dataDir() / "g474" / "g474.kicad_pcb" ).string() );
+    BOOST_REQUIRE( g474 );
+
+    FIELD_DEF def;
+    def.m_settings.m_stack = FIELD_STACK_POWER;
+    def.m_settings.m_planeGrow = -1.0;
+    def.m_settings.m_planeNeck = 0.35;
+    def.m_settings.m_planeMinWidth = 0.25;
+
+    FIELD_SHAPE hub;
+    hub.m_id = wxS( "hub1" );
+    hub.m_points.push_back( g474->FindFootprintByReference( wxS( "U1" ) )->GetPosition() );
+    def.m_shapes.push_back( hub );
+
+    FIELD_SCENE scene;
+    const bool  built = FieldBuildScene( g474.get(), def, {}, scene );
+    BOOST_TEST_INFO( utf8( scene.m_why ) );
+    BOOST_REQUIRE( built );
+    BOOST_CHECK_CLOSE( scene.m_scene.opt.plane_grow, -1.0, 1e-9 );
+    BOOST_CHECK_CLOSE( scene.m_scene.opt.plane_neck, 0.35, 1e-9 );
+    BOOST_CHECK_CLOSE( scene.m_scene.opt.plane_min_width, 0.25, 1e-9 );
+}
+
+
+/// G474 with VBUS 2 mm wide on the power stack (a region by the rule), aSettings added, routed
+/// with the zones refilled: the route step and the DRC step.
+static std::pair<json, json> g474Regions( const std::string& aName, const json& aSettings,
+                                          FIELD_DRIVE& aDrive )
+{
+    json settings = { { "stack", "power-plane" }, { "rail_widths", { { "VBUS", 2.0 } } } };
+
+    for( const auto& [k, v] : aSettings.items() )
+        settings[k] = v;
+
+    runDrive( aDrive, tempOut( aName ), "job.json",
+              { { "board", ( dataDir() / "g474" / "g474.kicad_pcb" ).string() },
+                { "out_board", "out.kicad_pcb" },
+                { "settings", settings },
+                { "steps", json::array( { { { "hub", "U1" } }, { { "route", true } },
+                                          { { "drc", { { "refill_zones", true } } } } } ) } } );
+
+    return { aDrive.Step( 1 ), aDrive.Step( 2 ) };
+}
+
+
+static const json* planeOf( const json& aRouted, const std::string& aNet )
+{
+    for( const json& pl : aRouted["planes"] )
+    {
+        if( pl["net"].get<std::string>() == aNet )
+            return &pl;
+    }
+
+    return nullptr;
+}
+
+
+/**
+ * plane_grow changes the pour: VBUS's region on G474 grown 1 mm is smaller than at the default
+ * 3 mm, and filled (below 0) at least as large.  Each is in one piece by the core's self-check,
+ * and the region zones are made as the check filled them: least width plane_min_width, solid
+ * pads, the scene's clearance.
+ */
+BOOST_AUTO_TEST_CASE( PlaneGrowArea )
+{
+    std::map<std::string, double> area;
+
+    for( const auto& [name, grow] : std::vector<std::pair<std::string, double>>{ { "grow1", 1.0 },
+                                                                                { "grow3", 3.0 },
+                                                                                { "fill", -1.0 } } )
+    {
+        BOOST_TEST_CONTEXT( name )
+        {
+            FIELD_DRIVE drive;
+            const auto [routed, drc] = g474Regions( "g474_" + name,
+                                                    { { "plane_grow", grow },
+                                                      { "plane_min_width", 0.25 } },
+                                                    drive );
+
+            BOOST_REQUIRE( routed["ok"].get<bool>() );
+
+            const json* vbus = planeOf( routed, "VBUS" );
+            BOOST_REQUIRE( vbus );
+            BOOST_CHECK_EQUAL( ( *vbus )["kind"].get<std::string>(), "region" );
+            BOOST_CHECK_EQUAL( ( *vbus )["pieces"].get<int>(), 1 );
+            BOOST_CHECK_CLOSE( ( *vbus )["min_width"].get<double>(), 0.25, 1e-9 );
+            area[name] = ( *vbus )["area_mm2"].get<double>();
+
+            for( const BOARD_ITEM* item : drive.Field()->Regions() )
+            {
+                const ZONE* zone = static_cast<const ZONE*>( item );
+
+                BOOST_CHECK_EQUAL( zone->GetMinThickness(), pcbIUScale.mmToIU( 0.25 ) );
+                BOOST_CHECK( zone->GetPadConnection() == ZONE_CONNECTION::FULL );
+            }
+
+            BOOST_CHECK_EQUAL( drc["errors"].get<int>(), 0 );
+            BOOST_TEST_MESSAGE( "g474 VBUS " << name << ": " << area[name] << " mm2" );
+        }
+    }
+
+    BOOST_CHECK_LT( area["grow1"], area["grow3"] );
+    BOOST_CHECK_GE( area["fill"], area["grow3"] );
+}
+
+
+/**
+ * kicad-cli's pour flags: --plane-grow (a length or fill), --plane-neck, --plane-min-width set
+ * the field's settings for the run (kept in the report's field); --plane-grow that is neither is
+ * refused.
+ */
+BOOST_AUTO_TEST_CASE( CliPlaneFlags )
+{
+    const fs::path out = tempOut( "cli_plane_flags" );
+    const fs::path board = dataDir() / "dock-mini" / "dock-mini.kicad_pcb";
+
+    fs::create_directories( out );
+
+    auto run = [&]( const char* aName, const char* aGrow )
+               {
+                   PCBNEW_JOBS_HANDLER                  handler( nullptr );
+                   std::unique_ptr<JOB_PCB_ROUTE_FIELD> job = std::make_unique<JOB_PCB_ROUTE_FIELD>();
+
+                   job->m_filename = wxPath( board );
+                   job->m_fieldFile = wxPath( dataDir() / "field_dock_hub.json" );
+                   job->m_outputBoard = wxPath( out / ( std::string( aName ) + ".kicad_pcb" ) );
+                   job->m_reportPath = wxPath( out / ( std::string( aName ) + ".json" ) );
+                   job->m_stack = wxS( "power-plane" );
+                   job->m_planeGrow = wxString::FromUTF8( aGrow );
+                   job->m_planeNeck = 0.35;
+                   job->m_planeMinWidth = 0.25;
+                   return handler.JobRouteField( job.get() );
+               };
+
+    BOOST_REQUIRE_EQUAL( run( "fill", "fill" ), CLI::EXIT_CODES::SUCCESS );
+
+    const json fill = loadJobText( out / "fill.json" );
+
+    BOOST_CHECK_CLOSE( fill["field"]["settings"]["plane_grow"].get<double>(), -1.0, 1e-9 );
+    BOOST_CHECK_CLOSE( fill["field"]["settings"]["plane_neck"].get<double>(), 0.35, 1e-9 );
+    BOOST_CHECK_CLOSE( fill["field"]["settings"]["plane_min_width"].get<double>(), 0.25, 1e-9 );
+
+    BOOST_REQUIRE_EQUAL( run( "two", "2" ), CLI::EXIT_CODES::SUCCESS );
+    BOOST_CHECK_CLOSE( loadJobText( out / "two.json" )["field"]["settings"]["plane_grow"].get<double>(),
+                       2.0, 1e-9 );
+
+    BOOST_CHECK_EQUAL( run( "bad", "lots" ), CLI::EXIT_CODES::ERR_ARGS );
+}
+
+
+/**
+ * The cross-check through kicad-cli: the plan's self-check against KiCad's fill.  On Dock Mini
+ * (a hub on U1, the power stack, VBUS_C the background so +5V a region by the planner's rule) and G474 (VBUS 2 mm wide, a region by
+ * the rule), every plane of the power layer the core checked has KiCad's unconnected items on its
+ * net equal to its pieces - 1 (plane_match), in the report's planes and its summary; no "plane
+ * match" problem.
+ */
+BOOST_AUTO_TEST_CASE( CliPlaneMatch )
+{
+    const fs::path out = tempOut( "cli_plane_match" );
+
+    fs::create_directories( out );
+
+    // G474's field: a hub on U1, VBUS 2 mm wide
+    {
+        std::unique_ptr<BOARD> g474 = KI_TEST::ReadBoardFromFileOrStream(
+                ( dataDir() / "g474" / "g474.kicad_pcb" ).string() );
+        BOOST_REQUIRE( g474 );
+
+        const FOOTPRINT* u1 = g474->FindFootprintByReference( wxS( "U1" ) );
+        BOOST_REQUIRE( u1 );
+
+        const json f = { { "version", 3 },
+                         { "units", "mm" },
+                         { "settings", { { "rail_widths", { { "VBUS", 2.0 } } } } },
+                         { "shapes", json::array( { { { "kind", "hub" }, { "id", "hub1" },
+                                                      { "points", json::array( { json::array(
+                                                              { pcbIUScale.IUTomm( u1->GetPosition().x ),
+                                                                pcbIUScale.IUTomm( u1->GetPosition().y ) } ) } ) } } } ) } };
+
+        std::ofstream( out / "g474_field.json" ) << f.dump( 1 ) << "\n";
+    }
+
+    struct CASE
+    {
+        const char* name;
+        fs::path    board;
+        fs::path    field;
+        const char* power;   ///< The background (empty: the rail with the most pads)
+    };
+
+    // Dock Mini with VBUS_C the background: +5V (11 pads) a region by the rule
+    const CASE cases[] = { { "dock", dataDir() / "dock-mini" / "dock-mini.kicad_pcb",
+                             dataDir() / "field_dock_hub.json", "VBUS_C" },
+                           { "g474", dataDir() / "g474" / "g474.kicad_pcb", out / "g474_field.json",
+                             "" } };
+
+    for( const CASE& c : cases )
+    {
+        BOOST_TEST_CONTEXT( c.name )
+        {
+            PCBNEW_JOBS_HANDLER                  handler( nullptr );
+            std::unique_ptr<JOB_PCB_ROUTE_FIELD> job = std::make_unique<JOB_PCB_ROUTE_FIELD>();
+
+            job->m_filename = wxPath( c.board );
+            job->m_fieldFile = wxPath( c.field );
+            job->m_outputBoard = wxPath( out / ( std::string( c.name ) + ".kicad_pcb" ) );
+            job->m_reportPath = wxPath( out / ( std::string( c.name ) + ".json" ) );
+            job->m_stack = wxS( "power-plane" );
+            job->m_powerNet = wxString::FromUTF8( c.power );
+
+            BOOST_REQUIRE_EQUAL( handler.JobRouteField( job.get() ), CLI::EXIT_CODES::SUCCESS );
+
+            const json rep = loadJobText( out / ( std::string( c.name ) + ".json" ) );
+            const json& matches = rep["summary"]["plane_match"];
+            int         regions = 0;
+
+            BOOST_CHECK_GE( matches.size(), 2 );   // a region and the background at least
+
+            for( const json& m : matches )
+            {
+                BOOST_TEST_CONTEXT( m.dump() )
+                {
+                    BOOST_CHECK( m["match"].get<bool>() );
+                    BOOST_CHECK_EQUAL( m["kicad_unconnected"].get<int>(), m["pieces"].get<int>() - 1 );
+                }
+            }
+
+            for( const json& pl : rep["summary"]["planes"] )
+            {
+                if( pl.contains( "pieces" ) )
+                    BOOST_CHECK( pl["plane_match"].get<bool>() );
+
+                regions += pl["kind"].get<std::string>() == "region" ? 1 : 0;
+            }
+
+            BOOST_CHECK_GE( regions, 1 );
+
+            for( const json& p : rep["route"]["problems"] )
+                BOOST_CHECK_NE( p["kind"].get<std::string>(), "plane match" );
+        }
+    }
 }
 
 

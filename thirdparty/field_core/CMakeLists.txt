@@ -9,6 +9,7 @@ add_library( field_core STATIC
     field_core/field.cpp
     field_core/field_json.cpp
     field_core/grid.cpp
+    field_core/power.cpp
     )
 
 target_include_directories( field_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} )

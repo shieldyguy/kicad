@@ -143,6 +143,9 @@ private:
     wxTextCtrl*               m_powerNet = nullptr;      ///< The plane's rail (empty: default).
     wxTextCtrl*               m_planeNets = nullptr;     ///< Rails pinned to a region.
     wxTextCtrl*               m_trackNets = nullptr;     ///< Rails pinned to tracks.
+    wxTextCtrl*               m_planeGrow = nullptr;     ///< How far a region grows ...
+    std::unique_ptr<UNIT_BINDER> m_planeGrowBinder;      ///< ... in the frame's units ...
+    wxCheckBox*               m_planeFill = nullptr;     ///< ... or as far as it reaches.
     wxStaticText*             m_stackWhy = nullptr;      ///< The stack in use, and why.
     std::vector<PCB_LAYER_ID> m_layerIds;            ///< The choices' layers (after "default").
     std::vector<LENGTH>       m_lengths;

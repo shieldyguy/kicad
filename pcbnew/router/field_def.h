@@ -203,6 +203,12 @@ struct FIELD_SETTINGS
                                    ///< layer (names, space or comma separated); empty: the
                                    ///< planner's rule (wide rails and rails with many pads).
     wxString m_trackNets;          ///< Rails pinned to tracks (never a region), the same.
+    double   m_planeGrow = 3.0;    ///< The power stack: how far (mm) a region grows past its
+                                   ///< corridors and vias into the free power layer; below 0
+                                   ///< it fills all it can reach ("fill").
+    double   m_planeNeck = 0.3;    ///< A region's least width where its corridors neck (mm).
+    double   m_planeMinWidth = 0.2;   ///< The power layer's zones' least width (their min
+                                      ///< thickness, mm): the planner's self-check fills with it.
 
     bool operator==( const FIELD_SETTINGS& aOther ) const = default;
 };

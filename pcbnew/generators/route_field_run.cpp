@@ -319,7 +319,15 @@ json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
             o["priority"] = pl.m_priority;
             o["width"] = pl.m_width;
             o["area_mm2"] = std::round( pl.m_area * 10 ) / 10;
-            o["outlines"] = pl.m_pieces;
+            o["outlines"] = pl.m_outlines;
+        }
+
+        // The power layer's planes the core self-checked (filled as KiCad will): its pads' joined
+        // groups (1: all joined) and the zones' least width it filled with
+        if( pl.m_pieces > 0 )
+        {
+            o["pieces"] = pl.m_pieces;
+            o["min_width"] = pl.m_minWidth;
         }
 
         if( !pl.m_note.IsEmpty() )
@@ -611,7 +619,8 @@ FIELD_ROUTED FieldRoute( BOARD* aBoard, const FIELD_DEF& aDef, PCB_ROUTE_FIELD* 
     // previous run's
     json regions = json::array();
 
-    for( ZONE* zone : FieldRegionZones( result->m_plan, aBoard, own ) )
+    for( ZONE* zone : FieldRegionZones( result->m_plan, aBoard, own,
+                                                scene->m_scene.rules.clearance ) )
     {
         regions.push_back( { { "net", utf8( zone->GetNetname() ) },
                              { "layer", utf8( aBoard->GetLayerName( zone->GetLayer() ) ) },
@@ -625,7 +634,8 @@ FIELD_ROUTED FieldRoute( BOARD* aBoard, const FIELD_DEF& aDef, PCB_ROUTE_FIELD* 
     // each over the board, the board's own (not the field's copper)
     json zonesAdded = json::array();
 
-    for( ZONE* zone : FieldPlaneZones( result->m_plan, aBoard ) )
+    for( ZONE* zone : FieldPlaneZones( result->m_plan, aBoard,
+                                               scene->m_scene.rules.clearance ) )
     {
         zonesAdded.push_back( { { "net", utf8( zone->GetNetname() ) },
                                 { "layer", utf8( aBoard->GetLayerName( zone->GetLayer() ) ) } } );
@@ -690,6 +700,7 @@ json FieldDrcJson( BOARD* aBoard, const FIELD_DEF& aDef, const PCB_ROUTE_FIELD* 
     std::map<std::string, int> errors;
     std::map<std::string, int> unconnected;
     std::set<std::string>      unconnectedNets;
+    std::map<std::string, int> unconnectedByNet;
     int                        warnings = 0;
     json                       ours = json::array();
     json                       listed = json::array();
@@ -773,6 +784,7 @@ json FieldDrcJson( BOARD* aBoard, const FIELD_DEF& aDef, const PCB_ROUTE_FIELD* 
                     {
                         unconnected[classOf( c->GetNetname() )]++;
                         unconnectedNets.insert( utf8( c->GetNetname() ) );
+                        unconnectedByNet[utf8( c->GetNetname() )]++;
                     }
                     else
                     {
@@ -829,6 +841,7 @@ json FieldDrcJson( BOARD* aBoard, const FIELD_DEF& aDef, const PCB_ROUTE_FIELD* 
     r["unconnected"] = unconnected;
     r["unconnected_total"] = unconnectedTotal;
     r["unconnected_nets"] = unconnectedNets;
+    r["unconnected_by_net"] = unconnectedByNet;
     r["field_copper"] = ours;
 
     // Connections made, per class, as KiCad counts them (what is left unconnected)
@@ -841,4 +854,52 @@ json FieldDrcJson( BOARD* aBoard, const FIELD_DEF& aDef, const PCB_ROUTE_FIELD* 
     }
 
     return r;
+}
+
+
+json FieldPlaneMatch( json& aRoute, const json& aDrc )
+{
+    json       out = json::array();
+    const json byNet = aDrc.value( "unconnected_by_net", json::object() );
+
+    if( !aRoute.contains( "planes" ) || !aRoute["planes"].is_array() )
+        return out;
+
+    for( json& pl : aRoute["planes"] )
+    {
+        const int pieces = pl.value( "pieces", 0 );
+
+        if( pieces <= 0 )
+            continue;
+
+        const std::string net = pl.value( "net", std::string() );
+        const int         kicad = byNet.value( net, 0 );
+        const bool        match = pieces - 1 == kicad;
+
+        pl["kicad_unconnected"] = kicad;
+        pl["plane_match"] = match;
+        out.push_back( { { "net", net }, { "pieces", pieces }, { "kicad_unconnected", kicad },
+                         { "match", match } } );
+
+        if( !match )
+        {
+            char words[256];
+            snprintf( words, sizeof words,
+                      "%s: the plan's self-check has it in %d piece%s (%d unconnected), KiCad's "
+                      "fill leaves %d unconnected",
+                      net.c_str(), pieces, pieces == 1 ? "" : "s", pieces - 1, kicad );
+
+            if( !aRoute.contains( "problems" ) || !aRoute["problems"].is_array() )
+                aRoute["problems"] = json::array();
+
+            aRoute["problems"].push_back( { { "kind", "plane match" }, { "what", words } } );
+            if( !aRoute["problem_kinds"].is_object() )
+                aRoute["problem_kinds"] = json::object();
+
+            aRoute["problem_kinds"]["plane match"] =
+                    aRoute["problem_kinds"].value( "plane match", 0 ) + 1;
+        }
+    }
+
+    return out;
 }

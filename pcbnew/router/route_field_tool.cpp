@@ -917,7 +917,8 @@ bool ROUTE_FIELD_TOOL::route()
     // copper), in the same commit
     const std::vector<ZONE*> regions = FieldRegionZones( plan, board(),
                                                          field ? field->CopperIds()
-                                                               : std::set<KIID>() );
+                                                               : std::set<KIID>(),
+                                                         result->m_scene->m_scene.rules.clearance );
 
     for( ZONE* zone : regions )
         made.push_back( zone );
@@ -960,7 +961,8 @@ bool ROUTE_FIELD_TOOL::route()
 
     // A plane the board has no zone for (the power plane, or a ground never poured): a zone over
     // the board in the same commit (one undo takes it back with the copper); fill to see it
-    const std::vector<ZONE*> zones = FieldPlaneZones( plan, board() );
+    const std::vector<ZONE*> zones = FieldPlaneZones( plan, board(),
+                                                       result->m_scene->m_scene.rules.clearance );
 
     for( ZONE* zone : zones )
         commit.Add( zone );
@@ -1004,6 +1006,9 @@ bool ROUTE_FIELD_TOOL::route()
             words += wxString::Format( _( "  %s plane %s: %d of %d pads." ), pl.m_net,
                                        pl.m_layer, pl.m_pads - pl.m_unjoined, pl.m_pads );
         }
+
+        if( pl.m_pieces > 1 )
+            words += wxString::Format( _( "  It is in %d pieces once filled." ), pl.m_pieces );
     }
 
     for( const FIELD_METERS::TRACKED& t : meters.m_railsAsTracks )

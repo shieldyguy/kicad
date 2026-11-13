@@ -205,21 +205,25 @@ std::vector<BOARD_ITEM*> FieldMakeCopper( const fp::Plan& aPlan, const FIELD_SCE
  * stack) that aBoard has no copper zone for, on that layer for that net: a zone each over the
  * board's outline (its Edge.Cuts box), as the playground boards' ground zone is made (pads
  * joined solid, 0.5 mm edge hatch, the board's own clearances), unfilled, parented to aBoard but
- * not added to it.  A plane already poured is used as it is.
+ * not added to it.  A plane already poured is used as it is.  The power layer's background,
+ * which the planner self-checked (PlaneOut::pieces), is made as it was checked: least width
+ * PlaneOut::min_width, clearance aClearance mm (the scene's; 0: the board's), pads solid.
  */
-std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard );
+std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard,
+                                    double aClearance = 0.0 );
 
 
 /**
  * The power layer's regions (fp::Plan::planes with an outline: the power planning phase): a
- * zone per outline on the plane's layer for its rail, at the plan's priority (and above every
- * zone of the layer's background net that is not aOwn's), the board's minimum width and
- * clearance, unfilled, parented to aBoard but not added to it.  They are the field's own (a
- * Route Field run replaces them).  A rail already poured on that layer by a zone not aOwn's is
- * used as it is.
+ * zone per outline on the plane's layer for its rail, at the plan's priority (distinct per
+ * region, the smaller higher) shifted above every zone of the layer's background net that is
+ * not aOwn's, filled as the planner's self-check filled it: least width PlaneOut::min_width,
+ * clearance aClearance mm (the scene's rule; 0: the board's), pads and vias joined solid.
+ * Unfilled, parented to aBoard but not added to it.  They are the field's own (a Route Field
+ * run replaces them).  A rail already poured on that layer by a zone not aOwn's is used as it is.
  */
 std::vector<ZONE*> FieldRegionZones( const fp::Plan& aPlan, const BOARD* aBoard,
-                                     const std::set<KIID>& aOwn = {} );
+                                     const std::set<KIID>& aOwn = {}, double aClearance = 0.0 );
 
 
 /// What the Field pane's meters say about a plan.
@@ -260,7 +264,12 @@ struct FIELD_METERS
         int      m_priority = 0;
         double   m_width = 0.0;    ///< A region's least width (its rail's), mm.
         double   m_area = 0.0;     ///< A region's area, mm^2 (its outlines).
-        int      m_pieces = 0;     ///< A region's outlines.
+        int      m_outlines = 0;   ///< A region's outlines (one zone each).
+        int      m_pieces = 0;     ///< The power layer's planes: the joined groups of its pads
+                                   ///< once poured as KiCad fills (the core's self-check; 1: all
+                                   ///< joined, so KiCad's unconnected items on it are pieces - 1;
+                                   ///< 0: not checked).
+        double   m_minWidth = 0.0; ///< The zone least width the self-check filled with, mm.
         wxString m_note;           ///< The core's word on it (a region in pieces).
         std::vector<std::vector<VECTOR2D>> m_outline;   ///< A region's outlines, IU.
     };

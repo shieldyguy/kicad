@@ -3547,6 +3547,29 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
     if( !job->m_trackNets.IsEmpty() )
         def.m_settings.m_trackNets = job->m_trackNets;
 
+    // The power layer's pours: how far a region grows ("fill": as far as it reaches), its neck,
+    // the zones' least width
+    if( job->m_planeGrow == wxS( "fill" ) )
+    {
+        def.m_settings.m_planeGrow = -1.0;
+    }
+    else if( !job->m_planeGrow.IsEmpty() )
+    {
+        double grow = 0;
+
+        if( !job->m_planeGrow.ToCDouble( &grow ) )
+            return fail( _( "--plane-grow is a length in mm or fill, not " ) + job->m_planeGrow,
+                         CLI::EXIT_CODES::ERR_ARGS );
+
+        def.m_settings.m_planeGrow = grow;
+    }
+
+    if( job->m_planeNeck > 0 )
+        def.m_settings.m_planeNeck = job->m_planeNeck;
+
+    if( job->m_planeMinWidth > 0 )
+        def.m_settings.m_planeMinWidth = job->m_planeMinWidth;
+
     // The budget is the command's (none unless given), not the field's editor setting; the field
     // keeps its own (restored after the route, in the board and the report)
     const double fieldBudget = def.m_settings.m_budget;
@@ -3623,6 +3646,10 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
 
     json drc = FieldDrcJson( brd, routed.m_field->Def(), routed.m_field );
     drc["refilled_zones"] = refilled;
+
+    // The power layer's planes as the core's self-check counted them against KiCad's fill: a
+    // plane in N pieces is N - 1 unconnected items on its net
+    const json planeMatch = FieldPlaneMatch( route, drc );
 
     took( "drc" );
 
@@ -3717,7 +3744,8 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
                    { "kind", pl.value( "kind", std::string() ) },
                    { "done", done }, { "of", pads } };
 
-        for( const char* key : { "area_mm2", "width", "priority", "outlines", "note" } )
+        for( const char* key : { "area_mm2", "width", "priority", "outlines", "pieces",
+                                 "min_width", "kicad_unconnected", "plane_match", "note" } )
         {
             if( pl.contains( key ) )
                 o[key] = pl[key];
@@ -3762,7 +3790,8 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
         { "drc_by_kind", drc.value( "by_kind", json::object() ) },
         { "unconnected", unconnected },
         { "kicad_signal_connected", drc.value( "signal_connected", 0 ) },
-        { "kicad_rail_connected", drc.value( "rail_connected", 0 ) }
+        { "kicad_rail_connected", drc.value( "rail_connected", 0 ) },
+        { "plane_match", planeMatch }
     };
 
     json strictWhy = json::array();
@@ -3775,6 +3804,12 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
 
     if( fieldUnconnected > 0 )
         strictWhy.push_back( std::to_string( fieldUnconnected ) + " unconnected on the field's nets" );
+
+    for( const json& pm : planeMatch )
+    {
+        if( !pm.value( "match", true ) )
+            strictWhy.push_back( pm.value( "net", std::string() ) + " plane: the plan and KiCad's fill disagree" );
+    }
 
     timing["total"] = std::chrono::duration<double>( clock::now() - t0 ).count();
 
@@ -3845,10 +3880,54 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
                                            pl.value( "area_mm2", 0.0 ), pl.value( "outlines", 0 ),
                                            pl.value( "width", 0.0 ), pl.value( "priority", 0 ) );
 
+        if( pl.contains( "pieces" ) )
+        {
+            words += wxString::Format( _( ", %d piece%s, KiCad %d unconnected (%s)" ),
+                                       pl.value( "pieces", 0 ),
+                                       pl.value( "pieces", 0 ) == 1 ? wxS( "" ) : wxS( "s" ),
+                                       pl.value( "kicad_unconnected", 0 ),
+                                       pl.value( "plane_match", false ) ? _( "matches" )
+                                                                        : _( "MISMATCH" ) );
+        }
+
         if( pl.contains( "note" ) )
             words += wxS( " (" ) + wxString::FromUTF8( pl.value( "note", std::string() ) ) + wxS( ")" );
 
         m_reporter->Report( words + wxS( "\n" ), RPT_SEVERITY_INFO );
+    }
+
+    // The power layer's background, self-checked as the regions are
+    for( const json& pl : route.value( "planes", json::array() ) )
+    {
+        if( pl.value( "kind", std::string() ) != "power" || !pl.contains( "pieces" ) )
+            continue;
+
+        m_reporter->Report( wxString::Format( _( "Route Field: background %s on %s: %d of %d "
+                                                 "pads, %d piece%s, KiCad %d unconnected (%s)\n" ),
+                                              wxString::FromUTF8( pl.value( "net", std::string() ) ),
+                                              wxString::FromUTF8( pl.value( "layer", std::string() ) ),
+                                              pl.value( "joined", 0 ), pl.value( "pads", 0 ),
+                                              pl.value( "pieces", 0 ),
+                                              pl.value( "pieces", 0 ) == 1 ? wxS( "" ) : wxS( "s" ),
+                                              pl.value( "kicad_unconnected", 0 ),
+                                              pl.value( "plane_match", false ) ? _( "matches" )
+                                                                               : _( "MISMATCH" ) ),
+                            RPT_SEVERITY_INFO );
+    }
+
+    // The planes in pieces, and the planes the plan and KiCad's fill disagree on: problems
+    for( const json& p : route.value( "problems", json::array() ) )
+    {
+        const std::string kind = p.value( "kind", std::string() );
+        const std::string what = p.value( "what", std::string() );
+
+        if( kind == "plane match"
+            || ( kind == "power layer" && what.find( "routed as tracks" ) == std::string::npos ) )
+        {
+            m_reporter->Report( wxS( "Route Field: problem: " ) + wxString::FromUTF8( what )
+                                        + wxS( "\n" ),
+                                RPT_SEVERITY_WARNING );
+        }
     }
 
     for( const json& t : route.value( "rails_as_tracks", json::array() ) )

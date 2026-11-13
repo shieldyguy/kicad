@@ -99,7 +99,10 @@ struct Options {
     bool negotiate_near = false; // negotiation rips the nets round the left-out net's pads first (else by copper in its box)
     bool keep_escapes = false;  // a net that failed in a round: its dots from a round where it routed kept free for it after
     bool negotiate_history = false; // negotiation's group re-plans price up the room each lost net needed
-    int plane_min_pads = 8;     // the power planning phase: a rail with this many pads (or one the front-rails rule calls wide) gets a region of the power layer
+    int plane_min_pads = 8;
+    double plane_grow = 3.0;    // a region grows this far (mm) past its corridors and vias into the free power layer; < 0: fills all it can reach
+    double plane_neck = 0.3;    // a region's least width (its corridors neck to this where their width does not fit)
+    double plane_min_width = 0.2; // the power layer's zones' least width (KiCad zone min_thickness): the self-check fills with it     // the power planning phase: a rail with this many pads (or one the front-rails rule calls wide) gets a region of the power layer
     bool keep_back_clear = false;// a part on the back: no other net's copper on the back layer, and no via, under its courtyard
     double budget_s = 0;        // a wall-clock budget for a cold plan (0: none); at the budget the best plan so far, its skipped stages listed
     int chart_rounds = 2;       // a chart's rounds (the maze lands what they leave; 0: the old rule)
@@ -183,7 +186,9 @@ struct EgressReport {
 struct NeckOut { std::string net; double width = 0, neck = 0, length = 0; };
 struct PlaneOut { std::string net, layer; int pads = 0, unjoined = 0;
                   std::vector<std::vector<V>> outline;   // a region of the power layer (empty: the whole layer, the background)
-                  double width = 0; int priority = 0; std::string note; };
+                  double width = 0; int priority = 0; std::string note;
+                  double area = 0, min_width = 0;   // a pour's area (mm2, its outline) and the zone's least width the self-check filled with
+                  int pieces = 0; };                // joined groups of its pads once poured (1: all joined; 0: not checked)
 struct Plan {
     std::vector<PlaneOut> planes;
     std::vector<NeckOut> necks;

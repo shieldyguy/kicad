@@ -241,6 +241,9 @@ std::string sceneKey( const fp::Scene& aS )
     for( double x : { o.front_join, o.radius, o.fan_radius, o.fan_slope, o.tail_bias, o.via_cost } )
         h.d( x );
 
+    for( double x : { o.plane_grow, o.plane_neck, o.plane_min_width } )
+        h.d( x );
+
     h.i( o.rounds );
     h.i( o.dogleg + 2 * o.either + 4 * o.front_hops + 8 * o.fan + 16 * o.tree );
 
@@ -2297,6 +2300,12 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
     sc.opt.budget_s = std::max( 0.0, st.m_budget );
     sc.opt.keep_back_clear = st.m_keepBackClear;
 
+    // The power layer's pours: how far a region grows (below 0: fill), its neck, the zones' least
+    // width (the core's self-check fills with it, as the zones made from the plan will)
+    sc.opt.plane_grow = st.m_planeGrow;
+    sc.opt.plane_neck = std::max( 0.05, st.m_planeNeck );
+    sc.opt.plane_min_width = std::max( 0.05, st.m_planeMinWidth );
+
     aOut.m_key = sceneKey( sc );
 
     if( aOut.m_signals.empty() && aOut.m_rails.empty() )
@@ -2610,7 +2619,34 @@ std::vector<BOARD_ITEM*> FieldMakeCopper( const fp::Plan& aPlan, const FIELD_SCE
 }
 
 
-std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard )
+/**
+ * A zone of the power layer as the core's self-check filled it: its least width the plan's
+ * (PlaneOut::min_width), the clearance the planner kept (the board's, else aClearance mm),
+ * pads joined solid (a region is narrow round its pads, too narrow for thermal spokes; vias of
+ * the zone's net always join a solid fill), islands removed.
+ */
+static void fieldPourAsChecked( ZONE* aZone, const fp::PlaneOut& aPlane, const BOARD* aBoard,
+                                double aClearance )
+{
+    const BOARD_DESIGN_SETTINGS& bds = aBoard->GetDesignSettings();
+    int                          clearance = bds.m_MinClearance;
+
+    if( aClearance > 0 )
+        clearance = pcbIUScale.mmToIU( aClearance );
+    else if( bds.m_NetSettings && bds.m_NetSettings->GetDefaultNetclass() )
+        clearance = std::max( clearance, bds.m_NetSettings->GetDefaultNetclass()->GetClearance() );
+
+    const double minWidth = aPlane.min_width > 0 ? aPlane.min_width : 0.2;
+
+    aZone->SetLocalClearance( std::max( clearance, (int) pcbIUScale.mmToIU( 0.05 ) ) );
+    aZone->SetMinThickness( pcbIUScale.mmToIU( minWidth ) );
+    aZone->SetIslandRemovalMode( ISLAND_REMOVAL_MODE::ALWAYS );
+    aZone->SetPadConnection( ZONE_CONNECTION::FULL );
+}
+
+
+std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard,
+                                    double aClearance )
 {
     std::vector<ZONE*> out;
     const BOX2I        box = aBoard->GetBoardEdgesBoundingBox();
@@ -2659,6 +2695,11 @@ std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard )
         zone->SetThermalReliefSpokeWidth( pcbIUScale.mmToIU( 0.3 ) );
         zone->SetPadConnection( ZONE_CONNECTION::THERMAL );
         zone->SetIslandRemovalMode( ISLAND_REMOVAL_MODE::ALWAYS );
+
+        // The power layer's background, self-checked by the planner: filled as it was checked
+        if( pl.pieces > 0 )
+            fieldPourAsChecked( zone, pl, aBoard, aClearance );
+
         zone->AppendCorner( box.GetOrigin(), -1 );
         zone->AppendCorner( VECTOR2I( box.GetRight(), box.GetTop() ), -1 );
         zone->AppendCorner( box.GetEnd(), -1 );
@@ -2673,15 +2714,36 @@ std::vector<ZONE*> FieldPlaneZones( const fp::Plan& aPlan, const BOARD* aBoard )
 
 
 std::vector<ZONE*> FieldRegionZones( const fp::Plan& aPlan, const BOARD* aBoard,
-                                     const std::set<KIID>& aOwn )
+                                     const std::set<KIID>& aOwn, double aClearance )
 {
     std::vector<ZONE*>           out;
-    const BOARD_DESIGN_SETTINGS& bds = aBoard->GetDesignSettings();
 
     auto pour = []( const ZONE* aZone )
                 {
                     return !aZone->GetIsRuleArea() && !aZone->IsTeardropArea();
                 };
+
+    // Above every zone of a layer's background (the plane without an outline there) that is not
+    // the field's own, however it was set: the plan's priorities (1..n, distinct, the smaller
+    // region higher) shifted past the highest of them, so they stay distinct
+    std::map<std::string, unsigned> base;
+
+    for( const fp::PlaneOut& bg : aPlan.planes )
+    {
+        if( !bg.outline.empty() )
+            continue;
+
+        const PCB_LAYER_ID layer = aBoard->GetLayerID( wxString::FromUTF8( bg.layer ) );
+
+        for( const ZONE* zone : aBoard->Zones() )
+        {
+            if( pour( zone ) && layer != UNDEFINED_LAYER && zone->IsOnLayer( layer )
+                && !aOwn.count( zone->m_Uuid ) && zone->GetNetname() == wxString::FromUTF8( bg.net ) )
+            {
+                base[bg.layer] = std::max( base[bg.layer], zone->GetAssignedPriority() );
+            }
+        }
+    }
 
     for( const fp::PlaneOut& pl : aPlan.planes )
     {
@@ -2694,31 +2756,19 @@ std::vector<ZONE*> FieldRegionZones( const fp::Plan& aPlan, const BOARD* aBoard,
         if( !net || layer == UNDEFINED_LAYER || !IsCopperLayer( layer ) )
             continue;
 
-        // The rail poured there already by the person: used as it is.  Above the layer's
-        // background (the plane without an outline on this layer), however it was set
-        bool     poured = false;
-        unsigned priority = (unsigned) std::max( 1, pl.priority );
+        // The rail poured there already by the person: used as it is
+        bool poured = false;
 
         for( const ZONE* zone : aBoard->Zones() )
         {
-            if( !pour( zone ) || !zone->IsOnLayer( layer ) || aOwn.count( zone->m_Uuid ) )
-                continue;
-
-            if( zone->GetNetCode() == net->GetNetCode() )
-                poured = true;
-
-            for( const fp::PlaneOut& bg : aPlan.planes )
-            {
-                if( bg.outline.empty() && bg.layer == pl.layer
-                    && zone->GetNetname() == wxString::FromUTF8( bg.net ) )
-                {
-                    priority = std::max( priority, zone->GetAssignedPriority() + 1 );
-                }
-            }
+            poured |= pour( zone ) && zone->IsOnLayer( layer ) && !aOwn.count( zone->m_Uuid )
+                      && zone->GetNetCode() == net->GetNetCode();
         }
 
         if( poured )
             continue;
+
+        const unsigned priority = base[pl.layer] + (unsigned) std::max( 1, pl.priority );
 
         for( const std::vector<fp::V>& loop : pl.outline )
         {
@@ -2731,17 +2781,7 @@ std::vector<ZONE*> FieldRegionZones( const fp::Plan& aPlan, const BOARD* aBoard,
             zone->SetNet( net );
             zone->SetZoneName( wxString::FromUTF8( pl.net ) + wxS( " region" ) );
             zone->SetAssignedPriority( priority );
-
-            // The board's least clearance and width (each net's class asks more where it does)
-            zone->SetLocalClearance( std::max( bds.m_MinClearance, pcbIUScale.mmToIU( 0.1 ) ) );
-            zone->SetMinThickness( std::max( { bds.m_MinConn, bds.m_TrackMinWidth,
-                                               (int) pcbIUScale.mmToIU( 0.1 ) } ) );
-            zone->SetIslandRemovalMode( ISLAND_REMOVAL_MODE::ALWAYS );
-
-            // Pads joined solid: a region is narrow round its pads (their disks), too narrow for
-            // a through-hole pad's thermal spokes (DRC: starved thermal), as the core's own
-            // zones join them
-            zone->SetPadConnection( ZONE_CONNECTION::FULL );
+            fieldPourAsChecked( zone, pl, aBoard, aClearance );
 
             for( const fp::V& q : loop )
                 zone->AppendCorner( iuV( q ), -1 );
@@ -3053,7 +3093,9 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
         p.m_priority = pl.priority;
         p.m_width = pl.width;
         p.m_note = wxString::FromUTF8( pl.note );
-        p.m_pieces = (int) pl.outline.size();
+        p.m_outlines = (int) pl.outline.size();
+        p.m_pieces = pl.pieces;
+        p.m_minWidth = pl.min_width;
 
         for( const std::vector<fp::V>& loop : pl.outline )
         {
@@ -3072,6 +3114,10 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
             p.m_outline.push_back( std::move( pts ) );
         }
 
+        // The core's own area (its outlines as traced) when it gives one
+        if( pl.area > 0 )
+            p.m_area = pl.area;
+
         // A region's rail is planned as a plane (a via from each pad to its region), not among
         // the rails' connections: its pads are counted on its plane
         if( p.m_region
@@ -3088,10 +3134,11 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
     }
 
     // The planning phase's words: rails it wanted on the power layer but routed as tracks, and
-    // on the other stack the wide rails that want a power layer
+    // on the other stack the wide rails that want a power layer.  (A plane in pieces is a
+    // "power layer" problem too, and stays among the problems, not here.)
     for( const fp::Problem& p : aPlan.problems )
     {
-        if( p.kind == "power layer" )
+        if( p.kind == "power layer" && p.what.find( "routed as tracks" ) != std::string::npos )
         {
             const std::string what = p.what;
             const size_t      cut = what.find( ": " );

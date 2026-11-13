@@ -135,8 +135,18 @@ int FieldRefillZones( BOARD* aBoard );
  * errors by kind, warnings, the errors touching aField's copper, unconnected items per class of
  * their net as the field took it (signal, rail, ground, other) and the nets, and with a field
  * the connections made per class as KiCad counts them (signal_connected of signal_of,
- * rail_connected of rail_of).
+ * rail_connected of rail_of), and the unconnected items per net (unconnected_by_net).
  */
 nlohmann::json FieldDrcJson( BOARD* aBoard, const FIELD_DEF& aDef, const PCB_ROUTE_FIELD* aField );
+
+
+/**
+ * The power layer's planes against KiCad's fill: for each plane of aRoute["planes"] the core
+ * self-checked (it has "pieces"), KiCad's unconnected items on its net (aDrc's
+ * unconnected_by_net, after the zones were filled) as "kicad_unconnected", and "plane_match":
+ * the plan's pieces - 1 equals KiCad's count.  A mismatch is added to aRoute["problems"] (kind
+ * "plane match").  Returns one entry per checked plane (net, pieces, kicad_unconnected, match).
+ */
+nlohmann::json FieldPlaneMatch( nlohmann::json& aRoute, const nlohmann::json& aDrc );
 
 #endif // ROUTE_FIELD_RUN_H
