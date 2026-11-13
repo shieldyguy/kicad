@@ -6,9 +6,10 @@
 # both). ./install.sh on a Mac installs it.
 #
 # Cost: a macOS runner bills about 8x a Linux one per minute ($0.062 against $0.008 for the standard
-# runners; on a plan's included minutes macOS counts 10x). A warm build (ccache hit) is ~25 min
-# here, ~250 included minutes; a cold one ~90 min. Turning gs-patches on below makes every push to
-# it one such run.
+# runners; on a plan's included minutes macOS counts 10x). Measured 11/13 on macos-15 (3 cores):
+# cold, 65 min a run (the build 59); warm (ccache from an earlier run), 9.5 min a run (the build 3,
+# Homebrew 1.5, packing 3), about 95 included minutes or $0.60. Turning gs-patches on below makes
+# every push to it one warm run; a push that changes many headers costs more, up to a cold one.
 name: mac-build
 
 on:
