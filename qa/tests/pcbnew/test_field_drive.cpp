@@ -276,6 +276,10 @@ private:
             else if( key == "plane_grow" ) st.m_planeGrow = value.get<double>();
             else if( key == "plane_neck" ) st.m_planeNeck = value.get<double>();
             else if( key == "plane_min_width" ) st.m_planeMinWidth = value.get<double>();
+            else if( key == "plane_background_width" ) st.m_planeBackgroundWidth = value.get<double>();
+            else if( key == "plane_bridge" ) st.m_planeBridge = value.get<double>();
+            else if( key == "plane_sliver" ) st.m_planeSliver = value.get<double>();
+            else if( key == "plane_close" ) st.m_planeClose = value.get<double>();
             else if( key == "rail_widths" )
             {
                 st.m_railWidths.clear();
@@ -3519,7 +3523,8 @@ BOOST_AUTO_TEST_CASE( CliPowerRegions )
 
 /**
  * The power layer's pour settings (core e8fd116): plane_grow (3 mm; below 0 fills), plane_neck
- * (0.3) and plane_min_width (0.2) are the core's defaults, round-trip through the field's
+ * (0.3) and plane_min_width (0.2), and (core 6093742) plane_background_width (1), plane_bridge
+ * (0.4), plane_sliver (1) and plane_close (4; 0 off) are the core's defaults, round-trip through the field's
  * description (fill as -1) and reach the scene's options.
  */
 BOOST_AUTO_TEST_CASE( PlaneGrowRoundTrip )
@@ -3529,6 +3534,10 @@ BOOST_AUTO_TEST_CASE( PlaneGrowRoundTrip )
     BOOST_CHECK_CLOSE( dflt.m_planeGrow, fp::Options().plane_grow, 1e-9 );
     BOOST_CHECK_CLOSE( dflt.m_planeNeck, fp::Options().plane_neck, 1e-9 );
     BOOST_CHECK_CLOSE( dflt.m_planeMinWidth, fp::Options().plane_min_width, 1e-9 );
+    BOOST_CHECK_CLOSE( dflt.m_planeBackgroundWidth, fp::Options().plane_background_width, 1e-9 );
+    BOOST_CHECK_CLOSE( dflt.m_planeBridge, fp::Options().plane_bridge, 1e-9 );
+    BOOST_CHECK_CLOSE( dflt.m_planeSliver, fp::Options().plane_sliver, 1e-9 );
+    BOOST_CHECK_CLOSE( dflt.m_planeClose, fp::Options().plane_close, 1e-9 );
 
     for( double grow : { -1.0, 0.0, 1.25, 3.0, 6.0 } )
     {
@@ -3538,6 +3547,10 @@ BOOST_AUTO_TEST_CASE( PlaneGrowRoundTrip )
             def.m_settings.m_planeGrow = grow;
             def.m_settings.m_planeNeck = 0.25;
             def.m_settings.m_planeMinWidth = 0.15;
+            def.m_settings.m_planeBackgroundWidth = 1.5;
+            def.m_settings.m_planeBridge = 0.3;
+            def.m_settings.m_planeSliver = 0.0;
+            def.m_settings.m_planeClose = grow < 0 ? 0.0 : 2.5;
 
             FIELD_DEF back;
             BOOST_REQUIRE( back.FromJson( def.ToJson() ) );
@@ -3552,6 +3565,10 @@ BOOST_AUTO_TEST_CASE( PlaneGrowRoundTrip )
     BOOST_CHECK_CLOSE( old.m_settings.m_planeGrow, 3.0, 1e-9 );
     BOOST_CHECK_CLOSE( old.m_settings.m_planeNeck, 0.3, 1e-9 );
     BOOST_CHECK_CLOSE( old.m_settings.m_planeMinWidth, 0.2, 1e-9 );
+    BOOST_CHECK_CLOSE( old.m_settings.m_planeBackgroundWidth, 1.0, 1e-9 );
+    BOOST_CHECK_CLOSE( old.m_settings.m_planeBridge, 0.4, 1e-9 );
+    BOOST_CHECK_CLOSE( old.m_settings.m_planeSliver, 1.0, 1e-9 );
+    BOOST_CHECK_CLOSE( old.m_settings.m_planeClose, 4.0, 1e-9 );
 
     // The scene the planner gets
     std::unique_ptr<BOARD> g474 = KI_TEST::ReadBoardFromFileOrStream(
@@ -3563,6 +3580,10 @@ BOOST_AUTO_TEST_CASE( PlaneGrowRoundTrip )
     def.m_settings.m_planeGrow = -1.0;
     def.m_settings.m_planeNeck = 0.35;
     def.m_settings.m_planeMinWidth = 0.25;
+    def.m_settings.m_planeBackgroundWidth = 1.2;
+    def.m_settings.m_planeBridge = 0.45;
+    def.m_settings.m_planeSliver = 0.8;
+    def.m_settings.m_planeClose = 0.0;
 
     FIELD_SHAPE hub;
     hub.m_id = wxS( "hub1" );
@@ -3576,6 +3597,81 @@ BOOST_AUTO_TEST_CASE( PlaneGrowRoundTrip )
     BOOST_CHECK_CLOSE( scene.m_scene.opt.plane_grow, -1.0, 1e-9 );
     BOOST_CHECK_CLOSE( scene.m_scene.opt.plane_neck, 0.35, 1e-9 );
     BOOST_CHECK_CLOSE( scene.m_scene.opt.plane_min_width, 0.25, 1e-9 );
+    BOOST_CHECK_CLOSE( scene.m_scene.opt.plane_background_width, 1.2, 1e-9 );
+    BOOST_CHECK_CLOSE( scene.m_scene.opt.plane_bridge, 0.45, 1e-9 );
+    BOOST_CHECK_CLOSE( scene.m_scene.opt.plane_sliver, 0.8, 1e-9 );
+    BOOST_CHECK_EQUAL( scene.m_scene.opt.plane_close, 0.0 );
+
+    // Each changes the scene key (a cached plan is not reused across them)
+    FIELD_DEF other = def;
+    other.m_settings.m_planeClose = 4.0;
+
+    FIELD_SCENE scene2;
+    BOOST_REQUIRE( FieldBuildScene( g474.get(), other, {}, scene2 ) );
+    BOOST_CHECK( scene2.m_key != scene.m_key );
+}
+
+
+/**
+ * A region's holes (core 6093742: PlaneOut::holes, one list per outline): each outline is a zone,
+ * and its holes are holes of that zone's outline, so the background they hold is not poured
+ * over.  A plane of two outlines with a hole only in the second: two zones, the first whole.
+ */
+BOOST_AUTO_TEST_CASE( RegionZoneHoles )
+{
+    std::unique_ptr<BOARD> g474 = KI_TEST::ReadBoardFromFileOrStream(
+            ( dataDir() / "g474" / "g474.kicad_pcb" ).string() );
+    BOOST_REQUIRE( g474 );
+
+    const BOX2I  box = g474->GetBoardEdgesBoundingBox();
+    const double cx = pcbIUScale.IUTomm( box.GetCenter().x );
+    const double cy = pcbIUScale.IUTomm( box.GetCenter().y );
+
+    auto square = [&]( double aX, double aY, double aHalf, bool aCcw )
+                  {
+                      std::vector<fp::V> s = { fp::V( aX - aHalf, aY - aHalf ),
+                                               fp::V( aX + aHalf, aY - aHalf ),
+                                               fp::V( aX + aHalf, aY + aHalf ),
+                                               fp::V( aX - aHalf, aY + aHalf ) };
+
+                      if( !aCcw )
+                          std::reverse( s.begin(), s.end() );
+
+                      return s;
+                  };
+
+    fp::Plan      plan;
+    fp::PlaneOut  pl;
+    pl.net = "VBUS";
+    pl.layer = "In2.Cu";
+    pl.priority = 1;
+    pl.min_width = 0.2;
+    pl.outline = { square( cx - 6, cy, 2, true ), square( cx + 6, cy, 5, true ) };
+    pl.holes = { {}, { square( cx + 6, cy, 1, false ), square( cx + 8, cy + 3, 0.5, false ) } };
+    plan.planes.push_back( pl );
+
+    std::vector<ZONE*> zones = FieldRegionZones( plan, g474.get() );
+    BOOST_REQUIRE_EQUAL( zones.size(), 2u );
+
+    const double mm = pcbIUScale.mmToIU( 1.0 );
+    const double iu2 = mm * mm;
+
+    BOOST_CHECK_EQUAL( zones[0]->Outline()->OutlineCount(), 1 );
+    BOOST_CHECK_EQUAL( zones[0]->Outline()->HoleCount( 0 ), 0 );
+    BOOST_CHECK_CLOSE( std::fabs( zones[0]->Outline()->Area() ) / iu2, 16.0, 0.01 );
+
+    BOOST_CHECK_EQUAL( zones[1]->Outline()->OutlineCount(), 1 );
+    BOOST_REQUIRE_EQUAL( zones[1]->Outline()->HoleCount( 0 ), 2 );
+    BOOST_CHECK_EQUAL( zones[1]->Outline()->CHole( 0, 0 ).PointCount(), 4 );
+    BOOST_CHECK_EQUAL( zones[1]->Outline()->CHole( 0, 1 ).PointCount(), 4 );
+    BOOST_CHECK( !zones[1]->Outline()->Contains( VECTOR2I( pcbIUScale.mmToIU( cx + 6 ),
+                                                           pcbIUScale.mmToIU( cy ) ) ) );
+    BOOST_CHECK( zones[1]->Outline()->Contains( VECTOR2I( pcbIUScale.mmToIU( cx + 9 ),
+                                                          pcbIUScale.mmToIU( cy - 3 ) ) ) );
+    BOOST_CHECK_CLOSE( std::fabs( zones[1]->Outline()->Area() ) / iu2, 100.0 - 4.0 - 1.0, 0.01 );
+
+    for( ZONE* z : zones )
+        delete z;
 }
 
 
@@ -3662,7 +3758,8 @@ BOOST_AUTO_TEST_CASE( PlaneGrowArea )
 
 
 /**
- * kicad-cli's pour flags: --plane-grow (a length or fill), --plane-neck, --plane-min-width set
+ * kicad-cli's pour flags: --plane-grow (a length or fill), --plane-neck, --plane-min-width,
+ * --plane-background-width, --plane-bridge, --plane-sliver and --plane-close (0 kept: bays off) set
  * the field's settings for the run (kept in the report's field); --plane-grow that is neither is
  * refused.
  */
@@ -3686,6 +3783,10 @@ BOOST_AUTO_TEST_CASE( CliPlaneFlags )
                    job->m_planeGrow = wxString::FromUTF8( aGrow );
                    job->m_planeNeck = 0.35;
                    job->m_planeMinWidth = 0.25;
+                   job->m_planeBackgroundWidth = 1.25;
+                   job->m_planeBridge = 0.45;
+                   job->m_planeSliver = 0.0;
+                   job->m_planeClose = 3.0;
                    return handler.JobRouteField( job.get() );
                };
 
@@ -3696,6 +3797,10 @@ BOOST_AUTO_TEST_CASE( CliPlaneFlags )
     BOOST_CHECK_CLOSE( fill["field"]["settings"]["plane_grow"].get<double>(), -1.0, 1e-9 );
     BOOST_CHECK_CLOSE( fill["field"]["settings"]["plane_neck"].get<double>(), 0.35, 1e-9 );
     BOOST_CHECK_CLOSE( fill["field"]["settings"]["plane_min_width"].get<double>(), 0.25, 1e-9 );
+    BOOST_CHECK_CLOSE( fill["field"]["settings"]["plane_background_width"].get<double>(), 1.25, 1e-9 );
+    BOOST_CHECK_CLOSE( fill["field"]["settings"]["plane_bridge"].get<double>(), 0.45, 1e-9 );
+    BOOST_CHECK_EQUAL( fill["field"]["settings"]["plane_sliver"].get<double>(), 0.0 );
+    BOOST_CHECK_CLOSE( fill["field"]["settings"]["plane_close"].get<double>(), 3.0, 1e-9 );
 
     BOOST_REQUIRE_EQUAL( run( "two", "2" ), CLI::EXIT_CODES::SUCCESS );
     BOOST_CHECK_CLOSE( loadJobText( out / "two.json" )["field"]["settings"]["plane_grow"].get<double>(),

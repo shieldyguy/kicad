@@ -146,6 +146,9 @@ private:
     wxTextCtrl*               m_planeGrow = nullptr;     ///< How far a region grows ...
     std::unique_ptr<UNIT_BINDER> m_planeGrowBinder;      ///< ... in the frame's units ...
     wxCheckBox*               m_planeFill = nullptr;     ///< ... or as far as it reaches.
+    std::vector<LENGTH>       m_planeLengths;            ///< The other pour lengths: neck,
+                                                         ///< min width, background paths,
+                                                         ///< bridge, sliver, bays closed.
     wxStaticText*             m_stackWhy = nullptr;      ///< The stack in use, and why.
     std::vector<PCB_LAYER_ID> m_layerIds;            ///< The choices' layers (after "default").
     std::vector<LENGTH>       m_lengths;

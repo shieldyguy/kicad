@@ -209,6 +209,15 @@ struct FIELD_SETTINGS
     double   m_planeNeck = 0.3;    ///< A region's least width where its corridors neck (mm).
     double   m_planeMinWidth = 0.2;   ///< The power layer's zones' least width (their min
                                       ///< thickness, mm): the planner's self-check fills with it.
+    double   m_planeBackgroundWidth = 1.0; ///< The background's own corridors to every via of
+                                           ///< its, kept free of regions (mm; or its rail's
+                                           ///< width, if wider).
+    double   m_planeBridge = 0.4;  ///< The least copper width a plane joins by where room is
+                                   ///< short (mm): a margin over m_planeMinWidth.
+    double   m_planeSliver = 1.0;  ///< Background narrower than this beside a region, or that
+                                   ///< none of its vias reaches, goes to the region (mm).
+    double   m_planeClose = 4.0;   ///< A region's concave bays up to this radius are filled:
+                                   ///< compact pours (mm; 0: off).
 
     bool operator==( const FIELD_SETTINGS& aOther ) const = default;
 };

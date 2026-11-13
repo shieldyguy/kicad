@@ -13,6 +13,8 @@ never written by this command.
         [--stack lanes-in2|power-plane] [--power-net NET]
         [--plane-nets NET,NET] [--track-nets NET,NET]
         [--plane-grow MM|fill] [--plane-neck MM] [--plane-min-width MM]
+        [--plane-background-width MM] [--plane-bridge MM] [--plane-sliver MM]
+        [--plane-close MM]
         [--budget SECONDS] [--progress] [--keep-back-clear]
 
 Example (from `kicad-b/build`):
@@ -44,8 +46,18 @@ Example (from `kicad-b/build`):
   `--plane-grow MM` (or `fill`, or a negative number: as far as it reaches): how far each region
   grows past its corridors and vias into the free layer; `--plane-neck MM`: a region's least
   width where it necks; `--plane-min-width MM`: the power layer's zones' least width (their min
-  thickness; the engine's self-check fills with it). Without them the field's own settings
-  (`plane_grow` 3, `plane_neck` 0.3, `plane_min_width` 0.2; the pane shows Region growth only).
+  thickness; the engine's self-check fills with it); `--plane-background-width MM`: the
+  background's own paths to every via of its, this wide (or its rail's width, if wider), never
+  poured over by a region; `--plane-bridge MM`: the narrowest copper a plane joins through where
+  room is short (a margin over `--plane-min-width`); `--plane-sliver MM`: background narrower
+  than this beside a region, or that none of its vias reaches, is given to the region;
+  `--plane-close MM`: a region's inward bays up to this radius are filled (compact pours; 0
+  off). Without them the field's own settings (`plane_grow` 3, `plane_neck` 0.3,
+  `plane_min_width` 0.2, `plane_background_width` 1, `plane_bridge` 0.4, `plane_sliver` 1,
+  `plane_close` 4); the pane shows them all beside Region growth.
+  A region's outline may have holes (the engine's `planes[].holes`): its zone gets them as
+  holes, so the background inside is not poured over; the report's region planes count them
+  (`holes`).
 - `--budget SECONDS`: a wall-clock budget for the plan. At the budget the engine returns the
   best plan so far and names the stages it did not run (`skipped`: e.g. `rounds after 1`, `maze`,
   `negotiation`, `part moves`); that plan is routed as any other. Default 0: none. The field's own

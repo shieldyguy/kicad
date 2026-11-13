@@ -462,6 +462,68 @@ void FIELD_PANEL::build()
                                changed();
                                giveBackFocus();
                            } );
+
+        // The rest of the power layer's pour settings, each a length in the frame's units
+        struct PLANE_ROW
+        {
+            double FIELD_SETTINGS::* member;
+            wxString                 name;
+            wxString                 tip;
+        };
+
+        const PLANE_ROW planeRows[] = {
+            { &FIELD_SETTINGS::m_planeNeck, _( "Region neck" ),
+              _( "A region's least width where its corridors pass through-hole pads and holes "
+                 "(power plane stack).  Default 0.3 mm." ) },
+            { &FIELD_SETTINGS::m_planeMinWidth, _( "Pour min width" ),
+              _( "The power layer's zones' least width (their minimum thickness); the planner "
+                 "checks each plane by filling it with this, as KiCad will.  Default 0.2 mm." ) },
+            { &FIELD_SETTINGS::m_planeBackgroundWidth, _( "Background paths" ),
+              _( "The power layer's background keeps paths this wide (or its rail's width, if "
+                 "wider) to every via of its; no region pours over them, so the background stays "
+                 "one piece.  Default 1 mm." ) },
+            { &FIELD_SETTINGS::m_planeBridge, _( "Least bridge" ),
+              _( "The narrowest copper a plane of the power layer joins through where room is "
+                 "short (a margin over Pour min width).  Default 0.4 mm." ) },
+            { &FIELD_SETTINGS::m_planeSliver, _( "Sliver to region" ),
+              _( "Background narrower than this beside a region, and background none of its "
+                 "vias reaches, is given to the region: the background is wide or not there.  "
+                 "Default 1 mm." ) },
+            { &FIELD_SETTINGS::m_planeClose, _( "Close bays" ),
+              _( "A region's inward bays up to this radius are filled, so pours are compact, "
+                 "not snakes.  0: off.  Default 4 mm." ) } };
+
+        for( const PLANE_ROW& row : planeRows )
+        {
+            LENGTH len;
+            len.m_member = row.member;
+
+            wxStaticText* label = new wxStaticText( m_scroll, wxID_ANY, row.name );
+            wxBoxSizer*   line = new wxBoxSizer( wxHORIZONTAL );
+            wxStaticText* units = new wxStaticText( m_scroll, wxID_ANY, wxEmptyString );
+
+            len.m_text = new wxTextCtrl( m_scroll, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                         wxDefaultSize, wxTE_PROCESS_ENTER );
+            len.m_binder = std::make_unique<UNIT_BINDER>( m_frame, label, len.m_text, units,
+                                                          true, false );
+            label->SetToolTip( row.tip );
+            len.m_text->SetToolTip( row.tip );
+
+            line->Add( len.m_text, 1, wxEXPAND );
+            line->Add( units, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, gap );
+            grid->Add( label, 0, wxALIGN_CENTER_VERTICAL );
+            grid->Add( line, 1, wxEXPAND );
+
+            len.m_text->Bind( wxEVT_TEXT_ENTER, [this]( wxCommandEvent& ) { changed(); } );
+            len.m_text->Bind( wxEVT_KILL_FOCUS,
+                              [this]( wxFocusEvent& aEvent )
+                              {
+                                  changed();
+                                  aEvent.Skip();
+                              } );
+
+            m_planeLengths.push_back( std::move( len ) );
+        }
     }
 
     const wxString roles[4] = { _( "Parts" ), _( "Lanes" ), _( "Hops" ), _( "Ground plane" ) };
@@ -851,6 +913,9 @@ void FIELD_PANEL::ShowSettings( const FIELD_SETTINGS& aSettings, const BOARD* aB
                 pcbIUScale.mmToIU( fill ? FIELD_SETTINGS().m_planeGrow : aSettings.m_planeGrow ) );
     }
 
+    for( LENGTH& len : m_planeLengths )
+        len.m_binder->SetValue( pcbIUScale.mmToIU( aSettings.*( len.m_member ) ) );
+
     {
         const FIELD_LAYERS now = FieldLayers( aBoard, aSettings );
         FIELD_SETTINGS     byDefault;
@@ -969,6 +1034,11 @@ FIELD_SETTINGS FIELD_PANEL::ReadSettings( const FIELD_SETTINGS& aBase ) const
 
         st.m_planeGrow = m_planeFill->GetValue() || grow < 0 ? -1.0 : grow;
     }
+
+    // The rest of the pour lengths: 0 or more (the neck, least width, background paths and
+    // bridge at 0 fall back to the planner's least)
+    for( const LENGTH& len : m_planeLengths )
+        st.*( len.m_member ) = std::max( 0.0, pcbIUScale.IUTomm( len.m_binder->GetDoubleValue() ) );
 
     st.m_railWidths.clear();
 

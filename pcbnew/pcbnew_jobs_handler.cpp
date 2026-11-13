@@ -3570,6 +3570,20 @@ int PCBNEW_JOBS_HANDLER::JobRouteField( JOB* aJob )
     if( job->m_planeMinWidth > 0 )
         def.m_settings.m_planeMinWidth = job->m_planeMinWidth;
 
+    // The background's corridors, the least bridge, slivers given to regions, bays closed
+    // (below 0: not given, the field's own)
+    if( job->m_planeBackgroundWidth > 0 )
+        def.m_settings.m_planeBackgroundWidth = job->m_planeBackgroundWidth;
+
+    if( job->m_planeBridge > 0 )
+        def.m_settings.m_planeBridge = job->m_planeBridge;
+
+    if( job->m_planeSliver >= 0 )
+        def.m_settings.m_planeSliver = job->m_planeSliver;
+
+    if( job->m_planeClose >= 0 )
+        def.m_settings.m_planeClose = job->m_planeClose;
+
     // The budget is the command's (none unless given), not the field's editor setting; the field
     // keeps its own (restored after the route, in the board and the report)
     const double fieldBudget = def.m_settings.m_budget;

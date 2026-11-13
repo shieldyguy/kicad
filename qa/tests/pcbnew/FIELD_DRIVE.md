@@ -63,6 +63,8 @@ comments are allowed.
                     "move_parts": true, "budget_s": 60, "keep_back_clear": false,
                     "stack": "", "power_net": "", "plane_nets": "", "track_nets": "",
                     "plane_grow": 3, "plane_neck": 0.3, "plane_min_width": 0.2,
+                    "plane_background_width": 1, "plane_bridge": 0.4,
+                    "plane_sliver": 1, "plane_close": 4,
                     "rail_widths": {"+5V": 0.5}},
       "steps": [ ... ]
     }
@@ -99,8 +101,14 @@ classes) and `.kicad_dru` (custom rules) are loaded from beside it.
   the zone's net join a solid fill anyway), clearance the scene's rule; the regions' priorities
   are distinct (the smaller region higher), shifted above any zone of the background's net there
   that is the person's. The background zone Route adds on the power layer is made the same way.
-  `plane_neck` (0.3) is a region's least width where it necks; it and `plane_min_width` are
-  settings of the field file and the CLI only.
+  `plane_neck` (0.3) is a region's least width where it necks. Core 6093742 keeps the
+  background whole: it gets its own paths to every via of its, `plane_background_width` (1) wide
+  or its rail's width, that no region pours over; planes join by at least `plane_bridge` (0.4)
+  where room is short; background narrower than `plane_sliver` (1) beside a region, or that
+  none of its vias reaches, goes to the region; a region's bays up to `plane_close` (4; 0 off)
+  are filled. A region's outline may hold holes (`planes[].holes`, one list per outline): each
+  becomes a hole of that outline's zone. All of these are in the field file, the CLI and the
+  pane (beside Region growth).
 - `""` (the default): the power plane when an inner layer already holds a copper zone of a net
   other than ground (that layer, and that zone's net), else lanes on In2. The pane says which and
   why (the line under Layers, and the first note).

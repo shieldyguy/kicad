@@ -320,6 +320,7 @@ json FieldRouteJson( const FIELD_SCENE& aScene, const FIELD_RESULT& aResult,
             o["width"] = pl.m_width;
             o["area_mm2"] = std::round( pl.m_area * 10 ) / 10;
             o["outlines"] = pl.m_outlines;
+            o["holes"] = pl.m_holes;
         }
 
         // The power layer's planes the core self-checked (filled as KiCad will): its pads' joined

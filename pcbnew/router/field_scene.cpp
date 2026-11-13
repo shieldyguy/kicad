@@ -241,7 +241,8 @@ std::string sceneKey( const fp::Scene& aS )
     for( double x : { o.front_join, o.radius, o.fan_radius, o.fan_slope, o.tail_bias, o.via_cost } )
         h.d( x );
 
-    for( double x : { o.plane_grow, o.plane_neck, o.plane_min_width } )
+    for( double x : { o.plane_grow, o.plane_neck, o.plane_min_width, o.plane_background_width,
+                      o.plane_bridge, o.plane_sliver, o.plane_close } )
         h.d( x );
 
     h.i( o.rounds );
@@ -2305,6 +2306,11 @@ bool FieldBuildScene( const BOARD* aBoard, const FIELD_DEF& aDef, const std::set
     sc.opt.plane_grow = st.m_planeGrow;
     sc.opt.plane_neck = std::max( 0.05, st.m_planeNeck );
     sc.opt.plane_min_width = std::max( 0.05, st.m_planeMinWidth );
+    // the background's own corridors, the least bridge, slivers given to regions, bays closed
+    sc.opt.plane_background_width = std::max( 0.05, st.m_planeBackgroundWidth );
+    sc.opt.plane_bridge = std::max( 0.05, st.m_planeBridge );
+    sc.opt.plane_sliver = std::max( 0.0, st.m_planeSliver );
+    sc.opt.plane_close = std::max( 0.0, st.m_planeClose );
 
     aOut.m_key = sceneKey( sc );
 
@@ -2770,8 +2776,10 @@ std::vector<ZONE*> FieldRegionZones( const fp::Plan& aPlan, const BOARD* aBoard,
 
         const unsigned priority = base[pl.layer] + (unsigned) std::max( 1, pl.priority );
 
-        for( const std::vector<fp::V>& loop : pl.outline )
+        for( size_t k = 0; k < pl.outline.size(); k++ )
         {
+            const std::vector<fp::V>& loop = pl.outline[k];
+
             if( loop.size() < 3 )
                 continue;
 
@@ -2785,6 +2793,23 @@ std::vector<ZONE*> FieldRegionZones( const fp::Plan& aPlan, const BOARD* aBoard,
 
             for( const fp::V& q : loop )
                 zone->AppendCorner( iuV( q ), -1 );
+
+            // Its holes (the core's holes[k], parallel to the outlines): not poured, so the
+            // background they hold stays the background's.  One outline per zone: each hole is
+            // a new hole of outline 0.
+            if( k < pl.holes.size() )
+            {
+                for( const std::vector<fp::V>& hole : pl.holes[k] )
+                {
+                    if( hole.size() < 3 )
+                        continue;
+
+                    const int h = zone->Outline()->NewHole( 0 );
+
+                    for( const fp::V& q : hole )
+                        zone->AppendCorner( iuV( q ), h );
+                }
+            }
 
             zone->SetBorderDisplayStyle( ZONE_BORDER_DISPLAY_STYLE::DIAGONAL_EDGE,
                                          pcbIUScale.mmToIU( 0.5 ), true );
@@ -3112,6 +3137,21 @@ FIELD_METERS FieldMeters( const fp::Plan& aPlan, const FIELD_SCENE& aScene, cons
                 pts.emplace_back( pcbIUScale.mmToIU( q.x ), pcbIUScale.mmToIU( q.y ) );
 
             p.m_outline.push_back( std::move( pts ) );
+        }
+
+        // Its holes (not poured): counted, and off the area
+        for( const std::vector<std::vector<fp::V>>& holes : pl.holes )
+        {
+            for( const std::vector<fp::V>& loop : holes )
+            {
+                double a = 0.0;
+
+                for( size_t k = 0; k < loop.size(); k++ )
+                    a += fp::cross( loop[k], loop[( k + 1 ) % loop.size()] );
+
+                p.m_area -= std::fabs( a ) / 2;
+                p.m_holes++;
+            }
         }
 
         // The core's own area (its outlines as traced) when it gives one

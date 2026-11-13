@@ -2,8 +2,9 @@
 // each region rail (its pads joined by corridors of its width, all rails negotiated together with the background so
 // no corridor cuts another or splits the background) and a keep-out round each core for other nets' vias.  After
 // routing, `power_finish` makes the real pours: each region rail's vias and through-hole pads joined over its core
-// round every other net's antipad, grown competitively into the free layer (up to Options::plane_grow), the
-// background checked to stay in one piece reaching all its vias (regions shrunk where not), the outlines smoothed,
+// round every other net's antipad, and the background's own corridors to every via of its, negotiated together; the
+// regions grown competitively into the free layer (up to Options::plane_grow) but never over the background's
+// corridors, their bays closed, background slivers and pockets given to them, the outlines smoothed (with holes),
 // and then a self-check that rasterises every plane as KiCad's zone fill will (outline, antipads, higher-priority
 // zones and their clearance, the zone's least width) and counts the pads each really joins.
 #pragma once
@@ -21,6 +22,10 @@ struct PowerIn {
     double neck = 0.3;        // a region's least copper width (its corridors neck to this where their width does not fit)
     double min_width = 0.2;   // the zones' least width (KiCad's zone min_thickness): the self-check fills with it
     double grow = 3.0;        // how far (mm) a region grows past its corridors and vias into the free layer; < 0: fill
+    double bg_min = 1.0;      // the background's own corridors (to every via of its), kept from the regions: this wide, or its rail's width
+    double bridge = 0.4;      // the least copper width a plane joins by (its corridors where room is short): a margin over min_width
+    double sliver = 1.0;      // background narrower than this beside a region (and background none of its vias reaches) goes to the region
+    double close = 4.0;       // a region's concave bays up to this radius are filled (compact pours, not snakes); 0: off
     double res = 0.2;         // the planning grid (mm)
     double check_res = 0.05;  // the self-check's grid (mm)
     std::vector<double> net_clr;   // per net id: a class clearance larger than clr (0: clr)
@@ -35,6 +40,7 @@ struct PowerPrep {
                                         // the via's own pour round it and the gap to the core both fit
     int bg_id = -1;
     std::vector<int16_t> core;     // per cell: the rail whose core it is, -1 none
+    std::vector<char> bgcore;      // per cell: the background's corridors as negotiated with the regions' (its pads joined)
     std::vector<std::pair<std::string, std::string>> fallback;   // rails that go to tracks, and why
     int rounds = 0; double secs = 0;
     // a via of `net` at q: clear of every other rail's core (a region rail's own core is its own)
@@ -44,6 +50,7 @@ struct PowerPrep {
 
 struct PowerRegion {
     std::string net; std::vector<std::vector<V>> outline;   // outer loops, counter-clockwise (empty: the whole layer)
+    std::vector<std::vector<std::vector<V>>> holes;         // each outer loop's holes (parallel to outline): not poured
     int priority = 0; double area = 0, width = 0;
     int pads = 0, unjoined = 0, pieces = 0;   // pads; not in the largest joined group; joined groups (1: all joined)
     std::string note;

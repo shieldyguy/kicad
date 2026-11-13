@@ -57,6 +57,14 @@ public:
                                  ///< field's own setting, 0.3 by default).
     double   m_planeMinWidth;    ///< The power layer's zones' least width, mm (0: the field's
                                  ///< own setting, 0.2 by default).
+    double   m_planeBackgroundWidth; ///< The background's own corridors to its vias, mm (below
+                                     ///< 0: the field's own setting, 1.0 by default).
+    double   m_planeBridge;      ///< The least width a plane joins by, mm (below 0: the field's
+                                 ///< own setting, 0.4 by default).
+    double   m_planeSliver;      ///< Background narrower than this beside a region goes to the
+                                 ///< region, mm (below 0: the field's own setting, 1.0).
+    double   m_planeClose;       ///< A region's bays up to this radius are filled, mm (0: off;
+                                 ///< below 0: the field's own setting, 4.0).
     bool     m_keepBackClear;    ///< Parts on the back kept clear of other copper on the back
                                  ///< layer and of vias (else the field's own setting, off by
                                  ///< default).

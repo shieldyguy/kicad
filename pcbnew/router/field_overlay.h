@@ -99,7 +99,7 @@ public:
     std::vector<HANDLE>                m_handles;
     std::vector<TRACK>                 m_copper;
     PCB_LAYER_ID                       m_powerLayer = In2_Cu;
-    std::vector<std::vector<VECTOR2D>> m_regions;     ///< The power layer's regions' outlines.
+    std::vector<std::vector<VECTOR2D>> m_regions;     ///< The power layer's regions' outlines and holes.
     std::vector<VECTOR2I>              m_dots;
     int                                m_viaRadius = 0;
     std::vector<RING>                  m_rings;

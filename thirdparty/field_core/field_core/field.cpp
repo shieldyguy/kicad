@@ -2309,6 +2309,7 @@ Planner::Planner(const Scene &s) : m(new Impl) {
         for (auto &n : s.nets) if (n.name == m->plane_net) pi.bg_width = n.width;
         pi.via_d = r.via; pi.clr = r.clearance; pi.hole_clr = r.hole_clearance; pi.edge = r.edge;
         pi.neck = s.opt.plane_neck; pi.min_width = s.opt.plane_min_width; pi.grow = s.opt.plane_grow;
+        pi.bg_min = s.opt.plane_background_width; pi.bridge = s.opt.plane_bridge; pi.sliver = s.opt.plane_sliver; pi.close = s.opt.plane_close;
         pi.net_clr.assign(m->bd.net_names.size(), 0);
         for (auto &n : s.nets) if (n.clearance > r.clearance) { auto it = m->bd.net_id.find(n.name); if (it != m->bd.net_id.end()) pi.net_clr[it->second] = n.clearance; }
         m->power.reset(new PowerPrep(power_prepare(m->bd, pi)));
@@ -2473,6 +2474,9 @@ Plan Planner::plan() {
         if (tot > I.sc.opt.budget_s) { out.skipped.push_back("part moves"); return out; } }
     if (!out.left_out.empty() && I.progress) { int all_conn = 0; for (int n : I.bd.signal) all_conn += std::max(0, (int)I.bd.byn[n].size() - 1); I.progress("part moves", out.done + out.joined, all_conn); }
     if (out.left_out.empty()) return out;   // (a net left out, or a plane's pad that reaches no via)
+    {   // a plane of the power layer in pieces is the pours' doing, not the parts': moving one re-plans the board for nothing
+        bool only_planes = true; for (auto &l : out.left_out) if (l.reason.find("pieces once the fill is cut") == std::string::npos) only_planes = false;
+        if (only_planes) return out; }
     double t0 = now();
     // the parts, their courtyards and whether they may move
     std::map<std::string, std::vector<int>> padsof; for (size_t i = 0; i < I.sc.pads.size(); ++i) padsof[I.sc.pads[i].ref].push_back((int)i);
@@ -3121,7 +3125,7 @@ Plan Planner::plan_fixed() {
             auto miss = ground_unreached(I.bd, out, I.K.VD, gnd);
             po.unjoined = (int)miss.size();
             for (auto &R : pwo.planes) if (is_plane && R.net == nn.name) {
-                po.outline = R.outline; po.priority = R.priority; po.width = is_region ? rw : R.width; po.note = R.note; po.area = R.area;
+                po.outline = R.outline; po.holes = R.holes; po.priority = R.priority; po.width = is_region ? rw : R.width; po.note = R.note; po.area = R.area;
                 po.unjoined = R.unjoined; po.pieces = R.pieces; po.min_width = I.power_in.min_width;
                 if (R.pieces > 1) { LeftOut lo; lo.net = nn.name; lo.missing = R.pieces - 1; lo.reason = (is_region ? "its region" : "the power plane") + std::string(" is in ") + std::to_string(R.pieces) + " pieces once the fill is cut round other nets' vias (self-check)" + (R.note.empty() ? "" : ": " + R.note); out.left_out.push_back(lo);
                     Problem pr; pr.kind = "power layer"; pr.what = nn.name + ": " + lo.reason; out.problems.push_back(pr); }
@@ -3245,6 +3249,7 @@ uint64_t plan_digest(const Plan &p) {
     for (auto &q : p.planes) if (!q.outline.empty() || q.pieces > 0) {   // the power layer's pours (none on other stacks)
         str(q.net); i32(q.priority); i32(q.unjoined); i32(q.pieces);
         for (auto &L : q.outline) { i32((int)L.size()); for (V v : L) { dbl(v.x); dbl(v.y); } }
+        for (auto &hs : q.holes) for (auto &L : hs) { i32((int)L.size()); for (V v : L) { dbl(v.x); dbl(v.y); } }
     }
     i32(p.done); i32(p.joined); i32(p.rounds);
     i32(p.lanes_busiest_cut); i32(p.lanes_room_there); i32(p.hops_busiest_cut); i32(p.hops_room_there);

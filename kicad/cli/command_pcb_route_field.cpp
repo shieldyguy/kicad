@@ -39,6 +39,10 @@
 #define ARG_PLANE_GROW "--plane-grow"
 #define ARG_PLANE_NECK "--plane-neck"
 #define ARG_PLANE_MIN_WIDTH "--plane-min-width"
+#define ARG_PLANE_BACKGROUND_WIDTH "--plane-background-width"
+#define ARG_PLANE_BRIDGE "--plane-bridge"
+#define ARG_PLANE_SLIVER "--plane-sliver"
+#define ARG_PLANE_CLOSE "--plane-close"
 #define ARG_KEEP_BACK_CLEAR "--keep-back-clear"
 #define ARG_PROGRESS "--progress"
 #define ARG_BUDGET "--budget"
@@ -156,6 +160,37 @@ CLI::PCB_ROUTE_FIELD_COMMAND::PCB_ROUTE_FIELD_COMMAND() :
                                   "Default: the field's setting, 0.2" ) ) )
             .metavar( "MM" );
 
+    m_argParser.add_argument( ARG_PLANE_BACKGROUND_WIDTH )
+            .default_value( -1.0 )
+            .scan<'g', double>()
+            .help( UTF8STDSTR( _( "The power layer's background keeps corridors this wide (or its "
+                                  "rail's width, if wider) to every via of its, free of regions, "
+                                  "mm.  Default: the field's setting, 1" ) ) )
+            .metavar( "MM" );
+
+    m_argParser.add_argument( ARG_PLANE_BRIDGE )
+            .default_value( -1.0 )
+            .scan<'g', double>()
+            .help( UTF8STDSTR( _( "The least copper width a plane of the power layer joins by "
+                                  "where room is short (a margin over --plane-min-width), mm.  "
+                                  "Default: the field's setting, 0.4" ) ) )
+            .metavar( "MM" );
+
+    m_argParser.add_argument( ARG_PLANE_SLIVER )
+            .default_value( -1.0 )
+            .scan<'g', double>()
+            .help( UTF8STDSTR( _( "Background narrower than this beside a region, and background "
+                                  "none of its vias reaches, is given to the region, mm.  "
+                                  "Default: the field's setting, 1" ) ) )
+            .metavar( "MM" );
+
+    m_argParser.add_argument( ARG_PLANE_CLOSE )
+            .default_value( -1.0 )
+            .scan<'g', double>()
+            .help( UTF8STDSTR( _( "A region's concave bays up to this radius are filled (compact "
+                                  "pours), mm; 0: off.  Default: the field's setting, 4" ) ) )
+            .metavar( "MM" );
+
     m_argParser.add_argument( ARG_KEEP_BACK_CLEAR )
             .help( UTF8STDSTR( _( "Keep the courtyards of parts on the back clear of other "
                                   "nets' copper on the back layer and of vias (costly on a "
@@ -201,6 +236,10 @@ int CLI::PCB_ROUTE_FIELD_COMMAND::doPerform( KIWAY& aKiway )
     job->m_planeGrow = From_UTF8( m_argParser.get<std::string>( ARG_PLANE_GROW ).c_str() );
     job->m_planeNeck = m_argParser.get<double>( ARG_PLANE_NECK );
     job->m_planeMinWidth = m_argParser.get<double>( ARG_PLANE_MIN_WIDTH );
+    job->m_planeBackgroundWidth = m_argParser.get<double>( ARG_PLANE_BACKGROUND_WIDTH );
+    job->m_planeBridge = m_argParser.get<double>( ARG_PLANE_BRIDGE );
+    job->m_planeSliver = m_argParser.get<double>( ARG_PLANE_SLIVER );
+    job->m_planeClose = m_argParser.get<double>( ARG_PLANE_CLOSE );
     job->m_keepBackClear = m_argParser.get<bool>( ARG_KEEP_BACK_CLEAR );
     job->m_progress = m_argParser.get<bool>( ARG_PROGRESS );
     job->m_budget = m_argParser.get<double>( ARG_BUDGET );
@@ -225,6 +264,24 @@ int CLI::PCB_ROUTE_FIELD_COMMAND::doPerform( KIWAY& aKiway )
     if( job->m_planeNeck < 0 || job->m_planeMinWidth < 0 )
     {
         wxFprintf( stderr, _( "--plane-neck and --plane-min-width are lengths in mm\n" ) );
+        return EXIT_CODES::ERR_ARGS;
+    }
+
+    // the four below default to -1 (the field's setting); a length given is 0 or more
+    for( double v : { job->m_planeBackgroundWidth, job->m_planeBridge, job->m_planeSliver,
+                      job->m_planeClose } )
+    {
+        if( v < 0 && v != -1.0 )
+        {
+            wxFprintf( stderr, _( "--plane-background-width, --plane-bridge, --plane-sliver and "
+                                  "--plane-close are lengths in mm\n" ) );
+            return EXIT_CODES::ERR_ARGS;
+        }
+    }
+
+    if( job->m_planeBackgroundWidth == 0 || job->m_planeBridge == 0 )
+    {
+        wxFprintf( stderr, _( "--plane-background-width and --plane-bridge are more than 0\n" ) );
         return EXIT_CODES::ERR_ARGS;
     }
 

@@ -462,7 +462,11 @@ std::string FIELD_DEF::ToJson() const
                       { "track_nets", utf8( st.m_trackNets ) },
                       { "plane_grow", st.m_planeGrow },
                       { "plane_neck", st.m_planeNeck },
-                      { "plane_min_width", st.m_planeMinWidth } };
+                      { "plane_min_width", st.m_planeMinWidth },
+                      { "plane_background_width", st.m_planeBackgroundWidth },
+                      { "plane_bridge", st.m_planeBridge },
+                      { "plane_sliver", st.m_planeSliver },
+                      { "plane_close", st.m_planeClose } };
 
     return j.dump();
 }
@@ -607,8 +611,25 @@ bool FIELD_DEF::FromJson( const std::string& aJson )
         if( st.m_planeNeck <= 0 )
             st.m_planeNeck = dflt.m_planeNeck;
 
+        st.m_planeBackgroundWidth = num( s, "plane_background_width", dflt.m_planeBackgroundWidth );
+        st.m_planeBridge = num( s, "plane_bridge", dflt.m_planeBridge );
+        st.m_planeSliver = num( s, "plane_sliver", dflt.m_planeSliver );
+        st.m_planeClose = num( s, "plane_close", dflt.m_planeClose );
+
         if( st.m_planeMinWidth <= 0 )
             st.m_planeMinWidth = dflt.m_planeMinWidth;
+
+        if( st.m_planeBackgroundWidth <= 0 )
+            st.m_planeBackgroundWidth = dflt.m_planeBackgroundWidth;
+
+        if( st.m_planeBridge <= 0 )
+            st.m_planeBridge = dflt.m_planeBridge;
+
+        if( st.m_planeSliver < 0 )
+            st.m_planeSliver = dflt.m_planeSliver;
+
+        if( st.m_planeClose < 0 )
+            st.m_planeClose = dflt.m_planeClose;
 
         if( st.m_stack != FIELD_STACK_LANES && st.m_stack != FIELD_STACK_POWER )
             st.m_stack.clear();
