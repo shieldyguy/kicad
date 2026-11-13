@@ -1,0 +1,87 @@
+# The cloud install, proven on a fresh machine: a bare ubuntu:24.04 with only curl, python3 and git
+# (what a cloud workspace has), ~/tools' setup-kicad and its pin passed in as inputs (base64; ~/tools
+# is a separate private repo), the install run twice (the second must do nothing), then one real
+# route-field job on a qa board. Wall times in the log and the job summary.
+#
+#   gh workflow run linux-prove.yml -R shieldyguy/kicad --ref linux-build \
+#     -f script="$(base64 < ~/tools/bin/setup-kicad)" -f pin="$(base64 < ~/tools/kicad-build)"
+name: linux-prove
+
+on:
+  # The push only registers the workflow (a dispatch needs GitHub to know it); its job is skipped.
+  push:
+    branches: [linux-build]
+    paths: [.github/workflows/linux-prove.yml]
+  workflow_dispatch:
+    inputs:
+      script:
+        description: base64 of ~/tools/bin/setup-kicad
+        required: true
+      pin:
+        description: base64 of ~/tools/kicad-build
+        required: true
+      apt:
+        description: let setup-kicad install the apt runtime packages (yes/no)
+        default: "no"
+
+permissions:
+  contents: read
+
+jobs:
+  prove:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 30
+    steps:
+      - name: The cloud machine's basics
+        run: |
+          apt-get update -q > /dev/null
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends curl ca-certificates python3 git > /dev/null
+
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: qa/data/pcbnew/field_test
+          path: kicad
+
+      - name: tools' script and pin
+        env:
+          SCRIPT: ${{ inputs.script }}
+          PIN: ${{ inputs.pin }}
+        run: |
+          mkdir -p "$HOME/tools/bin" "$HOME/tools/vendor"
+          echo "$SCRIPT" | base64 -d > "$HOME/tools/bin/setup-kicad"
+          echo "$PIN" | base64 -d > "$HOME/tools/kicad-build"
+          chmod +x "$HOME/tools/bin/setup-kicad"
+          cat "$HOME/tools/kicad-build"
+
+      - name: setup-kicad, first run (download, unpack, prove)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flag=--no-apt; [ "${{ inputs.apt }}" = yes ] && flag=
+          t0=$(date +%s.%N)
+          "$HOME/tools/bin/setup-kicad" $flag
+          t1=$(date +%s.%N)
+          awk -v a=$t0 -v b=$t1 'BEGIN{printf "setup-kicad first run: %.1f s\n", b-a}' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: setup-kicad, second run (nothing to do)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out=$("$HOME/tools/bin/setup-kicad" --no-apt)
+          echo "$out"
+          echo "$out" | grep -q "nothing to do"
+          echo "second run: $out" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: One real route-field job
+        run: |
+          K=$HOME/tools/vendor/kicad-install-linux/kicad-gs/kicad-cli
+          Q=$GITHUB_WORKSPACE/kicad/qa/data/pcbnew/field_test
+          mkdir -p /tmp/route
+          t0=$(date +%s.%N)
+          "$K" pcb route-field "$Q/keys-mini/keys-mini.kicad_pcb" -f "$Q/field_keys_mini.json" \
+            -o /tmp/route/routed.kicad_pcb --report /tmp/route/report.json --progress
+          t1=$(date +%s.%N)
+          awk -v a=$t0 -v b=$t1 'BEGIN{printf "route-field keys-mini: %.1f s\n", b-a}' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -c 'import json; r=json.load(open("/tmp/route/report.json")); print({k: r[k] for k in list(r)[:12]})' | tee -a "$GITHUB_STEP_SUMMARY"
