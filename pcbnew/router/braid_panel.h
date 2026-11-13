@@ -97,17 +97,6 @@ struct BRAID_PARAM
 const std::vector<BRAID_PARAM>& BraidParams();
 
 /**
- * Whether the panel shows aParam.  It shows what changes the look of the bundle and how it is
- * drawn: the spacing and track, the curves and arcs, the crossings, the other layer and a
- * change to it, the fans' shape, the via fan, the nets leaving along the way.  The engine's
- * tuning (the rules' via, commit and via-type policies, pad-entry search counts and fallbacks,
- * the row-alongside detection, reach) is hidden: it keeps its value, is saved with the project
- * (board.braid) and works as before.  aShowAll (the advanced config's RouteShowAllOptions)
- * shows every parameter.
- */
-bool BraidParamShown( const BRAID_PARAM& aParam, bool aShowAll );
-
-/**
  * The step of a length (the arrow keys on it) in aUnits, in internal units: the parameter's
  * own step in mm (aStepMm); in mils or inches a round step there, whole mils, or half a mil
  * for a fine one, a thousandth or half a thousandth of an inch.

@@ -51,7 +51,6 @@
 #include <cli/exit_codes.h>
 #include <pcbnew_jobs_handler.h>
 #include <router/field_def.h>
-#include <router/field_panel.h>
 #include <router/field_scene.h>
 #include <router/field_settings.h>
 #include <router/field_worker.h>
@@ -1644,96 +1643,6 @@ BOOST_AUTO_TEST_CASE( ProjectSettings )
     BOOST_CHECK( fresh.m_settings == def.m_settings );
     BOOST_CHECK_EQUAL( fresh.m_blend, 4.0 );
     BOOST_CHECK( fresh.m_shapes.empty() );
-}
-
-
-/**
- * The pane shows what changes the look and the run (FieldPaneControls()); what it hides is the
- * engine's tuning, each setting still saved with the field and kept with the project as set:
- * the hidden settings and a band's hidden lengths round-trip through the field's JSON and the
- * project's settings.  RouteShowAllOptions (aShowAll) shows every control.
- */
-BOOST_AUTO_TEST_CASE( PaneShowsTheLook )
-{
-    std::vector<std::string> shown;
-    std::vector<std::string> hidden;
-
-    for( const FIELD_PANE_CONTROL& c : FieldPaneControls() )
-    {
-        BOOST_CHECK( FieldPaneShows( c.m_key, true ) );
-        BOOST_CHECK_EQUAL( FieldPaneShows( c.m_key, false ), c.m_shown );
-        ( c.m_shown ? shown : hidden ).push_back( c.m_key );
-    }
-
-    const std::vector<std::string> expectShown = {
-        "tool",       "route", "blend",      "round_ends",  "bend",        "band_pitch",
-        "meters",     "stack", "power_net",  "pitch",       "track",       "min_radius",
-        "bend_radius", "marked_nets", "move_parts" };
-    const std::vector<std::string> expectHidden = {
-        "inner",       "ring_pitch",     "first_ring",  "peel",         "approach",
-        "fan",         "layer_front",    "layer_ground", "layer_lane",  "layer_hop",
-        "clearance",   "via",            "drill",       "hub_radius",   "marked_classes",
-        "rail_widths", "keep_back_clear", "budget_s" };
-
-    BOOST_CHECK_EQUAL_COLLECTIONS( shown.begin(), shown.end(), expectShown.begin(),
-                                   expectShown.end() );
-    BOOST_CHECK_EQUAL_COLLECTIONS( hidden.begin(), hidden.end(), expectHidden.begin(),
-                                   expectHidden.end() );
-
-    // Every hidden setting, away from its default
-    FIELD_DEF    def;
-    FIELD_EDITOR ed( def );
-
-    ed.DropHub( fromMm( 0, 0 ) );
-    ed.PenClick( fromMm( 0, 0 ) );
-    ed.PenClick( fromMm( 10, 0 ) );
-    BOOST_REQUIRE( ed.PenFinish() );
-    BOOST_REQUIRE_EQUAL( (int) def.m_shapes.size(), 2 );
-    BOOST_REQUIRE( def.m_shapes[1].IsTail() );
-    BOOST_REQUIRE( ed.SetBand( 1, { wxS( "A" ), wxS( "B" ) } ) );
-
-    def.m_shapes[0].m_inner = 1.5;
-    def.m_shapes[1].m_inner = 0.7;
-    def.m_shapes[1].m_ringPitch = 0.6;
-    def.m_shapes[1].m_firstRing = 2.5;
-    def.m_shapes[1].m_peel = 1.25;
-    def.m_shapes[1].m_approach = 0.3;
-    def.m_shapes[1].m_fan = 4;
-
-    FIELD_SETTINGS& st = def.m_settings;
-
-    st.m_front = wxS( "F.Cu" );
-    st.m_ground = wxS( "In1.Cu" );
-    st.m_lane = wxS( "In2.Cu" );
-    st.m_hop = wxS( "B.Cu" );
-    st.m_clearance = 0.15;
-    st.m_via = 0.5;
-    st.m_drill = 0.25;
-    st.m_hubRadius = 7.5;
-    st.m_markedClasses = wxS( "USB HS" );
-    st.m_railWidths[wxS( "+3V3" )] = 0.4;
-    st.m_keepBackClear = true;
-    st.m_budget = 12;
-    st.m_rounds = 2;
-
-    FIELD_DEF again;
-    BOOST_REQUIRE( again.FromJson( def.ToJson() ) );
-    BOOST_CHECK( again.m_settings == def.m_settings );
-    BOOST_REQUIRE_EQUAL( (int) again.m_shapes.size(), 2 );
-    BOOST_CHECK_EQUAL( again.m_shapes[0].m_inner, 1.5 );
-    BOOST_CHECK_EQUAL( again.m_shapes[1].m_inner, 0.7 );
-    BOOST_CHECK_EQUAL( again.m_shapes[1].m_ringPitch, 0.6 );
-    BOOST_CHECK_EQUAL( again.m_shapes[1].m_firstRing, 2.5 );
-    BOOST_CHECK_EQUAL( again.m_shapes[1].m_peel, 1.25 );
-    BOOST_CHECK_EQUAL( again.m_shapes[1].m_approach, 0.3 );
-    BOOST_CHECK_EQUAL( again.m_shapes[1].m_fan, 4.0 );
-
-    FIELD_PROJECT_SETTINGS kept( nullptr );
-    FIELD_DEF              fresh;
-
-    BOOST_CHECK( kept.TakeFrom( def ) );
-    kept.ApplyTo( fresh );
-    BOOST_CHECK( fresh.m_settings == def.m_settings );
 }
 
 

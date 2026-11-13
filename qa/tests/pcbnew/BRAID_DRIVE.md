@@ -52,18 +52,6 @@ the board-local numbers of `make_board.py`; add its `OX, OY`). Spine vertices ar
 The board's `.kicad_pro` (net classes: track width, clearance, via size) and `.kicad_dru`
 (custom rules, e.g. no blind vias) are loaded from beside it.
 
-The braid panel shows what changes the look: `lane_gap`, `track_width`, `ramp_slope`,
-`bend_radius`, `arcs`, `crossing_length`, `other_layer`, `layer_change`, `uniform_pitch`,
-`fan_style`, `fan_stagger`, `fan_handle`, `via_fan`, `peel_offs`, `peel_length`. The rest
-(`via_diameter`, `via_drill`, `crossing_lead`, `commit_left_out`, `through_vias_only`,
-`fan_min_radius`, `fan_pad_run`, `via_fan_rows`, `via_fan_margin`, `via_fan_shifts`,
-`via_fan_candidates`, `escape_spots`, `via_in_pad`, `facing_rows`, `narrowing`,
-`destination_reach`, `row_alongside`, `row_pads`, `row_angle`) is hidden from the panel: each is
-still a step here, saved with the project (`board.braid`, same keys) and applied to every new
-bundle. `BraidParamShown()` (braid_panel.h) decides; `PnsBraidTestBoard/PanelShowsTheLook`
-holds the list. `RouteShowAllOptions=1` in the advanced config file (`kicad_advanced`), then a
-restart, shows every parameter (the Route Field pane follows it too).
-
 ### Steps
 
 Each step is an object with one key.

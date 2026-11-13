@@ -257,18 +257,6 @@ public:
     bool m_EnableRouterDump;
 
     /**
-     * Show every option in the Route Field and Route Braid panes.  By default the panes show
-     * the controls that change the look of the copper and the run; the engine's tuning (search
-     * budgets, rules overrides, per-layer roles, fine band geometry) stays in the field file,
-     * the project file and kicad-cli, and is hidden from the panes.  Restart to apply.
-     *
-     * Setting name: "RouteShowAllOptions"
-     * Valid values: 0 or 1
-     * Default value: 0
-     */
-    bool m_RouteShowAllOptions;
-
-    /**
      * Slide the zoom steps over for debugging things "up close".
      *
      * Setting name: "HyperZoom"

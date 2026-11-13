@@ -21,9 +21,7 @@
 #define FIELD_PANEL_H
 
 #include <functional>
-#include <map>
 #include <memory>
-#include <string>
 #include <vector>
 
 #include <layer_ids.h>
@@ -64,33 +62,6 @@ struct FIELD_PANEL_EVENTS
     /// The selected shape's settings changed (ReadShape() has them).
     std::function<void()>                  m_shapeChanged;
 };
-
-
-/**
- * A control of the Route Field pane: a stable name (the field file's key where it has one), the
- * heading it sits under, and whether the pane shows it.
- */
-struct FIELD_PANE_CONTROL
-{
-    const char* m_key;
-    const char* m_heading;   ///< "draw", "blend", "shape", "meters", "layers", "spacing", ...
-    bool        m_shown;     ///< In front of the user by default.
-};
-
-/**
- * The pane's controls, in the order shown.  Shown: what changes the look of the copper and the
- * run (the tool, Route and Clear, the blend, a stroke's ends and bend, a band's pitch, the
- * stack and its plane net, the pitch, track and radii, the marked nets, Move parts) and the
- * meters.  Hidden: the engine's tuning and the rules' overrides (clearance, via, drill, the
- * layer roles one by one, the hub radius, marked classes, rail widths, the band's finer
- * lengths, Keep back parts clear, the budget).  A hidden setting keeps its value, is saved with
- * the field and the project, and is set from the field file and kicad-cli as before; the
- * advanced config's RouteShowAllOptions shows every control.
- */
-const std::vector<FIELD_PANE_CONTROL>& FieldPaneControls();
-
-/// Whether the pane shows the control aKey (aShowAll: every one; an unknown key: shown).
-bool FieldPaneShows( const std::string& aKey, bool aShowAll );
 
 
 /**
@@ -144,7 +115,6 @@ private:
         double                m_auto;       ///< The value that means "the planner's choice".
         bool                  m_hub;        ///< Shown for a hub (else for a stroke).
         bool                  m_band;       ///< Shown only for a band.
-        bool                  m_pane;       ///< In the pane at all (FieldPaneShows()).
         wxStaticText*         m_label = nullptr;
         wxTextCtrl*           m_text = nullptr;
     };
@@ -155,7 +125,6 @@ private:
     struct LENGTH
     {
         double FIELD_SETTINGS::*     m_member;
-        bool                         m_pane = true;   ///< Shown (FieldPaneShows()).
         wxTextCtrl*                  m_text = nullptr;
         wxStaticText*                m_hint = nullptr;
         std::unique_ptr<UNIT_BINDER> m_binder;
@@ -163,21 +132,9 @@ private:
 
     void build();
     void changed();
-
-    /// The pane shows the control aKey (FieldPaneShows(), with RouteShowAllOptions).
-    bool shows( const std::string& aKey ) const;
-
-    /// aWindows are the control aKey's (its label, its units): hidden with it.
-    void keyed( const std::string& aKey, std::initializer_list<wxWindow*> aWindows );
-
-    /// The controls not shown hidden, and the headings left with nothing under them.
-    void hideUnshown();
     void giveBackFocus();
 
     EDA_DRAW_FRAME*           m_frame;
-    bool                      m_showAll = false;     ///< RouteShowAllOptions.
-    std::map<std::string, std::vector<wxWindow*>> m_keyed;     ///< A control's windows.
-    std::map<std::string, wxWindow*>              m_headings;  ///< By FIELD_PANE_CONTROL heading.
     FIELD_PANEL_EVENTS        m_events;
     wxScrolledWindow*         m_scroll = nullptr;
     wxRadioBox*               m_tool = nullptr;
