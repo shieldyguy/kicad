@@ -12,21 +12,8 @@
 # every push to it one warm run; a push that changes many headers costs more, up to a cold one.
 name: mac-build
 
+# Built only when asked (./make-release.sh, or `gh workflow run mac-build.yml --ref <branch>`).
 on:
-  push:
-    branches:
-      - mac-build
-      # Uncomment to build every push (each push then puts a Mac build on its release; see Cost above):
-      # - gs-patches
-    paths-ignore:
-      - install.sh
-      - CLAUDE.md
-      - .github/workflows/linux-*.yml
-      - .github/workflows/mac-prove.yml
-      - .github/linux/build.sh
-      - .github/linux/package.sh
-      - .github/linux/smoke.sh
-      - .github/linux/build-deps.txt
   workflow_dispatch:
 
 permissions:

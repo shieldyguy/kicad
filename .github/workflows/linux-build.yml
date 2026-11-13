@@ -3,13 +3,9 @@
 # ~/tools' bin/setup-kicad installs that release on a fresh Linux machine without compiling.
 name: linux-build
 
+# Built only when asked (./make-release.sh, or `gh workflow run linux-build.yml --ref <branch>`):
+# a cold build is hours, so no push starts one.
 on:
-  push:
-    branches:
-      - linux-build
-      # Uncomment one line to build a branch on every push (each push then makes a release):
-      # - braid
-      - gs-patches
   workflow_dispatch:
 
 permissions:

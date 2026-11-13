@@ -6,8 +6,8 @@
 # From a clone of this repo it installs the release built from the checked-out commit, or, when that
 # commit has none, the newest release whose commit is an ancestor of it and that carries this
 # machine's platform (it says which it picked). --commit SHA asks for that commit instead (same rule).
-# Releases are `build-<sha12>`, made by .github/workflows/linux-build.yml (every push to gs-patches
-# and linux-build) and mac-build.yml (pushes to mac-build); each platform is its own asset.
+# Releases are `build-<sha12>`, made by .github/workflows/linux-build.yml and mac-build.yml, which
+# run only when asked (./make-release.sh); each platform is its own asset.
 #
 # What lands in DEST/kicad-gs (DEST: --dest, else $SETUP_KICAD_DEST, $KICAD_GS_DEST, else
 # ~/.local/kicad-gs on Linux and ~/Applications on macOS, where Finder, Spotlight and Launchpad

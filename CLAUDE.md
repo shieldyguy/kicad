@@ -7,8 +7,10 @@ the house format. The line to use is branch **`gs-patches`** (`braid` is the rou
 
 ## Install it: never build it
 
-Building from source takes about 3 hours on a small machine. Don't. Every push to `gs-patches`
-publishes a Linux release (`build-<sha12>`, Ubuntu 24.04 x86_64, glibc 2.39+, nothing else needed).
+Building from source takes about 3 hours on a small machine. Don't. Releases (`build-<sha12>`:
+Linux for Ubuntu 24.04 x86_64, glibc 2.39+; macOS 15+ arm64; nothing else needed) are made only
+when asked, with `./make-release.sh`, not on a push; `./install.sh` takes the newest one at or
+before the checkout.
 
     ./install.sh                  # Linux: the release for this checkout (or the newest one before it)
     . ~/.local/kicad-gs/env.sh    # then: kicad-cli, kicad-python on PATH; KICAD_CLI, KIPY_PYTHON set
