@@ -1,0 +1,27 @@
+diff --git a/kipy/board.py b/kipy/board.py
+index 1c2c6a7..19e88ca 100644
+--- a/kipy/board.py
++++ b/kipy/board.py
+@@ -1813,6 +1813,22 @@ class Board(EditorCommandsHandler["BoardItem"], VariantsCommandHandler):
+         cmd.allow_cut = allow_cut
+         return self._kicad.send(cmd, board_commands_pb2.DragFootprintResponse)
+ 
++    def run_drc(self, refill_zones: bool = False, all_track_errors: bool = False) -> dict:
++        """Runs KiCad's DRC now on the board this session holds and returns its report, the
++        dict `kicad-cli pcb drc --format json --severity-all` writes (drc.v1.json: violations,
++        unconnected_items, schematic_parity, each with type, severity, description and items
++        with uuid, description and pos), from the same engine and rules.  With `refill_zones`
++        every pour is filled first, as --refill-zones does.  No schematic parity.  Works
++        headless: one api-server answers check after check without a launch or a load.  Needs
++        the Gentle Suggestions RunDrc command (KiCad Braid build)."""
++        import json
++
++        cmd = board_commands_pb2.RunDrc()
++        cmd.board.CopyFrom(self._doc)
++        cmd.refill_zones = refill_zones
++        cmd.all_track_errors = all_track_errors
++        return json.loads(self._kicad.send(cmd, board_commands_pb2.RunDrcResponse).report_json)
++
+     def refill_zones(
+         self,
+         zones: KIID | Iterable[KIID] | None = None,

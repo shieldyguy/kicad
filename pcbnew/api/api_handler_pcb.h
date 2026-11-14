@@ -143,6 +143,8 @@ private:
     HANDLER_RESULT<InjectDrcErrorResponse> handleInjectDrcError(
             const HANDLER_CONTEXT<InjectDrcError>& aCtx );
 
+    HANDLER_RESULT<RunDrcResponse> handleRunDrc( const HANDLER_CONTEXT<RunDrc>& aCtx );
+
     HANDLER_RESULT<types::RunJobResponse> handleRunBoardJobExport3D(
             const HANDLER_CONTEXT<RunBoardJobExport3D>& aCtx );
 

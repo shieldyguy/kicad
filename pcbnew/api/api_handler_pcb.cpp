@@ -57,7 +57,9 @@
 #include <pcb_3d_body.h>
 #include <pcb_point.h>
 #include <kiway.h>
+#include <drc/drc_engine.h>
 #include <drc/drc_item.h>
+#include <drc/drc_report.h>
 #include <jobs/job_export_pcb_3d.h>
 #include <jobs/job_export_pcb_dxf.h>
 #include <jobs/job_export_pcb_drill.h>
@@ -109,6 +111,7 @@
 #include <drc/rule_editor/drc_re_rule_loader.h>
 #include <trace_helpers.h>
 #include <wx/ffile.h>
+#include <wx/filename.h>
 
 using namespace kiapi::common::commands;
 using namespace kiapi::board::commands;
@@ -168,6 +171,7 @@ API_HANDLER_PCB::API_HANDLER_PCB( std::shared_ptr<PCB_CONTEXT> aContext, PCB_EDI
     registerHandler<SetBoardPlotSettings, Empty>( &API_HANDLER_PCB::handleSetBoardPlotSettings );
     registerHandler<InjectDrcError, InjectDrcErrorResponse>(
             &API_HANDLER_PCB::handleInjectDrcError );
+    registerHandler<RunDrc, RunDrcResponse>( &API_HANDLER_PCB::handleRunDrc );
 
     registerHandler<GetVariants, VariantsResponse>( &API_HANDLER_PCB::handleGetVariants );
     registerHandler<AddVariant, Empty>( &API_HANDLER_PCB::handleAddVariant );
@@ -2317,6 +2321,116 @@ HANDLER_RESULT<InjectDrcErrorResponse> API_HANDLER_PCB::handleInjectDrcError(
 
     InjectDrcErrorResponse response;
     response.mutable_marker()->set_value( marker->GetUUID().AsStdString() );
+
+    return response;
+}
+
+
+HANDLER_RESULT<RunDrcResponse> API_HANDLER_PCB::handleRunDrc( const HANDLER_CONTEXT<RunDrc>& aCtx )
+{
+    if( HANDLER_RESULT<bool> documentValidation = validateDocument( aCtx.Request.board() ); !documentValidation )
+        return tl::unexpected( documentValidation.error() );
+
+    if( std::optional<ApiResponseStatus> busy = checkForBusy() )
+        return tl::unexpected( *busy );
+
+    // The steps are PCBNEW_JOBS_HANDLER::JobExportDrc's, on the board held here instead of one
+    // loaded from a file, so the answer is the one kicad-cli would give on this board saved
+    BOARD*                 brd = board();
+    TOOL_MANAGER*          mgr = toolManager();
+    BOARD_DESIGN_SETTINGS& bds = brd->GetDesignSettings();
+
+    if( !bds.m_DRCEngine )
+        bds.m_DRCEngine = std::make_shared<DRC_ENGINE>( brd, &bds );
+
+    std::shared_ptr<DRC_ENGINE> drcEngine = bds.m_DRCEngine;
+
+    if( !drcEngine->RulesValid() )
+    {
+        try
+        {
+            drcEngine->InitEngine( brd->GetDesignRulesPath() );
+        }
+        catch( const PARSE_ERROR& error )
+        {
+            ApiResponseStatus e;
+            e.set_status( ApiStatusCode::AS_BAD_REQUEST );
+            e.set_error_message( fmt::format( "DRC not run: the custom design rules do not compile: {}",
+                                              error.What().ToStdString() ) );
+            return tl::unexpected( e );
+        }
+    }
+
+    // The library checks need the footprint libraries loaded, as the CLI's DRC loads them
+    FOOTPRINT_LIBRARY_ADAPTER* adapter = PROJECT_PCB::FootprintLibAdapter( brd->GetProject() );
+    adapter->AsyncLoad();
+    adapter->BlockUntilLoaded();
+
+    if( aCtx.Request.refill_zones() )
+    {
+        if( !mgr->FindTool( ZONE_FILLER_TOOL_NAME ) )
+            mgr->RegisterTool( new ZONE_FILLER_TOOL );
+
+        mgr->GetTool<ZONE_FILLER_TOOL>()->FillAllZones( nullptr, nullptr, true );
+    }
+
+    BOARD_COMMIT commit( mgr );
+
+    drcEngine->SetViolationHandler(
+            [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I& aPos, int aLayer,
+                 const std::function<void( PCB_MARKER* )>& aPathGenerator )
+            {
+                PCB_MARKER* marker = new PCB_MARKER( aItem, aPos, aLayer );
+                aPathGenerator( marker );
+                commit.Add( marker );
+            } );
+
+    brd->RecordDRCExclusions();
+    brd->DeleteMARKERs( true, true );
+    drcEngine->RunTests( EDA_UNITS::MM, aCtx.Request.all_track_errors(), false );
+    drcEngine->ClearViolationHandler();
+
+    commit.Push( _( "DRC" ), SKIP_UNDO | SKIP_SET_DIRTY );
+    brd->ResolveDRCExclusions( false );
+
+    auto markers = std::make_shared<DRC_ITEMS_PROVIDER>( brd, MARKER_BASE::MARKER_DRC,
+                                                          MARKER_BASE::MARKER_DRAWING_SHEET );
+    auto ratsnest = std::make_shared<DRC_ITEMS_PROVIDER>( brd, MARKER_BASE::MARKER_RATSNEST );
+    auto parity = std::make_shared<DRC_ITEMS_PROVIDER>( brd, MARKER_BASE::MARKER_PARITY );
+    int  severities = RPT_SEVERITY_ERROR | RPT_SEVERITY_WARNING | RPT_SEVERITY_EXCLUSION;
+
+    markers->SetSeverities( severities );
+    ratsnest->SetSeverities( severities );
+    parity->SetSeverities( severities );
+
+    // DRC_REPORT writes only to a file; the report goes through one so it is the CLI's, byte
+    // for byte but the date
+    DRC_REPORT reportWriter( brd, EDA_UNITS::MM, markers, ratsnest, parity );
+    wxString   path = wxFileName::CreateTempFileName( wxS( "kicad-api-drc" ) );
+    wxString   json;
+    bool       read = !path.IsEmpty() && reportWriter.WriteJsonReport( path );
+
+    if( read )
+    {
+        wxFFile file( path, wxS( "rb" ) );
+        read = file.IsOpened() && file.ReadAll( &json, wxConvUTF8 );
+    }
+
+    if( !path.IsEmpty() )
+        wxRemoveFile( path );
+
+    if( !read )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_UNKNOWN );
+        e.set_error_message( "DRC ran but its report could not be written" );
+        return tl::unexpected( e );
+    }
+
+    RunDrcResponse response;
+    response.set_report_json( json.utf8_string() );
+    response.set_violations( markers->GetCount() );
+    response.set_unconnected_items( ratsnest->GetCount() );
 
     return response;
 }

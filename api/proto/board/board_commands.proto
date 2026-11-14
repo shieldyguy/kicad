@@ -471,6 +471,32 @@ message InjectDrcErrorResponse
   kiapi.common.types.KIID marker = 1;
 }
 
+// Runs the board's DRC now, on the board as this session holds it, as
+// `kicad-cli pcb drc --format json --severity-all` runs it on the board saved: the same engine,
+// rules and report, every severity, millimetres, no schematic parity, no drawing-sheet check.
+// With refill_zones every pour is filled first, as --refill-zones does; the fill stays on the
+// board.  The board's earlier DRC markers are replaced by this run's.  Works headless, so one
+// running `kicad-cli api-server` answers many checks without a launch and a load for each.
+// Returns RunDrcResponse.
+message RunDrc
+{
+  kiapi.common.types.DocumentSpecifier board = 1;
+
+  bool refill_zones = 2;
+
+  // As --all-track-errors: every fault on a track, not only the first
+  bool all_track_errors = 3;
+}
+
+message RunDrcResponse
+{
+  // The report as kicad-cli writes it with --format json (https://schemas.kicad.org/drc.v1.json)
+  string report_json = 1;
+
+  int32 violations = 2;
+  int32 unconnected_items = 3;
+}
+
 // PCB editor commands
 
 // returns BoardLayers
