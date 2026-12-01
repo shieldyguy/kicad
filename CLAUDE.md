@@ -3,7 +3,7 @@
 KiCad master pinned at d4f45232 (2026-10-02), version **10.99**, plus our patches: the Braid router
 (interactive, in the PCB editor), the Route Field router (`kicad-cli pcb route-field`, headless),
 and IPC API additions. It is the house KiCad: Chris's editor is this build, and its file format is
-the house format. The line to use is branch **`gs-patches`** (`braid` is the router work cut from it).
+the house format. The line to use is branch **`gs-patches`**, the only one: work is merged into it, not left on branches.
 
 ## Install it: never build it
 
@@ -19,7 +19,7 @@ before the checkout.
 which release it would take, `--help` for the rest. It needs GitHub access to this private repo
 (`gh` logged in, `GH_TOKEN`, or a proxy that authenticates GitHub). It ends with a self-check.
 
-macOS (Apple Silicon): pushes to `mac-build` put a Mac build on the same release
+macOS (Apple Silicon): `./make-release.sh mac` puts a Mac build on the same release
 (`kicad-gs-macos-arm64-<sha12>.tar.xz`: the app **KiCad Braid.app** with every library inside it,
 ad-hoc signed, plus the same `kicad-cli` wrapper, `kicad-python` and `env.sh`). `./install.sh` on a
 Mac puts it in `~/Applications/kicad-gs/` (`--dest` elsewhere); `. ~/Applications/kicad-gs/env.sh`.

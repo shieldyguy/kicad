@@ -5,16 +5,12 @@
 # given, tools' kipy scripts on a real board and tools' setup-kicad (the thin wrapper) beside it.
 # Wall times in the log and the job summary.
 #
-#   gh workflow run linux-prove.yml -R shieldyguy/kicad --ref linux-build [-f tools="$(tar -C ~/tools -czf - \
+#   gh workflow run linux-prove.yml -R shieldyguy/kicad --ref gs-patches [-f tools="$(tar -C ~/tools -czf - \
 #       bin/setup-kicad kicad-build cloud/bootstrap.sh cloud/doctor lib/kicad_lock.py \
 #       pcb/pcb/kicad_py/door.py pcb/pcb/kicad_py/islands.py pcb/pcb/kicad_py/refill.py | base64)"]
 name: linux-prove
 
 on:
-  # The push only registers the workflow (a dispatch needs GitHub to know it); its job is skipped.
-  push:
-    branches: [linux-build]
-    paths: [.github/workflows/linux-prove.yml]
   workflow_dispatch:
     inputs:
       tools:
@@ -26,7 +22,6 @@ permissions:
 
 jobs:
   prove:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     container: ubuntu:24.04
     timeout-minutes: 30

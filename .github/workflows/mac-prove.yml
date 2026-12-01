@@ -8,14 +8,10 @@
 # up, which must put the new tree beside the running one. Wall times in the job summary; the
 # screenshots are the run's artifact.
 #
-#   gh workflow run mac-prove.yml -R shieldyguy/kicad --ref mac-build
+#   gh workflow run mac-prove.yml -R shieldyguy/kicad --ref gs-patches
 name: mac-prove
 
 on:
-  # The push only registers the workflow (a dispatch needs GitHub to know it); its job is skipped.
-  push:
-    branches: [mac-build]
-    paths: [.github/workflows/mac-prove.yml]
   workflow_dispatch:
 
 permissions:
@@ -23,7 +19,6 @@ permissions:
 
 jobs:
   prove:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 30
     env:
