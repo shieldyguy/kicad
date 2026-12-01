@@ -84,10 +84,11 @@ mkdir -p "$DEST"; DEST=$(cd "$DEST" && pwd)
 KG=$DEST/kicad-gs
 ARCH=$(uname -m)
 case "$OS-$ARCH" in
-  Linux-x86_64) PLAT=linux-x86_64; MANF=manifest.json; ENVF=${ENVF:-$DEST/env.sh}; MANI=$DEST/manifest.json ;;
-  Darwin-arm64) PLAT=macos-arm64;  MANF=manifest-macos-arm64.json; ENVF=${ENVF:-$KG/env.sh}; MANI=$KG/manifest.json ;;
-  *) PLAT=""; MANF=manifest.json; ENVF=${ENVF:-$DEST/env.sh}; MANI=$DEST/manifest.json ;;
+  Linux-x86_64) PLAT=linux-x86_64; ENVF=${ENVF:-$DEST/env.sh}; MANI=$DEST/manifest.json ;;
+  Darwin-arm64) PLAT=macos-arm64;  ENVF=${ENVF:-$KG/env.sh}; MANI=$KG/manifest.json ;;
+  *) PLAT=""; ENVF=${ENVF:-$DEST/env.sh}; MANI=$DEST/manifest.json ;;
 esac
+MANF=manifest.json   # the release asset to read as this platform's manifest: pick_release sets it per release
 # A KiCad Braid running from KG (the app, an editor, a headless api-server) is not replaced: beside it.
 BUSY=""
 [ "$WHICH" = 0 ] && [ -d "$KG" ] && BUSY=$(ps -axo command= 2>/dev/null | grep -F "$KG/" | grep -v grep | head -1 || true)
@@ -110,78 +111,148 @@ api() {  # PATH OUT: a REST GET by gh when it can, else curl
 }
 
 # ---- which release
-TAG=""; RSHA=""; PICK=""
+# A release is a candidate only when it carries this machine's platform. By its assets' names:
+#   manifest-PLAT.json            a platform put there by .github/release-merge.sh
+#   manifest.json + kicad-gs-PLAT-*   the same, its own manifest gone: manifest.json lists every platform
+#   manifest.json and no other platform's files   a release from before the Mac's: Linux x86_64
+# manifest.json alone says nothing: release-merge.sh writes one on every release, and on a Mac-only
+# release it has no archives at its top level. relmanf prints the manifest to read ("" when the
+# release has nothing for this machine); for a list of releases, "tag sha manifest" lines, newest first.
+relmanf() {  # FILE (a release, or a list of releases)
+  python3 -c '
+import json, sys
+plat = sys.argv[2]
+def manf(r):
+    names = [a.get("name", "") for a in r.get("assets") or []]
+    if "manifest-%s.json" % plat in names: return "manifest-%s.json" % plat
+    if "manifest.json" not in names: return ""
+    if not plat or any(n.startswith("kicad-gs-%s-" % plat) for n in names): return "manifest.json"
+    others = [n for n in names if n.startswith(("manifest-", "kicad-gs-"))]
+    return "manifest.json" if plat == "linux-x86_64" and not others else ""
+d = json.load(open(sys.argv[1]))
+if isinstance(d, dict): print(manf(d))
+else:
+    for r in sorted(d, key=lambda r: r["created_at"], reverse=True):
+        if manf(r): print(r["tag_name"], r["target_commitish"], manf(r))' "$1" "$PLAT"
+}
+# This platform's manifest out of a release's: SRC is manifest-PLAT.json (the platform's own) or
+# manifest.json (the Linux one at the top level, every platform under "platforms"). Written to DST.
+# No archive for this platform in it: it says so in a line and returns 3; unreadable: 1.
+platmanifest() {  # SRC DST WHAT
+  python3 -c '
+import json, sys
+src, dst, plat, what = sys.argv[1:5]
+try:
+    d = json.load(open(src))
+    if not isinstance(d, dict): raise ValueError("not a JSON object")
+except Exception as e:
+    print("install.sh: %s is not a readable manifest (%s)" % (what, e)); sys.exit(1)
+plats = d.get("platforms") if isinstance(d.get("platforms"), dict) else {}
+p = plats.get(plat)
+if p is None and d.get("platform", "linux-%s" % d.get("arch", "x86_64")) == plat:
+    p = {k: v for k, v in d.items() if k != "platforms"}
+a = p.get("archives") if isinstance(p, dict) else None
+if not (isinstance(a, list) and a and all(isinstance(x, str) for x in a)):
+    has = (" (it has: %s)" % ", ".join(sorted(plats))) if plats else ""
+    print("install.sh: %s lists no archive for %s%s" % (what, plat, has)); sys.exit(3)
+json.dump(p, open(dst, "w"), indent=2)' "$1" "$2" "$PLAT" "$3"
+}
+
+TAG=""; RSHA=""; PICK=""; SKIP=""   # SKIP: releases that turned out to have nothing for this machine
 pick_release() {
   [ -n "$COMMIT" ] || return 1
-  local want=build-${COMMIT:0:12}
-  if api "releases/tags/$want" "$WORK/release.json" 2>/dev/null &&
-     [ "$(J "$WORK/release.json" 'sys.argv[3] in [a["name"] for a in d["assets"]]' "$MANF")" = True ]; then
-    TAG=$want; RSHA=$(J "$WORK/release.json" 'd["target_commitish"]'); PICK="built from that very commit"; return 0
-  fi
+  local want=build-${COMMIT:0:12} none="that commit has no release" m
+  TAG=""; RSHA=""; PICK=""
+  case " $SKIP " in
+    *" $want "*) none="its release has nothing for $PLAT" ;;
+    *) if api "releases/tags/$want" "$WORK/release.json" 2>/dev/null; then
+         m=$(relmanf "$WORK/release.json")
+         if [ -n "$m" ]; then
+           TAG=$want; MANF=$m; RSHA=$(J "$WORK/release.json" 'd["target_commitish"]'); PICK="built from that very commit"; return 0
+         fi
+         none="its release has nothing for $PLAT"
+       fi ;;
+  esac
   rm -f "$WORK/release.json"
-  api "releases?per_page=40" "$WORK/releases.json" 2>/dev/null || {
+  api "releases?per_page=100" "$WORK/releases.json" 2>/dev/null || {
     # no listing (the browser route only): the exact tag or nothing
-    curl -fsSL -m 30 -o /dev/null "https://github.com/$REPO/releases/download/$want/$MANF" 2>/dev/null || return 1
-    TAG=$want; RSHA=$COMMIT; PICK="built from that very commit (browser URL)"; return 0; }
-  local tag sha
-  while read -r tag sha; do
+    case " $SKIP " in *" $want "*) return 1 ;; esac
+    for m in ${PLAT:+"manifest-$PLAT.json"} manifest.json; do
+      curl -fsSL -m 30 -o "$WORK/probe.json" "https://github.com/$REPO/releases/download/$want/$m" 2>/dev/null || continue
+      [ -z "$PLAT" ] || platmanifest "$WORK/probe.json" "$WORK/probe.out" "$want: $m" > /dev/null || continue
+      TAG=$want; MANF=$m; RSHA=$COMMIT; PICK="built from that very commit (browser URL)"; return 0
+    done
+    return 1; }
+  local tag sha back
+  while read -r tag sha m; do
     case "$tag" in build-*) ;; *) continue ;; esac
+    case " $SKIP " in *" $tag "*) continue ;; esac
     if git -C "$CLONE" cat-file -e "$sha^{commit}" 2>/dev/null && git -C "$CLONE" cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
       git -C "$CLONE" merge-base --is-ancestor "$sha" "$COMMIT" || continue
+      back=$(git -C "$CLONE" rev-list --count "$sha..$COMMIT" 2>/dev/null || echo 0)
     else
       api "compare/$sha...$COMMIT" "$WORK/cmp.json" 2>/dev/null || continue
       case "$(J "$WORK/cmp.json" 'd["status"]')" in ahead|identical) ;; *) continue ;; esac
+      back=$(J "$WORK/cmp.json" 'd.get("ahead_by", 0)')
     fi
-    TAG=$tag; RSHA=$sha
-    PICK="the newest release at or before ${COMMIT:0:12} ($(( $(git -C "$CLONE" rev-list --count "$sha..$COMMIT" 2>/dev/null || echo 0) )) commits back; that commit has no release)"
-    api "releases/tags/$TAG" "$WORK/release.json" 2>/dev/null || true
+    TAG=$tag; RSHA=$sha; MANF=$m
+    PICK="the newest release${PLAT:+ for $PLAT} at or before ${COMMIT:0:12} ($back commits back; $none)"
+    api "releases/tags/$TAG" "$WORK/release.json" 2>/dev/null || rm -f "$WORK/release.json"
     return 0
-  done < <(python3 -c 'import json,sys
-for r in sorted(json.load(open(sys.argv[1])), key=lambda r: r["created_at"], reverse=True):
-    if sys.argv[2] in [a["name"] for a in r.get("assets", [])]:
-        print(r["tag_name"], r["target_commitish"])' "$WORK/releases.json" "$MANF")
+  done < <(relmanf "$WORK/releases.json")
   return 1
 }
 
 # ---- download (into WORK: manifest.json, SHA256SUMS, one archive)
 ROUTE=""
 pick_archive() { python3 -c 'import json,sys; a=json.load(open(sys.argv[1]))["archives"]; print(a[0 if sys.argv[2]=="1" else min(1, len(a)-1)])' "$WORK/manifest.json" "$1"; }
-platman() { [ "$MANF" = manifest.json ] || mv "$WORK/$MANF" "$WORK/manifest.json"; }  # this platform's manifest as manifest.json
+platman() {  # the downloaded $MANF becomes WORK/manifest.json, this platform's manifest alone; 3: the release has none
+  platmanifest "$WORK/$MANF" "$WORK/manifest.new.json" "$TAG: $MANF" || return $?
+  rm -f "$WORK/$MANF"; mv "$WORK/manifest.new.json" "$WORK/manifest.json"
+}
 fetch_gh() {
   have_gh || return 1
   ROUTE="gh release download"
   GH_TOKEN=${TOKEN:-${GH_TOKEN:-}} gh release download "$TAG" -R "$REPO" -D "$WORK" --clobber -p "$MANF" -p SHA256SUMS 2>/dev/null || return 1
-  platman
+  platman || return $?
   GH_TOKEN=${TOKEN:-${GH_TOKEN:-}} gh release download "$TAG" -R "$REPO" -D "$WORK" --clobber -p "$(pick_archive "$1")" || return 1
 }
 fetch_api() {
   if [ -n "$TOKEN" ]; then ROUTE="GitHub REST API, token from the environment"
   else ROUTE="GitHub REST API, no token (https_proxy=${https_proxy:-${HTTPS_PROXY:-none}})"; fi
   [ -s "$WORK/release.json" ] || curl -fsSL ${AUTH[@]+"${AUTH[@]}"} -H "Accept: application/vnd.github+json" "$API/releases/tags/$TAG" -o "$WORK/release.json" || return 1
-  asset() { python3 -c 'import json,sys; print({a["name"]: a["id"] for a in json.load(open(sys.argv[1]))["assets"]}[sys.argv[2]])' "$WORK/release.json" "$1"; }
+  asset() {  # NAME: its asset id; 3 (and a line) when the release has no such asset
+    python3 -c 'import json,sys
+ids = {a.get("name"): a.get("id") for a in json.load(open(sys.argv[1])).get("assets") or []}
+sys.exit(1) if sys.argv[2] not in ids else print(ids[sys.argv[2]])' "$WORK/release.json" "$1" && return 0
+    say "$TAG has no asset $1" >&2; return 3
+  }
   local name id
   for name in "$MANF" SHA256SUMS; do
-    id=$(asset "$name") || return 1
+    id=$(asset "$name") || return 3
     curl -fsSL ${AUTH[@]+"${AUTH[@]}"} -H "Accept: application/octet-stream" "$API/releases/assets/$id" -o "$WORK/$name" || return 1
   done
-  platman
-  name=$(pick_archive "$1"); id=$(asset "$name") || return 1
+  platman || return $?
+  name=$(pick_archive "$1"); id=$(asset "$name") || return 3
   curl -fSL --progress-bar ${AUTH[@]+"${AUTH[@]}"} -H "Accept: application/octet-stream" "$API/releases/assets/$id" -o "$WORK/$name" || return 1
 }
 fetch_browser() {
   local base=https://github.com/$REPO/releases/download/$TAG
   ROUTE="browser URL $base/"
-  curl -fsSL "$base/$MANF" -o "$WORK/$MANF" || return 1; platman
+  curl -fsSL "$base/$MANF" -o "$WORK/$MANF" || return 1
+  platman || return $?
   curl -fsSL "$base/SHA256SUMS" -o "$WORK/SHA256SUMS" || return 1
   curl -fSL --progress-bar "$base/$(pick_archive "$1")" -o "$WORK/$(pick_archive "$1")" || return 1
 }
-fetch_release() {
-  local r
+fetch_release() {  # 0: downloaded. 3: the release has nothing for this machine after all (said why). 1: no route delivered it
+  local r rc
   for r in fetch_gh fetch_api fetch_browser; do
-    if "$r" "$1"; then return 0; fi
+    rc=0; "$r" "$1" || rc=$?
+    [ "$rc" = 0 ] && return 0
+    rm -f "$WORK"/manifest*.json "$WORK"/SHA256SUMS "$WORK"/*.tar.*
+    if [ "$rc" = 3 ]; then ROUTE=""; return 3; fi
     [ -n "$ROUTE" ] && say "no download by $ROUTE"
     ROUTE=""
-    rm -f "$WORK"/manifest*.json "$WORK"/SHA256SUMS "$WORK"/*.tar.*
   done
   return 1
 }
@@ -215,7 +286,7 @@ apt_runtime() {
   local sudo=""
   if [ "$(id -u)" != 0 ]; then sudo -n true 2>/dev/null && sudo="sudo -n" || { say "apt: not root and no passwordless sudo; skipped"; return 0; }; fi
   local missing
-  missing=$(J "$1" '"\n".join(d["apt_runtime"])' | while read -r p; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "ok installed" || echo "$p"; done | tr '\n' ' ')
+  missing=$(J "$1" '"\n".join(d.get("apt_runtime", []))' | while read -r p; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "ok installed" || echo "$p"; done | tr '\n' ' ')
   [ -n "${missing// /}" ] || { say "apt: every runtime package is installed"; return 0; }
   say "apt: installing $(echo $missing | wc -w) runtime packages"
   if $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends $missing > "$WORK/apt.log" 2>&1 ||
@@ -277,20 +348,26 @@ self_check() {
 # ---- run
 if [ "$WHICH" = 1 ]; then
   if pick_release; then say "would install $TAG ($RSHA), $PICK"; emit which "tag=$TAG" "sha=$RSHA"; exit 0; fi
-  say "no release at or before ${COMMIT:0:12} reachable from here"; emit which "tag="; exit 1
+  say "no release${PLAT:+ for $PLAT} at or before ${COMMIT:0:12} reachable from here"; emit which "tag="; exit 1
 fi
 t0=$(now)
 ZST=0; command -v zstd > /dev/null && ZST=1
 how=""
-if [ "$SOURCE" != always ] && [ -n "$PLAT" ] && pick_release; then
-  say "release: $TAG, $PICK"
-  if [ -f "$MANI" ] && grep -q "\"sha\": \"$RSHA\"" "$MANI" && "$CLI" version > /dev/null 2>&1; then
-    say "already installed: $TAG at $KG ($("$CLI" version | tail -1)); nothing to do"
-    write_env
-    emit unchanged "tag=$TAG" "dest=$KG" "env=$ENVF"
-    exit 0
-  fi
-  fetch_release "$ZST" || { say "release $TAG listed but no route delivered it"; [ "$SOURCE" = never ] && { emit error "why=download"; exit 1; }; }
+if [ "$SOURCE" != always ] && [ -n "$PLAT" ]; then
+  while pick_release; do
+    say "release: $TAG, $PICK"
+    if [ -f "$MANI" ] && grep -q "\"sha\": \"$RSHA\"" "$MANI" && "$CLI" version > /dev/null 2>&1; then
+      say "already installed: $TAG at $KG ($("$CLI" version | tail -1)); nothing to do"
+      write_env
+      emit unchanged "tag=$TAG" "dest=$KG" "env=$ENVF"
+      exit 0
+    fi
+    rc=0; fetch_release "$ZST" || rc=$?
+    [ "$rc" = 0 ] && break
+    if [ "$rc" = 3 ]; then SKIP="$SKIP $TAG"; say "$TAG has nothing for $PLAT: trying the release before it"; continue; fi
+    say "release $TAG listed but no route delivered it"; [ "$SOURCE" = never ] && { emit error "why=download"; exit 1; }
+    break
+  done
 fi
 if [ -f "$WORK/manifest.json" ]; then
   t1=$(now)
@@ -304,7 +381,7 @@ if [ -f "$WORK/manifest.json" ]; then
 elif [ "$SOURCE" = never ] || { [ "$OS" = Darwin ] && [ "$SOURCE" != always ]; }; then
   [ -n "$PLAT" ] || say "the releases are Linux x86_64 and macOS arm64; this machine is $OS $ARCH"
   [ "$OS" = Darwin ] && say "a Mac build from source is --source (.github/mac/build.sh, the Homebrew formulas in .github/mac/brew-deps.txt, an hour or more)"
-  say "no release at or before ${COMMIT:0:12} of $REPO reachable from here, and --no-source: stopping"
+  say "no release${PLAT:+ for $PLAT} at or before ${COMMIT:0:12} of $REPO reachable from here, and --no-source: stopping"
   emit error "why=no release"; exit 1
 else
   source_build; how=source; TAG=source-$(git -C "$CLONE" rev-parse --short=12 HEAD)
