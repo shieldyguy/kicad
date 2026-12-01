@@ -31,7 +31,8 @@
 # (.github/linux/build.sh, about 3 hours on 2 cores; ccache keeps the next one short), loudly.
 # --source forces that build. --no-apt: never install the manifest's apt packages (the tree carries
 # every library but the C runtime, so they are optional). After installing, .github/linux/check.sh
-# runs (cli, kicad-python, no pcbnew, kipy, a sheet, the API round trip, a route-field job);
+# runs (cli, kicad-python, no pcbnew, kipy, a sheet, the API round trip, a netlist import with
+# footprints turned through kipy, a route-field job);
 # --quick checks only the cli and kipy's import. --which says which release it would install, and
 # stops (any OS).
 #

@@ -1,0 +1,51 @@
+Setting FootprintInstance.orientation and calling update_items() removed the footprint's 3D models
+from the board, and left its graphics 1 nm off after a quarter or half turn.
+
+The setter rotates the footprint's children itself, in board coordinates, and rebuilt the item list
+from the types it rotates (fields, pads, text, zones, shapes). Everything else was left out of the
+list, 3D models among them, and an item missing from an update is removed from the board. Models
+are placed relative to the footprint and need no rotating: they, and any other item the setter
+does not rotate, are now kept.
+
+Vector2.rotate truncated instead of rounding and took sin and cos from math, where sin(pi) is
+1.2e-16: 237258 nm came back as 237257 nm, so `pcb drc` reported lib_footprint_mismatch for every
+footprint rotated this way. Quarter turns are now exact and other angles round to the nearest nm.
+
+diff --git a/kipy/board_types.py b/kipy/board_types.py
+index 4a91572..e30a51b 100644
+--- a/kipy/board_types.py
++++ b/kipy/board_types.py
+@@ -2791,6 +2791,11 @@ class FootprintInstance(BoardItem):
+ 
+                 shape.rotate(delta, self.position)
+                 updated_items.append(shape)
++            else:
++                # 3D models are placed relative to the footprint, so they follow it as they are.
++                # Anything else this setter cannot rotate is kept too: leaving an item out of
++                # the list removes it from the board on the next update.
++                updated_items.append(item)
+ 
+         self.definition.items = updated_items
+ 
+diff --git a/kipy/geometry.py b/kipy/geometry.py
+index 4ba9466..7a721db 100644
+--- a/kipy/geometry.py
++++ b/kipy/geometry.py
+@@ -152,8 +152,15 @@ class Vector2(Wrapper):
+         sin_angle = math.sin(rotation)
+         cos_angle = math.cos(rotation)
+ 
+-        self.x = int(pt_y * sin_angle + pt_x * cos_angle) + center.x
+-        self.y = int(pt_y * cos_angle - pt_x * sin_angle) + center.y
++        # Quarter turns are exact in integers.  math.sin(math.pi) is 1.2e-16 rather than 0, which
++        # with truncation moved points by 1 nm on quarter and half turns.
++        quarter_turns = angle.degrees / 90.0
++
++        if quarter_turns == round(quarter_turns):
++            sin_angle, cos_angle = ((0, 1), (1, 0), (0, -1), (-1, 0))[round(quarter_turns) % 4]
++
++        self.x = round(pt_y * sin_angle + pt_x * cos_angle) + center.x
++        self.y = round(pt_y * cos_angle - pt_x * sin_angle) + center.y
+ 
+         return self
+ 
