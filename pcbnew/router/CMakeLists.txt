@@ -40,6 +40,7 @@ set( PCBNEW_PNS_SRCS
     pns_braid_placer.cpp
     pns_braid_exits.cpp
     pns_braid_plan.cpp
+    pns_braid_river.cpp
     pns_component_dragger.cpp
     pns_diff_pair.cpp
     pns_diff_pair_placer.cpp
@@ -95,6 +96,7 @@ set( PCBNEW_PNS_QA_SRCS
     pns_braid_placer.cpp
     pns_braid_exits.cpp
     pns_braid_plan.cpp
+    pns_braid_river.cpp
     pns_component_dragger.cpp
     pns_diff_pair.cpp
     pns_diff_pair_placer.cpp

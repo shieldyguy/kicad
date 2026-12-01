@@ -1,0 +1,16 @@
+{
+  // One braid for most of the board: J1 on the left to J2 on the right, every signal net
+  // joining, tapping and leaving along the way.  Coordinates are absolute board mm.
+  "board": "braid_river.kicad_pcb",
+  "out_board": "braid_river_routed.kicad_pcb",
+  "bundles": [
+    { "name": "R",
+      "river": {
+        "start": "J1",
+        "end": "J2",
+        "exclude": ["GND", "+3V3"],
+        "spine": [[66, 85], [95, 85], [110, 83], [139, 85]]
+      },
+      "steps": [
+        {"drc": {"refill_zones": true}}
+      ] } ] }

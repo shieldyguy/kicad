@@ -49,6 +49,7 @@
 #include <nlohmann/json.hpp>
 
 #include "braid_qa_svg.h"
+#include "braid_river_drive.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -679,6 +680,13 @@ private:
 
         std::string why;
 
+        if( aBundle.contains( "river" ) )
+        {
+            runRiver( aBundle, record );
+            m_records.push_back( record );
+            return;
+        }
+
         try
         {
           if( aBundle.contains( "reopen" ) )
@@ -830,6 +838,94 @@ private:
         }
 
         m_records.push_back( record );
+    }
+
+    /**
+     * A river (BRAID_RIVER_DRIVE): built and added to the board as loose copper at once, the
+     * result as its first step (and <name>-river.json); the bundle's steps then are the
+     * board's (drc).
+     */
+    void runRiver( const json& aBundle, BUNDLE_RECORD& aRecord )
+    {
+        try
+        {
+            json        result = { { "index", 0 }, { "step", "river" } };
+            std::string why;
+
+            using CLOCK = std::chrono::steady_clock;
+            CLOCK::time_point t0 = CLOCK::now();
+
+            const bool ok = BRAID_RIVER_DRIVE::Run( m_board.get(), aBundle.at( "river" ), result,
+                                                    m_accepted, why, &m_router );
+
+            result["ok"] = ok;
+            result["ms"] = std::chrono::duration<double, std::milli>( CLOCK::now() - t0 ).count();
+
+            if( !ok )
+                result["why"] = why;
+
+            m_router.SyncWorld();
+            m_items.clear();
+
+            std::ofstream( m_outDir / ( m_name + "-river.json" ) ) << result.dump( 2 ) << "\n";
+
+            // The status keeps the summary; the nets and the profile are in the river's file
+            json brief = result;
+            brief.erase( "nets" );
+            brief.erase( "profile" );
+            aRecord.steps.push_back( brief );
+
+            BOOST_TEST_MESSAGE( "BraidDrive " << m_name << " river: "
+                                << ( ok ? result["plan"].get<std::string>() : "FAILED: " + why ) );
+
+            if( !ok )
+            {
+                aRecord.failed = true;
+                aRecord.why = why;
+                return;
+            }
+
+            aRecord.accepted = true;
+
+            if( result.contains( "summary" ) )
+            {
+                aRecord.vias = result["summary"].value( "vias", 0 );
+                aRecord.tracks = result["summary"].value( "tracks", 0 )
+                                 + result["summary"].value( "arcs", 0 );
+            }
+
+            int index = 1;
+
+            for( const json& step : aBundle.value( "steps", json::array() ) )
+            {
+                json        r = { { "index", index }, { "step", step } };
+                std::string stepWhy;
+                bool        stepOk = true;
+                CLOCK::time_point t1 = CLOCK::now();
+
+                if( !isBoardStep( step ) )
+                    r["skipped"] = "a river's steps are the board's (drc, ...)";
+                else
+                    stepOk = runStep( step, r, stepWhy, aRecord );
+
+                r["ok"] = stepOk;
+                r["ms"] = std::chrono::duration<double, std::milli>( CLOCK::now() - t1 ).count();
+
+                if( !stepOk )
+                    r["why"] = stepWhy;
+
+                aRecord.steps.push_back( r );
+                BOOST_TEST_MESSAGE( "BraidDrive " << m_name << " step " << index << " "
+                                    << step.dump() << ": " << ( stepOk ? "ok" : "FAILED: " + stepWhy ) );
+                index++;
+            }
+        }
+        catch( const std::exception& e )
+        {
+            aRecord.failed = true;
+            aRecord.why = std::string( "malformed job: " ) + e.what();
+            fail( "bundle " + m_name + ": " + aRecord.why );
+        }
     }
 
     /// A step on the board itself, which runs with or without a bundle in hand.
