@@ -10,8 +10,8 @@
 # The interpreter is python-build-standalone's (relocatable, glibc only, no apt or pip on the
 # machine that runs it); kipy's runtime wheels are installed into it at the versions kipy.lock
 # names; kicad-python's wrappers at the lock's commit get their *_pb2.py generated from SRC/api/proto
-# and the patches in kipy/ applied (the fork's API additions, e.g. drag_footprint). The protoc
-# tooling lives in a throwaway venv and is not shipped.
+# and the patches in kipy/ applied (the fork's API additions, e.g. drag_footprint, and fixes to
+# kipy itself). The protoc tooling lives in a throwaway venv and is not shipped.
 set -euo pipefail
 ROOT=$1
 SRC=$2
@@ -48,7 +48,8 @@ rm -f "$lib"/lib-dynload/_tkinter*.so
 C=$WORK/kicad-python
 git clone -q --filter=blob:none "$(val kipy_repo)" "$C"
 git -C "$C" -c advice.detachedHead=false checkout -q "$(val kipy_commit)"
-for p in "$HERE"/kipy/*.patch; do git -C "$C" apply "$p"; echo "applied $(basename "$p")"; done
+# kipy/patches.txt names the patches this build carries (check.sh reads it)
+for p in "$HERE"/kipy/*.patch; do git -C "$C" apply "$p"; basename "$p" >> "$C/kipy/patches.txt"; echo "applied $(basename "$p")"; done
 find "$C/kipy/proto" -name '*_pb2.py*' -delete
 P=$SRC/api/proto
 srcs=$(cd "$P" && find . -name '*.proto' | sed 's#^\./##' | sort)
